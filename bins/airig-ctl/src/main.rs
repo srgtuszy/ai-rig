@@ -1,3 +1,5 @@
+mod repack_glm5;
+
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -503,8 +505,14 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("repack-glm5") => {
+            if let Err(e) = repack_glm5::run_cli(&rest[1..]) {
+                eprintln!("REPACK FAILED: {e}");
+                std::process::exit(1);
+            }
+        }
         _ => {
-            eprintln!("Usage: airig-ctl [--addr 127.0.0.1:8091] <status|models|fork PARENT CHILD|release <--all|SESSION_ID>|chat PROMPT|bench>");
+            eprintln!("Usage: airig-ctl [--addr 127.0.0.1:8091] <status|models|fork PARENT CHILD|release <--all|SESSION_ID>|chat PROMPT|bench|repack-glm5 --in-dir DIR --out-dir DIR [--max-shard-gb 45] [--keep-down-layers ...] [--overwrite]>");
             std::process::exit(2);
         }
     }

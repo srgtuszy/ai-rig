@@ -158,12 +158,12 @@ impl<'de> Visitor<'de> for OrderedObjectVisitor {
     }
 }
 
-fn parse_ordered_json_object_str(raw: &str) -> Option<Vec<(String, Value)>> {
+pub(crate) fn parse_ordered_json_object_str(raw: &str) -> Option<Vec<(String, Value)>> {
     let mut de = serde_json::Deserializer::from_str(raw.trim());
     de.deserialize_map(OrderedObjectVisitor).ok()
 }
 
-fn serialize_ordered_json_object(pairs: &[(String, Value)]) -> String {
+pub(crate) fn serialize_ordered_json_object(pairs: &[(String, Value)]) -> String {
     let mut out = String::from("{");
     for (idx, (k, v)) in pairs.iter().enumerate() {
         if idx > 0 {
@@ -410,13 +410,13 @@ pub struct ParsedFullOutput {
 }
 
 #[derive(Clone, Debug, Default)]
-struct ToolSchemaIndex {
+pub(crate) struct ToolSchemaIndex {
     // tool_name -> param_name -> JSON Schema type ("string", "integer", "number", "boolean", "object", "array")
     param_types: HashMap<String, HashMap<String, String>>,
 }
 
 impl ToolSchemaIndex {
-    fn from_tools(tools: &[Value]) -> Self {
+    pub(crate) fn from_tools(tools: &[Value]) -> Self {
         let mut param_types = HashMap::new();
         for t in tools {
             let func = t.get("function").unwrap_or(t);
@@ -448,7 +448,7 @@ impl ToolSchemaIndex {
         Self { param_types }
     }
 
-    fn coerce(&self, tool_name: &str, param_name: &str, raw_val: &str) -> Value {
+    pub(crate) fn coerce(&self, tool_name: &str, param_name: &str, raw_val: &str) -> Value {
         let expected = self
             .param_types
             .get(tool_name)

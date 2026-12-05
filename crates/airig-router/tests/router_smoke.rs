@@ -1,3 +1,7 @@
+use airig_router::glm_chat::{
+    GlmPromptOptions, GlmStreamParser, extract_glm_options, format_glm5_fork_delta,
+    format_glm5_prompt,
+};
 use airig_router::qwen_chat::{
     ParsedDelta, QwenStreamParser, extract_qwen_options, format_qwen38_prompt,
     is_rich_openai_request,
@@ -181,4 +185,139 @@ fn test_qwen_parser_multiple_tool_calls_and_json_fallback() {
     );
     assert_eq!(parsed.tool_calls[1].name, "subagent");
     assert_eq!(parsed.tool_calls[1].arguments, r#"{"dry_run":true}"#);
+}
+
+#[test]
+fn test_glm5_prompt_and_stream_parser_roundtrip() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "Read a file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["path"]
+            }
+        }
+    })];
+
+    let turn1_req = json!({
+        "messages": [
+            {"role": "system", "content": "You are Pi."},
+            {"role": "user", "content": [{"type": "text", "text": "Inspect Cargo.toml lines 1-15."}]}
+        ],
+        "tools": tools,
+        "enable_thinking": true,
+        "reasoning_effort": "low"
+    });
+    let opts = extract_glm_options(&turn1_req, false);
+    assert!(opts.enable_thinking);
+    assert_eq!(opts.reasoning_effort, "low");
+
+    let turn1_prompt = format_glm5_prompt(
+        turn1_req["messages"].as_array().unwrap(),
+        &opts,
+        true,
+    );
+    assert!(turn1_prompt.starts_with("[gMASK]<sop><|system|>Reasoning Effort: Low"));
+    assert!(turn1_prompt.contains("<|system|>\n# Tools"));
+    assert!(turn1_prompt.contains("<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>"));
+    assert!(turn1_prompt.contains("<|system|>You are Pi."));
+    assert!(turn1_prompt.contains("<|user|>Inspect Cargo.toml lines 1-15."));
+    assert!(turn1_prompt.ends_with("<|assistant|><think>"));
+
+    let raw_turn1_output = "Need to read Cargo.toml.\n</think><tool_call>read<arg_key>path</arg_key><arg_value>Cargo.toml</arg_value><arg_key>offset</arg_key><arg_value>1</arg_value><arg_key>limit</arg_key><arg_value>15</arg_value></tool_call>";
+
+    let mut parser = GlmStreamParser::new(true, &opts.tools, 99);
+    let mut deltas = Vec::new();
+    for chunk in raw_turn1_output.as_bytes().chunks(3) {
+        deltas.extend(parser.push(std::str::from_utf8(chunk).unwrap()));
+    }
+    deltas.extend(parser.finish());
+
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut tcs = Vec::new();
+    for d in deltas {
+        match d {
+            ParsedDelta::Reasoning(r) => reasoning.push_str(&r),
+            ParsedDelta::Content(c) => content.push_str(&c),
+            ParsedDelta::ToolCall(tc) => tcs.push(tc),
+        }
+    }
+    assert_eq!(reasoning, "Need to read Cargo.toml.\n");
+    assert_eq!(content, "");
+    assert_eq!(tcs.len(), 1);
+    assert_eq!(tcs[0].name, "read");
+    assert_eq!(tcs[0].arguments, r#"{"path":"Cargo.toml","offset":1,"limit":15}"#);
+
+    let turn2_messages = vec![
+        json!({"role": "system", "content": "You are Pi."}),
+        json!({"role": "user", "content": [{"type": "text", "text": "Inspect Cargo.toml lines 1-15."}]}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": reasoning,
+            "tool_calls": [{
+                "id": tcs[0].id,
+                "type": "function",
+                "function": {
+                    "name": tcs[0].name,
+                    "arguments": tcs[0].arguments
+                }
+            }]
+        }),
+        json!({"role": "tool", "tool_call_id": tcs[0].id, "content": "[workspace]\nedition = \"2024\""}),
+    ];
+    let turn2_prompt = format_glm5_prompt(&turn2_messages, &opts, true);
+    let expected_prefix = format!("{turn1_prompt}{raw_turn1_output}");
+    assert!(
+        turn2_prompt.starts_with(&expected_prefix),
+        "GLM-5 Turn 2 prompt must be a strict byte-for-byte prefix extension of Turn 1"
+    );
+    assert!(turn2_prompt.contains("<|observation|><tool_response>[workspace]\nedition = \"2024\"</tool_response>"));
+}
+
+#[test]
+fn test_glm5_effort_and_nothink_formatting() {
+    let msgs = vec![json!({"role": "user", "content": "Summarize X."})];
+
+    let max_opts = GlmPromptOptions::default();
+    let p_max = format_glm5_prompt(&msgs, &max_opts, true);
+    assert!(p_max.starts_with("[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Summarize X."));
+    assert!(p_max.ends_with("<|assistant|><think>"));
+
+    let req_high = json!({
+        "messages": msgs,
+        "reasoning_effort": "medium",
+        "enable_thinking": true
+    });
+    let high_opts = extract_glm_options(&req_high, false);
+    assert_eq!(high_opts.reasoning_effort, "high");
+    assert!(format_glm5_prompt(&msgs, &high_opts, true)
+        .starts_with("[gMASK]<sop><|system|>Reasoning Effort: High"));
+
+    let req_nothink = json!({
+        "messages": msgs,
+        "enable_thinking": false
+    });
+    let nt_opts = extract_glm_options(&req_nothink, false);
+    assert!(!nt_opts.enable_thinking);
+    let p_nt = format_glm5_prompt(&msgs, &nt_opts, true);
+    assert!(p_nt.ends_with("<|assistant|><think></think>"));
+
+    let delta = format_glm5_fork_delta(&msgs, &nt_opts, true);
+    assert_eq!(delta, "<|user|>Summarize X.<|assistant|><think></think>");
+
+    let parsed = GlmStreamParser::parse_full("Just plain JSON.\n", false, &[], 1);
+    assert_eq!(parsed.reasoning, "");
+    assert_eq!(parsed.content, "Just plain JSON.");
+
+    let grammar_opts = extract_glm_options(&json!({"messages": msgs}), true);
+    assert!(!grammar_opts.enable_thinking);
 }

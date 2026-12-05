@@ -5,4 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+airig-cpu.workspace = true
+airig-gguf.workspace = true
+half.workspace = true
 serde_json.workspace = true

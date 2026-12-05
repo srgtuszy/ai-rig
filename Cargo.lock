@@ -30,6 +30,9 @@ dependencies = [
 name = "airig-ctl"
 version = "0.1.0"
 dependencies = [
+ "airig-cpu",
+ "airig-gguf",
+ "half",
  "serde_json",
 ]
 

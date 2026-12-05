@@ -135,3 +135,212 @@ fn test_live_qwen4exp_and_mtp_gguf() {
         assert!(mtp_hp.has_indexer);
     }
 }
+
+fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += (x as f64) * (y as f64);
+        na += (x as f64) * (x as f64);
+        nb += (y as f64) * (y as f64);
+    }
+    if na == 0.0 || nb == 0.0 {
+        return 0.0;
+    }
+    (dot / (na.sqrt() * nb.sqrt())) as f32
+}
+
+fn synth_gaussian(n: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed;
+    let mut next_u = || -> f32 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        ((s & 0x00ff_ffff) as f32) / (0x0100_0000 as f32)
+    };
+    (0..n)
+        .map(|_| {
+            // Irwin-Hall approximate N(0, 1)
+            let sum: f32 = (0..12).map(|_| next_u()).sum();
+            (sum - 6.0) * 0.05
+        })
+        .collect()
+}
+
+#[test]
+fn test_quantize_q2_0_and_iq2_s_roundtrip() {
+    let src = synth_gaussian(2048, 0x1234_5678_9abc_def0);
+    let mut q2_buf = vec![0u8; QuantType::Q2_0.row_bytes(2048)];
+    quant::quantize_row_q2_0(&src, &mut q2_buf);
+    let mut dec_q2 = vec![0.0f32; 2048];
+    quant::dequantize_row(QuantType::Q2_0, &q2_buf, &mut dec_q2);
+    let cos_q2 = cosine_sim(&src, &dec_q2);
+    assert!(cos_q2 > 0.90, "Q2_0 cosine similarity too low: {cos_q2}");
+
+    let mut iq2s_buf = vec![0u8; QuantType::IQ2_S.row_bytes(2048)];
+    quant::quantize_row_iq2_s(&src, &mut iq2s_buf);
+    let mut dec_iq2s = vec![0.0f32; 2048];
+    quant::dequantize_row(QuantType::IQ2_S, &iq2s_buf, &mut dec_iq2s);
+    let cos_iq2s = cosine_sim(&src, &dec_iq2s);
+    eprintln!("Roundtrip cosine: Q2_0={cos_q2:.4}, IQ2_S={cos_iq2s:.4}");
+    assert!(cos_iq2s > 0.95, "IQ2_S cosine similarity too low: {cos_iq2s}");
+
+    // Zero block must round-trip cleanly without NaNs
+    let zeros = vec![0.0f32; 256];
+    let mut z_iq2s = vec![0u8; 82];
+    quant::quantize_row_iq2_s(&zeros, &mut z_iq2s);
+    let mut z_dec = vec![0.0f32; 256];
+    quant::dequantize_row(QuantType::IQ2_S, &z_iq2s, &mut z_dec);
+    assert!(z_dec.iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn test_glm5next_hparams_and_glm4_pretokenizer() {
+    use std::io::Write;
+    let tmp = std::env::temp_dir().join("airig_test_glm5next_meta.gguf");
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    fn push_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+        push_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(buf, v);
+    }
+    fn push_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+        push_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_kv_f32(buf: &mut Vec<u8>, k: &str, v: f32) {
+        push_str(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_kv_bool(buf: &mut Vec<u8>, k: &str, v: bool) {
+        push_str(buf, k);
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.push(u8::from(v));
+    }
+
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    let mut add_str = |b: &mut Vec<u8>, k: &str, v: &str| {
+        push_kv_str(b, k, v);
+        n_kv += 1;
+    };
+    add_str(&mut kv, "general.architecture", "glm5-next");
+    add_str(&mut kv, "tokenizer.ggml.model", "gpt2");
+    add_str(&mut kv, "tokenizer.ggml.pre", "glm4");
+
+    for (k, v) in [
+        ("glm5-next.block_count", 4u32),
+        ("glm5-next.nextn_predict_layers", 1),
+        ("glm5-next.leading_dense_block_count", 1),
+        ("glm5-next.context_length", 1048576),
+        ("glm5-next.embedding_length", 64),
+        ("glm5-next.feed_forward_length", 128),
+        ("glm5-next.vocab_size", 10),
+        ("glm5-next.attention.head_count", 4),
+        ("glm5-next.attention.q_lora_rank", 16),
+        ("glm5-next.attention.kv_lora_rank", 32),
+        ("glm5-next.attention.key_length_mla", 16),
+        ("glm5-next.attention.value_length_mla", 16),
+        ("glm5-next.ssm.conv_kernel", 4),
+        ("glm5-next.kda.head_dim", 16),
+        ("glm5-next.expert_count", 8),
+        ("glm5-next.expert_used_count", 2),
+        ("glm5-next.expert_shared_count", 1),
+        ("glm5-next.expert_feed_forward_length", 64),
+        ("glm5-next.hyper_connection.count", 4),
+        ("glm5-next.hyper_connection.sinkhorn_iterations", 20),
+    ] {
+        push_kv_u32(&mut kv, k, v);
+        n_kv += 1;
+    }
+    for (k, v) in [
+        ("glm5-next.attention.layer_norm_rms_epsilon", 1e-5f32),
+        ("glm5-next.attention.layer_norm_epsilon", 1e-6f32),
+        ("glm5-next.kda.gate_lower_bound", -5.0f32),
+        ("glm5-next.expert_weights_scale", 2.5f32),
+        ("glm5-next.hyper_connection.epsilon", 1e-6f32),
+        ("glm5-next.swiglu_limit", 10.0f32),
+    ] {
+        push_kv_f32(&mut kv, k, v);
+        n_kv += 1;
+    }
+    push_kv_bool(&mut kv, "glm5-next.expert_weights_norm", true);
+    n_kv += 1;
+
+    // head_count_kv array [0, 1, 0, 1]
+    push_str(&mut kv, "glm5-next.attention.head_count_kv");
+    kv.extend_from_slice(&9u32.to_le_bytes());
+    kv.extend_from_slice(&5u32.to_le_bytes()); // i32
+    kv.extend_from_slice(&4u64.to_le_bytes());
+    for v in [0i32, 1, 0, 1] {
+        kv.extend_from_slice(&v.to_le_bytes());
+    }
+    n_kv += 1;
+
+    // Minimal tokenizer vocab containing 3-digit token "123" and multi-EOS tokens
+    let toks = ["a", "1", "2", "3", "123", "<|endoftext|>", "<|user|>", "<|observation|>", "b", "c"];
+    push_str(&mut kv, "tokenizer.ggml.tokens");
+    kv.extend_from_slice(&9u32.to_le_bytes());
+    kv.extend_from_slice(&8u32.to_le_bytes());
+    kv.extend_from_slice(&(toks.len() as u64).to_le_bytes());
+    for t in toks {
+        push_str(&mut kv, t);
+    }
+    n_kv += 1;
+
+    push_str(&mut kv, "tokenizer.ggml.token_type");
+    kv.extend_from_slice(&9u32.to_le_bytes());
+    kv.extend_from_slice(&5u32.to_le_bytes());
+    kv.extend_from_slice(&(toks.len() as u64).to_le_bytes());
+    for i in 0..toks.len() {
+        let tt = if (5..=7).contains(&i) { 3i32 } else { 1i32 };
+        kv.extend_from_slice(&tt.to_le_bytes());
+    }
+    n_kv += 1;
+    push_kv_u32(&mut kv, "tokenizer.ggml.eos_token_id", 5);
+    n_kv += 1;
+
+    let mut hdr = Vec::new();
+    hdr.extend_from_slice(b"GGUF");
+    hdr.extend_from_slice(&3u32.to_le_bytes());
+    hdr.extend_from_slice(&0u64.to_le_bytes()); // 0 tensors
+    hdr.extend_from_slice(&n_kv.to_le_bytes());
+    hdr.extend_from_slice(&kv);
+    while hdr.len() % 32 != 0 {
+        hdr.push(0);
+    }
+
+    {
+        let mut f = std::fs::File::create(&tmp).unwrap();
+        f.write_all(&hdr).unwrap();
+    }
+
+    let gs = GgufModelSet::open(&[&tmp]).unwrap();
+    let hp = airig_gguf::Glm5NextHyperParams::from_gguf(&gs).unwrap();
+    assert_eq!(hp.block_count, 4);
+    assert_eq!(hp.trunk_block_count, 3);
+    assert!(hp.is_kda_layer(0));
+    assert!(!hp.is_kda_layer(1));
+    assert!(hp.is_dense_ffn(0));
+    assert!(!hp.is_dense_ffn(1));
+    assert_eq!(hp.swiglu_clamp_exp, vec![10.0; 4]);
+    assert_eq!(hp.indexer_kpool, 4);
+
+    let tok = BpeTokenizer::from_gguf(&gs).unwrap();
+    assert!(tok.is_eos(5));
+    assert!(tok.is_eos(6));
+    assert!(tok.is_eos(7));
+    assert!(!tok.is_eos(0));
+    // Under glm4 pre-tokenizer, "123" chunks together -> single token ID 4
+    let ids = tok.encode("123", false);
+    assert_eq!(ids, vec![4]);
+
+    let _ = std::fs::remove_file(&tmp);
+}

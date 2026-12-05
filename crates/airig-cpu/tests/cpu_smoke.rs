@@ -1,8 +1,10 @@
 use airig_cpu::{
     BlockQ8F, ColdExpertPackRef, PinnedPool, PleGatherer, compute_ple_indices, cpu_capabilities,
     gemv_quant_row_major, load_expert_rank_table, moe_ffn_cpu, moe_ffn_cpu_batch,
-    moe_ffn_cpu_missed, moe_ffn_cpu_missed_ext, moe_ffn_cpu_sparse_compact, quantize_q8_f32,
-    quantize_rows_q8, vec_dot, vec_dot2_q8_fast, vec_dot_f32_ref, vec_dot_q8_fast, vec_dot_q8_ref,
+    moe_ffn_cpu_clamped, moe_ffn_cpu_missed, moe_ffn_cpu_missed_ext,
+    moe_ffn_cpu_missed_ext_clamped, moe_ffn_cpu_sparse_compact,
+    moe_ffn_cpu_sparse_compact_with_host_clamped, quantize_q8_f32, quantize_rows_q8, vec_dot,
+    vec_dot2_q8_fast, vec_dot_f32_ref, vec_dot_q8_fast, vec_dot_q8_ref,
 };
 use airig_gguf::{BpeTokenizer, GgufModelSet, QuantType, Qwen4ExpHyperParams, discover_model_shards};
 use std::time::Instant;
@@ -556,4 +558,178 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
         .fold(0.0f32, f32::max);
     println!("  moe_ffn_cpu_sparse_compact (n_act={n_act_rows}/{nt_sp}) max_diff={sp_diff:.3e}");
     assert!(sp_diff < 1e-5, "sparse_compact mismatch: {sp_diff}");
+}
+
+#[test]
+fn test_iq2_xxs_avx512_and_clamped_swiglu() {
+    let cols = 512usize;
+    let rb = QuantType::IQ2_XXS.row_bytes(cols);
+    let mut w_row0 = vec![0u8; rb];
+    let mut w_row1 = vec![0u8; rb];
+    for (i, b) in w_row0.iter_mut().enumerate() {
+        *b = ((i * 73 + 19) & 0xff) as u8;
+    }
+    for (i, b) in w_row1.iter_mut().enumerate() {
+        *b = ((i * 137 + 41) & 0xff) as u8;
+    }
+    let scale_bytes = half::f16::from_f32(0.15).to_le_bytes();
+    for b in 0..(cols / 256) {
+        w_row0[b * 66..b * 66 + 2].copy_from_slice(&scale_bytes);
+        w_row1[b * 66..b * 66 + 2].copy_from_slice(&scale_bytes);
+    }
+
+    let x: Vec<f32> = (0..cols)
+        .map(|i| ((i as f32) * 0.037).sin() * 2.5 + ((i as f32) * 0.11).cos())
+        .collect();
+    let ref0 = vec_dot_f32_ref(QuantType::IQ2_XXS, &w_row0, &x);
+    let simd0 = vec_dot(QuantType::IQ2_XXS, &w_row0, &x);
+    let rel_f32 = (ref0 - simd0).abs() / ref0.abs().max(1e-6);
+    assert!(rel_f32 < 1e-4, "IQ2_XXS FMA mismatch: ref={ref0} simd={simd0}");
+
+    let xq = quantize_q8_f32(&x);
+    let q8_ref0 = vec_dot_q8_ref(QuantType::IQ2_XXS, &w_row0, &xq);
+    let q8_ref1 = vec_dot_q8_ref(QuantType::IQ2_XXS, &w_row1, &xq);
+    let vnni0 = vec_dot_q8_fast(QuantType::IQ2_XXS, &w_row0, &xq);
+    let (d0, d1) = vec_dot2_q8_fast(QuantType::IQ2_XXS, &w_row0, &w_row1, &xq);
+    assert!((q8_ref0 - vnni0).abs() / q8_ref0.abs().max(1e-6) < 1e-4);
+    assert!((q8_ref0 - d0).abs() / q8_ref0.abs().max(1e-6) < 1e-4);
+    assert!((q8_ref1 - d1).abs() / q8_ref1.abs().max(1e-6) < 1e-4);
+
+    // Clamped SwiGLU parity test across all 3 CPU MoE entrypoints with large pre-activations (> 10.0)
+    let pool = PinnedPool::default_ryzen7700();
+    let n_embd = 256usize;
+    let n_ff = 256usize;
+    let n_exp = 4usize;
+    let rb_gu = QuantType::IQ2_XXS.row_bytes(n_embd);
+    let rb_dn_q2 = QuantType::Q2_0.row_bytes(n_ff);
+    let mut w_gate = vec![0u8; n_exp * n_ff * rb_gu];
+    let mut w_up = vec![0u8; n_exp * n_ff * rb_gu];
+    let mut w_down = vec![0u8; n_exp * n_embd * rb_dn_q2];
+    for (i, b) in w_gate.iter_mut().enumerate() {
+        *b = ((i * 59 + 7) & 0xff) as u8;
+    }
+    for (i, b) in w_up.iter_mut().enumerate() {
+        *b = ((i * 83 + 13) & 0xff) as u8;
+    }
+    for (i, b) in w_down.iter_mut().enumerate() {
+        *b = ((i * 101 + 29) & 0xff) as u8;
+    }
+    let big_scale = half::f16::from_f32(0.8).to_le_bytes();
+    for blk in w_gate.chunks_exact_mut(66) {
+        blk[0..2].copy_from_slice(&big_scale);
+    }
+    for blk in w_up.chunks_exact_mut(66) {
+        blk[0..2].copy_from_slice(&big_scale);
+    }
+    let dn_scale = half::f16::from_f32(0.1).to_le_bytes();
+    for blk in w_down.chunks_exact_mut(18) {
+        blk[0..2].copy_from_slice(&dn_scale);
+    }
+
+    let x_tok: Vec<f32> = (0..n_embd).map(|i| ((i as f32) * 0.19).sin() * 4.0).collect();
+    let x_q8_tok = quantize_q8_f32(&x_tok);
+    let eids = [1usize, 3];
+    let ewts = [0.6f32, 1.9];
+    let limit = 10.0f32;
+
+    // Exact Q8 reference
+    let mut ref_out = vec![0.0f32; n_embd];
+    let mut max_raw_gu = 0.0f32;
+    for (&e, &wt) in eids.iter().zip(ewts.iter()) {
+        let g_exp = &w_gate[e * n_ff * rb_gu..(e + 1) * n_ff * rb_gu];
+        let u_exp = &w_up[e * n_ff * rb_gu..(e + 1) * n_ff * rb_gu];
+        let d_exp = &w_down[e * n_embd * rb_dn_q2..(e + 1) * n_embd * rb_dn_q2];
+        let mut hid = vec![0.0f32; n_ff];
+        for r in 0..n_ff {
+            let g = vec_dot_q8_ref(QuantType::IQ2_XXS, &g_exp[r * rb_gu..(r + 1) * rb_gu], &x_q8_tok);
+            let u = vec_dot_q8_ref(QuantType::IQ2_XXS, &u_exp[r * rb_gu..(r + 1) * rb_gu], &x_q8_tok);
+            max_raw_gu = max_raw_gu.max(g.abs()).max(u.abs());
+            let gc = g.min(limit);
+            let uc = u.clamp(-limit, limit);
+            hid[r] = (gc / (1.0 + (-gc).exp())) * uc;
+        }
+        let h_q8 = quantize_q8_f32(&hid);
+        for r in 0..n_embd {
+            ref_out[r] += wt * vec_dot_q8_ref(QuantType::Q2_0, &d_exp[r * rb_dn_q2..(r + 1) * rb_dn_q2], &h_q8);
+        }
+    }
+    assert!(max_raw_gu > limit, "test failed to trigger clamp: max_raw_gu={max_raw_gu}");
+
+    let mut out1 = vec![0.0f32; n_embd];
+    moe_ffn_cpu_clamped(
+        &x_tok,
+        &eids,
+        &ewts,
+        QuantType::IQ2_XXS,
+        &w_gate,
+        QuantType::IQ2_XXS,
+        &w_up,
+        QuantType::Q2_0,
+        &w_down,
+        n_embd,
+        n_ff,
+        &pool,
+        &mut out1,
+        limit,
+    );
+    let diff1 = ref_out.iter().zip(out1.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(diff1 < 1e-4, "moe_ffn_cpu_clamped diff={diff1}");
+
+    let eids_i = [1i32, 3];
+    let e2s = [-1i32; 4];
+    let mut out2 = vec![0.0f32; n_embd];
+    moe_ffn_cpu_missed_ext_clamped(
+        &x_tok,
+        &eids_i,
+        &ewts,
+        &e2s,
+        1,
+        2,
+        QuantType::IQ2_XXS,
+        &w_gate,
+        QuantType::IQ2_XXS,
+        &w_up,
+        QuantType::Q2_0,
+        &w_down,
+        n_embd,
+        n_ff,
+        &pool,
+        &mut out2,
+        None,
+        None,
+        limit,
+    );
+    let diff2 = ref_out.iter().zip(out2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(diff2 < 1e-4, "moe_ffn_cpu_missed_ext_clamped diff={diff2}");
+
+    let mut is_cpu = [false; 512];
+    is_cpu[1] = true;
+    is_cpu[3] = true;
+    let mut tok_ids = [-1i32; 1];
+    let mut out3 = vec![0.0f32; n_embd];
+    let n_act = moe_ffn_cpu_sparse_compact_with_host_clamped(
+        &x_tok,
+        &eids_i,
+        &ewts,
+        &is_cpu,
+        1,
+        2,
+        QuantType::IQ2_XXS,
+        &w_gate,
+        QuantType::IQ2_XXS,
+        &w_up,
+        QuantType::Q2_0,
+        &w_down,
+        n_embd,
+        n_ff,
+        &pool,
+        &mut tok_ids,
+        &mut out3,
+        limit,
+        || (),
+    )
+    .0;
+    assert_eq!(n_act, 1);
+    let diff3 = ref_out.iter().zip(out3.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(diff3 < 1e-4, "moe_ffn_cpu_sparse_compact_with_host_clamped diff={diff3}");
 }

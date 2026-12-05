@@ -1,16 +1,20 @@
 use crate::config::{ColabCircuitBreaker, SwarmConfig};
+use crate::glm_chat::{
+    GlmPromptOptions, GlmStreamParser, append_glm5_generation_prompt, extract_glm_options,
+    format_glm5_fork_delta, format_glm5_prompt,
+};
 use crate::qwen_chat::{
-    ParsedDelta, QwenPromptOptions, QwenStreamParser, extract_qwen_options, format_qwen38_prompt,
-    is_rich_openai_request, render_message_text, tool_call_to_openai_json,
+    ParsedDelta, ParsedFullOutput, QwenPromptOptions, QwenStreamParser, extract_qwen_options,
+    format_qwen38_prompt, is_rich_openai_request, render_message_text, tool_call_to_openai_json,
 };
 use airig_gguf::{ChatMessage, resolve_cache_home};
 use airig_grammar::{CompiledGrammar, SchemaDfa};
 use airig_models::{
-    BatchPrefillReq, EngineStats, GenerationStats, Qwen4ExpEngine, SamplingParams, SwarmStepItem,
+    BatchPrefillReq, EngineBackend, EngineStats, GenerationStats, SamplingParams, SwarmStepItem,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
@@ -34,31 +38,14 @@ struct DiskSessionCache {
 }
 
 impl DiskSessionCache {
-    fn from_engine(eng: &Qwen4ExpEngine) -> Self {
+    fn from_engine(eng: &EngineBackend) -> Self {
         let mb = std::env::var("AIRIG_DISK_CACHE_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_DISK_CACHE_MB);
         let max_bytes = mb.saturating_mul(1024 * 1024);
-        let gdn_b = eng
-            .state_pool
-            .recr_slots
-            .first()
-            .map_or(0, |r| r.gdn_states.byte_len());
-        let conv_b = eng
-            .state_pool
-            .recr_slots
-            .first()
-            .map_or(0, |r| r.conv_states.byte_len());
         let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for v in [
-            eng.hp.vocab_size as u64,
-            eng.hp.block_count as u64,
-            eng.state_pool.page_size as u64,
-            eng.state_pool.n_attn_layers as u64,
-            gdn_b as u64,
-            conv_b as u64,
-        ] {
+        for v in eng.disk_cache_signature() {
             h ^= v;
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
@@ -99,28 +86,20 @@ impl DiskSessionCache {
         self.max_bytes > 0 && self.file_path(session_id).is_file()
     }
 
-    fn spill_session(&self, eng: &Qwen4ExpEngine, session_id: &str) {
+    fn spill_session(&self, eng: &EngineBackend, session_id: &str) {
         if self.max_bytes == 0 {
             return;
         }
-        if !eng
-            .state_pool
-            .get_session(session_id)
-            .is_some_and(|s| !s.tokens.is_empty())
-        {
+        if !eng.session_tokens(session_id).is_some_and(|t| !t.is_empty()) {
             return;
         }
         let path = self.file_path(session_id);
-        if eng
-            .state_pool
-            .save_session_to_file(session_id, &path, &eng.stream)
-            .is_ok()
-        {
+        if eng.save_session_to_file(session_id, &path).is_ok() {
             self.enforce_budget();
         }
     }
 
-    fn restore_file_as(&self, eng: &mut Qwen4ExpEngine, disk_sid: &str, target_sid: &str) -> bool {
+    fn restore_file_as(&self, eng: &mut EngineBackend, disk_sid: &str, target_sid: &str) -> bool {
         if self.max_bytes == 0 {
             return false;
         }
@@ -128,11 +107,7 @@ impl DiskSessionCache {
         if !path.is_file() {
             return false;
         }
-        if eng
-            .state_pool
-            .load_session_from_file(target_sid, &path, &eng.stream)
-            .is_ok()
-        {
+        if eng.load_session_from_file(target_sid, &path).is_ok() {
             return true;
         }
         let _ = std::fs::remove_file(&path);
@@ -231,14 +206,14 @@ pub struct TelemetrySnapshot {
 }
 
 impl TelemetrySnapshot {
-    fn from_engine(eng: &Qwen4ExpEngine, estats: EngineStats, active_decode_slots: usize) -> Self {
+    fn from_engine(eng: &EngineBackend, estats: EngineStats, active_decode_slots: usize) -> Self {
         Self {
             estats,
-            kv_pages_used: eng.state_pool.used_pages(),
-            kv_pages_total: eng.state_pool.num_pages,
-            active_sessions: eng.state_pool.active_sessions(),
+            kv_pages_used: eng.used_pages(),
+            kv_pages_total: eng.total_pages(),
+            active_sessions: eng.active_sessions(),
             active_decode_slots,
-            cpu_pinned_workers: eng.cpu_pool.num_workers(),
+            cpu_pinned_workers: eng.cpu_workers(),
             default_spec_k: eng.default_spec_k(),
         }
     }
@@ -262,6 +237,10 @@ enum PromptInput {
         messages: Vec<Value>,
         opts: QwenPromptOptions,
     },
+    RichGlm {
+        messages: Vec<Value>,
+        opts: GlmPromptOptions,
+    },
 }
 
 struct ReleaseResult {
@@ -279,6 +258,7 @@ enum EngineCmd {
         is_stream: bool,
         prompt: PromptInput,
         thinking_budget: usize,
+        spec_k_override: Option<usize>,
         sampling: SamplingParams,
         grammar: Option<CompiledGrammar>,
         event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
@@ -295,6 +275,7 @@ enum EngineCmd {
 }
 
 pub struct RouterState {
+    pub is_glm5: bool,
     pub config: SwarmConfig,
     pub colab_breaker: Mutex<ColabCircuitBreaker>,
     pub metrics: RouterMetrics,
@@ -308,7 +289,7 @@ pub struct RouterHandle {
     pub state: Arc<RouterState>,
 }
 
-fn spawn_engine_worker(engine: Qwen4ExpEngine) -> (mpsc::Sender<EngineCmd>, Arc<RwLock<TelemetrySnapshot>>) {
+fn spawn_engine_worker(engine: EngineBackend) -> (mpsc::Sender<EngineCmd>, Arc<RwLock<TelemetrySnapshot>>) {
     let init_stats = engine.stats();
     let init_snap = TelemetrySnapshot::from_engine(&engine, init_stats, 0);
     let telemetry = Arc::new(RwLock::new(init_snap));
@@ -330,6 +311,7 @@ struct ActiveDecodeSlot {
     keep_special_tokens: bool,
     closed_think: bool,
     thinking_budget: usize,
+    spec_k_override: Option<usize>,
     anchor_tok: u32,
     sampling: SamplingParams,
     grammar: Option<CompiledGrammar>,
@@ -349,7 +331,7 @@ struct ActiveDecodeSlot {
 }
 
 fn refresh_telemetry(
-    eng: &Qwen4ExpEngine,
+    eng: &EngineBackend,
     telem: &RwLock<TelemetrySnapshot>,
     active_decode_slots: usize,
     query_hip: bool,
@@ -370,7 +352,7 @@ fn is_slot_active(active: &[ActiveDecodeSlot], sid: &str) -> bool {
 }
 
 fn sweep_idle_and_lru(
-    eng: &mut Qwen4ExpEngine,
+    eng: &mut EngineBackend,
     disk_cache: &DiskSessionCache,
     last_used: &mut HashMap<String, Instant>,
     active: &[ActiveDecodeSlot],
@@ -378,7 +360,7 @@ fn sweep_idle_and_lru(
     need_slot_room: bool,
 ) {
     let now = Instant::now();
-    let existing = eng.state_pool.session_ids();
+    let existing = eng.session_ids();
     for sid in existing {
         if is_slot_active(active, &sid) || protected.contains(&sid.as_str()) {
             continue;
@@ -388,7 +370,7 @@ fn sweep_idle_and_lru(
             .is_some_and(|t| now.duration_since(*t) > IDLE_EVICT_TIMEOUT);
         if stale {
             disk_cache.spill_session(eng, &sid);
-            eng.state_pool.release_session(&sid);
+            eng.release_session(&sid);
             last_used.remove(&sid);
         }
     }
@@ -397,13 +379,12 @@ fn sweep_idle_and_lru(
         return;
     }
 
-    let max_recr = eng.state_pool.recr_slots.len();
-    let high_pages = (eng.state_pool.num_pages * 85) / 100;
-    while eng.state_pool.active_sessions() >= max_recr
-        || (max_recr > 0 && eng.state_pool.used_pages() > high_pages && eng.state_pool.active_sessions() > 1)
+    let max_recr = eng.max_recr_slots();
+    let high_pages = (eng.total_pages() * 85) / 100;
+    while eng.active_sessions() >= max_recr
+        || (max_recr > 0 && eng.used_pages() > high_pages && eng.active_sessions() > 1)
     {
         let victim = eng
-            .state_pool
             .session_ids()
             .into_iter()
             .filter(|sid| !is_slot_active(active, sid) && !protected.contains(&sid.as_str()))
@@ -415,23 +396,24 @@ fn sweep_idle_and_lru(
             break;
         };
         disk_cache.spill_session(eng, &v);
-        eng.state_pool.release_session(&v);
+        eng.release_session(&v);
         last_used.remove(&v);
     }
 }
 
 fn build_prompt_ids_and_cache(
-    eng: &Qwen4ExpEngine,
+    eng: &EngineBackend,
     session_id: &str,
     did_fork: bool,
     reset: bool,
     prompt: &PromptInput,
     max_tokens: usize,
 ) -> (Vec<u32>, usize, usize, bool) {
+    let tok = eng.tokenizer();
     let add_gen = max_tokens > 0;
     let session_open_turn = |sess_tokens: &[u32]| -> bool {
-        let im_start = eng.tokenizer.token_id("<|im_start|>");
-        let im_end = eng.tokenizer.token_id("<|im_end|>");
+        let im_start = tok.token_id("<|im_start|>");
+        let im_end = tok.token_id("<|im_end|>");
         let last_start = im_start.and_then(|id| sess_tokens.iter().rposition(|&t| t == id));
         let last_end = im_end.and_then(|id| sess_tokens.iter().rposition(|&t| t == id));
         match (last_start, last_end) {
@@ -443,37 +425,59 @@ fn build_prompt_ids_and_cache(
 
     match prompt {
         PromptInput::Legacy(messages) => {
-            if did_fork || (!reset && eng.state_pool.get_session(session_id).is_some()) {
+            if eng.is_glm5() {
+                let msgs_val: Vec<Value> = messages
+                    .iter()
+                    .map(|m| json!({"role": m.role, "content": m.content}))
+                    .collect();
+                let opts = GlmPromptOptions::default();
+                if let Some(sess_tokens) = (!reset || did_fork)
+                    .then(|| eng.session_tokens(session_id))
+                    .flatten()
+                {
+                    let tail: Vec<Value> = msgs_val.last().cloned().into_iter().collect();
+                    let formatted = format_glm5_fork_delta(&tail, &opts, add_gen);
+                    let ids = tok.encode(&formatted, true);
+                    let id_len = ids.len();
+                    let cached = sess_tokens.len();
+                    return (ids, cached + id_len, cached, false);
+                }
+                let formatted = format_glm5_prompt(&msgs_val, &opts, add_gen);
+                let ids = tok.encode(&formatted, true);
+                let total = ids.len();
+                return (ids, total, 0, true);
+            }
+            if did_fork || (!reset && eng.session_tokens(session_id).is_some()) {
                 let tail: Vec<ChatMessage> = messages.last().cloned().into_iter().collect();
-                let mut formatted = eng.tokenizer.format_chat_prompt(&tail, add_gen);
-                let cached = if let Some(sess) = eng.state_pool.get_session(session_id) {
-                    if session_open_turn(&sess.tokens) {
+                let mut formatted = tok.format_chat_prompt(&tail, add_gen);
+                let cached = if let Some(sess_tokens) = eng.session_tokens(session_id) {
+                    if session_open_turn(sess_tokens) {
                         formatted = format!("<|im_end|>\n{formatted}");
                     }
-                    sess.tokens.len()
+                    sess_tokens.len()
                 } else {
                     0
                 };
-                let ids = eng.tokenizer.encode(&formatted, true);
+                let ids = tok.encode(&formatted, true);
                 let total = cached + ids.len();
                 (ids, total, cached, false)
             } else {
-                let formatted = eng.tokenizer.format_chat_prompt(messages, add_gen);
-                let ids = eng.tokenizer.encode(&formatted, true);
+                let formatted = tok.format_chat_prompt(messages, add_gen);
+                let ids = tok.encode(&formatted, true);
                 let total = ids.len();
                 (ids, total, 0, true)
             }
         }
         PromptInput::RichQwen { messages, opts } => {
             let full_formatted = format_qwen38_prompt(messages, opts, add_gen);
-            let full_ids = eng.tokenizer.encode(&full_formatted, true);
+            let full_ids = tok.encode(&full_formatted, true);
 
             if !reset
-                && let Some(sess) = eng.state_pool.get_session(session_id)
-                && !sess.tokens.is_empty()
+                && let Some(sess_tokens) = eng.session_tokens(session_id)
+                && !sess_tokens.is_empty()
             {
-                if full_ids.len() > sess.tokens.len() && full_ids.starts_with(&sess.tokens) {
-                    let cached = sess.tokens.len();
+                if full_ids.len() > sess_tokens.len() && full_ids.starts_with(sess_tokens) {
+                    let cached = sess_tokens.len();
                     let delta = full_ids[cached..].to_vec();
                     return (delta, full_ids.len(), cached, false);
                 }
@@ -500,9 +504,9 @@ fn build_prompt_ids_and_cache(
                                 alt_formatted.push_str("<think>\n\n</think>\n\n");
                             }
                         }
-                        let alt_ids = eng.tokenizer.encode(&alt_formatted, true);
-                        if alt_ids.len() > sess.tokens.len() && alt_ids.starts_with(&sess.tokens) {
-                            let cached = sess.tokens.len();
+                        let alt_ids = tok.encode(&alt_formatted, true);
+                        if alt_ids.len() > sess_tokens.len() && alt_ids.starts_with(sess_tokens) {
+                            let cached = sess_tokens.len();
                             let delta = alt_ids[cached..].to_vec();
                             return (delta, alt_ids.len(), cached, false);
                         }
@@ -514,12 +518,56 @@ fn build_prompt_ids_and_cache(
                         ..opts.clone()
                     };
                     let mut formatted = format_qwen38_prompt(messages, &tail_opts, add_gen);
-                    if session_open_turn(&sess.tokens) {
+                    if session_open_turn(sess_tokens) {
                         formatted = format!("<|im_end|>\n{formatted}");
                     }
-                    let delta = eng.tokenizer.encode(&formatted, true);
+                    let delta = tok.encode(&formatted, true);
                     let delta_len = delta.len();
-                    let cached = sess.tokens.len();
+                    let cached = sess_tokens.len();
+                    return (delta, cached + delta_len, cached, false);
+                }
+            }
+
+            let total = full_ids.len();
+            (full_ids, total, 0, true)
+        }
+        PromptInput::RichGlm { messages, opts } => {
+            let full_formatted = format_glm5_prompt(messages, opts, add_gen);
+            let full_ids = tok.encode(&full_formatted, true);
+
+            if !reset
+                && let Some(sess_tokens) = eng.session_tokens(session_id)
+                && !sess_tokens.is_empty()
+            {
+                if full_ids.len() > sess_tokens.len() && full_ids.starts_with(sess_tokens) {
+                    let cached = sess_tokens.len();
+                    let delta = full_ids[cached..].to_vec();
+                    return (delta, full_ids.len(), cached, false);
+                }
+                for alt_effort in ["low", "high", "max"] {
+                    if alt_effort == opts.reasoning_effort {
+                        continue;
+                    }
+                    let sys_opts = GlmPromptOptions {
+                        reasoning_effort: alt_effort.to_owned(),
+                        ..opts.clone()
+                    };
+                    let mut alt_formatted = format_glm5_prompt(messages, &sys_opts, false);
+                    if add_gen {
+                        append_glm5_generation_prompt(&mut alt_formatted, opts.enable_thinking);
+                    }
+                    let alt_ids = tok.encode(&alt_formatted, true);
+                    if alt_ids.len() > sess_tokens.len() && alt_ids.starts_with(sess_tokens) {
+                        let cached = sess_tokens.len();
+                        let delta = alt_ids[cached..].to_vec();
+                        return (delta, alt_ids.len(), cached, false);
+                    }
+                }
+                if did_fork && messages.len() == 1 {
+                    let formatted = format_glm5_fork_delta(messages, opts, add_gen);
+                    let delta = tok.encode(&formatted, true);
+                    let delta_len = delta.len();
+                    let cached = sess_tokens.len();
                     return (delta, cached + delta_len, cached, false);
                 }
             }
@@ -530,7 +578,7 @@ fn build_prompt_ids_and_cache(
     }
 }
 
-fn finish_slot_stats(eng: &Qwen4ExpEngine, slot: &ActiveDecodeSlot) -> GenerationStats {
+fn finish_slot_stats(eng: &EngineBackend, slot: &ActiveDecodeSlot) -> GenerationStats {
     let decode_ms = slot.t_decode.elapsed().as_secs_f64() * 1000.0;
     let total_ms = slot.t_start.elapsed().as_secs_f64() * 1000.0;
     let decode_tok_s = if decode_ms > 0.0 && slot.generated.len() > 1 {
@@ -570,11 +618,13 @@ fn finish_slot_stats(eng: &Qwen4ExpEngine, slot: &ActiveDecodeSlot) -> Generatio
 }
 
 fn emit_utf8_delta(
-    eng: &Qwen4ExpEngine,
+    eng: &EngineBackend,
     slot: &mut ActiveDecodeSlot,
     done: bool,
 ) -> String {
-    let decoded = eng.tokenizer.decode(&slot.generated, !slot.keep_special_tokens);
+    let decoded = eng
+        .tokenizer()
+        .decode(&slot.generated, !slot.keep_special_tokens);
     let stable = if done {
         decoded.as_str()
     } else {
@@ -591,9 +641,10 @@ fn emit_utf8_delta(
 }
 
 fn handle_fork_cmd(
-    eng: &mut Qwen4ExpEngine,
+    eng: &mut EngineBackend,
     disk_cache: &DiskSessionCache,
     last_used: &mut HashMap<String, Instant>,
+    forked_sessions: &mut HashSet<String>,
     active_slots: &[ActiveDecodeSlot],
     parent_id: &str,
     child_id: &str,
@@ -601,11 +652,11 @@ fn handle_fork_cmd(
     if is_slot_active(active_slots, child_id) {
         return Err(format!("child session '{child_id}' is currently active"));
     }
-    if eng.state_pool.get_session(child_id).is_some() && parent_id != child_id {
-        eng.state_pool.release_session(child_id);
+    if eng.session_tokens(child_id).is_some() && parent_id != child_id {
+        eng.release_session(child_id);
         last_used.remove(child_id);
     }
-    if eng.state_pool.get_session(parent_id).is_none() && disk_cache.has_session(parent_id) {
+    if eng.session_tokens(parent_id).is_none() && disk_cache.has_session(parent_id) {
         sweep_idle_and_lru(
             eng,
             disk_cache,
@@ -616,7 +667,7 @@ fn handle_fork_cmd(
         );
         let _ = disk_cache.restore_file_as(eng, parent_id, parent_id);
     }
-    let need_room = eng.state_pool.get_session(child_id).is_none();
+    let need_room = eng.session_tokens(child_id).is_none();
     sweep_idle_and_lru(
         eng,
         disk_cache,
@@ -626,24 +677,24 @@ fn handle_fork_cmd(
         need_room,
     );
     let us = eng
-        .state_pool
-        .fork_session(parent_id, child_id, &eng.stream)
+        .fork_session(parent_id, child_id)
         .map_err(|e| e.to_string())?;
     let inherited = eng
-        .state_pool
-        .get_session(child_id)
-        .map(|s| s.tokens.len())
+        .session_tokens(child_id)
+        .map(|t| t.len())
         .unwrap_or(0);
     let now = Instant::now();
     last_used.insert(parent_id.to_owned(), now);
     last_used.insert(child_id.to_owned(), now);
+    forked_sessions.insert(child_id.to_owned());
     Ok((child_id.to_owned(), us, inherited))
 }
 
 fn handle_release_cmd(
-    eng: &mut Qwen4ExpEngine,
+    eng: &mut EngineBackend,
     disk_cache: &DiskSessionCache,
     last_used: &mut HashMap<String, Instant>,
+    forked_sessions: &mut HashSet<String>,
     active_slots: &[ActiveDecodeSlot],
     session_id: Option<String>,
 ) -> ReleaseResult {
@@ -652,8 +703,9 @@ fn handle_release_cmd(
         Some(sid) => {
             if !is_slot_active(active_slots, &sid) {
                 disk_cache.remove_session(&sid);
-                if eng.state_pool.get_session(&sid).is_some() {
-                    eng.state_pool.release_session(&sid);
+                forked_sessions.remove(&sid);
+                if eng.session_tokens(&sid).is_some() {
+                    eng.release_session(&sid);
                     last_used.remove(&sid);
                     released.push(sid);
                 }
@@ -661,13 +713,14 @@ fn handle_release_cmd(
         }
         None => {
             disk_cache.clear_user_sessions();
-            for sid in eng.state_pool.session_ids() {
+            for sid in eng.session_ids() {
                 if !is_slot_active(active_slots, &sid) {
                     if sid.starts_with(SYSCACHE_PREFIX) && !disk_cache.has_session(&sid) {
                         disk_cache.spill_session(eng, &sid);
                     }
-                    eng.state_pool.release_session(&sid);
+                    eng.release_session(&sid);
                     last_used.remove(&sid);
+                    forked_sessions.remove(&sid);
                     released.push(sid);
                 }
             }
@@ -675,8 +728,8 @@ fn handle_release_cmd(
     }
     ReleaseResult {
         released,
-        active_sessions: eng.state_pool.active_sessions(),
-        kv_pages_used: eng.state_pool.used_pages(),
+        active_sessions: eng.active_sessions(),
+        kv_pages_used: eng.used_pages(),
     }
 }
 
@@ -688,6 +741,7 @@ struct PendingChat {
     is_stream: bool,
     prompt: PromptInput,
     thinking_budget: usize,
+    spec_k_override: Option<usize>,
     sampling: SamplingParams,
     grammar: Option<CompiledGrammar>,
     event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
@@ -701,6 +755,7 @@ struct PreparedChat {
     keep_special_tokens: bool,
     prompt_opens_think: bool,
     thinking_budget: usize,
+    spec_k_override: Option<usize>,
     prompt_ids: Vec<u32>,
     total_prompt_tokens: usize,
     cached_tokens: usize,
@@ -713,14 +768,19 @@ struct PreparedChat {
     event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
 }
 
-fn detect_syscache_prefix(eng: &Qwen4ExpEngine, full_ids: &[u32]) -> Option<(String, usize)> {
-    let sys_hdr = eng.tokenizer.encode("<|im_start|>system\n", true);
-    if sys_hdr.is_empty() || !full_ids.starts_with(&sys_hdr) {
-        return None;
-    }
-    let im_end = eng.tokenizer.token_id("<|im_end|>")?;
-    let end_idx = full_ids.iter().position(|&t| t == im_end)?;
-    let sys_len = end_idx + 1;
+fn detect_syscache_prefix(eng: &EngineBackend, full_ids: &[u32]) -> Option<(String, usize)> {
+    let tok = eng.tokenizer();
+    let sys_len = if eng.is_glm5() {
+        let user_tok = tok.token_id("<|user|>")?;
+        full_ids.iter().position(|&t| t == user_tok)?
+    } else {
+        let sys_hdr = tok.encode("<|im_start|>system\n", true);
+        if sys_hdr.is_empty() || !full_ids.starts_with(&sys_hdr) {
+            return None;
+        }
+        let im_end = tok.token_id("<|im_end|>")?;
+        full_ids.iter().position(|&t| t == im_end)? + 1
+    };
     if sys_len < 256 || sys_len >= full_ids.len() {
         return None;
     }
@@ -733,9 +793,10 @@ fn detect_syscache_prefix(eng: &Qwen4ExpEngine, full_ids: &[u32]) -> Option<(Str
 }
 
 fn admit_chat_batch(
-    eng: &mut Qwen4ExpEngine,
+    eng: &mut EngineBackend,
     disk_cache: &DiskSessionCache,
     last_used: &mut HashMap<String, Instant>,
+    forked_sessions: &mut HashSet<String>,
     active_slots: &mut Vec<ActiveDecodeSlot>,
     newly_admitted: &mut Vec<usize>,
     batch: Vec<PendingChat>,
@@ -760,15 +821,21 @@ fn admit_chat_batch(
     let mut prepared: Vec<PreparedChat> = Vec::with_capacity(batch.len());
     for c in batch {
         let t_start = Instant::now();
+        let post_swarm_fork = if c.reset {
+            forked_sessions.remove(&c.session_id);
+            false
+        } else {
+            forked_sessions.remove(&c.session_id)
+        };
         let mut did_fork = false;
         if let Some(ref pid) = c.parent_id
-            && (c.reset || eng.state_pool.get_session(&c.session_id).is_none())
+            && (c.reset || eng.session_tokens(&c.session_id).is_none())
         {
-            if pid != &c.session_id && eng.state_pool.get_session(&c.session_id).is_some() {
-                eng.state_pool.release_session(&c.session_id);
+            if pid != &c.session_id && eng.session_tokens(&c.session_id).is_some() {
+                eng.release_session(&c.session_id);
                 last_used.remove(&c.session_id);
             }
-            if eng.state_pool.get_session(pid).is_none() && disk_cache.has_session(pid) {
+            if eng.session_tokens(pid).is_none() && disk_cache.has_session(pid) {
                 sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
                 if pid == &c.session_id {
                     if disk_cache.restore_file_as(eng, pid, &c.session_id) {
@@ -781,18 +848,18 @@ fn admit_chat_batch(
             }
             if !did_fork {
                 sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
-                if let Err(e) = eng.state_pool.fork_session(pid, &c.session_id, &eng.stream) {
+                if let Err(e) = eng.fork_session(pid, &c.session_id) {
                     let _ = c.event_tx.send(ChatStreamEvent::Error(e.to_string()));
                     continue;
                 }
                 last_used.insert(pid.clone(), t_start);
                 did_fork = true;
             }
-        } else if c.reset || eng.state_pool.get_session(&c.session_id).is_none() {
+        } else if c.reset || eng.session_tokens(&c.session_id).is_none() {
             if c.reset {
                 disk_cache.remove_session(&c.session_id);
-                if eng.state_pool.get_session(&c.session_id).is_some() {
-                    eng.state_pool.release_session(&c.session_id);
+                if eng.session_tokens(&c.session_id).is_some() {
+                    eng.release_session(&c.session_id);
                     last_used.remove(&c.session_id);
                 }
                 sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
@@ -810,21 +877,20 @@ fn admit_chat_batch(
             build_prompt_ids_and_cache(
                 eng,
                 &c.session_id,
-                did_fork,
+                did_fork || post_swarm_fork,
                 c.reset,
                 &c.prompt,
                 c.sampling.max_tokens,
             );
-        if actual_reset && eng.state_pool.get_session(&c.session_id).is_some() {
+        if actual_reset && eng.session_tokens(&c.session_id).is_some() {
             disk_cache.remove_session(&c.session_id);
-            eng.state_pool.release_session(&c.session_id);
+            eng.release_session(&c.session_id);
             last_used.remove(&c.session_id);
             sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
         }
 
         // Automatic System-Prefix CoW + NVMe Snapshot Cache (`__syscache_<hash>__`):
-        // Caches large leading `<|im_start|>system...<|im_end|>` blocks (e.g. Pi's 6.6K tool schema)
-        // in VRAM once (~430 us CoW fork) AND persists `.airs` snapshots on NVMe (~20 ms cold-restart restore).
+        // Caches large leading system+tools blocks in VRAM once AND persists `.airs` snapshots on NVMe.
         if actual_reset
             && !did_fork
             && let Some((sys_sid, sys_len)) = detect_syscache_prefix(eng, &prompt_ids)
@@ -836,9 +902,8 @@ fn admit_chat_batch(
             }
 
             let mut restored_direct = false;
-            if eng.state_pool.get_session(&sys_sid).is_none() {
+            if eng.session_tokens(&sys_sid).is_none() {
                 let mut existing_sys: Vec<String> = eng
-                    .state_pool
                     .session_ids()
                     .into_iter()
                     .filter(|s| s.starts_with(SYSCACHE_PREFIX) && !ext_prot.contains(&s.as_str()))
@@ -847,22 +912,22 @@ fn admit_chat_batch(
                 while existing_sys.len() >= MAX_SYSCACHE_SLOTS {
                     let old = existing_sys.remove(0);
                     disk_cache.spill_session(eng, &old);
-                    eng.state_pool.release_session(&old);
+                    eng.release_session(&old);
                     last_used.remove(&old);
                 }
-                while eng.state_pool.active_sessions() + 2 > eng.state_pool.recr_slots.len() {
-                    let prev_n = eng.state_pool.active_sessions();
+                while eng.active_sessions() + 2 > eng.max_recr_slots() {
+                    let prev_n = eng.active_sessions();
                     sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &ext_prot, true);
-                    if eng.state_pool.active_sessions() >= prev_n {
+                    if eng.active_sessions() >= prev_n {
                         break;
                     }
                 }
                 if disk_cache.has_session(&sys_sid) {
-                    if eng.state_pool.active_sessions() + 2 <= eng.state_pool.recr_slots.len() {
+                    if eng.active_sessions() + 2 <= eng.max_recr_slots() {
                         if disk_cache.restore_file_as(eng, &sys_sid, &sys_sid) {
                             last_used.insert(sys_sid.clone(), t_start);
                         }
-                    } else if eng.state_pool.active_sessions() < eng.state_pool.recr_slots.len()
+                    } else if eng.active_sessions() < eng.max_recr_slots()
                         && disk_cache.restore_file_as(eng, &sys_sid, &c.session_id)
                     {
                         restored_direct = true;
@@ -873,8 +938,8 @@ fn admit_chat_batch(
                     }
                 }
                 if !restored_direct
-                    && eng.state_pool.get_session(&sys_sid).is_none()
-                    && eng.state_pool.active_sessions() + 2 <= eng.state_pool.recr_slots.len()
+                    && eng.session_tokens(&sys_sid).is_none()
+                    && eng.active_sessions() + 2 <= eng.max_recr_slots()
                 {
                     let sys_sp = SamplingParams {
                         max_tokens: 0,
@@ -892,15 +957,11 @@ fn admit_chat_batch(
                 }
             }
 
-            if !restored_direct && eng.state_pool.get_session(&sys_sid).is_some() {
-                if eng.state_pool.active_sessions() >= eng.state_pool.recr_slots.len() {
+            if !restored_direct && eng.session_tokens(&sys_sid).is_some() {
+                if eng.active_sessions() >= eng.max_recr_slots() {
                     sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &ext_prot, true);
                 }
-                if eng
-                    .state_pool
-                    .fork_session(&sys_sid, &c.session_id, &eng.stream)
-                    .is_ok()
-                {
+                if eng.fork_session(&sys_sid, &c.session_id).is_ok() {
                     last_used.insert(sys_sid, t_start);
                     did_fork = true;
                     actual_reset = false;
@@ -911,7 +972,8 @@ fn admit_chat_batch(
         }
         let (keep_special_tokens, prompt_opens_think) = match &c.prompt {
             PromptInput::RichQwen { opts, .. } => (true, opts.enable_thinking),
-            PromptInput::Legacy(_) => (false, false),
+            PromptInput::RichGlm { opts, .. } => (true, opts.enable_thinking),
+            PromptInput::Legacy(_) => (eng.is_glm5(), eng.is_glm5()),
         };
         prepared.push(PreparedChat {
             session_id: c.session_id,
@@ -921,6 +983,7 @@ fn admit_chat_batch(
             keep_special_tokens,
             prompt_opens_think,
             thinking_budget: c.thinking_budget,
+            spec_k_override: c.spec_k_override,
             prompt_ids,
             total_prompt_tokens,
             cached_tokens,
@@ -958,7 +1021,7 @@ fn admit_chat_batch(
             let msg = e.to_string();
             for p in prepared {
                 if p.ephemeral || p.did_fork {
-                    eng.state_pool.release_session(&p.session_id);
+                    eng.release_session(&p.session_id);
                     last_used.remove(&p.session_id);
                 }
                 let _ = p.event_tx.send(ChatStreamEvent::Error(msg.clone()));
@@ -967,7 +1030,7 @@ fn admit_chat_batch(
         }
     };
 
-    let end_think_tok = eng.tokenizer.token_id("</think>");
+    let end_think_tok = eng.tokenizer().token_id("</think>");
     let now_touch = Instant::now();
     for (prep, first_tok) in prepared.into_iter().zip(first_toks) {
         last_used.insert(prep.session_id.clone(), now_touch);
@@ -979,6 +1042,7 @@ fn admit_chat_batch(
             keep_special_tokens: prep.keep_special_tokens,
             closed_think: !prep.prompt_opens_think || end_think_tok == Some(first_tok),
             thinking_budget: prep.thinking_budget,
+            spec_k_override: prep.spec_k_override,
             anchor_tok: first_tok,
             sampling: prep.sampling,
             grammar: prep.grammar,
@@ -997,17 +1061,17 @@ fn admit_chat_batch(
             event_tx: prep.event_tx,
         };
 
-        if slot.sampling.max_tokens == 0 || first_tok == eng.tokenizer.eos_token_id {
+        if slot.sampling.max_tokens == 0 || eng.tokenizer().is_eos(first_tok) {
             let stats = finish_slot_stats(eng, &slot);
             let _ = slot.event_tx.send(ChatStreamEvent::Finished {
                 full_text: String::new(),
                 stats,
                 total_prompt_tokens: slot.total_prompt_tokens,
                 cached_tokens: slot.cached_tokens,
-                stopped_by_eos: first_tok == eng.tokenizer.eos_token_id,
+                stopped_by_eos: eng.tokenizer().is_eos(first_tok),
             });
             if slot.ephemeral {
-                eng.state_pool.release_session(&slot.session_id);
+                eng.release_session(&slot.session_id);
                 last_used.remove(&slot.session_id);
             }
             continue;
@@ -1015,7 +1079,7 @@ fn admit_chat_batch(
 
         slot.generated.push(first_tok);
         let grammar_done = if let Some(ref mut g) = slot.grammar {
-            let ok = g.advance_token(&eng.vocab_bytes, first_tok);
+            let ok = g.advance_token(eng.vocab_bytes(), first_tok);
             !ok || g.is_finished()
         } else {
             false
@@ -1024,7 +1088,7 @@ fn admit_chat_batch(
         let decoded = if slot.is_stream {
             emit_utf8_delta(eng, &mut slot, done)
         } else if done {
-            eng.tokenizer.decode(&slot.generated, !slot.keep_special_tokens)
+            eng.tokenizer().decode(&slot.generated, !slot.keep_special_tokens)
         } else {
             String::new()
         };
@@ -1038,7 +1102,7 @@ fn admit_chat_batch(
                 stopped_by_eos: grammar_done,
             });
             if slot.ephemeral {
-                eng.state_pool.release_session(&slot.session_id);
+                eng.release_session(&slot.session_id);
                 last_used.remove(&slot.session_id);
             }
             continue;
@@ -1050,13 +1114,14 @@ fn admit_chat_batch(
 }
 
 fn engine_worker_loop(
-    mut eng: Qwen4ExpEngine,
+    mut eng: EngineBackend,
     rx: mpsc::Receiver<EngineCmd>,
     telem: Arc<RwLock<TelemetrySnapshot>>,
 ) {
-    let _ = eng.hip.bind_thread();
+    let _ = eng.bind_hip_thread();
     let disk_cache = DiskSessionCache::from_engine(&eng);
     let mut last_used: HashMap<String, Instant> = HashMap::new();
+    let mut forked_sessions: HashSet<String> = HashSet::new();
     let mut active_slots: Vec<ActiveDecodeSlot> = Vec::with_capacity(MAX_ACTIVE_SLOTS);
     let mut pending: VecDeque<EngineCmd> = VecDeque::new();
     let mut step_counter: u64 = 0;
@@ -1111,6 +1176,7 @@ fn engine_worker_loop(
                             &mut eng,
                             &disk_cache,
                             &mut last_used,
+                            &mut forked_sessions,
                             &mut active_slots,
                             &mut newly_admitted,
                             std::mem::take(&mut chat_batch),
@@ -1120,6 +1186,7 @@ fn engine_worker_loop(
                         &mut eng,
                         &disk_cache,
                         &mut last_used,
+                        &mut forked_sessions,
                         &active_slots,
                         &parent_id,
                         &child_id,
@@ -1133,6 +1200,7 @@ fn engine_worker_loop(
                             &mut eng,
                             &disk_cache,
                             &mut last_used,
+                            &mut forked_sessions,
                             &mut active_slots,
                             &mut newly_admitted,
                             std::mem::take(&mut chat_batch),
@@ -1142,6 +1210,7 @@ fn engine_worker_loop(
                         &mut eng,
                         &disk_cache,
                         &mut last_used,
+                        &mut forked_sessions,
                         &active_slots,
                         session_id,
                     );
@@ -1156,6 +1225,7 @@ fn engine_worker_loop(
                     is_stream,
                     prompt,
                     thinking_budget,
+                    spec_k_override,
                     sampling,
                     grammar,
                     event_tx,
@@ -1173,6 +1243,7 @@ fn engine_worker_loop(
                             is_stream,
                             prompt,
                             thinking_budget,
+                            spec_k_override,
                             sampling,
                             grammar,
                             event_tx,
@@ -1187,6 +1258,7 @@ fn engine_worker_loop(
                         is_stream,
                         prompt,
                         thinking_budget,
+                        spec_k_override,
                         sampling,
                         grammar,
                         event_tx,
@@ -1199,6 +1271,7 @@ fn engine_worker_loop(
                 &mut eng,
                 &disk_cache,
                 &mut last_used,
+                &mut forked_sessions,
                 &mut active_slots,
                 &mut newly_admitted,
                 chat_batch,
@@ -1231,7 +1304,7 @@ fn engine_worker_loop(
             if active_slots[idx].event_tx.is_closed() {
                 let slot = active_slots.remove(idx);
                 if slot.ephemeral {
-                    eng.state_pool.release_session(&slot.session_id);
+                    eng.release_session(&slot.session_id);
                     last_used.remove(&slot.session_id);
                 }
                 dropped_any = true;
@@ -1259,7 +1332,7 @@ fn engine_worker_loop(
                     session_id: slot.session_id.clone(),
                     anchor_tok: slot.anchor_tok,
                     max_new_tokens: slot.sampling.max_tokens.saturating_sub(slot.generated.len()),
-                    spec_k: batch_spec_k,
+                    spec_k: slot.spec_k_override.unwrap_or(batch_spec_k),
                     temperature: slot.sampling.temperature,
                     top_k: slot.sampling.top_k,
                     top_p: slot.sampling.top_p,
@@ -1271,8 +1344,12 @@ fn engine_worker_loop(
 
         match step_res {
             Ok(outputs) => {
-                let end_think_tok = eng.tokenizer.token_id("</think>");
-                let close_think_ids = eng.tokenizer.encode("\n</think>\n\n", true);
+                let end_think_tok = eng.tokenizer().token_id("</think>");
+                let close_think_ids = if eng.is_glm5() {
+                    eng.tokenizer().encode("\n</think>", true)
+                } else {
+                    eng.tokenizer().encode("\n</think>\n\n", true)
+                };
                 let mut completed_indices = Vec::new();
                 for (idx, out) in outputs.into_iter().enumerate() {
                     let slot = &mut active_slots[idx];
@@ -1290,11 +1367,11 @@ fn engine_worker_loop(
                     slot.anchor_tok = out.next_anchor_tok;
                     let mut done = out.finished || slot.generated.len() >= slot.sampling.max_tokens;
                     let mut stopped_by_eos =
-                        out.finished && out.next_anchor_tok == eng.tokenizer.eos_token_id;
+                        out.finished && eng.tokenizer().is_eos(out.next_anchor_tok);
 
                     // Enforce `thinking_budget_tokens`: if the `<think>` phase hits its token ceiling,
-                    // cleanly append `\n</think>\n\n` into both KV/GDN state and `slot.generated` so the
-                    // model transitions immediately into streaming the visible response/tool call.
+                    // cleanly append `\n</think>` into both state and `slot.generated` so the model
+                    // transitions immediately into streaming the visible response/tool call.
                     if !done
                         && !slot.closed_think
                         && slot.thinking_budget > 0
@@ -1314,7 +1391,7 @@ fn engine_worker_loop(
                             slot.generated.extend_from_slice(&close_think_ids);
                             slot.closed_think = true;
                             slot.anchor_tok = after_think_tok;
-                            if after_think_tok == eng.tokenizer.eos_token_id {
+                            if eng.tokenizer().is_eos(after_think_tok) {
                                 done = true;
                                 stopped_by_eos = true;
                             } else {
@@ -1329,7 +1406,7 @@ fn engine_worker_loop(
                     let decoded = if slot.is_stream {
                         emit_utf8_delta(&eng, slot, done)
                     } else if done {
-                        eng.tokenizer.decode(&slot.generated, !slot.keep_special_tokens)
+                        eng.tokenizer().decode(&slot.generated, !slot.keep_special_tokens)
                     } else {
                         String::new()
                     };
@@ -1350,7 +1427,7 @@ fn engine_worker_loop(
                         stopped_by_eos: *stopped_by_eos,
                     });
                     if slot.ephemeral {
-                        eng.state_pool.release_session(&slot.session_id);
+                        eng.release_session(&slot.session_id);
                         last_used.remove(&slot.session_id);
                     }
                 }
@@ -1364,7 +1441,7 @@ fn engine_worker_loop(
                 for slot in active_slots.drain(..) {
                     let _ = slot.event_tx.send(ChatStreamEvent::Error(msg.clone()));
                     if slot.ephemeral {
-                        eng.state_pool.release_session(&slot.session_id);
+                        eng.release_session(&slot.session_id);
                         last_used.remove(&slot.session_id);
                     }
                 }
@@ -1374,11 +1451,14 @@ fn engine_worker_loop(
     }
 }
 
-pub async fn serve(engine: Qwen4ExpEngine, config: SwarmConfig) -> std::io::Result<()> {
+pub async fn serve(engine: impl Into<EngineBackend>, config: SwarmConfig) -> std::io::Result<()> {
+    let engine = engine.into();
+    let is_glm5 = engine.is_glm5();
     let listener = TcpListener::bind(&config.gateway.listen).await?;
     let colab = ColabCircuitBreaker::from_config(&config);
     let (cmd_tx, telemetry) = spawn_engine_worker(engine);
     let state = Arc::new(RouterState {
+        is_glm5,
         config,
         colab_breaker: Mutex::new(colab),
         metrics: RouterMetrics::default(),
@@ -1398,14 +1478,17 @@ pub async fn serve(engine: Qwen4ExpEngine, config: SwarmConfig) -> std::io::Resu
 }
 
 pub async fn start_background(
-    engine: Qwen4ExpEngine,
+    engine: impl Into<EngineBackend>,
     config: SwarmConfig,
 ) -> std::io::Result<(RouterHandle, tokio::task::JoinHandle<()>)> {
+    let engine = engine.into();
+    let is_glm5 = engine.is_glm5();
     let listener = TcpListener::bind(&config.gateway.listen).await?;
     let local_addr = listener.local_addr()?;
     let colab = ColabCircuitBreaker::from_config(&config);
     let (cmd_tx, telemetry) = spawn_engine_worker(engine);
     let state = Arc::new(RouterState {
+        is_glm5,
         config,
         colab_breaker: Mutex::new(colab),
         metrics: RouterMetrics::default(),
@@ -1840,6 +1923,56 @@ fn airig_stats_json(session_id: &str, stats: &GenerationStats) -> Value {
     })
 }
 
+enum ActiveStreamParser {
+    Qwen(QwenStreamParser),
+    Glm(GlmStreamParser),
+}
+
+impl ActiveStreamParser {
+    fn new(is_glm5: bool, prompt_opens_think: bool, tools: &[Value], seed: u64) -> Self {
+        if is_glm5 {
+            Self::Glm(GlmStreamParser::new(prompt_opens_think, tools, seed))
+        } else {
+            Self::Qwen(QwenStreamParser::new(prompt_opens_think, tools, seed))
+        }
+    }
+
+    fn push(&mut self, delta: &str) -> Vec<ParsedDelta> {
+        match self {
+            Self::Qwen(p) => p.push(delta),
+            Self::Glm(p) => p.push(delta),
+        }
+    }
+
+    fn finish(&mut self) -> Vec<ParsedDelta> {
+        match self {
+            Self::Qwen(p) => p.finish(),
+            Self::Glm(p) => p.finish(),
+        }
+    }
+
+    fn tool_call_count(&self) -> usize {
+        match self {
+            Self::Qwen(p) => p.tool_call_count(),
+            Self::Glm(p) => p.tool_call_count(),
+        }
+    }
+
+    fn parse_full(
+        is_glm5: bool,
+        raw: &str,
+        prompt_opens_think: bool,
+        tools: &[Value],
+        seed: u64,
+    ) -> ParsedFullOutput {
+        if is_glm5 {
+            GlmStreamParser::parse_full(raw, prompt_opens_think, tools, seed)
+        } else {
+            QwenStreamParser::parse_full(raw, prompt_opens_think, tools, seed)
+        }
+    }
+}
+
 async fn handle_chat_completions(
     stream: &mut TcpStream,
     state: Arc<RouterState>,
@@ -1904,23 +2037,32 @@ async fn handle_chat_completions(
         .cloned()
         .unwrap_or_default();
 
-    let rich_mode = is_rich_openai_request(&req);
-    let qwen_opts = if rich_mode {
-        Some(extract_qwen_options(&req))
-    } else {
-        None
-    };
-    let prompt_opens_think = qwen_opts.as_ref().is_some_and(|o| o.enable_thinking);
-    let tools_for_parser = qwen_opts
-        .as_ref()
-        .map(|o| o.tools.clone())
-        .unwrap_or_default();
-
-    let prompt = if let Some(opts) = qwen_opts {
-        PromptInput::RichQwen {
-            messages: msgs_val,
-            opts,
-        }
+    let (prompt, prompt_opens_think, tools_for_parser, rich_mode) = if state.is_glm5 {
+        let opts = extract_glm_options(&req, grammar.is_some());
+        let opens_think = opts.enable_thinking;
+        let tools = opts.tools.clone();
+        (
+            PromptInput::RichGlm {
+                messages: msgs_val,
+                opts,
+            },
+            opens_think,
+            tools,
+            true,
+        )
+    } else if is_rich_openai_request(&req) {
+        let opts = extract_qwen_options(&req);
+        let opens_think = opts.enable_thinking;
+        let tools = opts.tools.clone();
+        (
+            PromptInput::RichQwen {
+                messages: msgs_val,
+                opts,
+            },
+            opens_think,
+            tools,
+            true,
+        )
     } else {
         let messages: Vec<ChatMessage> = msgs_val
             .iter()
@@ -1929,7 +2071,7 @@ async fn handle_chat_completions(
                 content: render_message_text(m.get("content").unwrap_or(&Value::Null)),
             })
             .collect();
-        PromptInput::Legacy(messages)
+        (PromptInput::Legacy(messages), false, Vec::new(), false)
     };
 
     let default_max = match role_hint.as_str() {
@@ -2000,6 +2142,12 @@ async fn handle_chat_completions(
         .map(|n| n.max(0) as usize)
         .unwrap_or(0);
 
+    let spec_k_override = req
+        .get("spec_k")
+        .or_else(|| req.pointer("/extra_body/spec_k"))
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).min(8));
+
     let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
     if state
         .cmd_tx
@@ -2011,6 +2159,7 @@ async fn handle_chat_completions(
             is_stream,
             prompt,
             thinking_budget,
+            spec_k_override,
             sampling,
             grammar,
             event_tx,
@@ -2032,8 +2181,9 @@ async fn handle_chat_completions(
     if is_stream {
         let mut headers_sent = false;
         let mut role_sent = false;
-        let mut parser = rich_mode
-            .then(|| QwenStreamParser::new(prompt_opens_think, &tools_for_parser, req_seq));
+        let mut parser = rich_mode.then(|| {
+            ActiveStreamParser::new(state.is_glm5, prompt_opens_think, &tools_for_parser, req_seq)
+        });
 
         let write_sse_delta = |delta_obj: Value| -> String {
             let chunk = json!({
@@ -2215,7 +2365,8 @@ async fn handle_chat_completions(
                         .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
 
                     let (message_val, finish_reason) = if rich_mode {
-                        let parsed = QwenStreamParser::parse_full(
+                        let parsed = ActiveStreamParser::parse_full(
+                            state.is_glm5,
                             &full_text,
                             prompt_opens_think,
                             &tools_for_parser,
@@ -2375,6 +2526,7 @@ async fn handle_anthropic_messages(
             is_stream: false,
             prompt: PromptInput::Legacy(messages),
             thinking_budget: 0,
+            spec_k_override: None,
             sampling,
             grammar: None,
             event_tx,
@@ -2400,12 +2552,17 @@ async fn handle_anthropic_messages(
                     .metrics
                     .tokens_generated_total
                     .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
+                let visible_text = if state.is_glm5 {
+                    GlmStreamParser::parse_full(&full_text, true, &[], 0).content
+                } else {
+                    full_text
+                };
                 let resp = json!({
                     "id": format!("msg_{}", unix_ts()),
                     "type": "message",
                     "role": "assistant",
                     "model": model,
-                    "content": [{"type": "text", "text": full_text}],
+                    "content": [{"type": "text", "text": visible_text}],
                     "stop_reason": "end_turn",
                     "usage": {
                         "input_tokens": stats.prompt_tokens,

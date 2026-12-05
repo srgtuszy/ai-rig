@@ -2,7 +2,10 @@
 
 **Pure-Rust + raw AMD RDNA4 (`gfx1201`) HIP/WMMA + Zen 4 AVX-512 hybrid MoE LLM inference engine and sub-millisecond CoW multi-agent swarm gateway.**
 
-`ai-rig` runs an **84 GB, 512-expert hybrid MoE + Gated DeltaNet model** (`Qwen3.8-Flash-Next` / `qwen4exp`) directly from read-only GGUF shards on a single **32 GiB RDNA4 GPU** + **64 GiB DDR5 host** + **PCIe 4.0 NVMe** — hitting **`72.6 tok/s` solo** (`65.8 tok/s` at `6.7K` tool-schema context), **`114.0 agg tok/s` across 4 concurrent agents**, **`1,443–1,475 tok/s` prefill**, **`131,072`-token paged FP8 KV context**, **`426 µs` Copy-on-Write session forks**, and **`~46 ms` persistent NVMe `.airs` session/prefix restore**, with **zero `llama.cpp`**, **zero external C++ inference wrappers**, and **zero Python in the inference hot path**.
+`ai-rig` natively runs two frontier sparse hybrid MoE architectures directly from read-only GGUF shards on a single **32 GiB RDNA4 GPU** + **64 GiB DDR5 host** + **PCIe 4.0 NVMe**, with **zero `llama.cpp`**, **zero external C++ inference wrappers**, and **zero Python in the inference hot path**:
+
+- **`qwen4exp` (`Qwen3.8-Flash-Next`, ~84 GB, 512 experts/layer, 48 layers)**: **`72.6 tok/s` solo** (`65.8 tok/s` at `6.7K` tool-schema context), **`114.0 agg tok/s` across 4 concurrent agents**, **`1,443–1,475 tok/s` prefill**, **`131,072`-token paged FP8 KV context**, **`426 µs` Copy-on-Write session forks**, and **`~46 ms` persistent NVMe `.airs` session/prefix restore**.
+- **`glm5-next` (`GLM-5.3-Flash` / `Huihui-GLM-5.3-Flash-abliterated`, ~89 GiB repacked IQ2, 320B total / 18B active, 288 experts/layer, 45 trunk + MTP layers)**: **`9.52 tok/s` solo MTP decode**, **`86.8 tok/s` >2K prefill**, **`9.76 agg tok/s` across 4 concurrent agents** (`87.7–95.3%` MTP draft acceptance), **`131,072`-token paged FP8 MLA KV + Lightning Indexer `KPool`**, and **`408 µs` avg CoW forks** (`117 µs` scheduler unit baseline).
 
 ---
 
@@ -38,6 +41,15 @@ Measured live against `./target/release/airig-serve` (`127.0.0.1:8091`) via `./t
 | **Constrained JSON Grammar (`SchemaDfa`)** | Valid `compact_v1` JSON in `33` tok (**`22.6 µs`** cached mask) | Byte-level DFA logit bitmasking |
 | **Streaming & Session Cleanup** | Live incremental UTF-8 SSE; `release --all` → `0` sessions / `0` pages | Zero leaked KV/GDN state; user `.airs` pruned, `__syscache__` retained |
 
+### `glm5-next` (`GLM-5.3-Flash` Abliterated, 320B / 18B Active, Repacked `IQ2_XXS` + `IQ2_S`)
+Measured live against `./target/release/airig-serve --shard ...` (`127.0.0.1:8091`) serving repacked 2-shard `GLM-5.3-Flash-abliterated` (`~89 GiB` total: `IQ2_XXS` gate+up, `IQ2_S` down) + integrated `blk.45` MTP (`spec_k=4`):
+
+| Workload / Metric | Measured Result | Implementation Notes |
+| :--- | :--- | :--- |
+| **VRAM Layout (`8,192` KV pages)** | **`42/42` GPU MoE layers** (`3,033 / 12,096` experts, `20,721 MiB`), **`MTP` `2,102 MiB`**, **`558 MiB` free** | `131,072`-tok paged FP8 MLA (`kv_lora_rank=512`) + `KPool` indexer + `5` KDA slots |
+| **`>2K` Single-Shot Prefill + Decode** | **`86.8 tok/s` prefill** (`2,390` tok in `27.54 s`); **`9.52 tok/s` decode** (`66/93` MTP accept) | Cold CPU MoE streams over DDR5-6000 + `ColdMoeGpu` PCIe ring |
+| **4-Agent CoW Swarm (`128` tok/worker)** | **`408.0 µs` avg fork** (`1,613/1,613` cached tok), **`9.76 agg tok/s`**, **`87.7–95.3%` MTP accept** | Ring-buffered `GlmMtpEngine` + `MlaSwarmStatePool` (`AIRS` v2 NVMe swap) |
+
 ---
 
 ## Why Custom Kernels Instead of `llama.cpp`?
@@ -47,11 +59,12 @@ Measured live against `./target/release/airig-serve` (`127.0.0.1:8091`) via `./t
 3. **`DKQ = 256` GQA-8/12 Split-KV FP8 Flash-Decoding & Hardware `v_cvt_f32_fp8`**: Cooperatively loads each 16-token FP8 E4M3 KV page **once** into `8 KB` LDS across all `8` or `12` query heads sharing a KV head (`12×` fewer global VRAM reads on `Qwen3.8-Flash-Next`), decodes E4M3 bytes via single-cycle RDNA4 `__builtin_amdgcn_cvt_f32_fp8` SDWA instructions, and scales split count adaptively (`128 / groups`) to saturate `64` CUs in a single wave.
 4. **2-Stage GPU `topk_logits` + Speculative Rejection Sampling**: Extracts exact sorted top-`K` (`K <= 64`) `(id, logit)` pairs across the `248,320`-token vocabulary directly on GPU (`< 1 KB` PCIe D2H instead of `5.0 MB` full-logit D2H + `1.24M`-float CPU scan), pairing top-1 fast acceptance with exact residual rejection sampling at `temperature > 0`.
 5. **Lock-Free GPU + 7-Core Zen 4 AVX-512 VNNI/VBMI Overlap & Page-Cache Deduplication**: Fuses 512-expert top-k softmax, slot lookup, prefix-sum bucketing, and D2H miss packing into one Wave32 kernel (`moe_topk_buckets_pack_f32`), overlaps GPU resident experts against 7 pinned physical CPU cores (`~73 µs` per cold miss), releases duplicate host page-cache folios (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED`) for VRAM-resident dense/MTP weights, and serves Shard 2 PLE through a 1M-slot zero-write seqlock + `POSIX_FADV_RANDOM` `pread64` (`6.0 µs` warm gather).
-6. **Sub-Millisecond Hybrid CoW Forking & Persistent NVMe `.airs` Session Swap ([`radix_kv.rs`](crates/airig-scheduler/src/radix_kv.rs))**: Forks *both* paged FP8 KV and recurrent GDN / Conv1d / PLE GPU state in `~426 µs`, while atomically spilling and restoring `__syscache__` system prefixes and LRU-evicted sessions to `${AIRIG_CACHE_DIR:-~/.cache/ai-rig}/sessions/*.airs` on PCIe 4.0 NVMe (`~46 ms` load).
+6. **Sub-Millisecond Hybrid CoW Forking & Persistent NVMe `.airs` Session Swap ([`radix_kv.rs`](crates/airig-scheduler/src/radix_kv.rs), [`mla_kv.rs`](crates/airig-scheduler/src/mla_kv.rs))**: Forks *both* paged FP8 KV (GQA or MLA + `KPool` Lightning Indexer) and recurrent GDN / KDA / Conv1d / PLE GPU state in `~408–426 µs`, while atomically spilling and restoring `__syscache__` system prefixes and LRU-evicted sessions to `${AIRIG_CACHE_DIR:-~/.cache/ai-rig}/sessions/*.airs` on PCIe 4.0 NVMe (`~46 ms` load).
+7. **`glm5-next` Architecture Support ([`glm5next.rs`](crates/airig-models/src/glm5next.rs), [`glm_chat.rs`](crates/airig-router/src/glm_chat.rs))**: Auto-dispatches on GGUF `general.architecture = "glm5-next"` via `EngineBackend`, adding Sinkhorn-20 mHC mixing, BF16 Kimi Delta Attention (KDA), NoPE FP8 MLA with causal `KPool` indexer sparse attention, clamped SwiGLU + sigmoid top-k bias MoE routing, GLM-5 effort/thinking chat templating + XML `<tool_call>` parsing, and an offline `airig-ctl repack-glm5` shard converter.
 
 ### Hardware Target & Honest Scope
 - **Targeted hardware**: Linux with AMD **RDNA4 (`gfx1201`: Radeon AI PRO R9700 32 GiB, RX 9070 / RX 9070 XT 16 GiB)** running ROCm `7.x` + x86_64 CPU with AVX-512 (or AVX2 fallback).
-- **Intentional trade-off**: `ai-rig` is vertically specialized for `qwen4exp` on `gfx1201` rather than being a universal runtime. If you need broad architecture coverage, CUDA/Metal/Vulkan portability, or vision `mmproj`, use [`llama.cpp`](https://github.com/ggml-org/llama.cpp) or [`mistral.rs`](https://github.com/EricLBuehler/mistral.rs).
+- **Intentional trade-off**: `ai-rig` is vertically specialized for `qwen4exp` and `glm5-next` on `gfx1201` rather than being a universal runtime. Note that `Qwen3.8-Flash-Next` fits nearly half its experts inside 32 GiB VRAM (`~72.6 tok/s`), whereas the much larger `320B / 18B active` `GLM-5.3-Flash` (`25.1%` experts in VRAM) is host DDR5 memory-bandwidth bound at `~9.5–10 tok/s`. If you need broad architecture coverage, CUDA/Metal/Vulkan portability, or vision `mmproj`, use [`llama.cpp`](https://github.com/ggml-org/llama.cpp) or [`mistral.rs`](https://github.com/EricLBuehler/mistral.rs).
 
 ---
 
@@ -90,9 +103,17 @@ sudo ./sys/install-root.sh
 ```
 
 ### 4. Start the Gateway & Benchmark
+`airig-serve` auto-detects `qwen4exp` vs `glm5-next` from `general.architecture` in the first loaded GGUF shard (`discover_model_shards` prefers `qwen4exp` when both exist in the default model directory, or pass `--shard` explicitly):
 ```bash
 LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
   ./target/release/airig-serve --kv-pages 8192 --recr-slots 5
+```
+For `GLM-5.3-Flash` GGUFs whose routed `IQ2_XXS` `ffn_down_exps` tensors need `IQ2_S` / `Q2_0` repacking into 45 GiB shards, run the streaming repacker first and launch with `--shard`:
+```bash
+./target/release/airig-ctl repack-glm5 --in-dir /path/to/raw-glm5 --out-dir /path/to/repacked-glm5 --overwrite
+LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
+  ./target/release/airig-serve --shard /path/to/repacked-glm5/GLM-5.3-Flash-repacked-00001-of-00002.gguf \
+  --shard /path/to/repacked-glm5/GLM-5.3-Flash-repacked-00002-of-00002.gguf --kv-pages 8192 --recr-slots 5
 ```
 In another terminal:
 ```bash
@@ -117,19 +138,20 @@ Includes a first-class Pi extension (`pi-ai-rig`) and systemd user unit ([`sys/a
 ```text
 ai-rig/
 ├── bins/
-│   ├── airig-serve/          # Main inference + OpenAI/Anthropic swarm gateway daemon (:8091)
-│   └── airig-ctl/            # Zero-dependency CLI client & 5-phase live benchmark
+│   ├── airig-serve/             # Main inference + OpenAI/Anthropic swarm gateway daemon (:8091)
+│   └── airig-ctl/               # Zero-dependency CLI client, 5-phase benchmark & `repack-glm5` converter
 ├── crates/
-│   ├── airig-gguf/           # Zero-copy mmap GGUF v3 loader (19 quant types), BPE tokenizer, shard auto-discovery
-│   ├── airig-cpu/            # Zen 4 AVX-512 VNNI/FMA quant dot kernels, 7-core PinnedPool, PLE gather, AREX ranks
-│   ├── airig-hip/            # Raw libamdhip64 FFI + hipcc gfx1201 HSACO kernels (WMMA, GDN, FP8 FA, bucketed MoE)
-│   ├── airig-grammar/        # Byte-level JSON Schema -> DFA compiler & cached vocab logit bitmask
-│   ├── airig-scheduler/      # CoW Radix paged FP8 E4M3 KV cache + GDN/Conv1d/PLE state pool + suffix cache
-│   ├── airig-models/         # Qwen4ExpEngine trunk, 3-regime hybrid MoE, ColdMoeGpu, MtpDraftEngine
-│   └── airig-router/         # Dedicated engine worker, continuous batching, OpenAI/Anthropic HTTP/SSE, Colab breaker
+│   ├── airig-gguf/              # Zero-copy mmap GGUF v3 loader (`qwen4exp` + `glm5next` metadata), BPE & `glm4` pretokenizer
+│   ├── airig-cpu/               # Zen 4 AVX-512 VNNI/FMA quant dot kernels (`IQ2_XXS`..`F32`), PinnedPool, PLE gather, AREX ranks
+│   ├── airig-hip/               # Raw libamdhip64 FFI + hipcc gfx1201 HSACO kernels (WMMA, GDN, KDA, FP8 FA/MLA, Sinkhorn mHC)
+│   ├── airig-grammar/           # Byte-level JSON Schema -> DFA compiler & cached vocab logit bitmask
+│   ├── airig-scheduler/         # CoW Radix FP8 KV (`radix_kv.rs`) & MLA/KDA/KPool (`mla_kv.rs`) + `.airs` v1/v2 NVMe swap
+│   ├── airig-models/            # `EngineBackend`, `Qwen4ExpEngine` + `MtpDraftEngine`, `Glm5NextEngine` + `GlmMtpEngine`
+│   └── airig-router/            # Dedicated engine worker, continuous batching, Qwen/GLM chat templates & parsers, Colab breaker
 ├── config/
-│   ├── nodes.toml            # Gateway & optional multi-node mesh configuration
-│   └── expert_rank_qwen4exp.bin # Calibrated 48-layer AREX hot-expert rank table
+│   ├── nodes.toml               # Gateway & optional multi-node mesh configuration
+│   ├── expert_rank_qwen4exp.bin # Calibrated 48-layer Qwen AREX hot-expert rank table
+│   └── expert_rank_glm5next.bin # Calibrated 42-layer GLM-5-Next AREX hot-expert rank table
 ├── pi-extension/             # Telemetry-driven Pi subagent orchestrator & compaction extension
 ├── sys/                      # Linux/RDNA4/Zen4 tuning scripts, sysctl, limits, systemd units
 ├── colab/                    # Private Tailscale Colab burst proxy with idle auto-unassign

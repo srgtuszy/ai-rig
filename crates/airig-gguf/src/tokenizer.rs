@@ -14,7 +14,10 @@ pub struct BpeTokenizer {
     special_tokens: Vec<(String, u32)>,
     byte_to_char: [char; 256],
     char_to_byte: AHashMap<char, u8>,
+    max_digits: usize,
+    include_marks: bool,
     pub eos_token_id: u32,
+    pub eos_token_ids: Vec<u32>,
     pub bos_token_id: u32,
     pub pad_token_id: u32,
 }
@@ -68,6 +71,14 @@ impl BpeTokenizer {
 
         let (byte_to_char, char_to_byte) = build_gpt2_byte_maps();
 
+        let pre = gguf
+            .meta("tokenizer.ggml.pre")
+            .and_then(|v| v.as_str())
+            .unwrap_or("qwen35");
+        let is_glm = matches!(pre, "glm4" | "glm5");
+        let max_digits = if is_glm { 3 } else { 1 };
+        let include_marks = !is_glm;
+
         let eos_token_id = gguf
             .meta("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.as_u32())
@@ -81,6 +92,15 @@ impl BpeTokenizer {
             .and_then(|v| v.as_u32())
             .unwrap_or(eos_token_id);
 
+        let mut eos_token_ids = vec![eos_token_id];
+        for tok_str in ["<|endoftext|>", "<|im_end|>", "<|user|>", "<|observation|>", "<eop>"] {
+            if let Some(&id) = token_to_id.get(tok_str)
+                && !eos_token_ids.contains(&id)
+            {
+                eos_token_ids.push(id);
+            }
+        }
+
         Ok(Self {
             vocab,
             token_to_id,
@@ -88,10 +108,18 @@ impl BpeTokenizer {
             special_tokens,
             byte_to_char,
             char_to_byte,
+            max_digits,
+            include_marks,
             eos_token_id,
+            eos_token_ids,
             bos_token_id,
             pad_token_id,
         })
+    }
+
+    #[inline]
+    pub fn is_eos(&self, id: u32) -> bool {
+        self.eos_token_ids.contains(&id)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -143,7 +171,7 @@ impl BpeTokenizer {
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
         let mut bpe_buf = String::with_capacity(64);
         let mut work: Vec<u32> = Vec::with_capacity(64);
-        for chunk in Qwen35Chunks::new(text) {
+        for chunk in PreChunks::new(text, self.max_digits, self.include_marks) {
             bpe_buf.clear();
             for &b in chunk.as_bytes() {
                 bpe_buf.push(self.byte_to_char[b as usize]);
@@ -293,19 +321,34 @@ fn is_letter_or_mark(c: char) -> bool {
     is_letter(c) || is_combining_mark(c)
 }
 
-/// Exact Qwen35 pre-tokenizer chunker without external regex runtime dependencies:
-/// `(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-struct Qwen35Chunks<'a> {
+/// Exact Qwen35 (`max_digits=1, include_marks=true`) and ChatGLM4/GLM5 (`max_digits=3, include_marks=false`)
+/// pre-tokenizer chunker without external regex runtime dependencies.
+struct PreChunks<'a> {
     rest: &'a str,
+    max_digits: usize,
+    include_marks: bool,
 }
 
-impl<'a> Qwen35Chunks<'a> {
-    fn new(s: &'a str) -> Self {
-        Self { rest: s }
+impl<'a> PreChunks<'a> {
+    fn new(s: &'a str, max_digits: usize, include_marks: bool) -> Self {
+        Self {
+            rest: s,
+            max_digits,
+            include_marks,
+        }
+    }
+
+    #[inline]
+    fn is_word_char(&self, c: char) -> bool {
+        if self.include_marks {
+            is_letter_or_mark(c)
+        } else {
+            is_letter(c)
+        }
     }
 }
 
-impl<'a> Iterator for Qwen35Chunks<'a> {
+impl<'a> Iterator for PreChunks<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -339,11 +382,11 @@ impl<'a> Iterator for Qwen35Chunks<'a> {
         let mut chars = s.char_indices();
         let (_, c0) = chars.next().unwrap();
 
-        // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
-        if is_letter_or_mark(c0) {
+        // 2. [^\r\n\p{L}\p{N}]?[\p{L}(\p{M})]+
+        if self.is_word_char(c0) {
             let mut end = c0.len_utf8();
             for (idx, ch) in chars {
-                if is_letter_or_mark(ch) {
+                if self.is_word_char(ch) {
                     end = idx + ch.len_utf8();
                 } else {
                     break;
@@ -355,11 +398,11 @@ impl<'a> Iterator for Qwen35Chunks<'a> {
         }
         if c0 != '\r' && c0 != '\n' && !is_letter(c0) && !c0.is_numeric() {
             if let Some((idx1, c1)) = chars.next()
-                && is_letter_or_mark(c1)
+                && self.is_word_char(c1)
             {
                 let mut end = idx1 + c1.len_utf8();
                 for (idx, ch) in chars {
-                    if is_letter_or_mark(ch) {
+                    if self.is_word_char(ch) {
                         end = idx + ch.len_utf8();
                     } else {
                         break;
@@ -371,22 +414,34 @@ impl<'a> Iterator for Qwen35Chunks<'a> {
             }
         }
 
-        // 3. \p{N} (single digit)
+        // 3. \p{N}{1,max_digits}
         if c0.is_numeric() {
-            let (chunk, tail) = s.split_at(c0.len_utf8());
+            let mut end = c0.len_utf8();
+            if self.max_digits > 1 {
+                let mut count = 1usize;
+                for (idx, ch) in chars {
+                    if count < self.max_digits && ch.is_numeric() {
+                        end = idx + ch.len_utf8();
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let (chunk, tail) = s.split_at(end);
             self.rest = tail;
             return Some(chunk);
         }
 
-        // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+        // 4.  ?[^\s\p{L}(\p{M})\p{N}]+[\r\n]*
         let mut sym_start = None;
-        if !c0.is_whitespace() && !is_letter_or_mark(c0) && !c0.is_numeric() {
+        if !c0.is_whitespace() && !self.is_word_char(c0) && !c0.is_numeric() {
             sym_start = Some(0usize);
         } else if c0 == ' ' {
             let mut after_sp = s[1..].chars();
             if let Some(c1) = after_sp.next()
                 && !c1.is_whitespace()
-                && !is_letter_or_mark(c1)
+                && !self.is_word_char(c1)
                 && !c1.is_numeric()
             {
                 sym_start = Some(1usize);
@@ -395,7 +450,7 @@ impl<'a> Iterator for Qwen35Chunks<'a> {
         if let Some(off) = sym_start {
             let mut end = off;
             for (idx, ch) in s[off..].char_indices() {
-                if !ch.is_whitespace() && !is_letter_or_mark(ch) && !ch.is_numeric() {
+                if !ch.is_whitespace() && !self.is_word_char(ch) && !ch.is_numeric() {
                     end = off + idx + ch.len_utf8();
                 } else {
                     break;

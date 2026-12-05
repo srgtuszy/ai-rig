@@ -142,6 +142,13 @@ impl MetaValue {
         }
     }
 
+    pub fn as_f32_vec(&self) -> Option<Vec<f32>> {
+        match self {
+            Self::Array(arr) => arr.iter().map(|m| m.as_f32()).collect(),
+            _ => None,
+        }
+    }
+
     pub fn as_str_vec(&self) -> Option<Vec<&str>> {
         match self {
             Self::Array(arr) => arr.iter().map(|m| m.as_str()).collect(),
@@ -650,11 +657,23 @@ pub fn discover_model_shards() -> Vec<std::path::PathBuf> {
             .filter(|p| p.is_dir())
             .collect();
         subdirs.sort();
+        let mut first_found: Option<Vec<std::path::PathBuf>> = None;
         for sub in subdirs {
             let found = collect_gguf_files(&sub, true);
-            if !found.is_empty() {
+            if found.is_empty() {
+                continue;
+            }
+            if let Ok(f) = GgufFile::open(&found[0])
+                && f.metadata.get("general.architecture").and_then(|v| v.as_str()) == Some("qwen4exp")
+            {
                 return found;
             }
+            if first_found.is_none() {
+                first_found = Some(found);
+            }
+        }
+        if let Some(found) = first_found {
+            return found;
         }
     }
     Vec::new()

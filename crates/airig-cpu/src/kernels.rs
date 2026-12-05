@@ -2,7 +2,7 @@ use crate::pool::PinnedPool;
 use airig_gguf::{
     QuantType, quant,
     tables::{
-        IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS, KVALUES_IQ4NL,
+        IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS, KVALUES_IQ4NL,
     },
 };
 use half::{bf16, f16};
@@ -398,6 +398,32 @@ pub fn vec_dot_q8_ref(qt: QuantType, w_row: &[u8], act: &[BlockQ8F]) -> f32 {
             }
             sum
         }
+        QuantType::IQ2_XXS => {
+            let mut sum = 0.0f32;
+            for (bidx, blk) in w_row.chunks_exact(66).enumerate() {
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let qs = &blk[2..66];
+                for ib32 in 0..8 {
+                    let aux0 = u32::from_le_bytes(qs[ib32 * 8..ib32 * 8 + 4].try_into().unwrap());
+                    let aux1 = u32::from_le_bytes(qs[ib32 * 8 + 4..ib32 * 8 + 8].try_into().unwrap());
+                    let aux8 = aux0.to_le_bytes();
+                    let db = d * (0.5 + ((aux1 >> 28) as f32)) * 0.25;
+                    let a = &act[bidx * 8 + ib32];
+                    let mut isum = 0i32;
+                    for l in 0..4 {
+                        let grid = IQ2XXS_GRID[aux8[l] as usize].to_le_bytes();
+                        let signs = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
+                        for j in 0..8 {
+                            let aj = a.qs[l * 8 + j] as i32;
+                            let sj = if (signs & KMASK_IQ2XS[j]) != 0 { -aj } else { aj };
+                            isum += (grid[j] as i32) * sj;
+                        }
+                    }
+                    sum += db * a.d * (isum as f32);
+                }
+            }
+            sum
+        }
         _ => {
             // Reconstruct continuous f32 activation slice from Q8F blocks and evaluate exact ref.
             let mut x_rec = vec![0.0f32; cols];
@@ -588,6 +614,48 @@ unsafe fn vec_dot_avx512_fma(qt: QuantType, w_row: &[u8], x: &[f32]) -> f32 {
             for (blk, xblk) in w_row.chunks_exact(18).zip(x.chunks_exact(32)) {
                 quant::dequantize_row(QuantType::IQ4_NL, blk, &mut tmp);
                 sum += unsafe { dot_f32_slices_avx512(&tmp, xblk) };
+            }
+            sum
+        }
+        QuantType::IQ2_XXS => {
+            let zero512 = _mm512_setzero_si512();
+            let mut sum = 0.0f32;
+            for (blk, xblk) in w_row.chunks_exact(66).zip(x.chunks_exact(256)) {
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let qs = &blk[2..66];
+                for ib32 in 0..8 {
+                    let aux0 = u32::from_le_bytes(qs[ib32 * 8..ib32 * 8 + 4].try_into().unwrap());
+                    let aux1 = u32::from_le_bytes(qs[ib32 * 8 + 4..ib32 * 8 + 8].try_into().unwrap());
+                    let aux8 = aux0.to_le_bytes();
+                    let db = d * (0.5 + ((aux1 >> 28) as f32)) * 0.25;
+                    let mut grid64 = [0u64; 4];
+                    let mut sb = [0u8; 4];
+                    for l in 0..4 {
+                        grid64[l] = IQ2XXS_GRID[aux8[l] as usize];
+                        sb[l] = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
+                    }
+                    let mask32 = u32::from_le_bytes(sb);
+                    let gp = grid64.as_ptr() as *const __m128i;
+                    let g0 = _mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(gp) });
+                    let g1 = _mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(gp.add(1)) });
+                    let w0 = _mm512_cvtepi32_ps(_mm512_mask_sub_epi32(
+                        g0,
+                        (mask32 & 0xffff) as u16,
+                        zero512,
+                        g0,
+                    ));
+                    let w1 = _mm512_cvtepi32_ps(_mm512_mask_sub_epi32(
+                        g1,
+                        (mask32 >> 16) as u16,
+                        zero512,
+                        g1,
+                    ));
+                    let xp = unsafe { xblk.as_ptr().add(ib32 * 32) };
+                    let x0 = unsafe { _mm512_loadu_ps(xp) };
+                    let x1 = unsafe { _mm512_loadu_ps(xp.add(16)) };
+                    let acc = _mm512_fmadd_ps(w1, x1, _mm512_mul_ps(w0, x0));
+                    sum += db * _mm512_reduce_add_ps(acc);
+                }
             }
             sum
         }
@@ -966,6 +1034,66 @@ unsafe fn vec_dot_q8_avx512_vnni(qt: QuantType, w_row: &[u8], act: &[BlockQ8F]) 
                     let vsc1 = _mm256_setr_m128(_mm_set1_ps(a1.d * db0_1), _mm_set1_ps(a1.d * db1_1));
                     facc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(acc)), vsc0, facc0);
                     facc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc)), vsc1, facc1);
+                }
+            }
+            unsafe { hsum_ps_256(_mm256_add_ps(facc0, facc1)) }
+        }
+        QuantType::IQ2_XXS => {
+            let zero256 = _mm256_setzero_si256();
+            let mut facc0 = _mm256_setzero_ps();
+            let mut facc1 = _mm256_setzero_ps();
+            for (bidx, blk) in w_row.chunks_exact(66).enumerate() {
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let qs = &blk[2..66];
+                for pair in 0..4 {
+                    let ib0 = pair * 2;
+                    let ib1 = ib0 + 1;
+
+                    let aux0_0 = u32::from_le_bytes(qs[ib0 * 8..ib0 * 8 + 4].try_into().unwrap());
+                    let aux1_0 = u32::from_le_bytes(qs[ib0 * 8 + 4..ib0 * 8 + 8].try_into().unwrap());
+                    let db0 = d * (0.5 + ((aux1_0 >> 28) as f32)) * 0.25;
+                    let aux8_0 = aux0_0.to_le_bytes();
+                    let mut grid64_0 = [0u64; 4];
+                    let mut sb0 = [0u8; 4];
+                    for l in 0..4 {
+                        grid64_0[l] = IQ2XXS_GRID[aux8_0[l] as usize];
+                        sb0[l] = KSIGNS_IQ2XS[((aux1_0 >> (7 * l)) & 127) as usize];
+                    }
+                    let mask0 = u32::from_le_bytes(sb0);
+                    let a0 = &act[bidx * 8 + ib0];
+                    let w256_0 = unsafe { _mm256_loadu_si256(grid64_0.as_ptr() as *const __m256i) };
+                    let a256_0 = unsafe { _mm256_loadu_si256(a0.qs.as_ptr() as *const __m256i) };
+                    let as0 = _mm256_mask_sub_epi8(a256_0, mask0, zero256, a256_0);
+
+                    let aux0_1 = u32::from_le_bytes(qs[ib1 * 8..ib1 * 8 + 4].try_into().unwrap());
+                    let aux1_1 = u32::from_le_bytes(qs[ib1 * 8 + 4..ib1 * 8 + 8].try_into().unwrap());
+                    let db1 = d * (0.5 + ((aux1_1 >> 28) as f32)) * 0.25;
+                    let aux8_1 = aux0_1.to_le_bytes();
+                    let mut grid64_1 = [0u64; 4];
+                    let mut sb1 = [0u8; 4];
+                    for l in 0..4 {
+                        grid64_1[l] = IQ2XXS_GRID[aux8_1[l] as usize];
+                        sb1[l] = KSIGNS_IQ2XS[((aux1_1 >> (7 * l)) & 127) as usize];
+                    }
+                    let mask1 = u32::from_le_bytes(sb1);
+                    let a1 = &act[bidx * 8 + ib1];
+                    let w256_1 = unsafe { _mm256_loadu_si256(grid64_1.as_ptr() as *const __m256i) };
+                    let a256_1 = unsafe { _mm256_loadu_si256(a1.qs.as_ptr() as *const __m256i) };
+                    let as1 = _mm256_mask_sub_epi8(a256_1, mask1, zero256, a256_1);
+
+                    let w512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(w256_0), w256_1);
+                    let a512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(as0), as1);
+                    let acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512, a512);
+                    facc0 = _mm256_fmadd_ps(
+                        _mm256_cvtepi32_ps(_mm512_castsi512_si256(acc)),
+                        _mm256_set1_ps(db0 * a0.d),
+                        facc0,
+                    );
+                    facc1 = _mm256_fmadd_ps(
+                        _mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc)),
+                        _mm256_set1_ps(db1 * a1.d),
+                        facc1,
+                    );
                 }
             }
             unsafe { hsum_ps_256(_mm256_add_ps(facc0, facc1)) }
@@ -1527,6 +1655,100 @@ unsafe fn vec_dot2_q8_avx512_vnni(
                 unsafe { hsum_ps_256(_mm256_add_ps(facc0_b, facc1_b)) },
             )
         }
+        QuantType::IQ2_XXS => {
+            let zero256 = _mm256_setzero_si256();
+            let mut facc0_a = _mm256_setzero_ps();
+            let mut facc1_a = _mm256_setzero_ps();
+            let mut facc0_b = _mm256_setzero_ps();
+            let mut facc1_b = _mm256_setzero_ps();
+            for (bidx, (blk0, blk1)) in w_row0
+                .chunks_exact(66)
+                .zip(w_row1.chunks_exact(66))
+                .enumerate()
+            {
+                let d_a = f16::from_le_bytes([blk0[0], blk0[1]]).to_f32();
+                let qs_a = &blk0[2..66];
+                let d_b = f16::from_le_bytes([blk1[0], blk1[1]]).to_f32();
+                let qs_b = &blk1[2..66];
+
+                for pair in 0..4 {
+                    let ib0 = pair * 2;
+                    let ib1 = ib0 + 1;
+                    let a0 = &act[bidx * 8 + ib0];
+                    let a1 = &act[bidx * 8 + ib1];
+                    let a256_0 = unsafe { _mm256_loadu_si256(a0.qs.as_ptr() as *const __m256i) };
+                    let a256_1 = unsafe { _mm256_loadu_si256(a1.qs.as_ptr() as *const __m256i) };
+
+                    let aux0_0a = u32::from_le_bytes(qs_a[ib0 * 8..ib0 * 8 + 4].try_into().unwrap());
+                    let aux1_0a = u32::from_le_bytes(qs_a[ib0 * 8 + 4..ib0 * 8 + 8].try_into().unwrap());
+                    let aux0_1a = u32::from_le_bytes(qs_a[ib1 * 8..ib1 * 8 + 4].try_into().unwrap());
+                    let aux1_1a = u32::from_le_bytes(qs_a[ib1 * 8 + 4..ib1 * 8 + 8].try_into().unwrap());
+                    let aux8_0a = aux0_0a.to_le_bytes();
+                    let aux8_1a = aux0_1a.to_le_bytes();
+                    let mut g0a = [0u64; 4];
+                    let mut g1a = [0u64; 4];
+                    let mut sb0a = [0u8; 4];
+                    let mut sb1a = [0u8; 4];
+                    for l in 0..4 {
+                        g0a[l] = IQ2XXS_GRID[aux8_0a[l] as usize];
+                        g1a[l] = IQ2XXS_GRID[aux8_1a[l] as usize];
+                        sb0a[l] = KSIGNS_IQ2XS[((aux1_0a >> (7 * l)) & 127) as usize];
+                        sb1a[l] = KSIGNS_IQ2XS[((aux1_1a >> (7 * l)) & 127) as usize];
+                    }
+                    let m0a = u32::from_le_bytes(sb0a);
+                    let m1a = u32::from_le_bytes(sb1a);
+                    let w512_a = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(unsafe { _mm256_loadu_si256(g0a.as_ptr() as *const __m256i) }),
+                        unsafe { _mm256_loadu_si256(g1a.as_ptr() as *const __m256i) },
+                    );
+                    let a512_a = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_mask_sub_epi8(a256_0, m0a, zero256, a256_0)),
+                        _mm256_mask_sub_epi8(a256_1, m1a, zero256, a256_1),
+                    );
+                    let acc_a = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512_a, a512_a);
+                    let db0_a = d_a * (0.5 + ((aux1_0a >> 28) as f32)) * 0.25;
+                    let db1_a = d_a * (0.5 + ((aux1_1a >> 28) as f32)) * 0.25;
+                    facc0_a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(acc_a)), _mm256_set1_ps(db0_a * a0.d), facc0_a);
+                    facc1_a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc_a)), _mm256_set1_ps(db1_a * a1.d), facc1_a);
+
+                    let aux0_0b = u32::from_le_bytes(qs_b[ib0 * 8..ib0 * 8 + 4].try_into().unwrap());
+                    let aux1_0b = u32::from_le_bytes(qs_b[ib0 * 8 + 4..ib0 * 8 + 8].try_into().unwrap());
+                    let aux0_1b = u32::from_le_bytes(qs_b[ib1 * 8..ib1 * 8 + 4].try_into().unwrap());
+                    let aux1_1b = u32::from_le_bytes(qs_b[ib1 * 8 + 4..ib1 * 8 + 8].try_into().unwrap());
+                    let aux8_0b = aux0_0b.to_le_bytes();
+                    let aux8_1b = aux0_1b.to_le_bytes();
+                    let mut g0b = [0u64; 4];
+                    let mut g1b = [0u64; 4];
+                    let mut sb0b = [0u8; 4];
+                    let mut sb1b = [0u8; 4];
+                    for l in 0..4 {
+                        g0b[l] = IQ2XXS_GRID[aux8_0b[l] as usize];
+                        g1b[l] = IQ2XXS_GRID[aux8_1b[l] as usize];
+                        sb0b[l] = KSIGNS_IQ2XS[((aux1_0b >> (7 * l)) & 127) as usize];
+                        sb1b[l] = KSIGNS_IQ2XS[((aux1_1b >> (7 * l)) & 127) as usize];
+                    }
+                    let m0b = u32::from_le_bytes(sb0b);
+                    let m1b = u32::from_le_bytes(sb1b);
+                    let w512_b = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(unsafe { _mm256_loadu_si256(g0b.as_ptr() as *const __m256i) }),
+                        unsafe { _mm256_loadu_si256(g1b.as_ptr() as *const __m256i) },
+                    );
+                    let a512_b = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_mask_sub_epi8(a256_0, m0b, zero256, a256_0)),
+                        _mm256_mask_sub_epi8(a256_1, m1b, zero256, a256_1),
+                    );
+                    let acc_b = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512_b, a512_b);
+                    let db0_b = d_b * (0.5 + ((aux1_0b >> 28) as f32)) * 0.25;
+                    let db1_b = d_b * (0.5 + ((aux1_1b >> 28) as f32)) * 0.25;
+                    facc0_b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(acc_b)), _mm256_set1_ps(db0_b * a0.d), facc0_b);
+                    facc1_b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc_b)), _mm256_set1_ps(db1_b * a1.d), facc1_b);
+                }
+            }
+            (
+                unsafe { hsum_ps_256(_mm256_add_ps(facc0_a, facc1_a)) },
+                unsafe { hsum_ps_256(_mm256_add_ps(facc0_b, facc1_b)) },
+            )
+        }
         _ => (
             unsafe { vec_dot_q8_avx512_vnni(qt, w_row0, act) },
             unsafe { vec_dot_q8_avx512_vnni(qt, w_row1, act) },
@@ -1561,6 +1783,16 @@ pub fn gemv_quant_row_major(
     });
 }
 
+#[inline(always)]
+fn eval_swiglu(gate: f32, up: f32, swiglu_limit: f32) -> f32 {
+    let (g, u) = if swiglu_limit > 0.0 {
+        (gate.min(swiglu_limit), up.clamp(-swiglu_limit, swiglu_limit))
+    } else {
+        (gate, up)
+    };
+    (g / (1.0 + (-g).exp())) * u
+}
+
 /// Parallel CPU top-k routed MoE FFN (`(silu(gate · x) * (up · x)) · down`, accumulated across `expert_ids`).
 /// Quantizes activations once (`BlockQ8F`), executes Zen 4 AVX-512 VNNI dots over balanced row tiles.
 #[allow(clippy::too_many_arguments)]
@@ -1578,6 +1810,42 @@ pub fn moe_ffn_cpu(
     n_ff: usize,
     pool: &PinnedPool,
     out: &mut [f32],
+) {
+    moe_ffn_cpu_clamped(
+        x,
+        expert_ids,
+        expert_weights,
+        qt_gate,
+        w_gate,
+        qt_up,
+        w_up,
+        qt_down,
+        w_down,
+        n_embd,
+        n_ff,
+        pool,
+        out,
+        0.0,
+    );
+}
+
+/// Parallel CPU top-k routed MoE FFN with optional pre-activation SwiGLU clamping (`swiglu_limit > 0.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ffn_cpu_clamped(
+    x: &[f32],
+    expert_ids: &[usize],
+    expert_weights: &[f32],
+    qt_gate: QuantType,
+    w_gate: &[u8],
+    qt_up: QuantType,
+    w_up: &[u8],
+    qt_down: QuantType,
+    w_down: &[u8],
+    n_embd: usize,
+    n_ff: usize,
+    pool: &PinnedPool,
+    out: &mut [f32],
+    swiglu_limit: f32,
 ) {
     assert_eq!(x.len(), n_embd);
     assert_eq!(out.len(), n_embd);
@@ -1630,8 +1898,7 @@ pub fn moe_ffn_cpu(
         for r in r_start..r_end {
             let g = vec_dot_q8_fast(qt_gate, &g_exp[r * grb..(r + 1) * grb], xq);
             let u = vec_dot_q8_fast(qt_up, &u_exp[r * urb..(r + 1) * urb], xq);
-            let silu_g = g / (1.0 + (-g).exp());
-            dst[r] = silu_g * u;
+            dst[r] = eval_swiglu(g, u, swiglu_limit);
         }
     });
 
@@ -2024,6 +2291,52 @@ pub fn moe_ffn_cpu_missed_ext(
     pre_x_q8: Option<&[BlockQ8F]>,
     cold_pack: Option<ColdExpertPackRef<'_>>,
 ) -> usize {
+    moe_ffn_cpu_missed_ext_clamped(
+        x_all,
+        expert_ids_all,
+        expert_weights_all,
+        exp_to_gpu_slot,
+        nt,
+        top_k,
+        qt_gate,
+        w_gate,
+        qt_up,
+        w_up,
+        qt_down,
+        w_down,
+        n_embd,
+        n_ff,
+        pool,
+        out_all,
+        pre_x_q8,
+        cold_pack,
+        0.0,
+    )
+}
+
+/// Extended variant supporting pre-quantized `x` rows, compacted cold storage, and clamped SwiGLU (`swiglu_limit > 0.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ffn_cpu_missed_ext_clamped(
+    x_all: &[f32],
+    expert_ids_all: &[i32],
+    expert_weights_all: &[f32],
+    exp_to_gpu_slot: &[i32],
+    nt: usize,
+    top_k: usize,
+    qt_gate: QuantType,
+    w_gate: &[u8],
+    qt_up: QuantType,
+    w_up: &[u8],
+    qt_down: QuantType,
+    w_down: &[u8],
+    n_embd: usize,
+    n_ff: usize,
+    pool: &PinnedPool,
+    out_all: &mut [f32],
+    pre_x_q8: Option<&[BlockQ8F]>,
+    cold_pack: Option<ColdExpertPackRef<'_>>,
+    swiglu_limit: f32,
+) -> usize {
     assert_eq!(x_all.len(), nt * n_embd);
     assert_eq!(out_all.len(), nt * n_embd);
     assert_eq!(expert_ids_all.len(), nt * top_k);
@@ -2211,8 +2524,10 @@ pub fn moe_ffn_cpu_missed_ext(
                                 vec_dot_q8_fast(qt_up, ur, xq),
                             )
                         };
-                        let silu_g = g / (1.0 + (-g).exp());
-                        unsafe { *((h_addr as *mut f32).add(p * n_ff + r)) = silu_g * u };
+                        unsafe {
+                            *((h_addr as *mut f32).add(p * n_ff + r)) =
+                                eval_swiglu(g, u, swiglu_limit)
+                        };
                     }
                 }
             });
@@ -2255,8 +2570,10 @@ pub fn moe_ffn_cpu_missed_ext(
                                 vec_dot_q8_fast(qt_up, ur, xq),
                             )
                         };
-                        let silu_g = g / (1.0 + (-g).exp());
-                        unsafe { *((h_addr as *mut f32).add(p * n_ff + r)) = silu_g * u };
+                        unsafe {
+                            *((h_addr as *mut f32).add(p * n_ff + r)) =
+                                eval_swiglu(g, u, swiglu_limit)
+                        };
                     }
                 }
             });
@@ -2482,6 +2799,54 @@ pub fn moe_ffn_cpu_sparse_compact_with_host<H, R>(
 where
     H: FnOnce() -> R,
 {
+    moe_ffn_cpu_sparse_compact_with_host_clamped(
+        x_all,
+        expert_ids_all,
+        expert_weights_all,
+        is_cpu_exp,
+        nt,
+        top_k,
+        qt_gate,
+        w_gate,
+        qt_up,
+        w_up,
+        qt_down,
+        w_down,
+        n_embd,
+        n_ff,
+        pool,
+        out_tok_ids,
+        out_rows,
+        0.0,
+        host_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ffn_cpu_sparse_compact_with_host_clamped<H, R>(
+    x_all: &[f32],
+    expert_ids_all: &[i32],
+    expert_weights_all: &[f32],
+    is_cpu_exp: &[bool; 512],
+    nt: usize,
+    top_k: usize,
+    qt_gate: QuantType,
+    w_gate: &[u8],
+    qt_up: QuantType,
+    w_up: &[u8],
+    qt_down: QuantType,
+    w_down: &[u8],
+    n_embd: usize,
+    n_ff: usize,
+    pool: &PinnedPool,
+    out_tok_ids: &mut [i32],
+    out_rows: &mut [f32],
+    swiglu_limit: f32,
+    host_fn: H,
+) -> (usize, R)
+where
+    H: FnOnce() -> R,
+{
     assert_eq!(x_all.len(), nt * n_embd);
     assert_eq!(expert_ids_all.len(), nt * top_k);
     assert_eq!(expert_weights_all.len(), nt * top_k);
@@ -2655,8 +3020,7 @@ where
                                 vec_dot_q8_fast(qt_up, ur, xq),
                             )
                         };
-                        let silu_g = g / (1.0 + (-g).exp());
-                        hid[pi * n_ff + r] = silu_g * u;
+                        hid[pi * n_ff + r] = eval_swiglu(g, u, swiglu_limit);
                     }
                 }
 

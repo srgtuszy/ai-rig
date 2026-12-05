@@ -3,6 +3,7 @@ use crate::tables::{
     KSIGNS_IQ2XS, KVALUES_IQ4NL,
 };
 use half::{bf16, f16};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(non_camel_case_types)]
@@ -579,6 +580,291 @@ fn dequant_iq4_xs(src: &[u8], out: &mut [f32]) {
                 y[y_base + j] = dl * (KVALUES_IQ4NL[(qs[j] & 0x0f) as usize] as f32);
                 y[y_base + j + 16] = dl * (KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32);
             }
+        }
+    }
+}
+
+/// Quantize `src` (multiple of 64) into `Q2_0` (`18 B / 64` weights: f16 `d` + 16B packed `{-1, 0, +1, +2}`).
+pub fn quantize_row_q2_0(src: &[f32], out: &mut [u8]) {
+    assert_eq!(src.len() % 64, 0);
+    assert_eq!(out.len(), (src.len() / 64) * 18);
+
+    for (x, blk) in src.chunks_exact(64).zip(out.chunks_exact_mut(18)) {
+        let mut min_v = 0.0f32;
+        let mut max_v = 0.0f32;
+        for &v in x {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        if min_v == 0.0 && max_v == 0.0 {
+            blk.fill(0);
+            continue;
+        }
+
+        let eval_dir = |init_d: f32| -> (f16, [i32; 64], f32) {
+            let mut d = init_d;
+            let mut qs = [0i32; 64];
+            for _ in 0..3 {
+                if d.abs() < 1e-12 {
+                    break;
+                }
+                let inv_d = 1.0 / d;
+                let mut sum_xq = 0.0f32;
+                let mut sum_q2 = 0.0f32;
+                for i in 0..64 {
+                    let q = (x[i] * inv_d).round().clamp(-1.0, 2.0);
+                    qs[i] = q as i32;
+                    sum_xq += x[i] * q;
+                    sum_q2 += q * q;
+                }
+                if sum_q2 > 0.0 {
+                    let new_d = sum_xq / sum_q2;
+                    if new_d.abs() > 1e-12 {
+                        d = new_d;
+                    }
+                }
+            }
+            let d16 = f16::from_f32(d);
+            let df = d16.to_f32();
+            if df.abs() < 1e-12 {
+                return (f16::ZERO, [0i32; 64], x.iter().map(|v| v * v).sum());
+            }
+            let inv_d = 1.0 / df;
+            let mut err = 0.0f32;
+            for i in 0..64 {
+                let q = (x[i] * inv_d).round().clamp(-1.0, 2.0);
+                qs[i] = q as i32;
+                let diff = x[i] - q * df;
+                err += diff * diff;
+            }
+            (d16, qs, err)
+        };
+
+        let d_pos = (max_v * 0.5).max(-min_v).max(1e-12);
+        let d_neg = -((-min_v * 0.5).max(max_v).max(1e-12));
+        let cand_pos = eval_dir(d_pos);
+        let cand_neg = eval_dir(d_neg);
+        let (best_d, best_q, _) = if cand_pos.2 <= cand_neg.2 {
+            cand_pos
+        } else {
+            cand_neg
+        };
+
+        blk[0..2].copy_from_slice(&best_d.to_le_bytes());
+        for j in 0..16 {
+            let c0 = (best_q[j] + 1) as u8;
+            let c1 = (best_q[j + 16] + 1) as u8;
+            let c2 = (best_q[j + 32] + 1) as u8;
+            let c3 = (best_q[j + 48] + 1) as u8;
+            blk[2 + j] = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
+        }
+    }
+}
+
+struct Iq2sLut {
+    grid_idx: Box<[u16; 6561]>,
+    grid_bytes: [[f32; 8]; 1024],
+    grid_norm2: [f32; 1024],
+}
+
+fn iq2s_lut() -> &'static Iq2sLut {
+    static LUT: OnceLock<Iq2sLut> = OnceLock::new();
+    LUT.get_or_init(|| {
+        const LEVELS: [i32; 3] = [8, 25, 43];
+        let mut grid_bytes = [[0.0f32; 8]; 1024];
+        let mut grid_i32 = [[0i32; 8]; 1024];
+        let mut grid_norm2 = [0.0f32; 1024];
+        for (gi, &val) in IQ2S_GRID.iter().enumerate() {
+            let bs = val.to_le_bytes();
+            let mut n2 = 0.0f32;
+            for j in 0..8 {
+                grid_i32[gi][j] = bs[j] as i32;
+                let f = bs[j] as f32;
+                grid_bytes[gi][j] = f;
+                n2 += f * f;
+            }
+            grid_norm2[gi] = n2;
+        }
+        let mut grid_idx = vec![0u16; 6561].into_boxed_slice();
+        for idx3 in 0..6561usize {
+            let mut target = [0i32; 8];
+            let mut rem = idx3;
+            for t in &mut target {
+                *t = LEVELS[rem % 3];
+                rem /= 3;
+            }
+            let mut best_gi = 0usize;
+            let mut best_dist = i32::MAX;
+            for (gi, g) in grid_i32.iter().enumerate() {
+                let mut d2 = 0i32;
+                for j in 0..8 {
+                    let diff = g[j] - target[j];
+                    d2 += diff * diff;
+                }
+                if d2 < best_dist {
+                    best_dist = d2;
+                    best_gi = gi;
+                    if d2 == 0 {
+                        break;
+                    }
+                }
+            }
+            grid_idx[idx3] = best_gi as u16;
+        }
+        Iq2sLut {
+            grid_idx: grid_idx.try_into().unwrap(),
+            grid_bytes,
+            grid_norm2,
+        }
+    })
+}
+
+/// Quantize `src` (multiple of 256) into `IQ2_S` (`82 B / 256` weights).
+pub fn quantize_row_iq2_s(src: &[f32], out: &mut [u8]) {
+    assert_eq!(src.len() % 256, 0);
+    assert_eq!(out.len(), (src.len() / 256) * 82);
+    let lut = iq2s_lut();
+
+    for (x, blk) in src.chunks_exact(256).zip(out.chunks_exact_mut(82)) {
+        let mut abs_x = [0.0f32; 256];
+        let mut signs = [0u8; 32];
+        let mut half_max = [0.0f32; 16];
+        let mut half_sum_x2 = [0.0f32; 16];
+        let mut global_max = 0.0f32;
+
+        for l in 0..32 {
+            let mut sg = 0u8;
+            let mut hmax = half_max[l / 2];
+            let mut hx2 = half_sum_x2[l / 2];
+            for j in 0..8 {
+                let v = x[l * 8 + j];
+                if v < 0.0 {
+                    sg |= 1u8 << j;
+                }
+                let av = v.abs();
+                abs_x[l * 8 + j] = av;
+                hmax = hmax.max(av);
+                hx2 += av * av;
+            }
+            signs[l] = sg;
+            half_max[l / 2] = hmax;
+            half_sum_x2[l / 2] = hx2;
+            global_max = global_max.max(hmax);
+        }
+
+        if global_max == 0.0 {
+            blk.fill(0);
+            continue;
+        }
+
+        let pack_with_d = |d_raw: f32| -> (f16, [u8; 16], [u16; 32], f32) {
+            let d16 = f16::from_f32(d_raw);
+            let d = d16.to_f32();
+            let mut scs = [0u8; 16];
+            let mut gidxs = [0u16; 32];
+            if d <= 1e-12 {
+                return (f16::ZERO, scs, gidxs, 0.0);
+            }
+            let mut sum_xy = 0.0f32;
+            let mut sum_y2 = 0.0f32;
+
+            for h in 0..16 {
+                let sc_est = ((half_max[h] / (d * 0.25 * 43.0)) - 0.5).clamp(0.0, 15.0) as usize;
+                let sc_lo = sc_est.saturating_sub(3);
+                let sc_hi = (sc_est + 3).min(15);
+
+                let mut best_sc = sc_est as u8;
+                let mut best_g0 = 0u16;
+                let mut best_g1 = 0u16;
+                let mut best_err = f32::INFINITY;
+                let mut best_xy_u = 0.0f32;
+                let mut best_y2_u = 0.0f32;
+
+                let ax0 = &abs_x[h * 16..h * 16 + 8];
+                let ax1 = &abs_x[h * 16 + 8..h * 16 + 16];
+
+                for sc in sc_lo..=sc_hi {
+                    let scale_unit = (0.5 + (sc as f32)) * 0.25;
+                    let dl = d * scale_unit;
+                    let t1 = 16.5 * dl;
+                    let t2 = 34.0 * dl;
+
+                    let mut idx3_0 = 0usize;
+                    let mut idx3_1 = 0usize;
+                    let mut p3 = 1usize;
+                    for j in 0..8 {
+                        let c0 = if ax0[j] < t1 {
+                            0
+                        } else if ax0[j] < t2 {
+                            1
+                        } else {
+                            2
+                        };
+                        let c1 = if ax1[j] < t1 {
+                            0
+                        } else if ax1[j] < t2 {
+                            1
+                        } else {
+                            2
+                        };
+                        idx3_0 += c0 * p3;
+                        idx3_1 += c1 * p3;
+                        p3 *= 3;
+                    }
+                    let g0 = lut.grid_idx[idx3_0];
+                    let g1 = lut.grid_idx[idx3_1];
+                    let gb0 = &lut.grid_bytes[g0 as usize];
+                    let gb1 = &lut.grid_bytes[g1 as usize];
+
+                    let mut dot = 0.0f32;
+                    for j in 0..8 {
+                        dot += ax0[j] * gb0[j] + ax1[j] * gb1[j];
+                    }
+                    let g2 = lut.grid_norm2[g0 as usize] + lut.grid_norm2[g1 as usize];
+                    let err = half_sum_x2[h] - 2.0 * dl * dot + dl * dl * g2;
+                    if err < best_err {
+                        best_err = err;
+                        best_sc = sc as u8;
+                        best_g0 = g0;
+                        best_g1 = g1;
+                        best_xy_u = scale_unit * dot;
+                        best_y2_u = scale_unit * scale_unit * g2;
+                    }
+                }
+                scs[h] = best_sc;
+                gidxs[h * 2] = best_g0;
+                gidxs[h * 2 + 1] = best_g1;
+                sum_xy += best_xy_u;
+                sum_y2 += best_y2_u;
+            }
+            let d_opt = if sum_y2 > 0.0 {
+                (sum_xy / sum_y2).max(1e-12)
+            } else {
+                d
+            };
+            (d16, scs, gidxs, d_opt)
+        };
+
+        let d_init = global_max / (15.5 * 0.25 * 43.0);
+        let (mut d16, mut scs, mut gidxs, d_opt) = pack_with_d(d_init);
+        if (d_opt - d16.to_f32()).abs() > 0.01 * d16.to_f32() {
+            let (d16_2, scs_2, gidxs_2, _) = pack_with_d(d_opt);
+            d16 = d16_2;
+            scs = scs_2;
+            gidxs = gidxs_2;
+        }
+
+        blk[0..2].copy_from_slice(&d16.to_le_bytes());
+        blk[34..66].copy_from_slice(&signs);
+        for ib32 in 0..8 {
+            let mut qh_b = 0u8;
+            for l in 0..4 {
+                let gi = gidxs[ib32 * 4 + l] as usize;
+                blk[2 + ib32 * 4 + l] = (gi & 0xff) as u8;
+                qh_b |= (((gi >> 8) & 3) as u8) << (2 * l);
+            }
+            blk[66 + ib32] = qh_b;
+            blk[74 + ib32] = scs[ib32 * 2] | (scs[ib32 * 2 + 1] << 4);
         }
     }
 }
