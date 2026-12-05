@@ -72,13 +72,15 @@ Observed during startup (`3.46 s` load time):
 
 | Allocation Pool | Size (MiB) | Contents |
 | :--- | ---: | :--- |
-| **Dense Weights** | `4,502` | `tok_embd`, `output`, `output_hc_*`, all 48 layers' mHC, GDN/Attn projections, shared experts, routers, PLE projections |
-| **GPU MoE Expert Cache** | `23,962` | **`12,385 / 24,576` routed experts (`50.4%`) across all `48 / 48` layers**, selected by calibrated `AREX` frequency/byte rank (`config/expert_rank_qwen4exp.bin`) |
-| **Paged KV + Recurrent + Spec Snaps** | `1,125` | `544` FP8 KV pages (`8,704` tokens × 12 attn + 1 MTP layer), `5` recurrent slots (`leader + 4 workers`, `~108 MiB` each), `4` `SpecSnapBuffers` |
-| **MTP Draft Engine** | `947` | Full 1-layer MTP weights (all 512 Q2_0 experts on GPU), compact `40.5K` `draft_output`, `MtpScratch` (`max_t=16`, `dec_t=8`) |
-| **Scratch, ColdMoE & Runtime Overhead** | `1,554` | `ScratchBuffers` (`max_chunk_tokens=2048`), `ColdMoeGpu` buffers, ROCm/HIP driver context |
-| **Free Safety Headroom** | `534` | Preserved via `vram_safety_margin_mb = 680` during expert fill |
+| **Dense Weights** | `4,502` | `tok_embd`, `output`, `output_hc_*`, all 48 layers' mHC, GDN/Attn projections, shared experts, routers, PLE projections (`MADV_DONTNEED` deduplicated from host RAM) |
+| **GPU MoE Expert Cache** | `22,285` | **`11,628 / 24,576` routed experts (`47.3%`) across all `48 / 48` layers** at `8,192` KV pages (`12,385` at `544` KV pages), selected by calibrated `AREX` frequency/byte rank |
+| **Paged KV + Recurrent + Spec Snaps** | `2,703` | `8,192` FP8 KV pages (`131,072` tokens × 12 attn + 1 MTP layer), `5` recurrent slots (`leader + 4 workers`, `~108 MiB` each), `4` `SpecSnapBuffers` |
+| **MTP Draft Engine** | `947` | Full 1-layer MTP weights (all 512 Q2_0 experts on GPU, host page cache dropped via `advise_dontneed_all`), compact `49.1K` `draft_output`, `MtpScratch` |
+| **Scratch, ColdMoE & Runtime Overhead** | `1,663` | `ScratchBuffers` (`max_chunk_tokens=2048`), `ColdMoeGpu`, compact `3 MiB` `FlashDecodeWorkspace`, `256 KiB` `TopkLogitsWorkspace`, ROCm/HIP context |
+| **Free Safety Headroom** | `524` | Preserved via `vram_safety_margin_mb = 680` during expert fill (`>= 512 MiB` verified) |
 | **Total R9700 VRAM** | **`32,624`** | |
+
+Host DDR5 (`64 GiB`) working set is simultaneously deduplicated: `GpuTensor::upload_staged` and `MtpDraftEngine::load` invoke `MADV_DONTNEED` + `POSIX_FADV_DONTNEED` on inward-4KiB-aligned ranges (`~5.4 GiB` permanently freed), while `PleGatherer` uses a 1M-slot zero-write seqlock (`6.0 µs` warm hit, inline fast path for `nt == 1`) backed by `POSIX_FADV_RANDOM` `pread64` reads on Shard 2 (eliminating Linux's default `128 KiB` VFS readahead amplification so cold Shard 1 MoE experts and active Shard 2 PLE pages coexist without eviction).
 
 ---
 
@@ -90,7 +92,7 @@ Because `12,385` of `24,576` experts reside in VRAM (`~90–91%` token-routing h
 1. Fused kernel `moe_topk_buckets_pack` computes top-k routing, builds GPU resident buckets, and packs `miss_count`, `top_idx`, and `top_wts` directly into pinned host buffer `h_moe_xfer` (`1` tiny D2H write).
 2. `d2h_ev.record(stream)` marks the routing completion point, and GPU immediately launches `moe_gate_up_bucketed` → `moe_down_bucketed_write` → `moe_reduce_topk` → `run_shared_expert` asynchronously.
 3. While the GPU executes resident experts + shared expert, CPU waits on `d2h_ev.synchronize()`, reads `h_cur` (copied asynchronously during `run_hc_mix_opt_host_cur`) and `h_moe_xfer`, and evaluates all missed experts in parallel across **7 pinned physical Zen 4 cores (`Cores 1..=7`)** via AVX-512 VNNI/FMA (`moe_ffn_cpu_missed_ext`).
-4. If `n_eval > 0`, `k.add` merges the pinned `h_cpu_moe[il & 1]` result directly into GPU `scratch.moe_out` over PCIe.
+4. If `n_eval > 0`, `k.add` merges the pinned `h_cpu_moe[il & 1]` result directly into GPU `scratch.moe_out` over PCIe. Recurring session cold misses (`hits >= 4`, capped at `2` promotions/step) are asynchronously promoted into Clock-selected GPU slots (`page_missed_experts_cursor`) without thrashing transient 2-hit misses.
 
 ### Regime B — Medium Prefill (`17 <= nt <= 64`)
 - Copies `top_idx` to host and runs **idempotent domain-expert promotion**: cold experts hit `miss_freq >= 2` times are promoted into LRU/clock-evicted GPU resident slots (`page_missed_experts`) before running bucketed GPU MoE + 7-core CPU tail.
@@ -111,8 +113,8 @@ Because `12,385` of `24,576` experts reside in VRAM (`~90–91%` token-routing h
 - **13-Quant Unified GEMM & WMMA**: Native on-the-fly dequantization in registers/LDS for `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_S`, `IQ4_NL`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, and `Q2_0` (type `42`). Uses RDNA4 `WMMA` (`32×32`, `64×64`, 2-tile `BN=128`) for dense GEMM (`n_rows >= 1`) and bucketed MoE.
 - **Fused Norm & mHC Kernels**: Register-cached `rmsnorm_f32_grouped` (`reg_x[12]`), contiguous scalar `hc_post_combine_rmsnorm_f32` (`reg_v[12]`), fused `hc_down_silu_inject_bf16`, `hc_up_pregated_mt`, and fused `shexp_gate_up_glu_mt`.
 - **Recurrent GDN + Snapshot Kernels**: `ssm_conv1d_silu_with_snap`, `gdn_step_with_snap_strided`, `ple_dilated_conv_silu_add_with_snap`, and `norm_gated_sigmoid_f32` (`reg_x[4]` cache) — saving exact recurrent state snapshots at every speculative verify position for zero-drift rollback.
-- **Paged FP8 E4M3 FlashAttention (`DKQ = 256`)**: `qkv_prep_rope_kv_fp8_strided` writes per-head-scaled FP8 K/V pages directly into `LayerKvGpu`; decode uses wave32 `attn_dkq256_fp8` and prefill uses `WMMA` FlashAttention.
-- **Speculative Argmax**: `argmax_mapped_prob_f32` launches `(nt, 1, 1)` blocks to compute top token ID + softmax probability over the compact `40.5K` MTP vocab in one GPU kernel across 1..8 batch rows.
+- **Paged FP8 E4M3 FlashAttention (`DKQ = 256`, GQA-8/12)**: `qkv_prep_rope_kv_fp8_strided` writes per-head-scaled FP8 K/V pages directly into `LayerKvGpu`. Decode uses `attn_gqa_flash_decode_split_fp8_gfx12` (`__launch_bounds__(384, 2)` for both GQA-8 and `Qwen3.8-Flash-Next`'s GQA-12 `24 Q / 2 KV` layout) with adaptive split sizing (`max_useful_splits = 128 / groups`, `3 MiB` `FlashDecodeWorkspace`), while prefill (`nt >= 16`) uses `attn_prefill_gqa_wmma_fp8_gfx12`. Both decode FP8 E4M3 bytes via single-cycle RDNA4 hardware `__builtin_amdgcn_cvt_f32_fp8(u32, byte_sel)` SDWA instructions (intentionally avoiding `cvt_pk_f32_fp8` due to ROCm LLVM `SWDEV-532959`).
+- **Speculative Argmax & 2-Stage GPU Top-K (`topk_logits`)**: `argmax_mapped_prob_f32` computes top token ID + softmax probability over the compact MTP vocab in one GPU kernel, while 2-stage `topk_logits_stage{1,2}_f32` (`32 × 256` blocks -> `1 × 256` merge) extracts exact sorted top-`K` (`K <= 64`) `(id, logit)` pairs from the `248,320`-token target head on GPU (`< 1 KB` PCIe D2H instead of `5.0 MB` full-logit D2H).
 
 ---
 
@@ -121,7 +123,7 @@ Because `12,385` of `24,576` experts reside in VRAM (`~90–91%` token-routing h
 - **Compact Draft Head**: At load time, `MtpDraftEngine::load` filters the `151,936`-token LM head down to the `~40.5K` English/ASCII/code token subset (`draft_output` + `draft_map_ids`), cutting draft head bandwidth and VRAM by `~3.7×` while falling back to the full target LM head whenever a `CompiledGrammar` is active.
 - **Single-Pass Prefill Scratch Reuse**: During long prefills (`tokens.len() > mtp_eng.max_t()`), `MtpDraftEngine::process_accepted` borrows idle trunk scratch via `MtpKvWorkBufs` (using `kv_only = true` to skip Q-head blocks, `nh = 0`), running `1,866`-token MTP KV sync in 1 GPU pass instead of 30+ serial chunks.
 - **Batched `spec_k = 1` Drafting (`draft_step0_batch`)**: When `2..=8` concurrent swarm workers step together with `k_budget == 1` and no grammar (e.g., 4-agent swarm), `step_swarm_batch` invokes `draft_step0_batch` once across all workers — reading the `947 MiB` MTP layer weights once and calling `stream.synchronize()` once instead of `B` times.
-- **4-Gram Suffix Extension**: After MTP drafting (when `grammar.is_none()` and `temperature <= 0.0`), `step_swarm_batch` scans the last `2,048` session tokens for exact 4-gram matches to extend `dvec` up to `k_budget` for zero-cost code/boilerplate speculation.
+- **4-Gram Suffix Extension & Speculative Sampling**: After MTP drafting (when `grammar.is_none()` and greedy, or `dvec.is_empty()` at `temperature <= 0.25`), `step_swarm_batch` scans the last `2,048` session tokens for exact 4-gram matches. For `temperature > 0` (`top_k <= 64`, no grammar), `sample_or_verify_topk` combines Medusa top-1 fast acceptance (`d == ids[0]`) with exact speculative rejection sampling (`u < p(d)`, residual `p'(x != d) = p(x) / (1 - p(d))` after nucleus `top_p` renormalization), while `MtpDraftEngine::forward_post_attn` fuses `hc_post_combine_rmsnorm` directly into the head mixer.
 - **Exact Rollback**: Target trunk verifies `[anchor_tok, d_0..d_{k-1}]` in one forward pass while saving GDN, Conv1d, and PLE snapshots into `SpecSnapBuffers` (`max_snaps = 4`). On mismatch after `a` accepted drafts (`drop_cnt = k_len - a > 0`), `state_pool.rollback_tail` truncates KV pages and D2D copies restore exact `gdn_states`, `conv_states`, and `ple_state` from `snap_idx = so + a` — guaranteeing bit-for-bit greedy parity with `spec_k = 0`.
 
 ---
@@ -129,13 +131,16 @@ Because `12,385` of `24,576` experts reside in VRAM (`~90–91%` token-routing h
 ## 6. CoW Radix Paged KV + Recurrent State Pool (`crates/airig-scheduler/src/radix_kv.rs`)
 
 `SwarmStatePool` manages:
-- **Paged FP8 E4M3 KV Cache (`kv_layers` + `mtp_kv_layer`)**: `544` physical pages × `16` tokens/page (`8,704` tokens) with reference counting (`page_refcounts`, `mtp_page_refcounts`).
+- **Paged FP8 E4M3 KV Cache (`kv_layers` + `mtp_kv_layer`)**: `8,192` physical pages × `16` tokens/page (`131,072` tokens) with reference counting (`page_refcounts`, `mtp_page_refcounts`).
 - **Recurrent Slots (`recr_slots`, default `5`)**: Each active session owns a GPU `RecurrentSlot` holding 36 layers of `gdn_states`, `conv_states`, `ple_state`, and `mtp_pending_h`.
 - **Sub-Millisecond Copy-on-Write Fork (`fork_session`)**:
   1. Clones `parent.kv_pages` and `parent.mtp_kv_pages` page-ID vectors and increments their `page_refcounts` (**zero KV data copied**).
   2. Allocates a free `RecurrentSlot` and executes asynchronous GPU D2D copies of `gdn_states`, `conv_states`, `ple_state`, and `mtp_pending_h`.
   3. On future appends (`prepare_append`), any shared trailing partial page (`refcount > 1`) is copy-on-write duplicated into a fresh page before writing.
-  - Observed live fork latency on R9700: **`414–448 µs`**.
+  - Observed live fork latency on R9700: **`406–441 µs`**.
+- **Atomic NVMe `.airs` Session & `__syscache__` Persistence (`save_session_to_file` / `load_session_from_file`)**:
+  - Serializes `tokens`, packed active `kv_pages` + `mtp_kv_pages` (`K`, `V`, `K_scale`, `V_scale`), and all 4 `RecurrentSlot` GPU buffers into a geometry-checked `AIRS` v1 snapshot via a single coalesced `stream.synchronize()` and atomic `.tmp` rename (`~46 ms` load on PCIe 4.0 NVMe).
+  - `DiskSessionCache` in `airig-router` manages `${AIRIG_CACHE_DIR:-~/.cache/ai-rig}/sessions/g_<geom>/` under a bounded LRU budget (`AIRIG_DISK_CACHE_MB`, default `16384` MiB = `16 GiB`), persisting `<|im_start|>system\n...<|im_end|>` `__syscache__` snapshots across daemon restarts (`398 ms` cold-restart `6.7K` TTFT vs `~5.1 s` cold prefill) and transparently spilling/restoring idle or LRU-evicted user sessions.
 
 ---
 

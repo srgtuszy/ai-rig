@@ -1200,6 +1200,48 @@ fn test_wave2_fusions_wave32_attn_and_snap_rollback() {
     assert_eq!(got_ids[0], 248_068);
     assert!(got_probs[0] > 0.45 && got_probs[0] < 0.60);
 
+    // 6b. 2-stage GPU topk_logits parity over full 248,320 vocab (`nt = 5, top_k = 40`)
+    let nt_tk = 5usize;
+    let k_tk = 40usize;
+    let vocab_tk = 248_320usize;
+    let mut tk_host = vec![-12.0f32; nt_tk * vocab_tk];
+    for r in 0..nt_tk {
+        for j in 0..60usize {
+            // Deliberately place several winners on the same mod-256 lane (`base + j * 256`)!
+            let idx = (17 + r * 131 + j * 256) % vocab_tk;
+            tk_host[r * vocab_tk + idx] = 20.0 - (j as f32) * 0.25 + (r as f32) * 0.1;
+        }
+    }
+    let d_tk_in = DeviceBuffer::from_slice(&tk_host, &stream).unwrap();
+    let mut d_tk_ids = DeviceBuffer::<i32>::alloc(nt_tk * k_tk).unwrap();
+    let mut d_tk_vals = DeviceBuffer::<f32>::alloc(nt_tk * k_tk).unwrap();
+    k.topk_logits(
+        &stream,
+        d_tk_in.as_ptr(),
+        d_tk_ids.as_mut_ptr(),
+        d_tk_vals.as_mut_ptr(),
+        vocab_tk as i32,
+        k_tk as i32,
+        nt_tk as u32,
+    )
+    .unwrap();
+    let mut h_tk_ids = vec![0i32; nt_tk * k_tk];
+    let mut h_tk_vals = vec![0.0f32; nt_tk * k_tk];
+    d_tk_ids.copy_to_host(&mut h_tk_ids, &stream).unwrap();
+    d_tk_vals.copy_to_host(&mut h_tk_vals, &stream).unwrap();
+    stream.synchronize().unwrap();
+    for r in 0..nt_tk {
+        for j in 0..k_tk {
+            let exp_idx = ((17 + r * 131 + j * 256) % vocab_tk) as i32;
+            let exp_val = 20.0 - (j as f32) * 0.25 + (r as f32) * 0.1;
+            assert_eq!(h_tk_ids[r * k_tk + j], exp_idx, "row {r} rank {j} id mismatch");
+            assert!(
+                (h_tk_vals[r * k_tk + j] - exp_val).abs() < 1e-6,
+                "row {r} rank {j} val mismatch"
+            );
+        }
+    }
+
     let d_pm = DeviceBuffer::from_slice(&[7i32], &stream).unwrap();
     let d_pi = DeviceBuffer::from_slice(&[11i32, 22, 33, 44], &stream).unwrap();
     let d_pw = DeviceBuffer::from_slice(&[0.25f32, 0.5, 0.75, -1.25], &stream).unwrap();

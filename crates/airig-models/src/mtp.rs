@@ -618,6 +618,10 @@ impl MtpDraftEngine {
             ne0,
             ne1: n_draft,
         };
+        output_tref.advise_dontneed();
+        for shard in &mtp.shards {
+            shard.advise_dontneed_all();
+        }
         let draft_map_ids = DeviceBuffer::from_slice(&compact_ids, stream)?;
         let draft_logits = DeviceBuffer::<f32>::alloc(n_draft)?;
 
@@ -1083,15 +1087,18 @@ impl MtpDraftEngine {
             n_embd_i,
             nt_i,
         )?;
-        k.hc_post_combine(
+        k.hc_post_combine_rmsnorm(
             stream,
             self.scratch.res_hc.as_ptr(),
             self.scratch.moe_out.as_ptr(),
             self.scratch.inject.as_ptr(),
+            self.hc_head_norm.as_f32_ptr(),
             self.scratch.hc_gate.as_mut_ptr(),
+            self.scratch.xn.as_mut_ptr(),
             n_embd_i,
             hc_i,
             nt_i,
+            self.hp_eps,
         )?;
         std::mem::swap(&mut self.scratch.res_hc, &mut self.scratch.hc_gate);
         Ok(())
@@ -1413,7 +1420,7 @@ impl MtpDraftEngine {
 
         self.forward_post_attn(m, k, stream)?;
 
-        run_hc_mix(
+        run_hc_mix_opt(
             k,
             stream,
             &self.scratch.res_hc,
@@ -1430,6 +1437,7 @@ impl MtpDraftEngine {
             self.hc as i32,
             m as i32,
             self.hp_eps,
+            true,
         )?;
 
         let n_draft = self.draft_output.ne1 as i32;
@@ -1538,7 +1546,7 @@ impl MtpDraftEngine {
                 0,
             )?;
 
-            run_hc_mix(
+            run_hc_mix_opt(
                 k,
                 stream,
                 &self.scratch.res_hc,
@@ -1555,6 +1563,7 @@ impl MtpDraftEngine {
                 self.hc as i32,
                 1,
                 self.hp_eps,
+                true,
             )?;
 
             let (best_tok, best_prob) = {

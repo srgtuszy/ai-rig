@@ -18,15 +18,15 @@ Non-blocking read of the latest `TelemetrySnapshot` (never locks the GPU or stal
   "gpu": {
     "device": "AMD Radeon AI PRO R9700",
     "total_vram_mb": 32624,
-    "free_vram_mb": 534,
+    "free_vram_mb": 524,
     "dense_vram_mb": 4502,
     "mtp_vram_mb": 947,
     "moe_gpu_layers": 48,
     "moe_total_layers": 48,
-    "moe_gpu_experts": 12385,
+    "moe_gpu_experts": 11628,
     "moe_total_experts": 24576,
-    "moe_vram_mb": 23962,
-    "kv_state_vram_mb": 1125,
+    "moe_vram_mb": 22285,
+    "kv_state_vram_mb": 2703,
     "mtp_enabled": true
   },
   "moe": { "lookups": 0, "hits": 0, "hit_rate": 1.0 },
@@ -39,9 +39,12 @@ Non-blocking read of the latest `TelemetrySnapshot` (never locks the GPU or stal
   },
   "scheduler": {
     "kv_pages_used": 0,
-    "kv_pages_total": 544,
+    "kv_pages_total": 8192,
+    "kv_page_size": 16,
+    "max_context_tokens": 131072,
     "active_sessions": 0,
     "active_decode_slots": 0,
+    "max_active_slots": 4,
     "cpu_pinned_workers": 7
   },
   "nodes": [ ... ],
@@ -148,7 +151,7 @@ Performs a sub-millisecond Copy-on-Write fork of KV pages + GPU GDN/Conv1d/PLE/M
 ---
 
 ### `POST /v1/swarm/release`
-Releases one idle session or all idle sessions, freeing their KV page refcounts and GPU `RecurrentSlot`s.
+Releases one idle session or all idle sessions, freeing their KV page refcounts and GPU `RecurrentSlot`s, and pruning user `.airs` NVMe session snapshots (retaining `__syscache_*.airs` on `{"all": true}` so cold system-prompt prefill stays cached across releases and restarts).
 
 **Request**:
 - Release a single session: `{"session_id": "bench-leader"}`
@@ -189,6 +192,12 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 | `--spec-k <K>` | `4` | Default speculative MTP draft length (`0` disables MTP) |
 | `--no-mtp` | disabled | Do not load `mtp-q2_0.gguf` (`spec_k = 0`) |
 | `--calibrate-experts <OUT>` | `None` | Run the built-in 15-prompt engineering calibration corpus (`CALIBRATION_CORPUS`), write binary `AREX` expert ranks to `<OUT>`, and exit |
+
+**Environment Variables**:
+- `AIRIG_DATA_DIR`: Base data directory for auto-discovered `models/` and `mtp/` GGUF files (default: `$XDG_DATA_HOME/ai-rig` or `~/.local/share/ai-rig`).
+- `AIRIG_MODEL_SHARDS` / `AIRIG_MTP_PATH` / `AIRIG_EXPERT_RANK_PATH`: Explicit colon-separated shard override, MTP GGUF path, and `AREX` rank table path.
+- `AIRIG_CACHE_DIR`: Base cache directory for persistent `.airs` NVMe session/prefix snapshots (default: `$XDG_CACHE_HOME/ai-rig` or `~/.cache/ai-rig`).
+- `AIRIG_DISK_CACHE_MB`: Maximum disk budget in MiB for `sessions/` before LRU pruning (default: `16384` = `16 GiB`; `0` disables NVMe session swap).
 
 ### `airig-ctl` (`bins/airig-ctl`)
 Zero-dependency CLI control client and 5-phase live benchmark harness.

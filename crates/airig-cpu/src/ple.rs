@@ -3,7 +3,8 @@ use airig_gguf::{GgufError, GgufModelSet, QuantType, Qwen4ExpHyperParams, quant}
 use std::cell::UnsafeCell;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 const PLE_CACHE_SLOTS: usize = 1 << 20; // 1M slots (~96 MiB raw IQ4_NL rows)
 const ROW_BYTES_IQ4_NL_160: usize = 90; // 160 / 32 * 18
@@ -64,17 +65,19 @@ pub fn compute_ple_indices(hp: &Qwen4ExpHyperParams, tokens: &[u32], history_pre
     out
 }
 
-/// Fixed-size 1M-slot lock-free direct-mapped cache backed by parallel `pread64` (and zero-copy fallback).
+/// Fixed-size 1M-slot seqlock direct-mapped hot cache (~90 MiB THP-friendly working set)
+/// backed by `POSIX_FADV_RANDOM` `pread64` reads over Shard 2 on misses (zero 128KB readahead bloat, zero PTE faults).
 pub struct PleGatherer {
     shard_file: File,
     abs_base_offset: u64,
     row_bytes: usize,
+    row_u16s: usize,
     embd_dim: usize,
     n_heads: usize,
     n_rows_total: usize,
-    // Pack tag = (row_idx + 1) so 0 means empty, plus 1-slot spinlock via MSB bit (63)
+    // Pack `(tag_u32 << 32) | seq_u32`: `tag = row_idx + 1` (0 = empty), `seq` odd = writer active, even = valid.
     tags: Vec<AtomicU64>,
-    data: UnsafeCell<Vec<u8>>, // flattened [PLE_CACHE_SLOTS * row_bytes], guarded per-slot by tags MSB
+    data: UnsafeCell<Vec<u16>>, // flattened [PLE_CACHE_SLOTS * row_u16s], seqlock-protected 2-byte aligned
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -88,10 +91,16 @@ impl PleGatherer {
             path: tref.shard.path().to_path_buf(),
             source,
         })?;
+        // Disable Linux 128 KiB VFS readahead on the Shard 2 fd so 90-byte PLE misses read a single 4 KiB NVMe page.
+        unsafe {
+            let _ = libc::posix_fadvise(shard_file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+        }
         let embd_dim = tref.desc.ne0();
         let n_rows_total = tref.desc.ne1();
         let row_bytes = tref.desc.quant.row_bytes(embd_dim);
         debug_assert_eq!(row_bytes, ROW_BYTES_IQ4_NL_160);
+        assert_eq!(row_bytes % 2, 0, "PLE row_bytes must be even");
+        let row_u16s = row_bytes / 2;
         let n_heads = (hp.ple_ngram_size.saturating_sub(1)) * hp.ple_heads_per_ngram;
 
         let mut tags = Vec::with_capacity(PLE_CACHE_SLOTS);
@@ -103,11 +112,12 @@ impl PleGatherer {
             shard_file,
             abs_base_offset: tref.desc.abs_offset as u64,
             row_bytes,
+            row_u16s,
             embd_dim,
             n_heads,
             n_rows_total,
             tags,
-            data: UnsafeCell::new(vec![0u8; PLE_CACHE_SLOTS * row_bytes]),
+            data: UnsafeCell::new(vec![0u16; PLE_CACHE_SLOTS * row_u16s]),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         })
@@ -136,16 +146,79 @@ impl PleGatherer {
         let embd_dim = self.embd_dim;
         let row_bytes = self.row_bytes;
 
-        pool.dispatch(n_rows, |i| {
-            let row_idx = row_indices[i] as usize;
-            assert!(row_idx < self.n_rows_total, "PLE row {row_idx} out of range");
-            let mut raw = [0u8; ROW_BYTES_IQ4_NL_160];
-            let raw_slice = &mut raw[..row_bytes];
-            self.read_row_cached(row_idx, raw_slice);
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut((out_addr as *mut f32).add(i * embd_dim), embd_dim)
-            };
-            quant::dequantize_row(QuantType::IQ4_NL, raw_slice, dst);
+        // Fast single-core inline path when `n_rows <= 16` (`nt == 1`) and all rows hit the L3 seqlock cache,
+        // avoiding a 7-worker `SeqCst` epoch wakeup for 1.4 KB of cached data.
+        if n_rows <= 16 {
+            let slot0 = (row_indices[0] as usize) & (PLE_CACHE_SLOTS - 1);
+            let tag0 = row_indices[0] + 1;
+            let c0 = self.tags[slot0].load(Ordering::Relaxed);
+            if (c0 & 1) == 0 && ((c0 >> 32) as u32) == tag0 {
+                let mut local_hits = 0u64;
+                let mut local_misses = 0u64;
+                let mut raw_u16 = [0u16; ROW_BYTES_IQ4_NL_160 / 2];
+                for (i, &ri) in row_indices.iter().enumerate() {
+                    let row_idx = ri as usize;
+                    assert!(row_idx < self.n_rows_total, "PLE row {row_idx} out of range");
+                    let raw_u16_slice = &mut raw_u16[..self.row_u16s];
+                    if self.read_row_cached(row_idx, raw_u16_slice) {
+                        local_hits += 1;
+                    } else {
+                        local_misses += 1;
+                    }
+                    let raw_bytes = unsafe {
+                        std::slice::from_raw_parts(raw_u16_slice.as_ptr() as *const u8, row_bytes)
+                    };
+                    quant::dequantize_row(
+                        QuantType::IQ4_NL,
+                        raw_bytes,
+                        &mut out[i * embd_dim..(i + 1) * embd_dim],
+                    );
+                }
+                if local_hits > 0 {
+                    self.hits.fetch_add(local_hits, Ordering::Relaxed);
+                }
+                if local_misses > 0 {
+                    self.misses.fetch_add(local_misses, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
+
+        let n_chunks = (pool.num_workers() + 1).min(n_rows);
+        let chunk_size = n_rows.div_ceil(n_chunks);
+
+        pool.dispatch(n_chunks, |chunk_idx| {
+            let start = chunk_idx * chunk_size;
+            let end = (start + chunk_size).min(n_rows);
+            let mut local_hits = 0u64;
+            let mut local_misses = 0u64;
+            let mut raw_u16 = [0u16; ROW_BYTES_IQ4_NL_160 / 2];
+            for i in start..end {
+                let row_idx = row_indices[i] as usize;
+                assert!(row_idx < self.n_rows_total, "PLE row {row_idx} out of range");
+                let raw_u16_slice = &mut raw_u16[..self.row_u16s];
+                if self.read_row_cached(row_idx, raw_u16_slice) {
+                    local_hits += 1;
+                } else {
+                    local_misses += 1;
+                }
+                let raw_bytes = unsafe {
+                    std::slice::from_raw_parts(raw_u16_slice.as_ptr() as *const u8, row_bytes)
+                };
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (out_addr as *mut f32).add(i * embd_dim),
+                        embd_dim,
+                    )
+                };
+                quant::dequantize_row(QuantType::IQ4_NL, raw_bytes, dst);
+            }
+            if local_hits > 0 {
+                self.hits.fetch_add(local_hits, Ordering::Relaxed);
+            }
+            if local_misses > 0 {
+                self.misses.fetch_add(local_misses, Ordering::Relaxed);
+            }
         });
     }
 
@@ -170,54 +243,55 @@ impl PleGatherer {
         self.embd_dim
     }
 
-    fn read_row_cached(&self, row_idx: usize, dst: &mut [u8]) {
+    #[inline]
+    fn read_row_cached(&self, row_idx: usize, dst: &mut [u16]) -> bool {
         let slot = row_idx & (PLE_CACHE_SLOTS - 1);
-        let desired_tag = (row_idx as u64) + 1;
-        let lock_bit = 1u64 << 63;
+        let desired_tag = (row_idx as u32) + 1;
 
-        loop {
-            let cur = self.tags[slot].load(Ordering::Acquire);
-            if (cur & lock_bit) != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            if cur == desired_tag {
-                // Acquire lock briefly for torn-free read on concurrent overwrite.
-                if self.tags[slot]
-                    .compare_exchange_weak(cur, cur | lock_bit, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    let off = slot * self.row_bytes;
-                    unsafe {
-                        let ptr = (*self.data.get()).as_ptr().add(off);
-                        std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr(), self.row_bytes);
-                    }
-                    self.tags[slot].store(desired_tag, Ordering::Release);
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return;
+        // Zero-write seqlock hit fast path: keeps `tags[slot]` in Shared L3 state across cores.
+        let cur = self.tags[slot].load(Ordering::Acquire);
+        if (cur & 1) == 0 && ((cur >> 32) as u32) == desired_tag {
+            let off = slot * self.row_u16s;
+            unsafe {
+                let base = (*self.data.get()).as_ptr().add(off);
+                for (k, d) in dst.iter_mut().enumerate() {
+                    *d = std::ptr::read_volatile(base.add(k));
                 }
-                continue;
             }
+            fence(Ordering::Acquire);
+            if self.tags[slot].load(Ordering::Relaxed) == cur {
+                return true;
+            }
+        }
 
-            // Cache miss: pread64 before claiming slot so IO never stalls readers holding lock.
-            let file_off = self.abs_base_offset + (row_idx as u64) * (self.row_bytes as u64);
-            self.shard_file
-                .read_exact_at(dst, file_off)
-                .expect("pread64 PLE row from Shard 2");
-            self.misses.fetch_add(1, Ordering::Relaxed);
+        // Cache miss: `POSIX_FADV_RANDOM` single-4KiB `pread64` from Shard 2 before claiming seqlock.
+        let file_off = self.abs_base_offset + (row_idx as u64) * (self.row_bytes as u64);
+        let dst_bytes =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, self.row_bytes) };
+        self.shard_file
+            .read_exact_at(dst_bytes, file_off)
+            .expect("pread64 PLE row from Shard 2");
 
+        let cur = self.tags[slot].load(Ordering::Relaxed);
+        if (cur & 1) == 0 {
+            let odd_seq = ((cur as u32).wrapping_add(1)) | 1;
             if self.tags[slot]
-                .compare_exchange(cur, cur | lock_bit, Ordering::AcqRel, Ordering::Relaxed)
+                .compare_exchange(cur, odd_seq as u64, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                let off = slot * self.row_bytes;
+                fence(Ordering::Release);
+                let off = slot * self.row_u16s;
                 unsafe {
-                    let ptr = (*self.data.get()).as_mut_ptr().add(off);
-                    std::ptr::copy_nonoverlapping(dst.as_ptr(), ptr, self.row_bytes);
+                    let base = (*self.data.get()).as_mut_ptr().add(off);
+                    for (k, &v) in dst.iter().enumerate() {
+                        std::ptr::write_volatile(base.add(k), v);
+                    }
                 }
-                self.tags[slot].store(desired_tag, Ordering::Release);
+                let even_seq = odd_seq.wrapping_add(1) & !1;
+                let published = ((desired_tag as u64) << 32) | (even_seq as u64);
+                self.tags[slot].store(published, Ordering::Release);
             }
-            return;
         }
+        false
     }
 }

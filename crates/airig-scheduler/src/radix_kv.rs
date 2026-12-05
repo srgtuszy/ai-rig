@@ -1,12 +1,22 @@
 use ahash::AHashMap;
 use airig_hip::{DeviceBuffer, HipError, HipStream};
+use std::io::Write;
+use std::path::Path;
 use std::time::Instant;
 use thiserror::Error;
+
+const SNAPSHOT_MAGIC: &[u8; 4] = b"AIRS";
+const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_HEADER_LEN: usize = 80;
 
 #[derive(Debug, Error)]
 pub enum RadixKvError {
     #[error("HIP runtime error: {0}")]
     Hip(#[from] HipError),
+    #[error("I/O error on session snapshot: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Invalid session snapshot: {0}")]
+    InvalidSnapshot(String),
     #[error("Out of Paged FP8 KV pages (capacity={0})")]
     OutOfKvPages(usize),
     #[error("Out of GPU recurrent state slots (capacity={0})")]
@@ -553,5 +563,362 @@ impl SwarmStatePool {
             }
             self.recr_slots[s.recr_slot].in_use = false;
         }
+    }
+
+    fn page_byte_strides(&self) -> (usize, usize) {
+        if self.num_pages == 0 {
+            return (0, 0);
+        }
+        let layer = self.kv_layers.first().unwrap_or(&self.mtp_kv_layer);
+        (
+            layer.k_pages.byte_len() / self.num_pages,
+            layer.k_scales.byte_len() / self.num_pages,
+        )
+    }
+
+    /// Persist a session's tokens, active FP8 KV + MTP KV pages, and GPU recurrent slot (`GDN` + `Conv1d` + `PLE` + `MTP h`)
+    /// atomically to NVMe (`AIRS` v1 binary snapshot) using a single coalesced `stream.synchronize()`.
+    pub fn save_session_to_file(
+        &self,
+        session_id: &str,
+        path: &Path,
+        stream: &HipStream,
+    ) -> Result<usize, RadixKvError> {
+        let s = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| RadixKvError::SessionNotFound(session_id.to_owned()))?;
+        let slot = &self.recr_slots[s.recr_slot];
+        let (kv_b, sc_b) = self.page_byte_strides();
+        let per_page_bytes = 2 * kv_b + 2 * sc_b;
+        let gdn_b = slot.gdn_states.byte_len();
+        let conv_b = slot.conv_states.byte_len();
+        let ple_b = slot.ple_state.byte_len();
+        let mtp_h_b = slot.mtp_pending_h.byte_len();
+
+        let tok_bytes = s.tokens.len() * 4;
+        let kv_total_bytes = s.kv_pages.len() * self.n_attn_layers * per_page_bytes;
+        let mtp_kv_total_bytes = s.mtp_kv_pages.len() * per_page_bytes;
+        let recr_total_bytes = gdn_b + conv_b + ple_b + mtp_h_b;
+        let total_bytes =
+            SNAPSHOT_HEADER_LEN + tok_bytes + kv_total_bytes + mtp_kv_total_bytes + recr_total_bytes;
+
+        let mut buf = vec![0u8; total_bytes];
+        buf[0..4].copy_from_slice(SNAPSHOT_MAGIC);
+        buf[4..8].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        buf[8..12].copy_from_slice(&(self.page_size as u32).to_le_bytes());
+        buf[12..16].copy_from_slice(&(self.n_attn_layers as u32).to_le_bytes());
+        buf[16..20].copy_from_slice(&(kv_b as u32).to_le_bytes());
+        buf[20..24].copy_from_slice(&(sc_b as u32).to_le_bytes());
+        buf[24..32].copy_from_slice(&(gdn_b as u64).to_le_bytes());
+        buf[32..40].copy_from_slice(&(conv_b as u64).to_le_bytes());
+        buf[40..48].copy_from_slice(&(ple_b as u64).to_le_bytes());
+        buf[48..56].copy_from_slice(&(mtp_h_b as u64).to_le_bytes());
+        buf[56..64].copy_from_slice(&(s.tokens.len() as u64).to_le_bytes());
+        buf[64..68].copy_from_slice(&(s.kv_pages.len() as u32).to_le_bytes());
+        buf[68..72].copy_from_slice(&(s.mtp_kv_pages.len() as u32).to_le_bytes());
+        buf[72..80].copy_from_slice(&(s.mtp_seq_len as u64).to_le_bytes());
+
+        let mut cur = SNAPSHOT_HEADER_LEN;
+        for &tok in &s.tokens {
+            buf[cur..cur + 4].copy_from_slice(&tok.to_le_bytes());
+            cur += 4;
+        }
+
+        let copy_layer_page_d2h = |layer: &LayerKvGpu, page_id: i32, dst: &mut [u8]| -> Result<(), HipError> {
+            let pid = page_id as usize;
+            unsafe {
+                if kv_b > 0 {
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        dst.as_mut_ptr() as *mut _,
+                        layer.k_pages.as_ptr().add(pid * kv_b) as *const _,
+                        kv_b,
+                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+                        stream.handle,
+                    ))?;
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        dst.as_mut_ptr().add(kv_b) as *mut _,
+                        layer.v_pages.as_ptr().add(pid * kv_b) as *const _,
+                        kv_b,
+                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+                        stream.handle,
+                    ))?;
+                }
+                if sc_b > 0 {
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        dst.as_mut_ptr().add(2 * kv_b) as *mut _,
+                        (layer.k_scales.as_ptr() as *const u8).add(pid * sc_b) as *const _,
+                        sc_b,
+                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+                        stream.handle,
+                    ))?;
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        dst.as_mut_ptr().add(2 * kv_b + sc_b) as *mut _,
+                        (layer.v_scales.as_ptr() as *const u8).add(pid * sc_b) as *const _,
+                        sc_b,
+                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+                        stream.handle,
+                    ))?;
+                }
+            }
+            Ok(())
+        };
+
+        for layer in &self.kv_layers {
+            for &pid in &s.kv_pages {
+                copy_layer_page_d2h(layer, pid, &mut buf[cur..cur + per_page_bytes])?;
+                cur += per_page_bytes;
+            }
+        }
+        for &pid in &s.mtp_kv_pages {
+            copy_layer_page_d2h(&self.mtp_kv_layer, pid, &mut buf[cur..cur + per_page_bytes])?;
+            cur += per_page_bytes;
+        }
+
+        for (dev_ptr, len) in [
+            (slot.gdn_states.as_ptr() as *const u8, gdn_b),
+            (slot.conv_states.as_ptr() as *const u8, conv_b),
+            (slot.ple_state.as_ptr() as *const u8, ple_b),
+            (slot.mtp_pending_h.as_ptr() as *const u8, mtp_h_b),
+        ] {
+            if len > 0 {
+                unsafe {
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        buf.as_mut_ptr().add(cur) as *mut _,
+                        dev_ptr as *const _,
+                        len,
+                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+                        stream.handle,
+                    ))?;
+                }
+                cur += len;
+            }
+        }
+        debug_assert_eq!(cur, total_bytes);
+        stream.synchronize()?;
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp_path = path.with_extension(format!("airs.tmp.{}", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(&buf)?;
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(RadixKvError::Io(e));
+        }
+        Ok(total_bytes)
+    }
+
+    /// Restore a session from an NVMe `.airs` snapshot into `session_id`, allocating fresh KV/MTP pages
+    /// and a recurrent slot and uploading all tensors in a single coalesced `stream.synchronize()`.
+    pub fn load_session_from_file(
+        &mut self,
+        session_id: &str,
+        path: &Path,
+        stream: &HipStream,
+    ) -> Result<usize, RadixKvError> {
+        let buf = std::fs::read(path)?;
+        if buf.len() < SNAPSHOT_HEADER_LEN || &buf[0..4] != SNAPSHOT_MAGIC {
+            return Err(RadixKvError::InvalidSnapshot("bad magic or truncated header".into()));
+        }
+        let ver = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+        if ver != SNAPSHOT_VERSION {
+            return Err(RadixKvError::InvalidSnapshot(format!("unsupported version {ver}")));
+        }
+        let snap_page_size = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        let snap_attn_layers = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
+        let snap_kv_b = u32::from_le_bytes(buf[16..20].try_into().unwrap()) as usize;
+        let snap_sc_b = u32::from_le_bytes(buf[20..24].try_into().unwrap()) as usize;
+        let snap_gdn_b = u64::from_le_bytes(buf[24..32].try_into().unwrap()) as usize;
+        let snap_conv_b = u64::from_le_bytes(buf[32..40].try_into().unwrap()) as usize;
+        let snap_ple_b = u64::from_le_bytes(buf[40..48].try_into().unwrap()) as usize;
+        let snap_mtp_h_b = u64::from_le_bytes(buf[48..56].try_into().unwrap()) as usize;
+        let n_tokens = u64::from_le_bytes(buf[56..64].try_into().unwrap()) as usize;
+        let n_kv_pages = u32::from_le_bytes(buf[64..68].try_into().unwrap()) as usize;
+        let n_mtp_pages = u32::from_le_bytes(buf[68..72].try_into().unwrap()) as usize;
+        let mtp_seq_len = u64::from_le_bytes(buf[72..80].try_into().unwrap()) as usize;
+
+        let (kv_b, sc_b) = self.page_byte_strides();
+        let Some(proto_slot) = self.recr_slots.first() else {
+            return Err(RadixKvError::OutOfRecurrentSlots(0));
+        };
+        if snap_page_size != self.page_size
+            || snap_attn_layers != self.n_attn_layers
+            || snap_kv_b != kv_b
+            || snap_sc_b != sc_b
+            || snap_gdn_b != proto_slot.gdn_states.byte_len()
+            || snap_conv_b != proto_slot.conv_states.byte_len()
+            || snap_ple_b != proto_slot.ple_state.byte_len()
+            || snap_mtp_h_b != proto_slot.mtp_pending_h.byte_len()
+        {
+            return Err(RadixKvError::InvalidSnapshot("model/pool geometry mismatch".into()));
+        }
+
+        let per_page_bytes = 2 * kv_b + 2 * sc_b;
+        let expected_len = SNAPSHOT_HEADER_LEN
+            .checked_add(n_tokens.saturating_mul(4))
+            .and_then(|x| x.checked_add(n_kv_pages.saturating_mul(self.n_attn_layers).saturating_mul(per_page_bytes)))
+            .and_then(|x| x.checked_add(n_mtp_pages.saturating_mul(per_page_bytes)))
+            .and_then(|x| x.checked_add(snap_gdn_b + snap_conv_b + snap_ple_b + snap_mtp_h_b))
+            .ok_or_else(|| RadixKvError::InvalidSnapshot("size overflow".into()))?;
+        if buf.len() != expected_len {
+            return Err(RadixKvError::InvalidSnapshot(format!(
+                "byte length mismatch: expected {expected_len}, got {}",
+                buf.len()
+            )));
+        }
+
+        if let Some(old) = self.sessions.remove(session_id) {
+            for p in old.kv_pages {
+                self.release_page(p);
+            }
+            for p in old.mtp_kv_pages {
+                self.release_mtp_page(p);
+            }
+            self.recr_slots[old.recr_slot].in_use = false;
+        }
+
+        if self.free_pages.len() < n_kv_pages || self.mtp_free_pages.len() < n_mtp_pages {
+            return Err(RadixKvError::OutOfKvPages(self.num_pages));
+        }
+        if !self.recr_slots.iter().any(|r| !r.in_use) {
+            return Err(RadixKvError::OutOfRecurrentSlots(self.recr_slots.len()));
+        }
+
+        let mut kv_pages = Vec::with_capacity(n_kv_pages);
+        for _ in 0..n_kv_pages {
+            kv_pages.push(self.alloc_page()?);
+        }
+        let mut mtp_kv_pages = Vec::with_capacity(n_mtp_pages);
+        for _ in 0..n_mtp_pages {
+            mtp_kv_pages.push(self.alloc_mtp_page()?);
+        }
+        let recr_slot = self.acquire_recr_slot()?;
+
+        let mut cur = SNAPSHOT_HEADER_LEN;
+        let mut tokens = Vec::with_capacity(n_tokens);
+        for _ in 0..n_tokens {
+            tokens.push(u32::from_le_bytes(buf[cur..cur + 4].try_into().unwrap()));
+            cur += 4;
+        }
+
+        let copy_layer_page_h2d = |layer: &LayerKvGpu, page_id: i32, src: &[u8]| -> Result<(), HipError> {
+            let pid = page_id as usize;
+            unsafe {
+                if kv_b > 0 {
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        (layer.k_pages.as_ptr() as *mut u8).add(pid * kv_b) as *mut _,
+                        src.as_ptr() as *const _,
+                        kv_b,
+                        airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
+                        stream.handle,
+                    ))?;
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        (layer.v_pages.as_ptr() as *mut u8).add(pid * kv_b) as *mut _,
+                        src.as_ptr().add(kv_b) as *const _,
+                        kv_b,
+                        airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
+                        stream.handle,
+                    ))?;
+                }
+                if sc_b > 0 {
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        (layer.k_scales.as_ptr() as *mut u8).add(pid * sc_b) as *mut _,
+                        src.as_ptr().add(2 * kv_b) as *const _,
+                        sc_b,
+                        airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
+                        stream.handle,
+                    ))?;
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        (layer.v_scales.as_ptr() as *mut u8).add(pid * sc_b) as *mut _,
+                        src.as_ptr().add(2 * kv_b + sc_b) as *const _,
+                        sc_b,
+                        airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
+                        stream.handle,
+                    ))?;
+                }
+            }
+            Ok(())
+        };
+
+        let upload_res = (|| -> Result<(), HipError> {
+            for layer in &self.kv_layers {
+                for &pid in &kv_pages {
+                    copy_layer_page_h2d(layer, pid, &buf[cur..cur + per_page_bytes])?;
+                    cur += per_page_bytes;
+                }
+            }
+            for &pid in &mtp_kv_pages {
+                copy_layer_page_h2d(&self.mtp_kv_layer, pid, &buf[cur..cur + per_page_bytes])?;
+                cur += per_page_bytes;
+            }
+            let slot = &mut self.recr_slots[recr_slot];
+            for (dev_ptr, len) in [
+                (slot.gdn_states.as_mut_ptr() as *mut u8, snap_gdn_b),
+                (slot.conv_states.as_mut_ptr() as *mut u8, snap_conv_b),
+                (slot.ple_state.as_mut_ptr() as *mut u8, snap_ple_b),
+                (slot.mtp_pending_h.as_mut_ptr() as *mut u8, snap_mtp_h_b),
+            ] {
+                if len > 0 {
+                    unsafe {
+                        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                            dev_ptr as *mut _,
+                            buf.as_ptr().add(cur) as *const _,
+                            len,
+                            airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
+                            stream.handle,
+                        ))?;
+                    }
+                    cur += len;
+                }
+            }
+            stream.synchronize()
+        })();
+
+        if let Err(e) = upload_res {
+            for p in kv_pages {
+                self.release_page(p);
+            }
+            for p in mtp_kv_pages {
+                self.release_mtp_page(p);
+            }
+            self.recr_slots[recr_slot].in_use = false;
+            return Err(RadixKvError::Hip(e));
+        }
+
+        if self.page_size == 16 {
+            let mut h = 0u64;
+            for (idx, chunk) in tokens.chunks_exact(16).enumerate() {
+                if let Some(&pid) = kv_pages.get(idx) {
+                    h = fnv1a_step(h, chunk);
+                    let mut arr = [0u32; 16];
+                    arr.copy_from_slice(&chunk[..16]);
+                    self.radix_pages.insert(
+                        RadixKey {
+                            parent_hash: h,
+                            page_tokens: arr,
+                        },
+                        pid,
+                    );
+                }
+            }
+        }
+
+        let restored_len = tokens.len();
+        self.sessions.insert(
+            session_id.to_owned(),
+            SessionState {
+                session_id: session_id.to_owned(),
+                tokens,
+                kv_pages,
+                mtp_kv_pages,
+                mtp_seq_len,
+                recr_slot,
+            },
+        );
+        Ok(restored_len)
     }
 }

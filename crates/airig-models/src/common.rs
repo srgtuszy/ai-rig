@@ -46,6 +46,7 @@ impl GpuTensor {
             stream.synchronize()?;
             off += chunk;
         }
+        tref.advise_dontneed();
         Ok(Self {
             buf,
             qt: tref.desc.quant,
@@ -88,6 +89,7 @@ impl GpuTensor {
                 stream.synchronize()?;
                 off += chunk;
             }
+            tref.advise_dontneed();
         }
         Ok(Self {
             buf,
@@ -119,6 +121,7 @@ impl GpuTensor {
             out_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
         let buf = DeviceBuffer::from_slice(&out_bytes, stream)?;
+        tref.advise_dontneed();
         Ok(Self {
             buf,
             qt: QuantType::F32,

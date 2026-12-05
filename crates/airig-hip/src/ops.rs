@@ -5,11 +5,21 @@ use std::sync::Arc;
 
 const FLASH_DECODE_MAX_SPLITS: usize = 64;
 const FLASH_DECODE_MAX_TOK_Q: usize = 16;
+const FLASH_DECODE_MAX_SPLIT_TOK_PRODUCT: usize = 128;
 const FLASH_DECODE_MAX_HEADS: usize = 24;
+const TOPK_STAGE1_BLOCKS: usize = 32;
+pub const TOPK_LOGITS_MAX_K: usize = 64;
+pub const TOPK_LOGITS_MAX_NT: usize = 16;
+pub const TOPK_LOGITS_MAX_VOCAB: usize = 262_144;
 
 pub struct FlashDecodeWorkspace {
     pub partial_acc: DeviceBuffer<f32>,
     pub partial_ml: DeviceBuffer<f32>,
+}
+
+pub struct TopkLogitsWorkspace {
+    pub s1_ids: DeviceBuffer<i32>,
+    pub s1_vals: DeviceBuffer<f32>,
 }
 
 #[derive(Clone)]
@@ -156,6 +166,9 @@ pub struct HipKernels {
     pub argmax_f32: HipFunction,
     pub argmax_batch_f32: HipFunction,
     pub argmax_mapped_prob_f32: HipFunction,
+    pub topk_logits_stage1_f32: HipFunction,
+    pub topk_logits_stage2_f32: HipFunction,
+    pub topk_logits_ws: Arc<TopkLogitsWorkspace>,
     pub moe_pack_d2h_f32: HipFunction,
     pub moe_pack_meta_d2h_i32: HipFunction,
     pub moe_topk_buckets_pack_f32: HipFunction,
@@ -217,10 +230,10 @@ impl HipKernels {
             attn_prefill_gqa_wmma_fp8_gfx12: ctx.function("attn_prefill_gqa_wmma_fp8_gfx12")?,
             flash_decode_ws: Arc::new(FlashDecodeWorkspace {
                 partial_acc: DeviceBuffer::alloc(
-                    FLASH_DECODE_MAX_SPLITS * FLASH_DECODE_MAX_TOK_Q * FLASH_DECODE_MAX_HEADS * 256,
+                    FLASH_DECODE_MAX_SPLIT_TOK_PRODUCT * FLASH_DECODE_MAX_HEADS * 256,
                 )?,
                 partial_ml: DeviceBuffer::alloc(
-                    FLASH_DECODE_MAX_SPLITS * FLASH_DECODE_MAX_TOK_Q * FLASH_DECODE_MAX_HEADS * 2,
+                    FLASH_DECODE_MAX_SPLIT_TOK_PRODUCT * FLASH_DECODE_MAX_HEADS * 2,
                 )?,
             }),
             qsa_pool_keys_f32: ctx.function("qsa_pool_keys_f32")?,
@@ -314,6 +327,16 @@ impl HipKernels {
             argmax_f32: ctx.function("argmax_f32")?,
             argmax_batch_f32: ctx.function("argmax_batch_f32")?,
             argmax_mapped_prob_f32: ctx.function("argmax_mapped_prob_f32")?,
+            topk_logits_stage1_f32: ctx.function("topk_logits_stage1_f32")?,
+            topk_logits_stage2_f32: ctx.function("topk_logits_stage2_f32")?,
+            topk_logits_ws: Arc::new(TopkLogitsWorkspace {
+                s1_ids: DeviceBuffer::alloc(
+                    TOPK_LOGITS_MAX_NT * TOPK_STAGE1_BLOCKS * TOPK_LOGITS_MAX_K,
+                )?,
+                s1_vals: DeviceBuffer::alloc(
+                    TOPK_LOGITS_MAX_NT * TOPK_STAGE1_BLOCKS * TOPK_LOGITS_MAX_K,
+                )?,
+            }),
             moe_pack_d2h_f32: ctx.function("moe_pack_d2h_f32")?,
             moe_pack_meta_d2h_i32: ctx.function("moe_pack_meta_d2h_i32")?,
             moe_topk_buckets_pack_f32: ctx.function("moe_topk_buckets_pack_f32")?,
@@ -1479,10 +1502,18 @@ impl HipKernels {
                 && seq_len > 0
             {
                 let total_pages = (seq_len as u32).div_ceil(16);
+                let groups = ((n_head_kv as u32) * n_tokens_q).max(1);
+                let prod_cap = (FLASH_DECODE_MAX_SPLIT_TOK_PRODUCT as u32) / n_tokens_q.max(1);
+                let max_useful_splits = (128u32 / groups)
+                    .clamp(8, FLASH_DECODE_MAX_SPLITS as u32)
+                    .min(prod_cap.max(1));
                 let pages_per_split = total_pages
-                    .div_ceil(FLASH_DECODE_MAX_SPLITS as u32)
+                    .div_ceil(max_useful_splits)
                     .max(2);
-                let num_splits = total_pages.div_ceil(pages_per_split).max(1);
+                let num_splits = total_pages
+                    .div_ceil(pages_per_split)
+                    .clamp(1, prod_cap.max(1));
+                let pages_per_split = total_pages.div_ceil(num_splits).max(1);
                 let nt_i = n_tokens_q as i32;
                 let pps_i = pages_per_split as i32;
                 let ns_i = num_splits as i32;
@@ -2545,6 +2576,56 @@ impl HipKernels {
         unsafe {
             self.argmax_mapped_prob_f32
                 .launch((nt, 1, 1), (1024, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn topk_logits(
+        &self,
+        stream: &HipStream,
+        logits: *const f32,
+        out_ids: *mut i32,
+        out_vals: *mut f32,
+        vocab_size: i32,
+        top_k: i32,
+        nt: u32,
+    ) -> Result<(), HipError> {
+        assert!(
+            nt as usize <= TOPK_LOGITS_MAX_NT
+                && (1..=TOPK_LOGITS_MAX_K as i32).contains(&top_k)
+                && (1..=TOPK_LOGITS_MAX_VOCAB as i32).contains(&vocab_size),
+            "topk_logits bounds violated: nt={nt}, top_k={top_k}, vocab_size={vocab_size}"
+        );
+        let s1_ids = self.topk_logits_ws.s1_ids.as_ptr() as *mut i32;
+        let s1_vals = self.topk_logits_ws.s1_vals.as_ptr() as *mut f32;
+        let mut args1: [*mut c_void; 5] = [
+            &logits as *const _ as *mut c_void,
+            &s1_ids as *const _ as *mut c_void,
+            &s1_vals as *const _ as *mut c_void,
+            &vocab_size as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.topk_logits_stage1_f32.launch(
+                (TOPK_STAGE1_BLOCKS as u32, nt, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args1,
+            )?;
+        }
+        let s1_ids_c = s1_ids as *const i32;
+        let s1_vals_c = s1_vals as *const f32;
+        let mut args2: [*mut c_void; 6] = [
+            &s1_ids_c as *const _ as *mut c_void,
+            &s1_vals_c as *const _ as *mut c_void,
+            &out_ids as *const _ as *mut c_void,
+            &out_vals as *const _ as *mut c_void,
+            &vocab_size as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.topk_logits_stage2_f32
+                .launch((nt, 1, 1), (256, 1, 1), 0, stream, &mut args2)
         }
     }
 

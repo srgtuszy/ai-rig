@@ -6,7 +6,7 @@ After=network-online.target
 Type=simple
 WorkingDirectory=%h/projects/ai-rig
 Environment="LD_LIBRARY_PATH=/opt/rocm/lib"
-ExecStart=%h/projects/ai-rig/target/release/airig-serve --config %h/projects/ai-rig/config/nodes.toml --kv-pages 8192 --recr-slots 7
+ExecStart=%h/projects/ai-rig/target/release/airig-serve --config %h/projects/ai-rig/config/nodes.toml --kv-pages 8192 --recr-slots 5
 Restart=on-failure
 RestartSec=3
 LimitMEMLOCK=infinity
