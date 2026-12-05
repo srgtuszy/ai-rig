@@ -1223,12 +1223,12 @@ extern "C" __global__ void attn_dkq256_fp8_wave32(
     }
 }
 
-// RDNA4 gfx1201 GQA-8 Flash-Decoding Split-KV kernel (`DKQ = 256`, `page_size = 16`, Wave32).
-// All 8 GQA query heads sharing `kh` (`wid = 0..7`) cooperatively load each 16-token FP8 KV page
-// ONCE via 128-bit `uint4` loads into 8 KB LDS, eliminating 8x redundant global KV reads while
-// parallelizing page ranges across up to 64 splits (`640` threadgroups across all 64 CUs).
-// Grid = (num_splits, n_head_kv * n_tokens_q, 1), Block = (256, 1, 1).
-extern "C" __global__ void __launch_bounds__(256, 4) attn_gqa_flash_decode_split_fp8_gfx12(
+// RDNA4 gfx1201 GQA-8/12 Flash-Decoding Split-KV kernel (`DKQ = 256`, `page_size = 16`, Wave32).
+// All GQA query heads sharing `kh` (`wid = 0..gqa-1`, gqa in {8, 12}) cooperatively load each 16-token
+// FP8 KV page ONCE via 128-bit `uint4` loads (threads 0..255) into 8 KB LDS, eliminating 8x-12x
+// redundant global KV reads while parallelizing page ranges across up to 64 splits across all 64 CUs.
+// Grid = (num_splits, n_head_kv * n_tokens_q, 1), Block = (gqa * 32, 1, 1).
+extern "C" __global__ void __launch_bounds__(384, 2) attn_gqa_flash_decode_split_fp8_gfx12(
     const float* __restrict__ q,          // [n_tokens_q, n_head, 256]
     const uint8_t* __restrict__ k_pages,
     const uint8_t* __restrict__ v_pages,
@@ -1252,9 +1252,11 @@ extern "C" __global__ void __launch_bounds__(256, 4) attn_gqa_flash_decode_split
     int kh = combo % n_head_kv;
     int t = combo / n_head_kv;
     int tid = (int)threadIdx.x;
-    int wid = tid >> 5;   // 0..7 -> 8 GQA Q heads per KV head
+    int gqa = n_head / n_head_kv;
+    int wid = tid >> 5;   // 0..gqa-1 -> all GQA Q heads per KV head (8 or 12)
     int lane = tid & 31;  // 0..31 -> 8 dims per lane (256 total)
-    int qh = kh * 8 + wid;
+    if (wid >= gqa) return;
+    int qh = kh * gqa + wid;
     int d_base = lane * 8;
 
     int causal_len = min(seq_len, start_pos + t + 1);
@@ -1299,7 +1301,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) attn_gqa_flash_decode_split
     for (int p_idx = p_start; p_idx < p_end; ++p_idx) {
         int phys_pg = block_table[p_idx];
         int valid_toks = min(16, causal_len - (p_idx << 4));
-        if (tok_in_pg < valid_toks) {
+        if (tid < 256 && tok_in_pg < valid_toks) {
             size_t s_idx = ((size_t)phys_pg * 16 + (size_t)tok_in_pg) * (size_t)n_head_kv + (size_t)kh;
             size_t g_off = s_idx * 256 + (size_t)col16;
             int lds_off = (tok_in_pg << 8) + col16;
