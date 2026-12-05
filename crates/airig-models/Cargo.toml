@@ -1,0 +1,18 @@
+[package]
+name = "airig-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+airig-cpu.workspace = true
+airig-gguf.workspace = true
+airig-grammar.workspace = true
+airig-hip.workspace = true
+airig-scheduler.workspace = true
+libc.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

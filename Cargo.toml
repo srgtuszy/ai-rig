@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/airig-gguf",
+    "crates/airig-cpu",
+    "crates/airig-hip",
+    "crates/airig-grammar",
+    "crates/airig-scheduler",
+    "crates/airig-models",
+    "crates/airig-router",
+    "bins/airig-serve",
+    "bins/airig-ctl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+authors = ["AI-Rig Contributors"]
+
+[workspace.dependencies]
+airig-gguf = { path = "crates/airig-gguf" }
+airig-cpu = { path = "crates/airig-cpu" }
+airig-hip = { path = "crates/airig-hip" }
+airig-scheduler = { path = "crates/airig-scheduler" }
+airig-grammar = { path = "crates/airig-grammar" }
+airig-models = { path = "crates/airig-models" }
+airig-router = { path = "crates/airig-router" }
+
+ahash = "0.8"
+bytemuck = "1.25"
+half = "2.7"
+libc = "0.2"
+memmap2 = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"

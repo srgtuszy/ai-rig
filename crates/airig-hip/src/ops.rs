@@ -1,0 +1,2666 @@
+use crate::runtime::{DeviceBuffer, HipContext, HipError, HipFunction, HipStream};
+use airig_gguf::QuantType;
+use libc::c_void;
+use std::sync::Arc;
+
+const FLASH_DECODE_MAX_SPLITS: usize = 64;
+const FLASH_DECODE_MAX_TOK_Q: usize = 16;
+const FLASH_DECODE_MAX_HEADS: usize = 16;
+
+pub struct FlashDecodeWorkspace {
+    pub partial_acc: DeviceBuffer<f32>,
+    pub partial_ml: DeviceBuffer<f32>,
+}
+
+#[derive(Clone)]
+pub struct HipKernels {
+    pub ctx: Arc<HipContext>,
+    pub rmsnorm_f32_grouped: HipFunction,
+    pub hc_pre_gated_f32: HipFunction,
+    pub hc_post_combine_f32: HipFunction,
+    pub hc_post_combine_rmsnorm_f32: HipFunction,
+    pub repeat_hc_f32: HipFunction,
+    pub norm_gated_sigmoid_f32: HipFunction,
+    pub silu_glu_f32: HipFunction,
+    pub silu_scale_inplace_f32: HipFunction,
+    pub scale_sigmoid_mul_f32: HipFunction,
+    pub add_f32: HipFunction,
+    pub add_broadcast_hc_f32: HipFunction,
+    pub hc_up_pregated_mt1_f32: HipFunction,
+    pub hc_up_pregated_mt2_f32: HipFunction,
+    pub hc_up_pregated_mt4_f32: HipFunction,
+    pub hc_up_pregated_mt16_f32: HipFunction,
+    pub hc_up_pregated_wmma_bf16: HipFunction,
+    pub shexp_gate_up_glu_mt1_f32: HipFunction,
+    pub shexp_gate_up_glu_mt2_f32: HipFunction,
+    pub shexp_gate_up_glu_mt4_f32: HipFunction,
+    pub shexp_gate_up_glu_mt16_f32: HipFunction,
+    pub shexp_down_sigmoid_acc_q6k_mt1: HipFunction,
+    pub shexp_down_sigmoid_acc_q6k_mt4: HipFunction,
+    pub shexp_down_sigmoid_acc_q6k_mt8: HipFunction,
+    pub shexp_down_sigmoid_acc_q8_0_mt1: HipFunction,
+    pub shexp_down_sigmoid_acc_q8_0_mt4: HipFunction,
+    pub shexp_down_sigmoid_acc_q8_0_mt8: HipFunction,
+    pub shexp_down_sigmoid_acc_bf16_mt1: HipFunction,
+    pub shexp_down_sigmoid_acc_bf16_mt4: HipFunction,
+    pub shexp_down_sigmoid_acc_bf16_mt8: HipFunction,
+    pub hc_down_silu_inject_bf16_mt1: HipFunction,
+    pub hc_down_silu_inject_bf16_mt2: HipFunction,
+    pub hc_down_silu_inject_bf16_mt4: HipFunction,
+    pub hc_down_silu_inject_bf16_mt8: HipFunction,
+    pub ssm_conv1d_silu_f32: HipFunction,
+    pub head_l2_norm_f32: HipFunction,
+    pub gdn_step_decode_f32: HipFunction,
+    pub gdn_step_f32: HipFunction,
+    pub ple_gate_value_f32: HipFunction,
+    pub ple_dilated_conv_silu_add_f32: HipFunction,
+    pub imrope_neox_f32: HipFunction,
+    pub split_q_gate_f32: HipFunction,
+    pub mul_sigmoid_gate_f32: HipFunction,
+    pub kv_fp8_append_f32: HipFunction,
+    pub qkv_prep_rope_kv_fp8_f32: HipFunction,
+    pub attn_dkq256_fp8_f32: HipFunction,
+    pub attn_dkq256_fp8_wave32: HipFunction,
+    pub attn_gqa_flash_decode_split_fp8_gfx12: HipFunction,
+    pub attn_flash_decode_reduce_f32: HipFunction,
+    pub attn_prefill_gqa_wmma_fp8_gfx12: HipFunction,
+    pub flash_decode_ws: Arc<FlashDecodeWorkspace>,
+    pub qsa_pool_keys_f32: HipFunction,
+    pub qsa_select_mask_u8: HipFunction,
+    pub gemm_quant_f32: HipFunction,
+    pub gemm_quant_mt1_f32: HipFunction,
+    pub gemm_quant_mt4_f32: HipFunction,
+    pub gemm_quant_mt8_f32: HipFunction,
+    pub gemm_quant_mt16_f32: HipFunction,
+    pub gemm_quant_splitk_mt1_f32: HipFunction,
+    pub gemm_quant_splitk_mt8_f32: HipFunction,
+    pub gemm_q4k_mt1: HipFunction,
+    pub gemm_q4k_mt2: HipFunction,
+    pub gemm_q4k_mt4: HipFunction,
+    pub gemm_q4k_mt8: HipFunction,
+    pub gemm_q5k_mt1: HipFunction,
+    pub gemm_q5k_mt2: HipFunction,
+    pub gemm_q5k_mt4: HipFunction,
+    pub gemm_q5k_mt8: HipFunction,
+    pub gemm_q6k_mt1: HipFunction,
+    pub gemm_q6k_mt2: HipFunction,
+    pub gemm_q6k_mt4: HipFunction,
+    pub gemm_q6k_mt8: HipFunction,
+    pub gemm_q8_0_mt1: HipFunction,
+    pub gemm_q8_0_mt2: HipFunction,
+    pub gemm_q8_0_mt4: HipFunction,
+    pub gemm_q8_0_mt8: HipFunction,
+    pub gemm_iq4xs_mt1: HipFunction,
+    pub gemm_iq4xs_mt2: HipFunction,
+    pub gemm_iq4xs_mt4: HipFunction,
+    pub gemm_iq4xs_mt8: HipFunction,
+    pub gemm_bf16_mt1: HipFunction,
+    pub gemm_bf16_mt2: HipFunction,
+    pub gemm_bf16_mt4: HipFunction,
+    pub gemm_bf16_mt8: HipFunction,
+    pub gemm_splitk_bf16_mt1: HipFunction,
+    pub gemm_splitk_bf16_mt2: HipFunction,
+    pub gemm_splitk_bf16_mt4: HipFunction,
+    pub gemm_splitk_bf16_mt8: HipFunction,
+    pub gemm_splitk_q8_0_mt1: HipFunction,
+    pub gemm_splitk_q8_0_mt2: HipFunction,
+    pub gemm_splitk_q8_0_mt4: HipFunction,
+    pub gemm_splitk_q8_0_mt8: HipFunction,
+    pub gemm_splitk_q6k_mt1: HipFunction,
+    pub gemm_splitk_q6k_mt2: HipFunction,
+    pub gemm_splitk_q6k_mt4: HipFunction,
+    pub gemm_splitk_q6k_mt8: HipFunction,
+    pub gemm_quant_wmma_32x32: HipFunction,
+    pub gemm_quant_wmma_64x64: HipFunction,
+    pub gemm_wmma_64x64_q4k: HipFunction,
+    pub gemm_wmma_64x64_q5k: HipFunction,
+    pub gemm_wmma_64x64_q6k: HipFunction,
+    pub gemm_wmma_64x64_q8_0: HipFunction,
+    pub gemm_wmma_64x64_iq4xs: HipFunction,
+    pub gemm_wmma_64x64_bf16: HipFunction,
+    pub embed_gather_f32: HipFunction,
+    pub moe_topk_softmax_f32: HipFunction,
+    pub moe_topk_softmax_large_f32: HipFunction,
+    pub moe_gate_up_resident_f32: HipFunction,
+    pub moe_down_resident_accum_f32: HipFunction,
+    pub moe_build_buckets_i32: HipFunction,
+    pub moe_gate_up_bucketed_f32: HipFunction,
+    pub moe_gate_up_bkt_iq3s: HipFunction,
+    pub moe_gate_up_bkt_iq3xxs: HipFunction,
+    pub moe_gate_up_bkt_iq2s: HipFunction,
+    pub moe_gate_up_bkt_q2_0: HipFunction,
+    pub moe_gate_up_bkt_iq4xs: HipFunction,
+    pub moe_wmma_gate_up_bucketed_gfx12: HipFunction,
+    pub moe_wmma_gu_iq3xxs: HipFunction,
+    pub moe_wmma_gu_iq2s: HipFunction,
+    pub moe_wmma_gu_iq3s: HipFunction,
+    pub moe_wmma_gu_q2_0: HipFunction,
+    pub moe_wmma_gu_iq4xs: HipFunction,
+    pub moe_down_bucketed_write_f32: HipFunction,
+    pub moe_down_bkt_w_iq3s: HipFunction,
+    pub moe_down_bkt_w_iq4nl: HipFunction,
+    pub moe_down_bkt_w_q2_0: HipFunction,
+    pub moe_down_bkt_w_iq3xxs: HipFunction,
+    pub moe_down_bkt_w_iq2s: HipFunction,
+    pub moe_reduce_topk_f32: HipFunction,
+    pub moe_down_bucketed_atomic_f32: HipFunction,
+    pub moe_down_bkt_a_iq3s: HipFunction,
+    pub moe_down_bkt_a_iq4nl: HipFunction,
+    pub moe_down_bkt_a_q2_0: HipFunction,
+    pub moe_down_bkt_a_iq3xxs: HipFunction,
+    pub moe_down_bkt_a_iq2s: HipFunction,
+    pub moe_wmma_down_bucketed_atomic_gfx12: HipFunction,
+    pub moe_wmma_dn_iq4nl: HipFunction,
+    pub moe_wmma_dn_q2_0: HipFunction,
+    pub moe_wmma_dn_iq3s: HipFunction,
+    pub argmax_f32: HipFunction,
+    pub argmax_batch_f32: HipFunction,
+    pub argmax_mapped_prob_f32: HipFunction,
+    pub moe_pack_d2h_f32: HipFunction,
+    pub moe_pack_meta_d2h_i32: HipFunction,
+    pub moe_topk_buckets_pack_f32: HipFunction,
+    pub scatter_add_rows_f32: HipFunction,
+}
+
+impl HipKernels {
+    pub fn load(ctx: Arc<HipContext>) -> Result<Self, HipError> {
+        Ok(Self {
+            rmsnorm_f32_grouped: ctx.function("rmsnorm_f32_grouped")?,
+            hc_pre_gated_f32: ctx.function("hc_pre_gated_f32")?,
+            hc_post_combine_f32: ctx.function("hc_post_combine_f32")?,
+            hc_post_combine_rmsnorm_f32: ctx.function("hc_post_combine_rmsnorm_f32")?,
+            repeat_hc_f32: ctx.function("repeat_hc_f32")?,
+            norm_gated_sigmoid_f32: ctx.function("norm_gated_sigmoid_f32")?,
+            silu_glu_f32: ctx.function("silu_glu_f32")?,
+            silu_scale_inplace_f32: ctx.function("silu_scale_inplace_f32")?,
+            scale_sigmoid_mul_f32: ctx.function("scale_sigmoid_mul_f32")?,
+            add_f32: ctx.function("add_f32")?,
+            add_broadcast_hc_f32: ctx.function("add_broadcast_hc_f32")?,
+            hc_up_pregated_mt1_f32: ctx.function("hc_up_pregated_mt1_f32")?,
+            hc_up_pregated_mt2_f32: ctx.function("hc_up_pregated_mt2_f32")?,
+            hc_up_pregated_mt4_f32: ctx.function("hc_up_pregated_mt4_f32")?,
+            hc_up_pregated_mt16_f32: ctx.function("hc_up_pregated_mt16_f32")?,
+            hc_up_pregated_wmma_bf16: ctx.function("hc_up_pregated_wmma_bf16")?,
+            shexp_gate_up_glu_mt1_f32: ctx.function("shexp_gate_up_glu_mt1_f32")?,
+            shexp_gate_up_glu_mt2_f32: ctx.function("shexp_gate_up_glu_mt2_f32")?,
+            shexp_gate_up_glu_mt4_f32: ctx.function("shexp_gate_up_glu_mt4_f32")?,
+            shexp_gate_up_glu_mt16_f32: ctx.function("shexp_gate_up_glu_mt16_f32")?,
+            shexp_down_sigmoid_acc_q6k_mt1: ctx.function("shexp_down_sigmoid_acc_q6k_mt1")?,
+            shexp_down_sigmoid_acc_q6k_mt4: ctx.function("shexp_down_sigmoid_acc_q6k_mt4")?,
+            shexp_down_sigmoid_acc_q6k_mt8: ctx.function("shexp_down_sigmoid_acc_q6k_mt8")?,
+            shexp_down_sigmoid_acc_q8_0_mt1: ctx.function("shexp_down_sigmoid_acc_q8_0_mt1")?,
+            shexp_down_sigmoid_acc_q8_0_mt4: ctx.function("shexp_down_sigmoid_acc_q8_0_mt4")?,
+            shexp_down_sigmoid_acc_q8_0_mt8: ctx.function("shexp_down_sigmoid_acc_q8_0_mt8")?,
+            shexp_down_sigmoid_acc_bf16_mt1: ctx.function("shexp_down_sigmoid_acc_bf16_mt1")?,
+            shexp_down_sigmoid_acc_bf16_mt4: ctx.function("shexp_down_sigmoid_acc_bf16_mt4")?,
+            shexp_down_sigmoid_acc_bf16_mt8: ctx.function("shexp_down_sigmoid_acc_bf16_mt8")?,
+            hc_down_silu_inject_bf16_mt1: ctx.function("hc_down_silu_inject_bf16_mt1")?,
+            hc_down_silu_inject_bf16_mt2: ctx.function("hc_down_silu_inject_bf16_mt2")?,
+            hc_down_silu_inject_bf16_mt4: ctx.function("hc_down_silu_inject_bf16_mt4")?,
+            hc_down_silu_inject_bf16_mt8: ctx.function("hc_down_silu_inject_bf16_mt8")?,
+            ssm_conv1d_silu_f32: ctx.function("ssm_conv1d_silu_f32")?,
+            head_l2_norm_f32: ctx.function("head_l2_norm_f32")?,
+            gdn_step_decode_f32: ctx.function("gdn_step_decode_f32")?,
+            gdn_step_f32: ctx.function("gdn_step_f32")?,
+            ple_gate_value_f32: ctx.function("ple_gate_value_f32")?,
+            ple_dilated_conv_silu_add_f32: ctx.function("ple_dilated_conv_silu_add_f32")?,
+            imrope_neox_f32: ctx.function("imrope_neox_f32")?,
+            split_q_gate_f32: ctx.function("split_q_gate_f32")?,
+            mul_sigmoid_gate_f32: ctx.function("mul_sigmoid_gate_f32")?,
+            kv_fp8_append_f32: ctx.function("kv_fp8_append_f32")?,
+            qkv_prep_rope_kv_fp8_f32: ctx.function("qkv_prep_rope_kv_fp8_f32")?,
+            attn_dkq256_fp8_f32: ctx.function("attn_dkq256_fp8_f32")?,
+            attn_dkq256_fp8_wave32: ctx.function("attn_dkq256_fp8_wave32")?,
+            attn_gqa_flash_decode_split_fp8_gfx12: ctx
+                .function("attn_gqa_flash_decode_split_fp8_gfx12")?,
+            attn_flash_decode_reduce_f32: ctx.function("attn_flash_decode_reduce_f32")?,
+            attn_prefill_gqa_wmma_fp8_gfx12: ctx.function("attn_prefill_gqa_wmma_fp8_gfx12")?,
+            flash_decode_ws: Arc::new(FlashDecodeWorkspace {
+                partial_acc: DeviceBuffer::alloc(
+                    FLASH_DECODE_MAX_SPLITS * FLASH_DECODE_MAX_TOK_Q * FLASH_DECODE_MAX_HEADS * 256,
+                )?,
+                partial_ml: DeviceBuffer::alloc(
+                    FLASH_DECODE_MAX_SPLITS * FLASH_DECODE_MAX_TOK_Q * FLASH_DECODE_MAX_HEADS * 2,
+                )?,
+            }),
+            qsa_pool_keys_f32: ctx.function("qsa_pool_keys_f32")?,
+            qsa_select_mask_u8: ctx.function("qsa_select_mask_u8")?,
+            gemm_quant_f32: ctx.function("gemm_quant_f32")?,
+            gemm_quant_mt1_f32: ctx.function("gemm_quant_mt1_f32")?,
+            gemm_quant_mt4_f32: ctx.function("gemm_quant_mt4_f32")?,
+            gemm_quant_mt8_f32: ctx.function("gemm_quant_mt8_f32")?,
+            gemm_quant_mt16_f32: ctx.function("gemm_quant_mt16_f32")?,
+            gemm_quant_splitk_mt1_f32: ctx.function("gemm_quant_splitk_mt1_f32")?,
+            gemm_quant_splitk_mt8_f32: ctx.function("gemm_quant_splitk_mt8_f32")?,
+            gemm_q4k_mt1: ctx.function("gemm_q4k_mt1")?,
+            gemm_q4k_mt2: ctx.function("gemm_q4k_mt2")?,
+            gemm_q4k_mt4: ctx.function("gemm_q4k_mt4")?,
+            gemm_q4k_mt8: ctx.function("gemm_q4k_mt8")?,
+            gemm_q5k_mt1: ctx.function("gemm_q5k_mt1")?,
+            gemm_q5k_mt2: ctx.function("gemm_q5k_mt2")?,
+            gemm_q5k_mt4: ctx.function("gemm_q5k_mt4")?,
+            gemm_q5k_mt8: ctx.function("gemm_q5k_mt8")?,
+            gemm_q6k_mt1: ctx.function("gemm_q6k_mt1")?,
+            gemm_q6k_mt2: ctx.function("gemm_q6k_mt2")?,
+            gemm_q6k_mt4: ctx.function("gemm_q6k_mt4")?,
+            gemm_q6k_mt8: ctx.function("gemm_q6k_mt8")?,
+            gemm_q8_0_mt1: ctx.function("gemm_q8_0_mt1")?,
+            gemm_q8_0_mt2: ctx.function("gemm_q8_0_mt2")?,
+            gemm_q8_0_mt4: ctx.function("gemm_q8_0_mt4")?,
+            gemm_q8_0_mt8: ctx.function("gemm_q8_0_mt8")?,
+            gemm_iq4xs_mt1: ctx.function("gemm_iq4xs_mt1")?,
+            gemm_iq4xs_mt2: ctx.function("gemm_iq4xs_mt2")?,
+            gemm_iq4xs_mt4: ctx.function("gemm_iq4xs_mt4")?,
+            gemm_iq4xs_mt8: ctx.function("gemm_iq4xs_mt8")?,
+            gemm_bf16_mt1: ctx.function("gemm_bf16_mt1")?,
+            gemm_bf16_mt2: ctx.function("gemm_bf16_mt2")?,
+            gemm_bf16_mt4: ctx.function("gemm_bf16_mt4")?,
+            gemm_bf16_mt8: ctx.function("gemm_bf16_mt8")?,
+            gemm_splitk_bf16_mt1: ctx.function("gemm_splitk_bf16_mt1")?,
+            gemm_splitk_bf16_mt2: ctx.function("gemm_splitk_bf16_mt2")?,
+            gemm_splitk_bf16_mt4: ctx.function("gemm_splitk_bf16_mt4")?,
+            gemm_splitk_bf16_mt8: ctx.function("gemm_splitk_bf16_mt8")?,
+            gemm_splitk_q8_0_mt1: ctx.function("gemm_splitk_q8_0_mt1")?,
+            gemm_splitk_q8_0_mt2: ctx.function("gemm_splitk_q8_0_mt2")?,
+            gemm_splitk_q8_0_mt4: ctx.function("gemm_splitk_q8_0_mt4")?,
+            gemm_splitk_q8_0_mt8: ctx.function("gemm_splitk_q8_0_mt8")?,
+            gemm_splitk_q6k_mt1: ctx.function("gemm_splitk_q6k_mt1")?,
+            gemm_splitk_q6k_mt2: ctx.function("gemm_splitk_q6k_mt2")?,
+            gemm_splitk_q6k_mt4: ctx.function("gemm_splitk_q6k_mt4")?,
+            gemm_splitk_q6k_mt8: ctx.function("gemm_splitk_q6k_mt8")?,
+            gemm_quant_wmma_32x32: ctx.function("gemm_quant_wmma_32x32")?,
+            gemm_quant_wmma_64x64: ctx.function("gemm_quant_wmma_64x64")?,
+            gemm_wmma_64x64_q4k: ctx.function("gemm_wmma_64x64_q4k")?,
+            gemm_wmma_64x64_q5k: ctx.function("gemm_wmma_64x64_q5k")?,
+            gemm_wmma_64x64_q6k: ctx.function("gemm_wmma_64x64_q6k")?,
+            gemm_wmma_64x64_q8_0: ctx.function("gemm_wmma_64x64_q8_0")?,
+            gemm_wmma_64x64_iq4xs: ctx.function("gemm_wmma_64x64_iq4xs")?,
+            gemm_wmma_64x64_bf16: ctx.function("gemm_wmma_64x64_bf16")?,
+            embed_gather_f32: ctx.function("embed_gather_f32")?,
+            moe_topk_softmax_f32: ctx.function("moe_topk_softmax_f32")?,
+            moe_topk_softmax_large_f32: ctx.function("moe_topk_softmax_large_f32")?,
+            moe_gate_up_resident_f32: ctx.function("moe_gate_up_resident_f32")?,
+            moe_down_resident_accum_f32: ctx.function("moe_down_resident_accum_f32")?,
+            moe_build_buckets_i32: ctx.function("moe_build_buckets_i32")?,
+            moe_gate_up_bucketed_f32: ctx.function("moe_gate_up_bucketed_f32")?,
+            moe_gate_up_bkt_iq3s: ctx.function("moe_gate_up_bkt_iq3s")?,
+            moe_gate_up_bkt_iq3xxs: ctx.function("moe_gate_up_bkt_iq3xxs")?,
+            moe_gate_up_bkt_iq2s: ctx.function("moe_gate_up_bkt_iq2s")?,
+            moe_gate_up_bkt_q2_0: ctx.function("moe_gate_up_bkt_q2_0")?,
+            moe_gate_up_bkt_iq4xs: ctx.function("moe_gate_up_bkt_iq4xs")?,
+            moe_wmma_gate_up_bucketed_gfx12: ctx.function("moe_wmma_gate_up_bucketed_gfx12")?,
+            moe_wmma_gu_iq3xxs: ctx.function("moe_wmma_gu_iq3xxs")?,
+            moe_wmma_gu_iq2s: ctx.function("moe_wmma_gu_iq2s")?,
+            moe_wmma_gu_iq3s: ctx.function("moe_wmma_gu_iq3s")?,
+            moe_wmma_gu_q2_0: ctx.function("moe_wmma_gu_q2_0")?,
+            moe_wmma_gu_iq4xs: ctx.function("moe_wmma_gu_iq4xs")?,
+            moe_down_bucketed_write_f32: ctx.function("moe_down_bucketed_write_f32")?,
+            moe_down_bkt_w_iq3s: ctx.function("moe_down_bkt_w_iq3s")?,
+            moe_down_bkt_w_iq4nl: ctx.function("moe_down_bkt_w_iq4nl")?,
+            moe_down_bkt_w_q2_0: ctx.function("moe_down_bkt_w_q2_0")?,
+            moe_down_bkt_w_iq3xxs: ctx.function("moe_down_bkt_w_iq3xxs")?,
+            moe_down_bkt_w_iq2s: ctx.function("moe_down_bkt_w_iq2s")?,
+            moe_reduce_topk_f32: ctx.function("moe_reduce_topk_f32")?,
+            moe_down_bucketed_atomic_f32: ctx.function("moe_down_bucketed_atomic_f32")?,
+            moe_down_bkt_a_iq3s: ctx.function("moe_down_bkt_a_iq3s")?,
+            moe_down_bkt_a_iq4nl: ctx.function("moe_down_bkt_a_iq4nl")?,
+            moe_down_bkt_a_q2_0: ctx.function("moe_down_bkt_a_q2_0")?,
+            moe_down_bkt_a_iq3xxs: ctx.function("moe_down_bkt_a_iq3xxs")?,
+            moe_down_bkt_a_iq2s: ctx.function("moe_down_bkt_a_iq2s")?,
+            moe_wmma_down_bucketed_atomic_gfx12: ctx.function("moe_wmma_down_bucketed_atomic_gfx12")?,
+            moe_wmma_dn_iq4nl: ctx.function("moe_wmma_dn_iq4nl")?,
+            moe_wmma_dn_q2_0: ctx.function("moe_wmma_dn_q2_0")?,
+            moe_wmma_dn_iq3s: ctx.function("moe_wmma_dn_iq3s")?,
+            argmax_f32: ctx.function("argmax_f32")?,
+            argmax_batch_f32: ctx.function("argmax_batch_f32")?,
+            argmax_mapped_prob_f32: ctx.function("argmax_mapped_prob_f32")?,
+            moe_pack_d2h_f32: ctx.function("moe_pack_d2h_f32")?,
+            moe_pack_meta_d2h_i32: ctx.function("moe_pack_meta_d2h_i32")?,
+            moe_topk_buckets_pack_f32: ctx.function("moe_topk_buckets_pack_f32")?,
+            scatter_add_rows_f32: ctx.function("scatter_add_rows_f32")?,
+            ctx,
+        })
+    }
+
+    pub fn rmsnorm_grouped(
+        &self,
+        stream: &HipStream,
+        x: *const f32,
+        w: *const f32,
+        out: *mut f32,
+        n_rows: u32,
+        norm_dim: i32,
+        stride_w_cols: i32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 6] = [
+            &x as *const _ as *mut c_void,
+            &w as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &norm_dim as *const _ as *mut c_void,
+            &stride_w_cols as *const _ as *mut c_void,
+            &eps as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.rmsnorm_f32_grouped
+                .launch((n_rows, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn hc_pre_gated(
+        &self,
+        stream: &HipStream,
+        xn: *const f32,
+        gate: *const f32,
+        out: *mut f32,
+        n_embd: i32,
+        hc: i32,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        let total = (n_embd * n_tokens) as u32;
+        let blocks = total.div_ceil(256);
+        let mut args: [*mut c_void; 6] = [
+            &xn as *const _ as *mut c_void,
+            &gate as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &hc as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.hc_pre_gated_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn hc_post_combine(
+        &self,
+        stream: &HipStream,
+        res: *const f32,
+        block_out: *const f32,
+        inject: *const f32,
+        out: *mut f32,
+        n_embd: i32,
+        hc: i32,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        let total = (n_embd * hc * n_tokens) as u32;
+        let blocks = total.div_ceil(256);
+        let mut args: [*mut c_void; 7] = [
+            &res as *const _ as *mut c_void,
+            &block_out as *const _ as *mut c_void,
+            &inject as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &hc as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.hc_post_combine_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_post_combine_rmsnorm(
+        &self,
+        stream: &HipStream,
+        res: *const f32,
+        block_out: *const f32,
+        inject: *const f32,
+        norm_w: *const f32,
+        res_out: *mut f32,
+        xn_out: *mut f32,
+        n_embd: i32,
+        hc: i32,
+        n_tokens: i32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 10] = [
+            &res as *const _ as *mut c_void,
+            &block_out as *const _ as *mut c_void,
+            &inject as *const _ as *mut c_void,
+            &norm_w as *const _ as *mut c_void,
+            &res_out as *const _ as *mut c_void,
+            &xn_out as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &hc as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+            &eps as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.hc_post_combine_rmsnorm_f32.launch(
+                ((n_tokens * hc) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    pub fn repeat_hc(
+        &self,
+        stream: &HipStream,
+        x: *const f32,
+        out: *mut f32,
+        n_embd: i32,
+        hc: i32,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        let blocks = ((n_embd * hc * n_tokens) as u32).div_ceil(256);
+        let mut args: [*mut c_void; 5] = [
+            &x as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &hc as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.repeat_hc_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn norm_gated_sigmoid(
+        &self,
+        stream: &HipStream,
+        x: *const f32,
+        w: *const f32,
+        z: *const f32,
+        out: *mut f32,
+        norm_dim: i32,
+        total_rows: i32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 7] = [
+            &x as *const _ as *mut c_void,
+            &w as *const _ as *mut c_void,
+            &z as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &norm_dim as *const _ as *mut c_void,
+            &total_rows as *const _ as *mut c_void,
+            &eps as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.norm_gated_sigmoid_f32
+                .launch((total_rows as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn silu_glu(
+        &self,
+        stream: &HipStream,
+        gate: *const f32,
+        up: *const f32,
+        out: *mut f32,
+        n: i32,
+    ) -> Result<(), HipError> {
+        let blocks = (n as u32).div_ceil(256);
+        let mut args: [*mut c_void; 4] = [
+            &gate as *const _ as *mut c_void,
+            &up as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &n as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.silu_glu_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn silu_scale_inplace(
+        &self,
+        stream: &HipStream,
+        x: *mut f32,
+        scale: f32,
+        n: i32,
+    ) -> Result<(), HipError> {
+        let blocks = (n as u32).div_ceil(256);
+        let mut args: [*mut c_void; 3] = [
+            &x as *const _ as *mut c_void,
+            &scale as *const _ as *mut c_void,
+            &n as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.silu_scale_inplace_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn scale_sigmoid_mul_acc(
+        &self,
+        stream: &HipStream,
+        x: *const f32,
+        gate_scalar: *const f32,
+        acc: *mut f32,
+        dim: i32,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        let blocks = ((dim * n_tokens) as u32).div_ceil(256);
+        let mut args: [*mut c_void; 5] = [
+            &x as *const _ as *mut c_void,
+            &gate_scalar as *const _ as *mut c_void,
+            &acc as *const _ as *mut c_void,
+            &dim as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.scale_sigmoid_mul_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn add(
+        &self,
+        stream: &HipStream,
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        n: i32,
+    ) -> Result<(), HipError> {
+        let blocks = (n as u32).div_ceil(256);
+        let mut args: [*mut c_void; 4] = [
+            &a as *const _ as *mut c_void,
+            &b as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &n as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.add_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn add_broadcast_hc(
+        &self,
+        stream: &HipStream,
+        a_1d: *const f32,
+        b_hc: *const f32,
+        out: *mut f32,
+        n_embd: i32,
+        hc: i32,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        let blocks = ((n_tokens * hc * n_embd) as u32).div_ceil(256);
+        let mut args: [*mut c_void; 6] = [
+            &a_1d as *const _ as *mut c_void,
+            &b_hc as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &hc as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.add_broadcast_hc_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_up_pregated_mt(
+        &self,
+        stream: &HipStream,
+        w_up: *const u8,
+        lo: *const f32,
+        xn: *const f32,
+        cur: *mut f32,
+        n_embd: i32,
+        hc: i32,
+        hc_lr: i32,
+        qt_up: QuantType,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        self.hc_up_pregated_mt_with_host_cur(
+            stream,
+            w_up,
+            lo,
+            xn,
+            cur,
+            std::ptr::null_mut(),
+            n_embd,
+            hc,
+            hc_lr,
+            qt_up,
+            nt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_up_pregated_mt_with_host_cur(
+        &self,
+        stream: &HipStream,
+        w_up: *const u8,
+        lo: *const f32,
+        xn: *const f32,
+        cur: *mut f32,
+        host_cur: *mut f32,
+        n_embd: i32,
+        hc: i32,
+        hc_lr: i32,
+        qt_up: QuantType,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        let rb = qt_up.row_bytes(hc_lr as usize);
+        let qt_c = qt_up as i32;
+        let mut args: [*mut c_void; 11] = [
+            &w_up as *const _ as *mut c_void,
+            &lo as *const _ as *mut c_void,
+            &xn as *const _ as *mut c_void,
+            &cur as *const _ as *mut c_void,
+            &host_cur as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &hc as *const _ as *mut c_void,
+            &hc_lr as *const _ as *mut c_void,
+            &rb as *const _ as *mut c_void,
+            &qt_c as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        let func = if nt <= 1 {
+            &self.hc_up_pregated_mt1_f32
+        } else if nt == 2 {
+            &self.hc_up_pregated_mt2_f32
+        } else if nt <= 5 {
+            &self.hc_up_pregated_mt4_f32
+        } else {
+            &self.hc_up_pregated_mt16_f32
+        };
+        unsafe { func.launch((n_embd as u32, 1, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_up_pregated_wmma_bf16(
+        &self,
+        stream: &HipStream,
+        w_up: *const u8,
+        lo: *const f32,
+        xn: *const f32,
+        cur: *mut f32,
+        n_embd: i32,
+        hc_lr: i32,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 7] = [
+            &w_up as *const _ as *mut c_void,
+            &lo as *const _ as *mut c_void,
+            &xn as *const _ as *mut c_void,
+            &cur as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &hc_lr as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.hc_up_pregated_wmma_bf16.launch(
+                ((n_embd as u32).div_ceil(64), (n_tokens as u32).div_ceil(64), 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shexp_gate_up_glu_mt(
+        &self,
+        stream: &HipStream,
+        w_gate: *const u8,
+        w_up: *const u8,
+        x: *const f32,
+        out_hid: *mut f32,
+        n_ff: i32,
+        n_embd: i32,
+        qt_g: QuantType,
+        qt_u: QuantType,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        self.shexp_gate_up_glu_mt_with_gate(
+            stream,
+            w_gate,
+            w_up,
+            x,
+            out_hid,
+            n_ff,
+            n_embd,
+            qt_g,
+            qt_u,
+            nt,
+            std::ptr::null(),
+            QuantType::F32,
+            std::ptr::null_mut(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shexp_gate_up_glu_mt_with_gate(
+        &self,
+        stream: &HipStream,
+        w_gate: *const u8,
+        w_up: *const u8,
+        x: *const f32,
+        out_hid: *mut f32,
+        n_ff: i32,
+        n_embd: i32,
+        qt_g: QuantType,
+        qt_u: QuantType,
+        nt: i32,
+        w_ginp: *const u8,
+        qt_ginp: QuantType,
+        shexp_gate_out: *mut f32,
+    ) -> Result<(), HipError> {
+        let rb_g = qt_g.row_bytes(n_embd as usize);
+        let rb_u = qt_u.row_bytes(n_embd as usize);
+        let cg = qt_g as i32;
+        let cu = qt_u as i32;
+        let cginp = qt_ginp as i32;
+        let extra = if !w_ginp.is_null() && !shexp_gate_out.is_null() {
+            1
+        } else {
+            0
+        };
+        let blocks = (n_ff as u32).div_ceil(4) + extra;
+        let mut args: [*mut c_void; 14] = [
+            &w_gate as *const _ as *mut c_void,
+            &w_up as *const _ as *mut c_void,
+            &x as *const _ as *mut c_void,
+            &out_hid as *const _ as *mut c_void,
+            &n_ff as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &rb_g as *const _ as *mut c_void,
+            &rb_u as *const _ as *mut c_void,
+            &cg as *const _ as *mut c_void,
+            &cu as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+            &w_ginp as *const _ as *mut c_void,
+            &cginp as *const _ as *mut c_void,
+            &shexp_gate_out as *const _ as *mut c_void,
+        ];
+        let func = if nt <= 1 {
+            &self.shexp_gate_up_glu_mt1_f32
+        } else if nt == 2 {
+            &self.shexp_gate_up_glu_mt2_f32
+        } else if nt <= 5 {
+            &self.shexp_gate_up_glu_mt4_f32
+        } else {
+            &self.shexp_gate_up_glu_mt16_f32
+        };
+        unsafe { func.launch((blocks, 1, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shexp_down_sigmoid_acc_mt(
+        &self,
+        stream: &HipStream,
+        w_down: *const u8,
+        x_hid: *const f32,
+        shexp_gate: *const f32,
+        moe_out: *mut f32,
+        n_rows: i32,
+        n_cols: i32,
+        qt: QuantType,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        let rb = qt.row_bytes(n_cols as usize);
+        let blocks = (n_rows as u32).div_ceil(8);
+        let mut args: [*mut c_void; 8] = [
+            &w_down as *const _ as *mut c_void,
+            &x_hid as *const _ as *mut c_void,
+            &shexp_gate as *const _ as *mut c_void,
+            &moe_out as *const _ as *mut c_void,
+            &n_rows as *const _ as *mut c_void,
+            &n_cols as *const _ as *mut c_void,
+            &rb as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        let func = match (qt, nt) {
+            (QuantType::Q8_0, n) if n <= 1 => &self.shexp_down_sigmoid_acc_q8_0_mt1,
+            (QuantType::Q8_0, n) if n <= 5 => &self.shexp_down_sigmoid_acc_q8_0_mt4,
+            (QuantType::Q8_0, _) => &self.shexp_down_sigmoid_acc_q8_0_mt8,
+            (QuantType::BF16, n) if n <= 1 => &self.shexp_down_sigmoid_acc_bf16_mt1,
+            (QuantType::BF16, n) if n <= 5 => &self.shexp_down_sigmoid_acc_bf16_mt4,
+            (QuantType::BF16, _) => &self.shexp_down_sigmoid_acc_bf16_mt8,
+            (_, n) if n <= 1 => &self.shexp_down_sigmoid_acc_q6k_mt1,
+            (_, n) if n <= 5 => &self.shexp_down_sigmoid_acc_q6k_mt4,
+            (_, _) => &self.shexp_down_sigmoid_acc_q6k_mt8,
+        };
+        unsafe { func.launch((blocks, 1, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_down_silu_inject_bf16(
+        &self,
+        stream: &HipStream,
+        w_down_bf16: *const u8,
+        w_inject_bf16: *const u8,
+        xn: *const f32,
+        lo_out: *mut f32,
+        inject_out: *mut f32,
+        hc_lr: i32,
+        hc: i32,
+        n_cols: i32,
+        scale: f32,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 {
+            return Ok(());
+        }
+        let has_inject = !w_inject_bf16.is_null() && !inject_out.is_null();
+        let blocks = (hc_lr + if has_inject { hc } else { 0 }) as u32;
+        let mut args: [*mut c_void; 10] = [
+            &w_down_bf16 as *const _ as *mut c_void,
+            &w_inject_bf16 as *const _ as *mut c_void,
+            &xn as *const _ as *mut c_void,
+            &lo_out as *const _ as *mut c_void,
+            &inject_out as *const _ as *mut c_void,
+            &hc_lr as *const _ as *mut c_void,
+            &hc as *const _ as *mut c_void,
+            &n_cols as *const _ as *mut c_void,
+            &scale as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        let func = match nt {
+            1 => &self.hc_down_silu_inject_bf16_mt1,
+            2 => &self.hc_down_silu_inject_bf16_mt2,
+            3..=5 => &self.hc_down_silu_inject_bf16_mt4,
+            _ => &self.hc_down_silu_inject_bf16_mt8,
+        };
+        unsafe { func.launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ssm_conv1d_silu_with_snap(
+        &self,
+        stream: &HipStream,
+        conv_state: *mut f32,
+        qkv: *const f32,
+        conv_w: *const f32,
+        out: *mut f32,
+        channels: i32,
+        d_conv: i32,
+        n_tokens: i32,
+        snap_base: *mut f32,
+        snap_slot_stride: usize,
+        snap_conv_off: usize,
+    ) -> Result<(), HipError> {
+        let blocks = (channels as u32).div_ceil(256);
+        let mut args: [*mut c_void; 10] = [
+            &conv_state as *const _ as *mut c_void,
+            &qkv as *const _ as *mut c_void,
+            &conv_w as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &channels as *const _ as *mut c_void,
+            &d_conv as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+            &snap_base as *const _ as *mut c_void,
+            &snap_slot_stride as *const _ as *mut c_void,
+            &snap_conv_off as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.ssm_conv1d_silu_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ssm_conv1d_silu(
+        &self,
+        stream: &HipStream,
+        conv_state: *mut f32,
+        qkv: *const f32,
+        conv_w: *const f32,
+        out: *mut f32,
+        channels: i32,
+        d_conv: i32,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        self.ssm_conv1d_silu_with_snap(
+            stream,
+            conv_state,
+            qkv,
+            conv_w,
+            out,
+            channels,
+            d_conv,
+            n_tokens,
+            std::ptr::null_mut(),
+            0,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_with_snap(
+        &self,
+        stream: &HipStream,
+        conv_out: *const f32,
+        alpha_proj: *const f32,
+        dt_bias: *const f32,
+        ssm_a: *const f32,
+        beta_proj: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        s_v: i32,
+        h_k: i32,
+        h_v: i32,
+        n_tokens: i32,
+        eps_norm: f32,
+        snap_base: *mut f32,
+        snap_slot_stride: usize,
+        snap_gdn_off: usize,
+    ) -> Result<(), HipError> {
+        self.gdn_step_with_snap_strided(
+            stream,
+            conv_out,
+            alpha_proj,
+            dt_bias,
+            ssm_a,
+            beta_proj,
+            state,
+            out,
+            s_v,
+            h_k,
+            h_v,
+            n_tokens,
+            eps_norm,
+            snap_base,
+            snap_slot_stride,
+            snap_gdn_off,
+            h_v,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_with_snap_strided(
+        &self,
+        stream: &HipStream,
+        conv_out: *const f32,
+        alpha_proj: *const f32,
+        dt_bias: *const f32,
+        ssm_a: *const f32,
+        beta_proj: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        s_v: i32,
+        h_k: i32,
+        h_v: i32,
+        n_tokens: i32,
+        eps_norm: f32,
+        snap_base: *mut f32,
+        snap_slot_stride: usize,
+        snap_gdn_off: usize,
+        ab_stride: i32,
+    ) -> Result<(), HipError> {
+        assert_eq!(s_v, 128, "gdn_step_f32 Wave32 tiled kernel requires s_v == 128");
+        let mut args: [*mut c_void; 16] = [
+            &conv_out as *const _ as *mut c_void,
+            &alpha_proj as *const _ as *mut c_void,
+            &dt_bias as *const _ as *mut c_void,
+            &ssm_a as *const _ as *mut c_void,
+            &beta_proj as *const _ as *mut c_void,
+            &state as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &s_v as *const _ as *mut c_void,
+            &h_k as *const _ as *mut c_void,
+            &h_v as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+            &eps_norm as *const _ as *mut c_void,
+            &snap_base as *const _ as *mut c_void,
+            &snap_slot_stride as *const _ as *mut c_void,
+            &snap_gdn_off as *const _ as *mut c_void,
+            &ab_stride as *const _ as *mut c_void,
+        ];
+        unsafe {
+            if n_tokens <= 16 {
+                self.gdn_step_decode_f32
+                    .launch((h_v as u32, 32, 1), (128, 1, 1), 0, stream, &mut args)
+            } else {
+                self.gdn_step_f32
+                    .launch((h_v as u32, 4, 1), (128, 1, 1), 0, stream, &mut args)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step(
+        &self,
+        stream: &HipStream,
+        conv_out: *const f32,
+        alpha_proj: *const f32,
+        dt_bias: *const f32,
+        ssm_a: *const f32,
+        beta_proj: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        s_v: i32,
+        h_k: i32,
+        h_v: i32,
+        n_tokens: i32,
+        eps_norm: f32,
+    ) -> Result<(), HipError> {
+        self.gdn_step_with_snap(
+            stream,
+            conv_out,
+            alpha_proj,
+            dt_bias,
+            ssm_a,
+            beta_proj,
+            state,
+            out,
+            s_v,
+            h_k,
+            h_v,
+            n_tokens,
+            eps_norm,
+            std::ptr::null_mut(),
+            0,
+            0,
+        )
+    }
+
+    pub fn ple_gate_value(
+        &self,
+        stream: &HipStream,
+        key_norm: *const f32,
+        query_norm: *const f32,
+        value: *const f32,
+        gated_out: *mut f32,
+        n_embd: i32,
+        hc: i32,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 7] = [
+            &key_norm as *const _ as *mut c_void,
+            &query_norm as *const _ as *mut c_void,
+            &value as *const _ as *mut c_void,
+            &gated_out as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &hc as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.ple_gate_value_f32.launch(
+                ((n_tokens * hc) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_dilated_conv_silu_add_with_snap(
+        &self,
+        stream: &HipStream,
+        ple_state: *mut f32,
+        normalized: *const f32,
+        conv_w_f16: *const u16,
+        hidden: *const f32,
+        gated: *const f32,
+        out: *mut f32,
+        hc_dim: i32,
+        kern: i32,
+        dil: i32,
+        n_tokens: i32,
+        snap_base: *mut f32,
+        snap_slot_stride: usize,
+        snap_ple_off: usize,
+    ) -> Result<(), HipError> {
+        let blocks = (hc_dim as u32).div_ceil(256);
+        let mut args: [*mut c_void; 13] = [
+            &ple_state as *const _ as *mut c_void,
+            &normalized as *const _ as *mut c_void,
+            &conv_w_f16 as *const _ as *mut c_void,
+            &hidden as *const _ as *mut c_void,
+            &gated as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &hc_dim as *const _ as *mut c_void,
+            &kern as *const _ as *mut c_void,
+            &dil as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+            &snap_base as *const _ as *mut c_void,
+            &snap_slot_stride as *const _ as *mut c_void,
+            &snap_ple_off as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.ple_dilated_conv_silu_add_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_dilated_conv_silu_add(
+        &self,
+        stream: &HipStream,
+        ple_state: *mut f32,
+        normalized: *const f32,
+        conv_w_f16: *const u16,
+        hidden: *const f32,
+        gated: *const f32,
+        out: *mut f32,
+        hc_dim: i32,
+        kern: i32,
+        dil: i32,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        self.ple_dilated_conv_silu_add_with_snap(
+            stream,
+            ple_state,
+            normalized,
+            conv_w_f16,
+            hidden,
+            gated,
+            out,
+            hc_dim,
+            kern,
+            dil,
+            n_tokens,
+            std::ptr::null_mut(),
+            0,
+            0,
+        )
+    }
+
+    pub fn imrope_neox(
+        &self,
+        stream: &HipStream,
+        x: *mut f32,
+        positions: *const i32,
+        n_heads: i32,
+        head_dim: i32,
+        rope_dim: i32,
+        freq_base: f32,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        let total = (n_tokens * n_heads * (rope_dim / 2)) as u32;
+        let blocks = total.div_ceil(256);
+        let mut args: [*mut c_void; 7] = [
+            &x as *const _ as *mut c_void,
+            &positions as *const _ as *mut c_void,
+            &n_heads as *const _ as *mut c_void,
+            &head_dim as *const _ as *mut c_void,
+            &rope_dim as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.imrope_neox_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn split_q_gate(
+        &self,
+        stream: &HipStream,
+        q_full: *const f32,
+        q_out: *mut f32,
+        gate_out: *mut f32,
+        n_head: i32,
+        head_dim: i32,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        let blocks = ((n_tokens * n_head * head_dim) as u32).div_ceil(256);
+        let mut args: [*mut c_void; 6] = [
+            &q_full as *const _ as *mut c_void,
+            &q_out as *const _ as *mut c_void,
+            &gate_out as *const _ as *mut c_void,
+            &n_head as *const _ as *mut c_void,
+            &head_dim as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.split_q_gate_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn mul_sigmoid_gate(
+        &self,
+        stream: &HipStream,
+        x: *const f32,
+        gate: *const f32,
+        out: *mut f32,
+        n: i32,
+    ) -> Result<(), HipError> {
+        let blocks = (n as u32).div_ceil(256);
+        let mut args: [*mut c_void; 4] = [
+            &x as *const _ as *mut c_void,
+            &gate as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &n as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.mul_sigmoid_gate_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_fp8_append(
+        &self,
+        stream: &HipStream,
+        k_src: *const f32,
+        v_src: *const f32,
+        k_pages: *mut u8,
+        v_pages: *mut u8,
+        k_scales: *mut f32,
+        v_scales: *mut f32,
+        page_ids: *const i32,
+        page_offs: *const i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        page_size: i32,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 12] = [
+            &k_src as *const _ as *mut c_void,
+            &v_src as *const _ as *mut c_void,
+            &k_pages as *const _ as *mut c_void,
+            &v_pages as *const _ as *mut c_void,
+            &k_scales as *const _ as *mut c_void,
+            &v_scales as *const _ as *mut c_void,
+            &page_ids as *const _ as *mut c_void,
+            &page_offs as *const _ as *mut c_void,
+            &n_head_kv as *const _ as *mut c_void,
+            &head_dim as *const _ as *mut c_void,
+            &page_size as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.kv_fp8_append_f32.launch(
+                ((n_tokens * n_head_kv) as u32, 1, 1),
+                (head_dim as u32, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_prep_rope_kv_fp8(
+        &self,
+        stream: &HipStream,
+        q_full: *const f32,
+        k_proj: *const f32,
+        v_proj: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        pos_ids: *const i32,
+        page_ids: *const i32,
+        page_offs: *const i32,
+        q_out: *mut f32,
+        gate_out: *mut f32,
+        k_pages: *mut u8,
+        v_pages: *mut u8,
+        k_scales: *mut f32,
+        v_scales: *mut f32,
+        nh: i32,
+        nh_kv: i32,
+        hd: i32,
+        rope_dim: i32,
+        page_size: i32,
+        freq_base: f32,
+        eps: f32,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        self.qkv_prep_rope_kv_fp8_strided(
+            stream,
+            q_full,
+            k_proj,
+            v_proj,
+            q_norm_w,
+            k_norm_w,
+            pos_ids,
+            page_ids,
+            page_offs,
+            q_out,
+            gate_out,
+            k_pages,
+            v_pages,
+            k_scales,
+            v_scales,
+            nh,
+            nh_kv,
+            hd,
+            rope_dim,
+            page_size,
+            freq_base,
+            eps,
+            n_tokens,
+            nh_kv * hd,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_prep_rope_kv_fp8_strided(
+        &self,
+        stream: &HipStream,
+        q_full: *const f32,
+        k_proj: *const f32,
+        v_proj: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        pos_ids: *const i32,
+        page_ids: *const i32,
+        page_offs: *const i32,
+        q_out: *mut f32,
+        gate_out: *mut f32,
+        k_pages: *mut u8,
+        v_pages: *mut u8,
+        k_scales: *mut f32,
+        v_scales: *mut f32,
+        nh: i32,
+        nh_kv: i32,
+        hd: i32,
+        rope_dim: i32,
+        page_size: i32,
+        freq_base: f32,
+        eps: f32,
+        n_tokens: i32,
+        kv_row_stride: i32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 23] = [
+            &q_full as *const _ as *mut c_void,
+            &k_proj as *const _ as *mut c_void,
+            &v_proj as *const _ as *mut c_void,
+            &q_norm_w as *const _ as *mut c_void,
+            &k_norm_w as *const _ as *mut c_void,
+            &pos_ids as *const _ as *mut c_void,
+            &page_ids as *const _ as *mut c_void,
+            &page_offs as *const _ as *mut c_void,
+            &q_out as *const _ as *mut c_void,
+            &gate_out as *const _ as *mut c_void,
+            &k_pages as *const _ as *mut c_void,
+            &v_pages as *const _ as *mut c_void,
+            &k_scales as *const _ as *mut c_void,
+            &v_scales as *const _ as *mut c_void,
+            &nh as *const _ as *mut c_void,
+            &nh_kv as *const _ as *mut c_void,
+            &hd as *const _ as *mut c_void,
+            &rope_dim as *const _ as *mut c_void,
+            &page_size as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+            &eps as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+            &kv_row_stride as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.qkv_prep_rope_kv_fp8_f32.launch(
+                ((nh + nh_kv) as u32, n_tokens as u32, 1),
+                (hd as u32, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_dkq256_fp8(
+        &self,
+        stream: &HipStream,
+        q: *const f32,
+        k_pages: *const u8,
+        v_pages: *const u8,
+        k_scales: *const f32,
+        v_scales: *const f32,
+        block_table: *const i32,
+        active_mask: *const u8,
+        seq_len: i32,
+        page_size: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        kq_scale: f32,
+        start_pos: i32,
+        n_tokens_q: u32,
+        out: *mut f32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 15] = [
+            &q as *const _ as *mut c_void,
+            &k_pages as *const _ as *mut c_void,
+            &v_pages as *const _ as *mut c_void,
+            &k_scales as *const _ as *mut c_void,
+            &v_scales as *const _ as *mut c_void,
+            &block_table as *const _ as *mut c_void,
+            &active_mask as *const _ as *mut c_void,
+            &seq_len as *const _ as *mut c_void,
+            &page_size as *const _ as *mut c_void,
+            &n_head as *const _ as *mut c_void,
+            &n_head_kv as *const _ as *mut c_void,
+            &head_dim as *const _ as *mut c_void,
+            &kq_scale as *const _ as *mut c_void,
+            &start_pos as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+        ];
+        if head_dim == 256 {
+            if active_mask.is_null()
+                && n_tokens_q >= 16
+                && n_head_kv > 0
+                && (n_head % n_head_kv == 0)
+                && ((n_head / n_head_kv) % 4 == 0)
+            {
+                let nt_i = n_tokens_q as i32;
+                let mut wmma_args: [*mut c_void; 14] = [
+                    &q as *const _ as *mut c_void,
+                    &k_pages as *const _ as *mut c_void,
+                    &v_pages as *const _ as *mut c_void,
+                    &k_scales as *const _ as *mut c_void,
+                    &v_scales as *const _ as *mut c_void,
+                    &block_table as *const _ as *mut c_void,
+                    &seq_len as *const _ as *mut c_void,
+                    &page_size as *const _ as *mut c_void,
+                    &n_head as *const _ as *mut c_void,
+                    &n_head_kv as *const _ as *mut c_void,
+                    &kq_scale as *const _ as *mut c_void,
+                    &start_pos as *const _ as *mut c_void,
+                    &nt_i as *const _ as *mut c_void,
+                    &out as *const _ as *mut c_void,
+                ];
+                return unsafe {
+                    self.attn_prefill_gqa_wmma_fp8_gfx12.launch(
+                        (n_tokens_q.div_ceil(16), (n_head as u32) / 4, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        &mut wmma_args,
+                    )
+                };
+            }
+            if active_mask.is_null()
+                && page_size == 16
+                && (1..=FLASH_DECODE_MAX_TOK_Q as u32).contains(&n_tokens_q)
+                && n_head_kv > 0
+                && n_head <= FLASH_DECODE_MAX_HEADS as i32
+                && n_head == n_head_kv * 8
+                && seq_len > 0
+            {
+                let total_pages = (seq_len as u32).div_ceil(16);
+                let pages_per_split = total_pages
+                    .div_ceil(FLASH_DECODE_MAX_SPLITS as u32)
+                    .max(2);
+                let num_splits = total_pages.div_ceil(pages_per_split).max(1);
+                let nt_i = n_tokens_q as i32;
+                let pps_i = pages_per_split as i32;
+                let ns_i = num_splits as i32;
+                let p_acc = self.flash_decode_ws.partial_acc.as_ptr() as *mut f32;
+                let p_ml = self.flash_decode_ws.partial_ml.as_ptr() as *mut f32;
+
+                let mut split_args: [*mut c_void; 17] = [
+                    &q as *const _ as *mut c_void,
+                    &k_pages as *const _ as *mut c_void,
+                    &v_pages as *const _ as *mut c_void,
+                    &k_scales as *const _ as *mut c_void,
+                    &v_scales as *const _ as *mut c_void,
+                    &block_table as *const _ as *mut c_void,
+                    &seq_len as *const _ as *mut c_void,
+                    &n_head as *const _ as *mut c_void,
+                    &n_head_kv as *const _ as *mut c_void,
+                    &kq_scale as *const _ as *mut c_void,
+                    &start_pos as *const _ as *mut c_void,
+                    &nt_i as *const _ as *mut c_void,
+                    &pps_i as *const _ as *mut c_void,
+                    &ns_i as *const _ as *mut c_void,
+                    &p_acc as *const _ as *mut c_void,
+                    &p_ml as *const _ as *mut c_void,
+                    &out as *const _ as *mut c_void,
+                ];
+                unsafe {
+                    self.attn_gqa_flash_decode_split_fp8_gfx12.launch(
+                        (num_splits, (n_head_kv as u32) * n_tokens_q, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut split_args,
+                    )?;
+                }
+                if num_splits > 1 {
+                    let p_acc_c = p_acc as *const f32;
+                    let p_ml_c = p_ml as *const f32;
+                    let mut red_args: [*mut c_void; 6] = [
+                        &p_acc_c as *const _ as *mut c_void,
+                        &p_ml_c as *const _ as *mut c_void,
+                        &n_head as *const _ as *mut c_void,
+                        &nt_i as *const _ as *mut c_void,
+                        &ns_i as *const _ as *mut c_void,
+                        &out as *const _ as *mut c_void,
+                    ];
+                    unsafe {
+                        self.attn_flash_decode_reduce_f32.launch(
+                            (n_head as u32, n_tokens_q, 1),
+                            (32, 1, 1),
+                            0,
+                            stream,
+                            &mut red_args,
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+
+            let block_x = if active_mask.is_null() { 128 } else { 32 };
+            unsafe {
+                self.attn_dkq256_fp8_wave32.launch(
+                    (n_head as u32, n_tokens_q, 1),
+                    (block_x, 1, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )
+            }
+        } else {
+            unsafe {
+                self.attn_dkq256_fp8_f32.launch(
+                    (n_head as u32, n_tokens_q, 1),
+                    (head_dim as u32, 1, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_pool_keys(
+        &self,
+        stream: &HipStream,
+        k_raw: *const f32,
+        k_norm_w: *const f32,
+        k_pooled: *mut f32,
+        seq_len: i32,
+        kpool: i32,
+        idx_dim: i32,
+        rope_dim: i32,
+        freq_base: f32,
+        eps: f32,
+    ) -> Result<(), HipError> {
+        let n_pool = (seq_len / kpool).max(1) as u32;
+        let mut args: [*mut c_void; 9] = [
+            &k_raw as *const _ as *mut c_void,
+            &k_norm_w as *const _ as *mut c_void,
+            &k_pooled as *const _ as *mut c_void,
+            &seq_len as *const _ as *mut c_void,
+            &kpool as *const _ as *mut c_void,
+            &idx_dim as *const _ as *mut c_void,
+            &rope_dim as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+            &eps as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.qsa_pool_keys_f32
+                .launch((n_pool, 1, 1), (idx_dim as u32, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_select_mask(
+        &self,
+        stream: &HipStream,
+        q_idx: *const f32,
+        k_pooled: *const f32,
+        scores_scratch: *mut f32,
+        active_mask: *mut u8,
+        seq_len: i32,
+        kpool: i32,
+        n_pool: i32,
+        n_idx_h: i32,
+        idx_dim: i32,
+        top_k_cells: i32,
+        start_pos: i32,
+        n_tokens_q: u32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 11] = [
+            &q_idx as *const _ as *mut c_void,
+            &k_pooled as *const _ as *mut c_void,
+            &scores_scratch as *const _ as *mut c_void,
+            &active_mask as *const _ as *mut c_void,
+            &seq_len as *const _ as *mut c_void,
+            &kpool as *const _ as *mut c_void,
+            &n_pool as *const _ as *mut c_void,
+            &n_idx_h as *const _ as *mut c_void,
+            &idx_dim as *const _ as *mut c_void,
+            &top_k_cells as *const _ as *mut c_void,
+            &start_pos as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.qsa_select_mask_u8
+                .launch((n_tokens_q, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_quant_simt(
+        &self,
+        stream: &HipStream,
+        w: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        n_rows: i32,
+        n_cols: i32,
+        qt: QuantType,
+        n_tokens: u32,
+    ) -> Result<(), HipError> {
+        let row_bytes = qt.row_bytes(n_cols as usize);
+        let q_code = qt as i32;
+        let blocks_x = (n_rows as u32).div_ceil(4);
+        let mut args: [*mut c_void; 7] = [
+            &w as *const _ as *mut c_void,
+            &x as *const _ as *mut c_void,
+            &y as *const _ as *mut c_void,
+            &n_rows as *const _ as *mut c_void,
+            &n_cols as *const _ as *mut c_void,
+            &row_bytes as *const _ as *mut c_void,
+            &q_code as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.gemm_quant_f32
+                .launch((blocks_x, n_tokens, 1), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_quant_wmma(
+        &self,
+        stream: &HipStream,
+        w: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        n_rows: i32,
+        n_cols: i32,
+        qt: QuantType,
+        n_tokens: u32,
+    ) -> Result<(), HipError> {
+        let row_bytes = qt.row_bytes(n_cols as usize);
+        let q_code = qt as i32;
+        let nt_i = n_tokens as i32;
+        let mut args: [*mut c_void; 8] = [
+            &w as *const _ as *mut c_void,
+            &x as *const _ as *mut c_void,
+            &y as *const _ as *mut c_void,
+            &n_rows as *const _ as *mut c_void,
+            &n_cols as *const _ as *mut c_void,
+            &row_bytes as *const _ as *mut c_void,
+            &q_code as *const _ as *mut c_void,
+            &nt_i as *const _ as *mut c_void,
+        ];
+        if n_tokens < 64 || n_rows < 64 {
+            let bx = (n_rows as u32).div_ceil(32);
+            let by = n_tokens.div_ceil(32);
+            unsafe {
+                self.gemm_quant_wmma_32x32
+                    .launch((bx, by, 1), (128, 1, 1), 0, stream, &mut args)
+            }
+        } else {
+            let bx = (n_rows as u32).div_ceil(64);
+            let by = n_tokens.div_ceil(64);
+            if (n_cols % 32) == 0 {
+                let spec_func = match qt {
+                    QuantType::Q4_K => Some(&self.gemm_wmma_64x64_q4k),
+                    QuantType::Q5_K => Some(&self.gemm_wmma_64x64_q5k),
+                    QuantType::Q6_K => Some(&self.gemm_wmma_64x64_q6k),
+                    QuantType::Q8_0 => Some(&self.gemm_wmma_64x64_q8_0),
+                    QuantType::IQ4_XS => Some(&self.gemm_wmma_64x64_iq4xs),
+                    QuantType::BF16 => Some(&self.gemm_wmma_64x64_bf16),
+                    _ => None,
+                };
+                if let Some(func) = spec_func {
+                    let sby = if n_tokens > 128 {
+                        n_tokens.div_ceil(128)
+                    } else {
+                        n_tokens.div_ceil(64)
+                    };
+                    let mut sargs: [*mut c_void; 7] = [
+                        &w as *const _ as *mut c_void,
+                        &x as *const _ as *mut c_void,
+                        &y as *const _ as *mut c_void,
+                        &n_rows as *const _ as *mut c_void,
+                        &n_cols as *const _ as *mut c_void,
+                        &row_bytes as *const _ as *mut c_void,
+                        &nt_i as *const _ as *mut c_void,
+                    ];
+                    return unsafe { func.launch((bx, sby, 1), (256, 1, 1), 0, stream, &mut sargs) };
+                }
+            }
+            unsafe {
+                self.gemm_quant_wmma_64x64
+                    .launch((bx, by, 1), (256, 1, 1), 0, stream, &mut args)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_quant(
+        &self,
+        stream: &HipStream,
+        w: *const u8,
+        x: *const f32,
+        y: *mut f32,
+        n_rows: i32,
+        n_cols: i32,
+        qt: QuantType,
+        n_tokens: u32,
+    ) -> Result<(), HipError> {
+        if n_tokens == 0 || n_rows == 0 {
+            return Ok(());
+        }
+        if n_tokens <= 8 && n_rows <= 256 && n_cols >= 2048 && (n_cols % 8 == 0) {
+            let row_bytes = qt.row_bytes(n_cols as usize);
+            let nt_i = n_tokens as i32;
+            let spec_func = match qt {
+                QuantType::BF16 => Some(match n_tokens {
+                    1 => &self.gemm_splitk_bf16_mt1,
+                    2 => &self.gemm_splitk_bf16_mt2,
+                    3..=5 => &self.gemm_splitk_bf16_mt4,
+                    _ => &self.gemm_splitk_bf16_mt8,
+                }),
+                QuantType::Q8_0 => Some(match n_tokens {
+                    1 => &self.gemm_splitk_q8_0_mt1,
+                    2 => &self.gemm_splitk_q8_0_mt2,
+                    3..=5 => &self.gemm_splitk_q8_0_mt4,
+                    _ => &self.gemm_splitk_q8_0_mt8,
+                }),
+                QuantType::Q6_K => Some(match n_tokens {
+                    1 => &self.gemm_splitk_q6k_mt1,
+                    2 => &self.gemm_splitk_q6k_mt2,
+                    3..=5 => &self.gemm_splitk_q6k_mt4,
+                    _ => &self.gemm_splitk_q6k_mt8,
+                }),
+                _ => None,
+            };
+            if let Some(func) = spec_func {
+                let mut args: [*mut c_void; 7] = [
+                    &w as *const _ as *mut c_void,
+                    &x as *const _ as *mut c_void,
+                    &y as *const _ as *mut c_void,
+                    &n_rows as *const _ as *mut c_void,
+                    &n_cols as *const _ as *mut c_void,
+                    &row_bytes as *const _ as *mut c_void,
+                    &nt_i as *const _ as *mut c_void,
+                ];
+                return unsafe { func.launch((n_rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) };
+            }
+            let q_code = qt as i32;
+            let mut args: [*mut c_void; 8] = [
+                &w as *const _ as *mut c_void,
+                &x as *const _ as *mut c_void,
+                &y as *const _ as *mut c_void,
+                &n_rows as *const _ as *mut c_void,
+                &n_cols as *const _ as *mut c_void,
+                &row_bytes as *const _ as *mut c_void,
+                &q_code as *const _ as *mut c_void,
+                &nt_i as *const _ as *mut c_void,
+            ];
+            let func = if n_tokens == 1 {
+                &self.gemm_quant_splitk_mt1_f32
+            } else {
+                &self.gemm_quant_splitk_mt8_f32
+            };
+            return unsafe { func.launch((n_rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) };
+        }
+        if n_tokens <= 8 && n_rows > 256 && (n_cols % 8 == 0) {
+            let spec_func = match (qt, n_tokens) {
+                (QuantType::Q4_K, 1) => Some(&self.gemm_q4k_mt1),
+                (QuantType::Q4_K, 2) => Some(&self.gemm_q4k_mt2),
+                (QuantType::Q4_K, 3..=5) => Some(&self.gemm_q4k_mt4),
+                (QuantType::Q4_K, 6..=8) => Some(&self.gemm_q4k_mt8),
+                (QuantType::Q5_K, 1) => Some(&self.gemm_q5k_mt1),
+                (QuantType::Q5_K, 2) => Some(&self.gemm_q5k_mt2),
+                (QuantType::Q5_K, 3..=5) => Some(&self.gemm_q5k_mt4),
+                (QuantType::Q5_K, 6..=8) => Some(&self.gemm_q5k_mt8),
+                (QuantType::Q6_K, 1) => Some(&self.gemm_q6k_mt1),
+                (QuantType::Q6_K, 2) => Some(&self.gemm_q6k_mt2),
+                (QuantType::Q6_K, 3..=5) => Some(&self.gemm_q6k_mt4),
+                (QuantType::Q6_K, 6..=8) => Some(&self.gemm_q6k_mt8),
+                (QuantType::Q8_0, 1) => Some(&self.gemm_q8_0_mt1),
+                (QuantType::Q8_0, 2) => Some(&self.gemm_q8_0_mt2),
+                (QuantType::Q8_0, 3..=5) => Some(&self.gemm_q8_0_mt4),
+                (QuantType::Q8_0, 6..=8) => Some(&self.gemm_q8_0_mt8),
+                (QuantType::IQ4_XS, 1) => Some(&self.gemm_iq4xs_mt1),
+                (QuantType::IQ4_XS, 2) => Some(&self.gemm_iq4xs_mt2),
+                (QuantType::IQ4_XS, 3..=5) => Some(&self.gemm_iq4xs_mt4),
+                (QuantType::IQ4_XS, 6..=8) => Some(&self.gemm_iq4xs_mt8),
+                (QuantType::BF16, 1) => Some(&self.gemm_bf16_mt1),
+                (QuantType::BF16, 2) => Some(&self.gemm_bf16_mt2),
+                (QuantType::BF16, 3..=5) => Some(&self.gemm_bf16_mt4),
+                (QuantType::BF16, 6..=8) => Some(&self.gemm_bf16_mt8),
+                _ => None,
+            };
+            if let Some(func) = spec_func {
+                let row_bytes = qt.row_bytes(n_cols as usize);
+                let nt_i = n_tokens as i32;
+                let blocks_x = (n_rows as u32).div_ceil(8);
+                let mut args: [*mut c_void; 7] = [
+                    &w as *const _ as *mut c_void,
+                    &x as *const _ as *mut c_void,
+                    &y as *const _ as *mut c_void,
+                    &n_rows as *const _ as *mut c_void,
+                    &n_cols as *const _ as *mut c_void,
+                    &row_bytes as *const _ as *mut c_void,
+                    &nt_i as *const _ as *mut c_void,
+                ];
+                return unsafe { func.launch((blocks_x, 1, 1), (128, 1, 1), 0, stream, &mut args) };
+            }
+        }
+        if n_tokens <= 16 && (n_cols % 8 == 0) {
+            let row_bytes = qt.row_bytes(n_cols as usize);
+            let q_code = qt as i32;
+            let nt_i = n_tokens as i32;
+            let blocks_x = (n_rows as u32).div_ceil(4);
+            let mut args: [*mut c_void; 8] = [
+                &w as *const _ as *mut c_void,
+                &x as *const _ as *mut c_void,
+                &y as *const _ as *mut c_void,
+                &n_rows as *const _ as *mut c_void,
+                &n_cols as *const _ as *mut c_void,
+                &row_bytes as *const _ as *mut c_void,
+                &q_code as *const _ as *mut c_void,
+                &nt_i as *const _ as *mut c_void,
+            ];
+            let func = if n_tokens == 1 {
+                &self.gemm_quant_mt1_f32
+            } else if n_tokens <= 5 {
+                &self.gemm_quant_mt4_f32
+            } else if n_tokens <= 8 {
+                &self.gemm_quant_mt8_f32
+            } else {
+                &self.gemm_quant_mt16_f32
+            };
+            return unsafe { func.launch((blocks_x, 1, 1), (128, 1, 1), 0, stream, &mut args) };
+        }
+        if n_tokens > 16 && n_rows >= 1 && (n_cols & 31) == 0 {
+            return self.gemm_quant_wmma(stream, w, x, y, n_rows, n_cols, qt, n_tokens);
+        }
+        self.gemm_quant_simt(stream, w, x, y, n_rows, n_cols, qt, n_tokens)
+    }
+
+    pub fn embed_gather(
+        &self,
+        stream: &HipStream,
+        tok_embd: *const u8,
+        token_ids: *const i32,
+        out: *mut f32,
+        n_embd: i32,
+        qt: QuantType,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        let row_bytes = qt.row_bytes(n_embd as usize);
+        let q_code = qt as i32;
+        let mut args: [*mut c_void; 7] = [
+            &tok_embd as *const _ as *mut c_void,
+            &token_ids as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &row_bytes as *const _ as *mut c_void,
+            &q_code as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.embed_gather_f32
+                .launch((n_tokens as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn moe_topk_softmax(
+        &self,
+        stream: &HipStream,
+        logits: *const f32,
+        top_idx: *mut i32,
+        top_wts: *mut f32,
+        n_experts: i32,
+        top_k: i32,
+        n_tokens: u32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 5] = [
+            &logits as *const _ as *mut c_void,
+            &top_idx as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &n_experts as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+        ];
+        if n_experts <= 1024 && top_k <= 32 {
+            unsafe {
+                self.moe_topk_softmax_f32
+                    .launch((n_tokens, 1, 1), (32, 1, 1), 0, stream, &mut args)
+            }
+        } else {
+            unsafe {
+                self.moe_topk_softmax_large_f32
+                    .launch((n_tokens, 1, 1), (256, 1, 1), 0, stream, &mut args)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gate_up_resident(
+        &self,
+        stream: &HipStream,
+        w_gate_gpu: *const u8,
+        w_up_gpu: *const u8,
+        exp_to_slot: *const i32,
+        top_idx: *const i32,
+        x: *const f32,
+        hidden_buf: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        top_k: i32,
+        qt_gate: QuantType,
+        qt_up: QuantType,
+        n_tokens: u32,
+    ) -> Result<(), HipError> {
+        let rb_g = qt_gate.row_bytes(n_embd as usize);
+        let rb_u = qt_up.row_bytes(n_embd as usize);
+        let cg = qt_gate as i32;
+        let cu = qt_up as i32;
+        let blocks_x = (n_ff as u32).div_ceil(4);
+        let mut args: [*mut c_void; 13] = [
+            &w_gate_gpu as *const _ as *mut c_void,
+            &w_up_gpu as *const _ as *mut c_void,
+            &exp_to_slot as *const _ as *mut c_void,
+            &top_idx as *const _ as *mut c_void,
+            &x as *const _ as *mut c_void,
+            &hidden_buf as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_ff as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+            &rb_g as *const _ as *mut c_void,
+            &rb_u as *const _ as *mut c_void,
+            &cg as *const _ as *mut c_void,
+            &cu as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_gate_up_resident_f32.launch(
+                (blocks_x, top_k as u32, n_tokens),
+                (128, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_resident_accum(
+        &self,
+        stream: &HipStream,
+        w_down_gpu: *const u8,
+        exp_to_slot: *const i32,
+        top_idx: *const i32,
+        top_wts: *const f32,
+        hidden_buf: *const f32,
+        moe_out: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        top_k: i32,
+        qt_down: QuantType,
+        n_tokens: u32,
+    ) -> Result<(), HipError> {
+        let rb_d = qt_down.row_bytes(n_ff as usize);
+        let cd = qt_down as i32;
+        let blocks_x = (n_embd as u32).div_ceil(4);
+        let mut args: [*mut c_void; 11] = [
+            &w_down_gpu as *const _ as *mut c_void,
+            &exp_to_slot as *const _ as *mut c_void,
+            &top_idx as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &hidden_buf as *const _ as *mut c_void,
+            &moe_out as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_ff as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+            &rb_d as *const _ as *mut c_void,
+            &cd as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_down_resident_accum_f32.launch(
+                (blocks_x, n_tokens, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_build_buckets(
+        &self,
+        stream: &HipStream,
+        top_idx: *const i32,
+        exp_to_slot: *const i32,
+        active_slots: *mut i32,
+        bucket_offsets: *mut i32,
+        bucket_assigns: *mut i32,
+        d_n_active: *mut i32,
+        d_miss_count: *mut i32,
+        n_assigns: i32,
+        n_experts: i32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 9] = [
+            &top_idx as *const _ as *mut c_void,
+            &exp_to_slot as *const _ as *mut c_void,
+            &active_slots as *const _ as *mut c_void,
+            &bucket_offsets as *const _ as *mut c_void,
+            &bucket_assigns as *const _ as *mut c_void,
+            &d_n_active as *const _ as *mut c_void,
+            &d_miss_count as *const _ as *mut c_void,
+            &n_assigns as *const _ as *mut c_void,
+            &n_experts as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_build_buckets_i32
+                .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gate_up_bucketed(
+        &self,
+        stream: &HipStream,
+        w_gate_gpu: *const u8,
+        gate_exp_stride: usize,
+        w_up_gpu: *const u8,
+        up_exp_stride: usize,
+        active_slots: *const i32,
+        bucket_offsets: *const i32,
+        bucket_assigns: *const i32,
+        d_n_active: *const i32,
+        x: *const f32,
+        hidden_buf: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        top_k: i32,
+        qt_gate: QuantType,
+        qt_up: QuantType,
+        max_buckets: u32,
+        max_m: i32,
+    ) -> Result<(), HipError> {
+        let rb_g = qt_gate.row_bytes(n_embd as usize);
+        let rb_u = qt_up.row_bytes(n_embd as usize);
+        let blocks_x = (n_ff as u32).div_ceil(4);
+        let spec_func = if qt_gate == qt_up && (n_embd % 8 == 0) {
+            match qt_gate {
+                QuantType::IQ3_S => Some(&self.moe_gate_up_bkt_iq3s),
+                QuantType::IQ3_XXS => Some(&self.moe_gate_up_bkt_iq3xxs),
+                QuantType::IQ2_S => Some(&self.moe_gate_up_bkt_iq2s),
+                QuantType::Q2_0 => Some(&self.moe_gate_up_bkt_q2_0),
+                QuantType::IQ4_XS => Some(&self.moe_gate_up_bkt_iq4xs),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(func) = spec_func {
+            let spec_bx = (n_ff as u32).div_ceil(8);
+            let mut args: [*mut c_void; 16] = [
+                &w_gate_gpu as *const _ as *mut c_void,
+                &gate_exp_stride as *const _ as *mut c_void,
+                &w_up_gpu as *const _ as *mut c_void,
+                &up_exp_stride as *const _ as *mut c_void,
+                &active_slots as *const _ as *mut c_void,
+                &bucket_offsets as *const _ as *mut c_void,
+                &bucket_assigns as *const _ as *mut c_void,
+                &d_n_active as *const _ as *mut c_void,
+                &x as *const _ as *mut c_void,
+                &hidden_buf as *const _ as *mut c_void,
+                &n_embd as *const _ as *mut c_void,
+                &n_ff as *const _ as *mut c_void,
+                &top_k as *const _ as *mut c_void,
+                &rb_g as *const _ as *mut c_void,
+                &rb_u as *const _ as *mut c_void,
+                &max_m as *const _ as *mut c_void,
+            ];
+            return unsafe { func.launch((spec_bx, max_buckets, 1), (128, 1, 1), 0, stream, &mut args) };
+        }
+        let cg = qt_gate as i32;
+        let cu = qt_up as i32;
+        let mut args: [*mut c_void; 18] = [
+            &w_gate_gpu as *const _ as *mut c_void,
+            &gate_exp_stride as *const _ as *mut c_void,
+            &w_up_gpu as *const _ as *mut c_void,
+            &up_exp_stride as *const _ as *mut c_void,
+            &active_slots as *const _ as *mut c_void,
+            &bucket_offsets as *const _ as *mut c_void,
+            &bucket_assigns as *const _ as *mut c_void,
+            &d_n_active as *const _ as *mut c_void,
+            &x as *const _ as *mut c_void,
+            &hidden_buf as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_ff as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+            &rb_g as *const _ as *mut c_void,
+            &rb_u as *const _ as *mut c_void,
+            &cg as *const _ as *mut c_void,
+            &cu as *const _ as *mut c_void,
+            &max_m as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_gate_up_bucketed_f32
+                .launch((blocks_x, max_buckets, 1), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_wmma_gate_up_bucketed(
+        &self,
+        stream: &HipStream,
+        w_gate_gpu: *const u8,
+        gate_exp_stride: usize,
+        w_up_gpu: *const u8,
+        up_exp_stride: usize,
+        active_slots: *const i32,
+        bucket_offsets: *const i32,
+        bucket_assigns: *const i32,
+        d_n_active: *const i32,
+        x: *const f32,
+        hidden_buf: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        top_k: i32,
+        qt_gate: QuantType,
+        qt_up: QuantType,
+        max_buckets: u32,
+        min_m: i32,
+        max_m_cap: u32,
+    ) -> Result<(), HipError> {
+        let rb_g = qt_gate.row_bytes(n_embd as usize);
+        let rb_u = qt_up.row_bytes(n_embd as usize);
+        let blocks_x = (n_ff as u32).div_ceil(32);
+        let spec_func = if qt_gate == qt_up && (n_embd % 32 == 0) {
+            match qt_gate {
+                QuantType::IQ3_XXS => Some(&self.moe_wmma_gu_iq3xxs),
+                QuantType::IQ2_S => Some(&self.moe_wmma_gu_iq2s),
+                QuantType::IQ3_S => Some(&self.moe_wmma_gu_iq3s),
+                QuantType::Q2_0 => Some(&self.moe_wmma_gu_q2_0),
+                QuantType::IQ4_XS => Some(&self.moe_wmma_gu_iq4xs),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(func) = spec_func {
+            let spec_bx = (n_ff as u32).div_ceil(64);
+            let tiles_z = max_m_cap.max(1).div_ceil(128);
+            let mut sargs: [*mut c_void; 16] = [
+                &w_gate_gpu as *const _ as *mut c_void,
+                &gate_exp_stride as *const _ as *mut c_void,
+                &w_up_gpu as *const _ as *mut c_void,
+                &up_exp_stride as *const _ as *mut c_void,
+                &active_slots as *const _ as *mut c_void,
+                &bucket_offsets as *const _ as *mut c_void,
+                &bucket_assigns as *const _ as *mut c_void,
+                &d_n_active as *const _ as *mut c_void,
+                &x as *const _ as *mut c_void,
+                &hidden_buf as *const _ as *mut c_void,
+                &n_embd as *const _ as *mut c_void,
+                &n_ff as *const _ as *mut c_void,
+                &top_k as *const _ as *mut c_void,
+                &rb_g as *const _ as *mut c_void,
+                &rb_u as *const _ as *mut c_void,
+                &min_m as *const _ as *mut c_void,
+            ];
+            return unsafe { func.launch((spec_bx, max_buckets, tiles_z), (256, 1, 1), 0, stream, &mut sargs) };
+        }
+        let cg = qt_gate as i32;
+        let cu = qt_up as i32;
+        let tiles_z = max_m_cap.max(1).div_ceil(32);
+        let mut args: [*mut c_void; 18] = [
+            &w_gate_gpu as *const _ as *mut c_void,
+            &gate_exp_stride as *const _ as *mut c_void,
+            &w_up_gpu as *const _ as *mut c_void,
+            &up_exp_stride as *const _ as *mut c_void,
+            &active_slots as *const _ as *mut c_void,
+            &bucket_offsets as *const _ as *mut c_void,
+            &bucket_assigns as *const _ as *mut c_void,
+            &d_n_active as *const _ as *mut c_void,
+            &x as *const _ as *mut c_void,
+            &hidden_buf as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_ff as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+            &rb_g as *const _ as *mut c_void,
+            &rb_u as *const _ as *mut c_void,
+            &cg as *const _ as *mut c_void,
+            &cu as *const _ as *mut c_void,
+            &min_m as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_wmma_gate_up_bucketed_gfx12
+                .launch((blocks_x, max_buckets, tiles_z), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_bucketed_write(
+        &self,
+        stream: &HipStream,
+        w_down_gpu: *const u8,
+        down_exp_stride: usize,
+        active_slots: *const i32,
+        bucket_offsets: *const i32,
+        bucket_assigns: *const i32,
+        d_n_active: *const i32,
+        top_wts: *const f32,
+        hidden_buf: *const f32,
+        out_tmp: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        qt_down: QuantType,
+        max_buckets: u32,
+    ) -> Result<(), HipError> {
+        let rb_d = qt_down.row_bytes(n_ff as usize);
+        let blocks_x = (n_embd as u32).div_ceil(4);
+        let spec_func = if (n_ff % 128) == 0 {
+            match qt_down {
+                QuantType::IQ3_S => Some(&self.moe_down_bkt_w_iq3s),
+                QuantType::IQ4_NL => Some(&self.moe_down_bkt_w_iq4nl),
+                QuantType::Q2_0 => Some(&self.moe_down_bkt_w_q2_0),
+                QuantType::IQ3_XXS => Some(&self.moe_down_bkt_w_iq3xxs),
+                QuantType::IQ2_S => Some(&self.moe_down_bkt_w_iq2s),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(func) = spec_func {
+            let spec_bx = (n_embd as u32).div_ceil(16);
+            let mut args: [*mut c_void; 12] = [
+                &w_down_gpu as *const _ as *mut c_void,
+                &down_exp_stride as *const _ as *mut c_void,
+                &active_slots as *const _ as *mut c_void,
+                &bucket_offsets as *const _ as *mut c_void,
+                &bucket_assigns as *const _ as *mut c_void,
+                &d_n_active as *const _ as *mut c_void,
+                &top_wts as *const _ as *mut c_void,
+                &hidden_buf as *const _ as *mut c_void,
+                &out_tmp as *const _ as *mut c_void,
+                &n_embd as *const _ as *mut c_void,
+                &n_ff as *const _ as *mut c_void,
+                &rb_d as *const _ as *mut c_void,
+            ];
+            return unsafe { func.launch((spec_bx, max_buckets, 1), (128, 1, 1), 0, stream, &mut args) };
+        }
+        let cd = qt_down as i32;
+        let mut args: [*mut c_void; 13] = [
+            &w_down_gpu as *const _ as *mut c_void,
+            &down_exp_stride as *const _ as *mut c_void,
+            &active_slots as *const _ as *mut c_void,
+            &bucket_offsets as *const _ as *mut c_void,
+            &bucket_assigns as *const _ as *mut c_void,
+            &d_n_active as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &hidden_buf as *const _ as *mut c_void,
+            &out_tmp as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_ff as *const _ as *mut c_void,
+            &rb_d as *const _ as *mut c_void,
+            &cd as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_down_bucketed_write_f32
+                .launch((blocks_x, max_buckets, 1), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn moe_reduce_topk(
+        &self,
+        stream: &HipStream,
+        out_tmp: *const f32,
+        top_idx: *const i32,
+        exp_to_slot: *const i32,
+        moe_out: *mut f32,
+        n_embd: i32,
+        top_k: i32,
+        n_tokens: u32,
+    ) -> Result<(), HipError> {
+        let blocks_x = (n_embd as u32).div_ceil(256);
+        let mut args: [*mut c_void; 6] = [
+            &out_tmp as *const _ as *mut c_void,
+            &top_idx as *const _ as *mut c_void,
+            &exp_to_slot as *const _ as *mut c_void,
+            &moe_out as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_reduce_topk_f32
+                .launch((blocks_x, n_tokens, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_bucketed_atomic(
+        &self,
+        stream: &HipStream,
+        w_down_gpu: *const u8,
+        down_exp_stride: usize,
+        active_slots: *const i32,
+        bucket_offsets: *const i32,
+        bucket_assigns: *const i32,
+        d_n_active: *const i32,
+        top_wts: *const f32,
+        hidden_buf: *const f32,
+        moe_out: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        top_k: i32,
+        qt_down: QuantType,
+        max_buckets: u32,
+        max_m: i32,
+    ) -> Result<(), HipError> {
+        let rb_d = qt_down.row_bytes(n_ff as usize);
+        let spec_func = if (n_ff % 128) == 0 {
+            match qt_down {
+                QuantType::IQ3_S => Some(&self.moe_down_bkt_a_iq3s),
+                QuantType::IQ4_NL => Some(&self.moe_down_bkt_a_iq4nl),
+                QuantType::Q2_0 => Some(&self.moe_down_bkt_a_q2_0),
+                QuantType::IQ3_XXS => Some(&self.moe_down_bkt_a_iq3xxs),
+                QuantType::IQ2_S => Some(&self.moe_down_bkt_a_iq2s),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(func) = spec_func {
+            let spec_bx = (n_embd as u32).div_ceil(16);
+            let mut sargs: [*mut c_void; 14] = [
+                &w_down_gpu as *const _ as *mut c_void,
+                &down_exp_stride as *const _ as *mut c_void,
+                &active_slots as *const _ as *mut c_void,
+                &bucket_offsets as *const _ as *mut c_void,
+                &bucket_assigns as *const _ as *mut c_void,
+                &d_n_active as *const _ as *mut c_void,
+                &top_wts as *const _ as *mut c_void,
+                &hidden_buf as *const _ as *mut c_void,
+                &moe_out as *const _ as *mut c_void,
+                &n_embd as *const _ as *mut c_void,
+                &n_ff as *const _ as *mut c_void,
+                &top_k as *const _ as *mut c_void,
+                &rb_d as *const _ as *mut c_void,
+                &max_m as *const _ as *mut c_void,
+            ];
+            return unsafe { func.launch((spec_bx, max_buckets, 1), (128, 1, 1), 0, stream, &mut sargs) };
+        }
+        let cd = qt_down as i32;
+        let blocks_x = (n_embd as u32).div_ceil(4);
+        let mut args: [*mut c_void; 15] = [
+            &w_down_gpu as *const _ as *mut c_void,
+            &down_exp_stride as *const _ as *mut c_void,
+            &active_slots as *const _ as *mut c_void,
+            &bucket_offsets as *const _ as *mut c_void,
+            &bucket_assigns as *const _ as *mut c_void,
+            &d_n_active as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &hidden_buf as *const _ as *mut c_void,
+            &moe_out as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_ff as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+            &rb_d as *const _ as *mut c_void,
+            &cd as *const _ as *mut c_void,
+            &max_m as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_down_bucketed_atomic_f32
+                .launch((blocks_x, max_buckets, 1), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_wmma_down_bucketed_atomic(
+        &self,
+        stream: &HipStream,
+        w_down_gpu: *const u8,
+        down_exp_stride: usize,
+        active_slots: *const i32,
+        bucket_offsets: *const i32,
+        bucket_assigns: *const i32,
+        d_n_active: *const i32,
+        top_wts: *const f32,
+        hidden_buf: *const f32,
+        moe_out: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        top_k: i32,
+        qt_down: QuantType,
+        max_buckets: u32,
+        min_m: i32,
+        max_m_cap: u32,
+    ) -> Result<(), HipError> {
+        let rb_d = qt_down.row_bytes(n_ff as usize);
+        let blocks_x = (n_embd as u32).div_ceil(32);
+        let spec_func = if (n_ff % 32) == 0 {
+            match qt_down {
+                QuantType::IQ4_NL => Some(&self.moe_wmma_dn_iq4nl),
+                QuantType::Q2_0 => Some(&self.moe_wmma_dn_q2_0),
+                QuantType::IQ3_S => Some(&self.moe_wmma_dn_iq3s),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(func) = spec_func {
+            let spec_bx = (n_embd as u32).div_ceil(64);
+            let tiles_z = max_m_cap.max(1).div_ceil(128);
+            let mut sargs: [*mut c_void; 14] = [
+                &w_down_gpu as *const _ as *mut c_void,
+                &down_exp_stride as *const _ as *mut c_void,
+                &active_slots as *const _ as *mut c_void,
+                &bucket_offsets as *const _ as *mut c_void,
+                &bucket_assigns as *const _ as *mut c_void,
+                &d_n_active as *const _ as *mut c_void,
+                &top_wts as *const _ as *mut c_void,
+                &hidden_buf as *const _ as *mut c_void,
+                &moe_out as *const _ as *mut c_void,
+                &n_embd as *const _ as *mut c_void,
+                &n_ff as *const _ as *mut c_void,
+                &top_k as *const _ as *mut c_void,
+                &rb_d as *const _ as *mut c_void,
+                &min_m as *const _ as *mut c_void,
+            ];
+            return unsafe { func.launch((spec_bx, max_buckets, tiles_z), (256, 1, 1), 0, stream, &mut sargs) };
+        }
+        let cd = qt_down as i32;
+        let tiles_z = max_m_cap.max(1).div_ceil(32);
+        let mut args: [*mut c_void; 15] = [
+            &w_down_gpu as *const _ as *mut c_void,
+            &down_exp_stride as *const _ as *mut c_void,
+            &active_slots as *const _ as *mut c_void,
+            &bucket_offsets as *const _ as *mut c_void,
+            &bucket_assigns as *const _ as *mut c_void,
+            &d_n_active as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &hidden_buf as *const _ as *mut c_void,
+            &moe_out as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_ff as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+            &rb_d as *const _ as *mut c_void,
+            &cd as *const _ as *mut c_void,
+            &min_m as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_wmma_down_bucketed_atomic_gfx12
+                .launch((blocks_x, max_buckets, tiles_z), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn argmax(
+        &self,
+        stream: &HipStream,
+        logits: *const f32,
+        out_idx: *mut i32,
+        vocab_size: i32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 3] = [
+            &logits as *const _ as *mut c_void,
+            &out_idx as *const _ as *mut c_void,
+            &vocab_size as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.argmax_f32
+                .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn argmax_batch(
+        &self,
+        stream: &HipStream,
+        logits: *const f32,
+        out_ids: *mut i32,
+        vocab_size: i32,
+        nt: u32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 3] = [
+            &logits as *const _ as *mut c_void,
+            &out_ids as *const _ as *mut c_void,
+            &vocab_size as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.argmax_batch_f32
+                .launch((nt, 1, 1), (1024, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn argmax_mapped_prob(
+        &self,
+        stream: &HipStream,
+        logits: *const f32,
+        map_ids: *const i32,
+        out_ids: *mut i32,
+        out_probs: *mut f32,
+        vocab_size: i32,
+        nt: u32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 5] = [
+            &logits as *const _ as *mut c_void,
+            &map_ids as *const _ as *mut c_void,
+            &out_ids as *const _ as *mut c_void,
+            &out_probs as *const _ as *mut c_void,
+            &vocab_size as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.argmax_mapped_prob_f32
+                .launch((nt, 1, 1), (1024, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_pack_d2h(
+        &self,
+        stream: &HipStream,
+        d_miss: *const i32,
+        top_idx: *const i32,
+        top_wts: *const f32,
+        cur: *const f32,
+        out_u32: *mut u32,
+        topk_len: i32,
+        cur_len: i32,
+    ) -> Result<(), HipError> {
+        let total = (1 + 2 * topk_len + cur_len) as u32;
+        let blocks = total.div_ceil(256);
+        let mut args: [*mut c_void; 7] = [
+            &d_miss as *const _ as *mut c_void,
+            &top_idx as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &cur as *const _ as *mut c_void,
+            &out_u32 as *const _ as *mut c_void,
+            &topk_len as *const _ as *mut c_void,
+            &cur_len as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_pack_d2h_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn moe_pack_meta_d2h(
+        &self,
+        stream: &HipStream,
+        d_miss: *const i32,
+        top_idx: *const i32,
+        top_wts: *const f32,
+        out_u32: *mut u32,
+        topk_len: i32,
+    ) -> Result<(), HipError> {
+        let total = (1 + 2 * topk_len) as u32;
+        let blocks = total.div_ceil(256);
+        let mut args: [*mut c_void; 5] = [
+            &d_miss as *const _ as *mut c_void,
+            &top_idx as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &out_u32 as *const _ as *mut c_void,
+            &topk_len as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_pack_meta_d2h_i32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_buckets_pack(
+        &self,
+        stream: &HipStream,
+        logits: *const f32,
+        exp_to_slot: *const i32,
+        top_idx: *mut i32,
+        top_wts: *mut f32,
+        active_slots: *mut i32,
+        bucket_offsets: *mut i32,
+        bucket_assigns: *mut i32,
+        d_n_active: *mut i32,
+        d_miss_count: *mut i32,
+        out_u32: *mut u32,
+        n_experts: i32,
+        top_k: i32,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 13] = [
+            &logits as *const _ as *mut c_void,
+            &exp_to_slot as *const _ as *mut c_void,
+            &top_idx as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &active_slots as *const _ as *mut c_void,
+            &bucket_offsets as *const _ as *mut c_void,
+            &bucket_assigns as *const _ as *mut c_void,
+            &d_n_active as *const _ as *mut c_void,
+            &d_miss_count as *const _ as *mut c_void,
+            &out_u32 as *const _ as *mut c_void,
+            &n_experts as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_topk_buckets_pack_f32
+                .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn scatter_add_rows(
+        &self,
+        stream: &HipStream,
+        dst: *mut f32,
+        src_rows: *const f32,
+        tok_ids: *const i32,
+        n_embd: i32,
+        n_rows_compact: i32,
+    ) -> Result<(), HipError> {
+        if n_rows_compact <= 0 || n_embd <= 0 {
+            return Ok(());
+        }
+        let blocks_x = (n_embd as u32).div_ceil(256);
+        let mut args: [*mut c_void; 5] = [
+            &dst as *const _ as *mut c_void,
+            &src_rows as *const _ as *mut c_void,
+            &tok_ids as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_rows_compact as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.scatter_add_rows_f32
+                .launch((blocks_x, n_rows_compact as u32, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+}

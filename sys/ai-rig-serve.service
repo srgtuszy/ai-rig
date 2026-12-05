@@ -1,0 +1,18 @@
+[Unit]
+Description=AI-Rig RDNA4 Local LLM Inference Gateway (127.0.0.1:8091)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/ai-rig
+Environment="LD_LIBRARY_PATH=/opt/rocm/lib"
+ExecStart=%h/projects/ai-rig/target/release/airig-serve --config %h/projects/ai-rig/config/nodes.toml --kv-pages 8192 --recr-slots 7
+Restart=on-failure
+RestartSec=3
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+TimeoutStopSec=15
+KillSignal=SIGKILL
+
+[Install]
+WantedBy=default.target

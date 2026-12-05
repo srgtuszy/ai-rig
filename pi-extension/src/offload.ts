@@ -1,0 +1,154 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+export interface OffloadOptions {
+	cwd: string;
+	toolName: string;
+	toolCallId: string;
+	maxChars?: number;
+	headChars?: number;
+	tailChars?: number;
+	maxAnchorLines?: number;
+}
+
+export interface OffloadOutcome {
+	offloaded: boolean;
+	text: string;
+	savedPath?: string;
+	originalChars: number;
+	omittedChars: number;
+}
+
+const DEFAULT_MAX_CHARS = 20_000;
+const DEFAULT_HEAD_CHARS = 8_000;
+const DEFAULT_TAIL_CHARS = 6_000;
+const DEFAULT_MAX_ANCHORS = 24;
+
+const HIGH_SIGNAL_LINE_RE =
+	/(?:\b(?:error|exception|traceback|panic|fatal|failed|failure|segfault|sigkill|oom|denied|warning)\b|0x[0-9a-fA-F]{6,}|\bhttps?:\/\/\S+|\b127\.0\.0\.1:\d+)/i;
+
+const PI_GITIGNORE_ENTRIES = [
+	{ entry: "scratch/", matches: ["scratch/", "/scratch/", "scratch", "/scratch"] },
+	{ entry: "continuity.md", matches: ["continuity.md", "/continuity.md"] },
+] as const;
+
+export function ensurePiGitignore(cwd: string): boolean {
+	try {
+		const piDir = path.join(cwd, ".pi");
+		fs.mkdirSync(piDir, { recursive: true });
+		const gitignorePath = path.join(piDir, ".gitignore");
+
+		if (!fs.existsSync(gitignorePath)) {
+			fs.writeFileSync(gitignorePath, "scratch/\ncontinuity.md\n", { encoding: "utf8" });
+			return true;
+		}
+
+		const existing = fs.readFileSync(gitignorePath, "utf8");
+		const existingLines = new Set(existing.split(/\r?\n/).map((line) => line.trim()));
+		const missing: string[] = [];
+
+		for (const rule of PI_GITIGNORE_ENTRIES) {
+			if (!rule.matches.some((candidate) => existingLines.has(candidate))) {
+				missing.push(rule.entry);
+			}
+		}
+
+		if (missing.length > 0) {
+			const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+			fs.appendFileSync(gitignorePath, `${prefix}${missing.join("\n")}\n`, { encoding: "utf8" });
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function snapForwardNewline(text: string, target: number): number {
+	if (target >= text.length) return text.length;
+	const nl = text.lastIndexOf("\n", target);
+	return nl > target * 0.7 ? nl : target;
+}
+
+function snapBackwardNewline(text: string, startFrom: number): number {
+	if (startFrom <= 0) return 0;
+	const nl = text.indexOf("\n", startFrom);
+	return nl !== -1 && nl - startFrom < (text.length - startFrom) * 0.3 ? nl + 1 : startFrom;
+}
+
+export function shouldInspectToolForOffload(toolName: string, parentToolCallId?: string): boolean {
+	if (parentToolCallId) return false;
+	return toolName === "bash" || toolName === "powershell" || toolName.startsWith("mcp__");
+}
+
+export function offloadLargeObservation(rawText: string, opts: OffloadOptions): OffloadOutcome {
+	const envCap = Number.parseInt(process.env.PI_AIRIG_OFFLOAD_CHARS ?? "", 10);
+	const maxChars = opts.maxChars ?? (Number.isFinite(envCap) && envCap >= 4000 ? envCap : DEFAULT_MAX_CHARS);
+	const originalChars = rawText.length;
+
+	if (originalChars <= maxChars) {
+		return {
+			offloaded: false,
+			text: rawText,
+			originalChars,
+			omittedChars: 0,
+		};
+	}
+
+	const headLimit = opts.headChars ?? DEFAULT_HEAD_CHARS;
+	const tailLimit = opts.tailChars ?? DEFAULT_TAIL_CHARS;
+	const maxAnchors = opts.maxAnchorLines ?? DEFAULT_MAX_ANCHORS;
+
+	const headEnd = snapForwardNewline(rawText, headLimit);
+	const tailStart = Math.max(headEnd, snapBackwardNewline(rawText, originalChars - tailLimit));
+
+	const head = rawText.slice(0, headEnd);
+	const middle = rawText.slice(headEnd, tailStart);
+	const tail = rawText.slice(tailStart);
+
+	const anchorLines: string[] = [];
+	const seen = new Set<string>();
+	if (middle.length > 0 && maxAnchors > 0) {
+		const midLines = middle.split("\n");
+		const headLineOffset = head.split("\n").length;
+		for (let i = 0; i < midLines.length; i++) {
+			const trimmed = midLines[i].trim();
+			if (!trimmed || trimmed.length > 240) continue;
+			if (HIGH_SIGNAL_LINE_RE.test(trimmed) && !seen.has(trimmed)) {
+				seen.add(trimmed);
+				anchorLines.push(`L${headLineOffset + i}: ${trimmed}`);
+				if (anchorLines.length >= maxAnchors) break;
+			}
+		}
+	}
+
+	let savedPath: string | undefined;
+	try {
+		ensurePiGitignore(opts.cwd);
+		const scratchDir = path.join(opts.cwd, ".pi", "scratch", "tool-outputs");
+		fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
+		const safeTool = opts.toolName.replace(/[^\w.-]+/g, "_").slice(0, 32);
+		const safeId = opts.toolCallId.replace(/[^\w.-]+/g, "_").slice(-16);
+		savedPath = path.join(scratchDir, `${Date.now()}-${safeTool}-${safeId}.log`);
+		fs.writeFileSync(savedPath, rawText, { encoding: "utf8", mode: 0o600 });
+	} catch {
+		savedPath = undefined;
+	}
+
+	const omittedChars = middle.length;
+	const anchorSection =
+		anchorLines.length > 0
+			? `\n--- [High-signal lines from omitted ${omittedChars.toLocaleString()} chars] ---\n${anchorLines.join("\n")}\n--- [End high-signal lines] ---\n`
+			: `\n... [${omittedChars.toLocaleString()} middle chars omitted to preserve prefix cache] ...\n`;
+
+	const pointerFooter = savedPath
+		? `\n[pi-ai-rig: Offloaded ${originalChars.toLocaleString()} chars -> ${savedPath}. Use read(path, offset, limit) or grep on that file if exact middle lines are needed.]`
+		: `\n[pi-ai-rig: Truncated ${omittedChars.toLocaleString()} middle chars of ${originalChars.toLocaleString()} total chars.]`;
+
+	return {
+		offloaded: true,
+		text: `${head}${anchorSection}${tail}${pointerFooter}`,
+		savedPath,
+		originalChars,
+		omittedChars,
+	};
+}

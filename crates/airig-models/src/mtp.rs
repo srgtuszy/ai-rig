@@ -1,0 +1,1655 @@
+use crate::common::{GpuTensor, ModelError, run_hc_mix, run_hc_mix_opt, run_shared_expert};
+use airig_gguf::{GgufModelSet, Qwen4ExpHyperParams, TensorRef};
+use airig_grammar::{CompiledGrammar, VocabBytes};
+use airig_hip::{DeviceBuffer, HipKernels, HipStream, PinnedHostBuffer};
+use airig_scheduler::SwarmStatePool;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+pub(crate) struct MtpKvWorkBufs<'a> {
+    pub max_t: usize,
+    pub h_in_and_res_hc: &'a mut DeviceBuffer<f32>,
+    pub tok_emb: &'a mut DeviceBuffer<f32>,
+    pub cur_and_enorm: &'a mut DeviceBuffer<f32>,
+    pub fc_e_and_kv: &'a mut DeviceBuffer<f32>,
+    pub xn_and_hnorm: &'a mut DeviceBuffer<f32>,
+    pub hc_gate: &'a mut DeviceBuffer<f32>,
+    pub lo: &'a mut DeviceBuffer<f32>,
+    pub inject: &'a mut DeviceBuffer<f32>,
+    pub d_meta: &'a mut DeviceBuffer<i32>,
+    pub h_meta: &'a mut PinnedHostBuffer<i32>,
+}
+
+struct MtpScratch {
+    tok_emb: DeviceBuffer<f32>,
+    res_hc: DeviceBuffer<f32>,
+    xn: DeviceBuffer<f32>,
+    lo: DeviceBuffer<f32>,
+    hc_gate: DeviceBuffer<f32>,
+    cur: DeviceBuffer<f32>,
+    inject: DeviceBuffer<f32>,
+    q_full: DeviceBuffer<f32>,
+    q_tmp: DeviceBuffer<f32>,
+    z_gate: DeviceBuffer<f32>,
+    attn_out: DeviceBuffer<f32>,
+    router_logits: DeviceBuffer<f32>,
+    top_idx: DeviceBuffer<i32>,
+    top_wts: DeviceBuffer<f32>,
+    act_slots: DeviceBuffer<i32>,
+    bkt_offs: DeviceBuffer<i32>,
+    bkt_assigns: DeviceBuffer<i32>,
+    d_n_act: DeviceBuffer<i32>,
+    d_miss: DeviceBuffer<i32>,
+    moe_out_tmp: DeviceBuffer<f32>,
+    moe_out: DeviceBuffer<f32>,
+    shexp_gate: DeviceBuffer<f32>,
+    d_meta: DeviceBuffer<i32>,
+    h_meta: PinnedHostBuffer<i32>,
+    d_draft_out: DeviceBuffer<u32>,
+    h_draft_out: PinnedHostBuffer<u32>,
+}
+
+impl MtpScratch {
+    fn alloc(
+        hp: &Qwen4ExpHyperParams,
+        max_t: usize,
+        max_kv_pages: usize,
+    ) -> Result<(Self, usize), ModelError> {
+        let dec_t = max_t.min(8);
+        let hc_dim = hp.hc_count * hp.n_embd;
+        let q_full_dim = hp.n_head * hp.key_length * 2;
+        let q_dim = hp.n_head * hp.key_length;
+        let kv_dim = hp.n_head_kv * hp.key_length;
+        let meta_cap = 4 * 512 + 8 * max_kv_pages.max(64);
+        let fce_kv_cols = hp.n_embd.max(2 * kv_dim);
+
+        let s = Self {
+            tok_emb: DeviceBuffer::alloc(max_t * hp.n_embd)?,
+            res_hc: DeviceBuffer::alloc(max_t * hc_dim)?,
+            xn: DeviceBuffer::alloc(max_t * hc_dim.max(2 * hp.n_ff_shexp))?,
+            lo: DeviceBuffer::alloc(max_t * hp.hc_low_rank)?,
+            hc_gate: DeviceBuffer::alloc(max_t * hc_dim.max(hp.n_embd))?,
+            cur: DeviceBuffer::alloc(max_t * hp.n_embd)?,
+            inject: DeviceBuffer::alloc(max_t * hp.hc_count)?,
+            q_full: DeviceBuffer::alloc(dec_t * q_full_dim.max(hp.expert_used_count * hp.n_ff_exp))?,
+            q_tmp: DeviceBuffer::alloc(dec_t * q_dim)?,
+            z_gate: DeviceBuffer::alloc(dec_t * q_dim)?,
+            attn_out: DeviceBuffer::alloc(dec_t * q_dim)?,
+            router_logits: DeviceBuffer::alloc(dec_t * hp.expert_count)?,
+            top_idx: DeviceBuffer::alloc(dec_t * hp.expert_used_count)?,
+            top_wts: DeviceBuffer::alloc(dec_t * hp.expert_used_count)?,
+            act_slots: DeviceBuffer::alloc(hp.expert_count)?,
+            bkt_offs: DeviceBuffer::alloc(hp.expert_count + 1)?,
+            bkt_assigns: DeviceBuffer::alloc(dec_t * hp.expert_used_count)?,
+            d_n_act: DeviceBuffer::alloc(1)?,
+            d_miss: DeviceBuffer::alloc(1)?,
+            moe_out_tmp: DeviceBuffer::alloc(dec_t * hp.expert_used_count * hp.n_embd)?,
+            moe_out: DeviceBuffer::alloc(max_t * fce_kv_cols)?,
+            shexp_gate: DeviceBuffer::alloc(dec_t)?,
+            d_meta: DeviceBuffer::alloc(meta_cap)?,
+            h_meta: PinnedHostBuffer::alloc(meta_cap)?,
+            d_draft_out: DeviceBuffer::alloc(2 * dec_t)?,
+            h_draft_out: PinnedHostBuffer::alloc(2 * dec_t)?,
+        };
+        let bytes = s.tok_emb.byte_len()
+            + s.res_hc.byte_len()
+            + s.xn.byte_len()
+            + s.lo.byte_len()
+            + s.hc_gate.byte_len()
+            + s.cur.byte_len()
+            + s.inject.byte_len()
+            + s.q_full.byte_len()
+            + s.q_tmp.byte_len()
+            + s.z_gate.byte_len()
+            + s.attn_out.byte_len()
+            + s.router_logits.byte_len()
+            + s.top_idx.byte_len()
+            + s.top_wts.byte_len()
+            + s.moe_out_tmp.byte_len()
+            + s.moe_out.byte_len()
+            + s.d_meta.byte_len();
+        Ok((s, bytes))
+    }
+}
+
+struct MtpKvWeights {
+    hp_eps: f32,
+    n_embd: usize,
+    hc: usize,
+    nh: usize,
+    nh_kv: usize,
+    hd: usize,
+    rope_dim: usize,
+    rope_freq_base: f32,
+    pre_fc_norm_embd: GpuTensor,
+    pre_fc_norm_hidden: GpuTensor,
+    fc_embedding: GpuTensor,
+    fc_hidden: GpuTensor,
+    hc_attn_norm: GpuTensor,
+    hc_attn_down: GpuTensor,
+    hc_attn_up: GpuTensor,
+    hc_attn_inject: GpuTensor,
+    q_proj: GpuTensor,
+    kv_proj: GpuTensor,
+    q_norm: GpuTensor,
+    k_norm: GpuTensor,
+}
+
+impl MtpKvWeights {
+    #[allow(clippy::too_many_arguments)]
+    fn forward_kv_stage(
+        &self,
+        work: &mut MtpKvWorkBufs<'_>,
+        tokens: &[u32],
+        positions: &[i32],
+        pids: &[i32],
+        poffs: &[i32],
+        block_tbl: &[i32],
+        target_tok_embd: &GpuTensor,
+        state_pool: &mut SwarmStatePool,
+        k: &HipKernels,
+        stream: &HipStream,
+        q_full_ctx: Option<(&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>)>,
+        meta_off: usize,
+    ) -> Result<*const i32, ModelError> {
+        let nt = tokens.len();
+        assert!(nt > 0 && nt <= work.max_t);
+        let kv_only = q_full_ctx.is_none();
+
+        let np = block_tbl.len();
+        let meta_total = if kv_only { 4 * nt } else { 4 * nt + np };
+        assert!(meta_off + meta_total <= work.h_meta.as_slice().len());
+        {
+            let hm = &mut work.h_meta.as_mut_slice()[meta_off..meta_off + meta_total];
+            for (i, &t) in tokens.iter().enumerate() {
+                hm[i] = t as i32;
+            }
+            hm[nt..2 * nt].copy_from_slice(positions);
+            hm[2 * nt..3 * nt].copy_from_slice(pids);
+            hm[3 * nt..4 * nt].copy_from_slice(poffs);
+            if !kv_only {
+                hm[4 * nt..meta_total].copy_from_slice(block_tbl);
+            }
+        }
+        work.d_meta.copy_chunk_from_host(
+            meta_off,
+            &work.h_meta.as_slice()[meta_off..meta_off + meta_total],
+            stream,
+        )?;
+        let d_tok = unsafe { work.d_meta.as_ptr().add(meta_off) };
+        let d_pos = unsafe { d_tok.add(nt) };
+        let d_pids = unsafe { d_tok.add(2 * nt) };
+        let d_poffs = unsafe { d_tok.add(3 * nt) };
+        let d_tbl = unsafe { d_tok.add(4 * nt) };
+        self.forward_kv_stage_with_ptrs(
+            work,
+            nt,
+            d_tok,
+            d_pos,
+            d_pids,
+            d_poffs,
+            target_tok_embd,
+            state_pool,
+            k,
+            stream,
+            q_full_ctx,
+        )?;
+        Ok(d_tbl)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_kv_stage_with_ptrs(
+        &self,
+        work: &mut MtpKvWorkBufs<'_>,
+        nt: usize,
+        d_tok: *const i32,
+        d_pos: *const i32,
+        d_pids: *const i32,
+        d_poffs: *const i32,
+        target_tok_embd: &GpuTensor,
+        state_pool: &mut SwarmStatePool,
+        k: &HipKernels,
+        stream: &HipStream,
+        mut q_full_ctx: Option<(&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>)>,
+    ) -> Result<(), ModelError> {
+        let nt_u = nt as u32;
+        let nt_i = nt as i32;
+        let n_embd_i = self.n_embd as i32;
+        let hc_i = self.hc as i32;
+
+        // 1. Pre-FC norm + projection merge: `fc_embedding(norm(e)) + fc_hidden(norm(h_s))`
+        k.embed_gather(
+            stream,
+            target_tok_embd.as_u8_ptr(),
+            d_tok,
+            work.tok_emb.as_mut_ptr(),
+            n_embd_i,
+            target_tok_embd.qt,
+            nt_i,
+        )?;
+        k.rmsnorm_grouped(
+            stream,
+            work.tok_emb.as_ptr(),
+            self.pre_fc_norm_embd.as_f32_ptr(),
+            work.cur_and_enorm.as_mut_ptr(),
+            nt_u,
+            n_embd_i,
+            1,
+            self.hp_eps,
+        )?;
+        k.gemm_quant(
+            stream,
+            self.fc_embedding.as_u8_ptr(),
+            work.cur_and_enorm.as_ptr(),
+            work.fc_e_and_kv.as_mut_ptr(),
+            self.fc_embedding.ne1 as i32,
+            self.fc_embedding.ne0 as i32,
+            self.fc_embedding.qt,
+            nt_u,
+        )?;
+
+        k.rmsnorm_grouped(
+            stream,
+            work.h_in_and_res_hc.as_ptr(),
+            self.pre_fc_norm_hidden.as_f32_ptr(),
+            work.xn_and_hnorm.as_mut_ptr(),
+            (nt * self.hc) as u32,
+            n_embd_i,
+            hc_i,
+            self.hp_eps,
+        )?;
+        k.gemm_quant(
+            stream,
+            self.fc_hidden.as_u8_ptr(),
+            work.xn_and_hnorm.as_ptr(),
+            work.hc_gate.as_mut_ptr(),
+            self.fc_hidden.ne1 as i32,
+            self.fc_hidden.ne0 as i32,
+            self.fc_hidden.qt,
+            (nt * self.hc) as u32,
+        )?;
+        k.add_broadcast_hc(
+            stream,
+            work.fc_e_and_kv.as_ptr(),
+            work.hc_gate.as_ptr(),
+            work.h_in_and_res_hc.as_mut_ptr(),
+            n_embd_i,
+            hc_i,
+            nt_i,
+        )?;
+
+        // 2. Pre-Attention mHC mix + K/V projection (writing into dedicated `state_pool.mtp_kv_layer`)
+        run_hc_mix(
+            k,
+            stream,
+            work.h_in_and_res_hc,
+            &self.hc_attn_norm,
+            &self.hc_attn_down,
+            &self.hc_attn_up,
+            Some(&self.hc_attn_inject),
+            work.xn_and_hnorm,
+            work.lo,
+            work.hc_gate,
+            work.cur_and_enorm,
+            Some(work.inject),
+            n_embd_i,
+            hc_i,
+            nt_i,
+            self.hp_eps,
+        )?;
+
+        if let Some((ref mut q_full, _, _)) = q_full_ctx {
+            k.gemm_quant(
+                stream,
+                self.q_proj.as_u8_ptr(),
+                work.cur_and_enorm.as_ptr(),
+                q_full.as_mut_ptr(),
+                self.q_proj.ne1 as i32,
+                self.q_proj.ne0 as i32,
+                self.q_proj.qt,
+                nt_u,
+            )?;
+        }
+        k.gemm_quant(
+            stream,
+            self.kv_proj.as_u8_ptr(),
+            work.cur_and_enorm.as_ptr(),
+            work.fc_e_and_kv.as_mut_ptr(),
+            self.kv_proj.ne1 as i32,
+            self.kv_proj.ne0 as i32,
+            self.kv_proj.qt,
+            nt_u,
+        )?;
+
+        let kv_dim_i = (self.nh_kv * self.hd) as i32;
+        let k_ptr = work.fc_e_and_kv.as_ptr();
+        let v_ptr = unsafe { k_ptr.add(kv_dim_i as usize) };
+        let mtp_kv = &mut state_pool.mtp_kv_layer;
+        let (nh_launch, qf_ptr, qt_ptr, zg_ptr) = match q_full_ctx {
+            Some((q_full, q_tmp, z_gate)) => (
+                self.nh as i32,
+                q_full.as_ptr(),
+                q_tmp.as_mut_ptr(),
+                z_gate.as_mut_ptr(),
+            ),
+            None => (0i32, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()),
+        };
+        k.qkv_prep_rope_kv_fp8_strided(
+            stream,
+            qf_ptr,
+            k_ptr,
+            v_ptr,
+            self.q_norm.as_f32_ptr(),
+            self.k_norm.as_f32_ptr(),
+            d_pos,
+            d_pids,
+            d_poffs,
+            qt_ptr,
+            zg_ptr,
+            mtp_kv.k_pages.as_mut_ptr(),
+            mtp_kv.v_pages.as_mut_ptr(),
+            mtp_kv.k_scales.as_mut_ptr(),
+            mtp_kv.v_scales.as_mut_ptr(),
+            nh_launch,
+            self.nh_kv as i32,
+            self.hd as i32,
+            self.rope_dim as i32,
+            state_pool.page_size as i32,
+            self.rope_freq_base,
+            self.hp_eps,
+            nt_i,
+            kv_dim_i * 2,
+        )?;
+        Ok(())
+    }
+}
+
+pub(crate) struct MtpDraftEngine {
+    hp_eps: f32,
+    n_embd: usize,
+    hc: usize,
+    nh: usize,
+    nh_kv: usize,
+    hd: usize,
+    expert_count: usize,
+    top_k: usize,
+    n_ff_exp: usize,
+    vocab_size: usize,
+
+    kv_w: MtpKvWeights,
+    o_proj: GpuTensor,
+
+    hc_ffn_norm: GpuTensor,
+    hc_ffn_down: GpuTensor,
+    hc_ffn_up: GpuTensor,
+    hc_ffn_inject: GpuTensor,
+
+    ffn_gate: GpuTensor,
+    ffn_gate_up_exps: GpuTensor,
+    gate_up_exp_stride: usize,
+    up_half_byte_off: usize,
+    ffn_down_exps: GpuTensor,
+    down_exp_stride: usize,
+    exp_to_slot: DeviceBuffer<i32>,
+
+    shexp_gate_inp: GpuTensor,
+    shexp_gate: GpuTensor,
+    shexp_up: GpuTensor,
+    shexp_down: GpuTensor,
+
+    hc_head_norm: GpuTensor,
+    hc_head_down: GpuTensor,
+    hc_head_up: GpuTensor,
+    draft_output: GpuTensor,
+    draft_map_ids: DeviceBuffer<i32>,
+    draft_logits: DeviceBuffer<f32>,
+
+    max_t: usize,
+    scratch: MtpScratch,
+    pub total_vram_bytes: usize,
+}
+
+impl MtpDraftEngine {
+    pub fn load(
+        mtp_path: &Path,
+        hp: &Qwen4ExpHyperParams,
+        output_tref: &TensorRef<'_>,
+        vocab: &VocabBytes,
+        staging: &mut PinnedHostBuffer<u8>,
+        stream: &HipStream,
+        max_kv_pages: usize,
+    ) -> Result<Self, ModelError> {
+        let mtp = GgufModelSet::open(&[mtp_path])?;
+
+        // All 7 active F32 norms in `mtp-q2_0.gguf` carry raw HF zero-centered gammas `w` -> shift by `+1.0f32`!
+        let pre_fc_norm_embd =
+            GpuTensor::upload_f32_plus_one(&mtp.req_tensor("mtp.pre_fc_norm_embedding.weight")?, stream)?;
+        let pre_fc_norm_hidden =
+            GpuTensor::upload_f32_plus_one(&mtp.req_tensor("mtp.pre_fc_norm_hidden.weight")?, stream)?;
+        let fc_embedding =
+            GpuTensor::upload_staged(&mtp.req_tensor("mtp.fc_embedding.weight")?, staging, stream)?;
+        let fc_hidden =
+            GpuTensor::upload_staged(&mtp.req_tensor("mtp.fc_hidden.weight")?, staging, stream)?;
+
+        let hc_attn_norm = GpuTensor::upload_f32_plus_one(
+            &mtp.req_tensor("mtp.layers.0.attn_hyper_connection.hc_norm.weight")?,
+            stream,
+        )?;
+        let hc_attn_down = GpuTensor::upload_staged(
+            &mtp.req_tensor("mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight")?,
+            staging,
+            stream,
+        )?;
+        let hc_attn_up = GpuTensor::upload_staged(
+            &mtp.req_tensor("mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight")?,
+            staging,
+            stream,
+        )?;
+        let hc_attn_inject = GpuTensor::upload_staged(
+            &mtp.req_tensor("mtp.layers.0.attn_hyper_connection.block_inject_weight.weight")?,
+            staging,
+            stream,
+        )?;
+
+        let q_proj = GpuTensor::upload_staged(&mtp.req_tensor("mtp.layers.0.self_attn.q_proj.weight")?, staging, stream)?;
+        let kv_proj = GpuTensor::upload_concat_staged(
+            &mtp.req_tensor("mtp.layers.0.self_attn.k_proj.weight")?,
+            &mtp.req_tensor("mtp.layers.0.self_attn.v_proj.weight")?,
+            staging,
+            stream,
+        )?;
+        let q_norm = GpuTensor::upload_f32_plus_one(&mtp.req_tensor("mtp.layers.0.self_attn.q_norm.weight")?, stream)?;
+        let k_norm = GpuTensor::upload_f32_plus_one(&mtp.req_tensor("mtp.layers.0.self_attn.k_norm.weight")?, stream)?;
+        let o_proj = GpuTensor::upload_staged(&mtp.req_tensor("mtp.layers.0.self_attn.o_proj.weight")?, staging, stream)?;
+
+        let hc_ffn_norm = GpuTensor::upload_f32_plus_one(
+            &mtp.req_tensor("mtp.layers.0.mlp_hyper_connection.hc_norm.weight")?,
+            stream,
+        )?;
+        let hc_ffn_down = GpuTensor::upload_staged(
+            &mtp.req_tensor("mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight")?,
+            staging,
+            stream,
+        )?;
+        let hc_ffn_up = GpuTensor::upload_staged(
+            &mtp.req_tensor("mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight")?,
+            staging,
+            stream,
+        )?;
+        let hc_ffn_inject = GpuTensor::upload_staged(
+            &mtp.req_tensor("mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight")?,
+            staging,
+            stream,
+        )?;
+
+        let ffn_gate = GpuTensor::upload_staged(&mtp.req_tensor("mtp.layers.0.mlp.gate.weight")?, staging, stream)?;
+        let ffn_gate_up_exps =
+            GpuTensor::upload_staged(&mtp.req_tensor("mtp.layers.0.mlp.experts.gate_up_proj")?, staging, stream)?;
+        let ffn_down_exps =
+            GpuTensor::upload_staged(&mtp.req_tensor("mtp.layers.0.mlp.experts.down_proj")?, staging, stream)?;
+
+        let rb_gu = ffn_gate_up_exps.qt.row_bytes(hp.n_embd);
+        let gate_up_exp_stride = 2 * hp.n_ff_exp * rb_gu;
+        let up_half_byte_off = hp.n_ff_exp * rb_gu;
+        let rb_d = ffn_down_exps.qt.row_bytes(hp.n_ff_exp);
+        let down_exp_stride = hp.n_embd * rb_d;
+
+        let e2s_host: Vec<i32> = (0..hp.expert_count as i32).collect();
+        let exp_to_slot = DeviceBuffer::from_slice(&e2s_host, stream)?;
+
+        let shexp_gate_inp = GpuTensor::upload_staged(
+            &mtp.req_tensor("mtp.layers.0.mlp.shared_expert_gate.weight")?,
+            staging,
+            stream,
+        )?;
+        let shexp_gate = GpuTensor::upload_staged(
+            &mtp.req_tensor("mtp.layers.0.mlp.shared_expert.gate_proj.weight")?,
+            staging,
+            stream,
+        )?;
+        let shexp_up = GpuTensor::upload_staged(
+            &mtp.req_tensor("mtp.layers.0.mlp.shared_expert.up_proj.weight")?,
+            staging,
+            stream,
+        )?;
+        let shexp_down = GpuTensor::upload_staged(
+            &mtp.req_tensor("mtp.layers.0.mlp.shared_expert.down_proj.weight")?,
+            staging,
+            stream,
+        )?;
+
+        let hc_head_norm = GpuTensor::upload_f32_plus_one(
+            &mtp.req_tensor("mtp.hyper_connection_mixer.hc_norm.weight")?,
+            stream,
+        )?;
+        let hc_head_down = GpuTensor::upload_staged(
+            &mtp.req_tensor("mtp.hyper_connection_mixer.input_mix_weight_down.weight")?,
+            staging,
+            stream,
+        )?;
+        let hc_head_up = GpuTensor::upload_staged(
+            &mtp.req_tensor("mtp.hyper_connection_mixer.input_mix_weight_up.weight")?,
+            staging,
+            stream,
+        )?;
+
+        const DRAFT_VOCAB_CAP: usize = 49_152;
+        let cap = DRAFT_VOCAB_CAP.min(hp.vocab_size);
+        let mut selected = vec![false; hp.vocab_size];
+        let mut compact_ids: Vec<i32> = Vec::with_capacity(cap);
+        for id in 0..hp.vocab_size {
+            if (id >= 248_000 || id as u32 == vocab.eos_id) && compact_ids.len() < cap {
+                selected[id] = true;
+                compact_ids.push(id as i32);
+            }
+        }
+        let mut punct_added = 0usize;
+        for id in 0..hp.vocab_size.min(100_000) {
+            if selected[id] || punct_added >= 2048 || compact_ids.len() >= cap {
+                continue;
+            }
+            let b = vocab.token_bytes(id as u32);
+            if !b.is_empty()
+                && let Ok(s) = std::str::from_utf8(b)
+                && !s.is_ascii()
+                && s.chars().all(|c| (c as u32) <= 0x25FF)
+            {
+                selected[id] = true;
+                compact_ids.push(id as i32);
+                punct_added += 1;
+            }
+        }
+        for id in 0..hp.vocab_size {
+            if compact_ids.len() >= cap {
+                break;
+            }
+            if selected[id] {
+                continue;
+            }
+            let b = vocab.token_bytes(id as u32);
+            if !b.is_empty() && b.iter().all(|&x| x < 128) {
+                selected[id] = true;
+                compact_ids.push(id as i32);
+            }
+        }
+        for id in 0..hp.vocab_size {
+            if compact_ids.len() >= cap {
+                break;
+            }
+            if !selected[id] {
+                selected[id] = true;
+                compact_ids.push(id as i32);
+            }
+        }
+        compact_ids.sort_unstable();
+        compact_ids.dedup();
+
+        let n_draft = compact_ids.len();
+        let ne0 = output_tref.desc.ne0();
+        let rb_out = output_tref.desc.quant.row_bytes(ne0);
+        let mut draft_buf = DeviceBuffer::<u8>::alloc(n_draft * rb_out)?;
+        let row_cap = (staging.as_slice().len() / rb_out).max(1);
+        let file = output_tref.shard.file();
+        let base_off = output_tref.desc.abs_offset;
+        let mut done = 0usize;
+        while done < n_draft {
+            let batch = (n_draft - done).min(row_cap);
+            let dst = staging.as_mut_slice();
+            let mut i = 0usize;
+            while i < batch {
+                let r0 = compact_ids[done + i] as usize;
+                let mut run = 1usize;
+                while i + run < batch && (compact_ids[done + i + run] as usize) == r0 + run {
+                    run += 1;
+                }
+                file.read_exact_at(
+                    &mut dst[i * rb_out..(i + run) * rb_out],
+                    (base_off + r0 * rb_out) as u64,
+                )?;
+                i += run;
+            }
+            draft_buf.copy_chunk_from_host(done * rb_out, &staging.as_slice()[..batch * rb_out], stream)?;
+            stream.synchronize()?;
+            done += batch;
+        }
+        let draft_output = GpuTensor {
+            buf: draft_buf,
+            qt: output_tref.desc.quant,
+            ne0,
+            ne1: n_draft,
+        };
+        let draft_map_ids = DeviceBuffer::from_slice(&compact_ids, stream)?;
+        let draft_logits = DeviceBuffer::<f32>::alloc(n_draft)?;
+
+        let max_t = 16usize;
+        let (mut scratch, scratch_bytes) = MtpScratch::alloc(hp, max_t, max_kv_pages)?;
+        scratch.q_full.zero_async(stream)?;
+
+        let weight_bytes = pre_fc_norm_embd.buf.byte_len()
+            + pre_fc_norm_hidden.buf.byte_len()
+            + fc_embedding.buf.byte_len()
+            + fc_hidden.buf.byte_len()
+            + hc_attn_norm.buf.byte_len()
+            + hc_attn_down.buf.byte_len()
+            + hc_attn_up.buf.byte_len()
+            + hc_attn_inject.buf.byte_len()
+            + q_proj.buf.byte_len()
+            + kv_proj.buf.byte_len()
+            + q_norm.buf.byte_len()
+            + k_norm.buf.byte_len()
+            + o_proj.buf.byte_len()
+            + hc_ffn_norm.buf.byte_len()
+            + hc_ffn_down.buf.byte_len()
+            + hc_ffn_up.buf.byte_len()
+            + hc_ffn_inject.buf.byte_len()
+            + ffn_gate.buf.byte_len()
+            + ffn_gate_up_exps.buf.byte_len()
+            + ffn_down_exps.buf.byte_len()
+            + shexp_gate_inp.buf.byte_len()
+            + shexp_gate.buf.byte_len()
+            + shexp_up.buf.byte_len()
+            + shexp_down.buf.byte_len()
+            + hc_head_norm.buf.byte_len()
+            + hc_head_down.buf.byte_len()
+            + hc_head_up.buf.byte_len()
+            + draft_output.buf.byte_len()
+            + draft_map_ids.byte_len()
+            + draft_logits.byte_len();
+
+        Ok(Self {
+            hp_eps: hp.rms_eps,
+            n_embd: hp.n_embd,
+            hc: hp.hc_count,
+            nh: hp.n_head,
+            nh_kv: hp.n_head_kv,
+            hd: hp.key_length,
+            expert_count: hp.expert_count,
+            top_k: hp.expert_used_count,
+            n_ff_exp: hp.n_ff_exp,
+            vocab_size: hp.vocab_size,
+            kv_w: MtpKvWeights {
+                hp_eps: hp.rms_eps,
+                n_embd: hp.n_embd,
+                hc: hp.hc_count,
+                nh: hp.n_head,
+                nh_kv: hp.n_head_kv,
+                hd: hp.key_length,
+                rope_dim: hp.rope_dim_count,
+                rope_freq_base: hp.rope_freq_base,
+                pre_fc_norm_embd,
+                pre_fc_norm_hidden,
+                fc_embedding,
+                fc_hidden,
+                hc_attn_norm,
+                hc_attn_down,
+                hc_attn_up,
+                hc_attn_inject,
+                q_proj,
+                kv_proj,
+                q_norm,
+                k_norm,
+            },
+            o_proj,
+            hc_ffn_norm,
+            hc_ffn_down,
+            hc_ffn_up,
+            hc_ffn_inject,
+            ffn_gate,
+            ffn_gate_up_exps,
+            gate_up_exp_stride,
+            up_half_byte_off,
+            ffn_down_exps,
+            down_exp_stride,
+            exp_to_slot,
+            shexp_gate_inp,
+            shexp_gate,
+            shexp_up,
+            shexp_down,
+            hc_head_norm,
+            hc_head_down,
+            hc_head_up,
+            draft_output,
+            draft_map_ids,
+            draft_logits,
+            max_t,
+            scratch,
+            total_vram_bytes: weight_bytes + scratch_bytes,
+        })
+    }
+
+    pub(crate) fn max_t(&self) -> usize {
+        self.max_t
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layer(
+        &mut self,
+        tokens: &[u32],
+        positions: &[i32],
+        pids: &[i32],
+        poffs: &[i32],
+        block_tbl: &[i32],
+        seq_len: usize,
+        start_pos: usize,
+        target_tok_embd: &GpuTensor,
+        state_pool: &mut SwarmStatePool,
+        k: &HipKernels,
+        stream: &HipStream,
+        kv_only: bool,
+        meta_off: usize,
+    ) -> Result<(), ModelError> {
+        let nt = tokens.len();
+        assert!(nt > 0 && nt <= self.max_t);
+        let nt_u = nt as u32;
+
+        let d_tbl = {
+            let MtpScratch {
+                tok_emb,
+                res_hc,
+                xn,
+                lo,
+                hc_gate,
+                cur,
+                inject,
+                q_full,
+                q_tmp,
+                z_gate,
+                moe_out,
+                d_meta,
+                h_meta,
+                ..
+            } = &mut self.scratch;
+            let mut work = MtpKvWorkBufs {
+                max_t: self.max_t,
+                h_in_and_res_hc: res_hc,
+                tok_emb,
+                cur_and_enorm: cur,
+                fc_e_and_kv: moe_out,
+                xn_and_hnorm: xn,
+                hc_gate,
+                lo,
+                inject,
+                d_meta,
+                h_meta,
+            };
+            let q_full_ctx = if kv_only {
+                None
+            } else {
+                Some((q_full, q_tmp, z_gate))
+            };
+            self.kv_w.forward_kv_stage(
+                &mut work,
+                tokens,
+                positions,
+                pids,
+                poffs,
+                block_tbl,
+                target_tok_embd,
+                state_pool,
+                k,
+                stream,
+                q_full_ctx,
+                meta_off,
+            )?
+        };
+        if kv_only {
+            return Ok(());
+        }
+        let mtp_kv = &mut state_pool.mtp_kv_layer;
+        k.attn_dkq256_fp8(
+            stream,
+            self.scratch.q_tmp.as_ptr(),
+            mtp_kv.k_pages.as_ptr(),
+            mtp_kv.v_pages.as_ptr(),
+            mtp_kv.k_scales.as_mut_ptr(),
+            mtp_kv.v_scales.as_ptr(),
+            d_tbl,
+            std::ptr::null(),
+            seq_len as i32,
+            state_pool.page_size as i32,
+            self.nh as i32,
+            self.nh_kv as i32,
+            self.hd as i32,
+            1.0 / (self.hd as f32).sqrt(),
+            start_pos as i32,
+            nt_u,
+            self.scratch.attn_out.as_mut_ptr(),
+        )?;
+        self.forward_post_attn(nt, k, stream)
+    }
+
+    fn forward_post_attn(
+        &mut self,
+        nt: usize,
+        k: &HipKernels,
+        stream: &HipStream,
+    ) -> Result<(), ModelError> {
+        let nt_u = nt as u32;
+        let nt_i = nt as i32;
+        let n_embd_i = self.n_embd as i32;
+        let hc_i = self.hc as i32;
+        k.mul_sigmoid_gate(
+            stream,
+            self.scratch.attn_out.as_ptr(),
+            self.scratch.z_gate.as_ptr(),
+            self.scratch.attn_out.as_mut_ptr(),
+            (nt * self.nh * self.hd) as i32,
+        )?;
+        k.gemm_quant(
+            stream,
+            self.o_proj.as_u8_ptr(),
+            self.scratch.attn_out.as_ptr(),
+            self.scratch.moe_out.as_mut_ptr(),
+            self.o_proj.ne1 as i32,
+            self.o_proj.ne0 as i32,
+            self.o_proj.qt,
+            nt_u,
+        )?;
+        k.hc_post_combine_rmsnorm(
+            stream,
+            self.scratch.res_hc.as_ptr(),
+            self.scratch.moe_out.as_ptr(),
+            self.scratch.inject.as_ptr(),
+            self.hc_ffn_norm.as_f32_ptr(),
+            self.scratch.res_hc.as_mut_ptr(),
+            self.scratch.xn.as_mut_ptr(),
+            n_embd_i,
+            hc_i,
+            nt_i,
+            self.hp_eps,
+        )?;
+
+        // 3. Pre-FFN mHC mix (xn already RMSNormed) + 100%-GPU Q2_0 MoE (merged gate_up_proj stride) + Shared Expert
+        run_hc_mix_opt(
+            k,
+            stream,
+            &self.scratch.res_hc,
+            &self.hc_ffn_norm,
+            &self.hc_ffn_down,
+            &self.hc_ffn_up,
+            Some(&self.hc_ffn_inject),
+            &mut self.scratch.xn,
+            &mut self.scratch.lo,
+            &mut self.scratch.hc_gate,
+            &mut self.scratch.cur,
+            Some(&mut self.scratch.inject),
+            n_embd_i,
+            hc_i,
+            nt_i,
+            self.hp_eps,
+            true,
+        )?;
+
+        k.gemm_quant(
+            stream,
+            self.ffn_gate.as_u8_ptr(),
+            self.scratch.cur.as_ptr(),
+            self.scratch.router_logits.as_mut_ptr(),
+            self.ffn_gate.ne1 as i32,
+            self.ffn_gate.ne0 as i32,
+            self.ffn_gate.qt,
+            nt_u,
+        )?;
+        if nt <= 16 && self.expert_count <= 512 && self.top_k <= 16 {
+            k.moe_topk_buckets_pack(
+                stream,
+                self.scratch.router_logits.as_ptr(),
+                self.exp_to_slot.as_ptr(),
+                self.scratch.top_idx.as_mut_ptr(),
+                self.scratch.top_wts.as_mut_ptr(),
+                self.scratch.act_slots.as_mut_ptr(),
+                self.scratch.bkt_offs.as_mut_ptr(),
+                self.scratch.bkt_assigns.as_mut_ptr(),
+                self.scratch.d_n_act.as_mut_ptr(),
+                self.scratch.d_miss.as_mut_ptr(),
+                std::ptr::null_mut(),
+                self.expert_count as i32,
+                self.top_k as i32,
+                nt as i32,
+            )?;
+        } else {
+            k.moe_topk_softmax(
+                stream,
+                self.scratch.router_logits.as_ptr(),
+                self.scratch.top_idx.as_mut_ptr(),
+                self.scratch.top_wts.as_mut_ptr(),
+                self.expert_count as i32,
+                self.top_k as i32,
+                nt_u,
+            )?;
+
+            k.moe_build_buckets(
+                stream,
+                self.scratch.top_idx.as_ptr(),
+                self.exp_to_slot.as_ptr(),
+                self.scratch.act_slots.as_mut_ptr(),
+                self.scratch.bkt_offs.as_mut_ptr(),
+                self.scratch.bkt_assigns.as_mut_ptr(),
+                self.scratch.d_n_act.as_mut_ptr(),
+                self.scratch.d_miss.as_mut_ptr(),
+                (nt * self.top_k) as i32,
+                self.expert_count as i32,
+            )?;
+        }
+
+        let max_buckets = self.expert_count.min(nt * self.top_k) as u32;
+
+        let w_up_ptr = unsafe { self.ffn_gate_up_exps.as_u8_ptr().add(self.up_half_byte_off) };
+        if nt >= 16 {
+            k.moe_gate_up_bucketed(
+                stream,
+                self.ffn_gate_up_exps.as_u8_ptr(),
+                self.gate_up_exp_stride,
+                w_up_ptr,
+                self.gate_up_exp_stride,
+                self.scratch.act_slots.as_ptr(),
+                self.scratch.bkt_offs.as_ptr(),
+                self.scratch.bkt_assigns.as_ptr(),
+                self.scratch.d_n_act.as_ptr(),
+                self.scratch.cur.as_ptr(),
+                self.scratch.q_full.as_mut_ptr(),
+                n_embd_i,
+                self.n_ff_exp as i32,
+                self.top_k as i32,
+                self.ffn_gate_up_exps.qt,
+                self.ffn_gate_up_exps.qt,
+                max_buckets,
+                8,
+            )?;
+            k.moe_wmma_gate_up_bucketed(
+                stream,
+                self.ffn_gate_up_exps.as_u8_ptr(),
+                self.gate_up_exp_stride,
+                w_up_ptr,
+                self.gate_up_exp_stride,
+                self.scratch.act_slots.as_ptr(),
+                self.scratch.bkt_offs.as_ptr(),
+                self.scratch.bkt_assigns.as_ptr(),
+                self.scratch.d_n_act.as_ptr(),
+                self.scratch.cur.as_ptr(),
+                self.scratch.q_full.as_mut_ptr(),
+                n_embd_i,
+                self.n_ff_exp as i32,
+                self.top_k as i32,
+                self.ffn_gate_up_exps.qt,
+                self.ffn_gate_up_exps.qt,
+                max_buckets,
+                9,
+                nt_u,
+            )?;
+            self.scratch.moe_out.zero_async(stream)?;
+            k.moe_down_bucketed_atomic(
+                stream,
+                self.ffn_down_exps.as_u8_ptr(),
+                self.down_exp_stride,
+                self.scratch.act_slots.as_ptr(),
+                self.scratch.bkt_offs.as_ptr(),
+                self.scratch.bkt_assigns.as_ptr(),
+                self.scratch.d_n_act.as_ptr(),
+                self.scratch.top_wts.as_ptr(),
+                self.scratch.q_full.as_ptr(),
+                self.scratch.moe_out.as_mut_ptr(),
+                n_embd_i,
+                self.n_ff_exp as i32,
+                self.top_k as i32,
+                self.ffn_down_exps.qt,
+                max_buckets,
+                8,
+            )?;
+            k.moe_wmma_down_bucketed_atomic(
+                stream,
+                self.ffn_down_exps.as_u8_ptr(),
+                self.down_exp_stride,
+                self.scratch.act_slots.as_ptr(),
+                self.scratch.bkt_offs.as_ptr(),
+                self.scratch.bkt_assigns.as_ptr(),
+                self.scratch.d_n_act.as_ptr(),
+                self.scratch.top_wts.as_ptr(),
+                self.scratch.q_full.as_ptr(),
+                self.scratch.moe_out.as_mut_ptr(),
+                n_embd_i,
+                self.n_ff_exp as i32,
+                self.top_k as i32,
+                self.ffn_down_exps.qt,
+                max_buckets,
+                9,
+                nt_u,
+            )?;
+        } else {
+            k.moe_gate_up_bucketed(
+                stream,
+                self.ffn_gate_up_exps.as_u8_ptr(),
+                self.gate_up_exp_stride,
+                w_up_ptr,
+                self.gate_up_exp_stride,
+                self.scratch.act_slots.as_ptr(),
+                self.scratch.bkt_offs.as_ptr(),
+                self.scratch.bkt_assigns.as_ptr(),
+                self.scratch.d_n_act.as_ptr(),
+                self.scratch.cur.as_ptr(),
+                self.scratch.q_full.as_mut_ptr(),
+                n_embd_i,
+                self.n_ff_exp as i32,
+                self.top_k as i32,
+                self.ffn_gate_up_exps.qt,
+                self.ffn_gate_up_exps.qt,
+                max_buckets,
+                i32::MAX,
+            )?;
+            k.moe_down_bucketed_write(
+                stream,
+                self.ffn_down_exps.as_u8_ptr(),
+                self.down_exp_stride,
+                self.scratch.act_slots.as_ptr(),
+                self.scratch.bkt_offs.as_ptr(),
+                self.scratch.bkt_assigns.as_ptr(),
+                self.scratch.d_n_act.as_ptr(),
+                self.scratch.top_wts.as_ptr(),
+                self.scratch.q_full.as_ptr(),
+                self.scratch.moe_out_tmp.as_mut_ptr(),
+                n_embd_i,
+                self.n_ff_exp as i32,
+                self.ffn_down_exps.qt,
+                max_buckets,
+            )?;
+            k.moe_reduce_topk(
+                stream,
+                self.scratch.moe_out_tmp.as_ptr(),
+                self.scratch.top_idx.as_ptr(),
+                self.exp_to_slot.as_ptr(),
+                self.scratch.moe_out.as_mut_ptr(),
+                n_embd_i,
+                self.top_k as i32,
+                nt_u,
+            )?;
+        }
+
+        let shexp_g_ptr = self.scratch.xn.as_mut_ptr();
+        let shexp_u_ptr = unsafe { shexp_g_ptr.add(nt * self.shexp_gate.ne1) };
+        let shexp_o_ptr = self.scratch.hc_gate.as_mut_ptr();
+        run_shared_expert(
+            k,
+            stream,
+            &self.shexp_gate,
+            &self.shexp_up,
+            &self.shexp_down,
+            &self.shexp_gate_inp,
+            &self.scratch.cur,
+            shexp_g_ptr,
+            shexp_u_ptr,
+            shexp_o_ptr,
+            &mut self.scratch.shexp_gate,
+            &mut self.scratch.moe_out,
+            n_embd_i,
+            nt_i,
+        )?;
+        k.hc_post_combine(
+            stream,
+            self.scratch.res_hc.as_ptr(),
+            self.scratch.moe_out.as_ptr(),
+            self.scratch.inject.as_ptr(),
+            self.scratch.hc_gate.as_mut_ptr(),
+            n_embd_i,
+            hc_i,
+            nt_i,
+        )?;
+        std::mem::swap(&mut self.scratch.res_hc, &mut self.scratch.hc_gate);
+        Ok(())
+    }
+
+    /// Synchronize MTP KV cache with `tokens` accepted by the target trunk starting at `start_pos`.
+    /// When `anchor_already_in_mtp_kv` is true, `tokens[0]` already populated exact MTP KV at `start_pos`
+    /// during `draft_tokens(step == 0)` so only `tokens[1..]` need `forward_layer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_accepted(
+        &mut self,
+        session_id: &str,
+        tokens: &[u32],
+        start_pos: usize,
+        h_tgt_buf: &DeviceBuffer<f32>,
+        h_tgt_tok_offset: usize,
+        anchor_already_in_mtp_kv: bool,
+        target_tok_embd: &GpuTensor,
+        state_pool: &mut SwarmStatePool,
+        k: &HipKernels,
+        stream: &HipStream,
+        mut large_scratch: Option<MtpKvWorkBufs<'_>>,
+    ) -> Result<(), ModelError> {
+        let m = tokens.len();
+        if m == 0 {
+            return Ok(());
+        }
+        let hc_dim = self.hc * self.n_embd;
+
+        if anchor_already_in_mtp_kv {
+            state_pool.truncate_mtp_kv(session_id, start_pos + 1);
+            let a = m - 1;
+            let recr_slot = state_pool.get_session(session_id).unwrap().recr_slot;
+            if a > 0 {
+                let (pids_all, poffs_all, _) = state_pool.prepare_mtp_append(session_id, a, stream)?;
+                let mtp_pages = state_pool.get_session(session_id).unwrap().mtp_kv_pages.clone();
+                let mut c0 = 0usize;
+                while c0 < a {
+                    let cnt = (a - c0).min(self.max_t);
+                    self.scratch.res_hc.copy_slice_from_device(
+                        0,
+                        h_tgt_buf,
+                        (h_tgt_tok_offset + c0) * hc_dim,
+                        cnt * hc_dim,
+                        stream,
+                    )?;
+                    let cur_pos = start_pos + 1 + c0;
+                    let pos_vec: Vec<i32> = (0..cnt).map(|i| (cur_pos + i) as i32).collect();
+                    self.forward_layer(
+                        &tokens[1 + c0..1 + c0 + cnt],
+                        &pos_vec,
+                        &pids_all[c0..c0 + cnt],
+                        &poffs_all[c0..c0 + cnt],
+                        &mtp_pages,
+                        cur_pos + cnt,
+                        cur_pos,
+                        target_tok_embd,
+                        state_pool,
+                        k,
+                        stream,
+                        true,
+                        (c0 % 256) * 4,
+                    )?;
+                    c0 += cnt;
+                }
+            }
+            state_pool.recr_slots[recr_slot]
+                .mtp_pending_h
+                .copy_slice_from_device(
+                    0,
+                    h_tgt_buf,
+                    (h_tgt_tok_offset + a) * hc_dim,
+                    hc_dim,
+                    stream,
+                )?;
+            return Ok(());
+        }
+
+        state_pool.truncate_mtp_kv(session_id, start_pos);
+        let (pids_all, poffs_all, _) = state_pool.prepare_mtp_append(session_id, m, stream)?;
+        let recr_slot = state_pool.get_session(session_id).unwrap().recr_slot;
+
+        let mut c0 = 0usize;
+        let chunk_cap = large_scratch.as_ref().map_or(self.max_t, |w| w.max_t);
+        while c0 < m {
+            let cnt = (m - c0).min(chunk_cap);
+            let cur_pos = start_pos + c0;
+            let pos_vec: Vec<i32> = (0..cnt).map(|i| (cur_pos + i) as i32).collect();
+            if let Some(ref mut work) = large_scratch {
+                if c0 > 0 {
+                    stream.synchronize()?;
+                }
+                work.h_in_and_res_hc.copy_slice_from_device(
+                    0,
+                    &state_pool.recr_slots[recr_slot].mtp_pending_h,
+                    0,
+                    hc_dim,
+                    stream,
+                )?;
+                if cnt > 1 {
+                    work.h_in_and_res_hc.copy_slice_from_device(
+                        hc_dim,
+                        h_tgt_buf,
+                        (h_tgt_tok_offset + c0) * hc_dim,
+                        (cnt - 1) * hc_dim,
+                        stream,
+                    )?;
+                }
+                self.kv_w.forward_kv_stage(
+                    work,
+                    &tokens[c0..c0 + cnt],
+                    &pos_vec,
+                    &pids_all[c0..c0 + cnt],
+                    &poffs_all[c0..c0 + cnt],
+                    &[],
+                    target_tok_embd,
+                    state_pool,
+                    k,
+                    stream,
+                    None,
+                    0,
+                )?;
+            } else {
+                self.scratch.res_hc.copy_slice_from_device(
+                    0,
+                    &state_pool.recr_slots[recr_slot].mtp_pending_h,
+                    0,
+                    hc_dim,
+                    stream,
+                )?;
+                if cnt > 1 {
+                    self.scratch.res_hc.copy_slice_from_device(
+                        hc_dim,
+                        h_tgt_buf,
+                        (h_tgt_tok_offset + c0) * hc_dim,
+                        (cnt - 1) * hc_dim,
+                        stream,
+                    )?;
+                }
+                self.forward_layer(
+                    &tokens[c0..c0 + cnt],
+                    &pos_vec,
+                    &pids_all[c0..c0 + cnt],
+                    &poffs_all[c0..c0 + cnt],
+                    &[],
+                    cur_pos + cnt,
+                    cur_pos,
+                    target_tok_embd,
+                    state_pool,
+                    k,
+                    stream,
+                    true,
+                    (c0 % 256) * 4,
+                )?;
+            }
+
+            // Update `mtp_pending_h` to the target's post-trunk hidden state of the last token in this sub-chunk
+            state_pool.recr_slots[recr_slot]
+                .mtp_pending_h
+                .copy_slice_from_device(
+                    0,
+                    h_tgt_buf,
+                    (h_tgt_tok_offset + c0 + cnt - 1) * hc_dim,
+                    hc_dim,
+                    stream,
+                )?;
+            c0 += cnt;
+        }
+        Ok(())
+    }
+
+    /// Generate up to `spec_k` speculative draft tokens starting after `anchor_tok` at `pos0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_step0_batch(
+        &mut self,
+        reqs: &[(&str, u32, usize)],
+        eos_tok: u32,
+        target_tok_embd: &GpuTensor,
+        logits_scratch: &mut DeviceBuffer<f32>,
+        state_pool: &mut SwarmStatePool,
+        k: &HipKernels,
+        stream: &HipStream,
+    ) -> Result<Vec<Option<u32>>, ModelError> {
+        let m = reqs.len();
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        assert!(m <= self.max_t && m <= 8);
+        let hc_dim = self.hc * self.n_embd;
+
+        let mut tokens: Vec<i32> = Vec::with_capacity(m);
+        let mut positions: Vec<i32> = Vec::with_capacity(m);
+        let mut pids_flat: Vec<i32> = Vec::with_capacity(m);
+        let mut poffs_flat: Vec<i32> = Vec::with_capacity(m);
+        let mut mtp_pages_vec: Vec<Vec<i32>> = Vec::with_capacity(m);
+        let mut seq_lens: Vec<usize> = Vec::with_capacity(m);
+        let mut s_poses: Vec<usize> = Vec::with_capacity(m);
+
+        for (bi, &(sid, anchor_tok, pos0)) in reqs.iter().enumerate() {
+            state_pool.truncate_mtp_kv(sid, pos0);
+            let recr_slot = state_pool.get_session(sid).unwrap().recr_slot;
+            self.scratch.res_hc.copy_slice_from_device(
+                bi * hc_dim,
+                &state_pool.recr_slots[recr_slot].mtp_pending_h,
+                0,
+                hc_dim,
+                stream,
+            )?;
+            let (pids, poffs, s_pos) = state_pool.prepare_mtp_append(sid, 1, stream)?;
+            let s = state_pool.get_session(sid).unwrap();
+            tokens.push(anchor_tok as i32);
+            positions.push(s_pos as i32);
+            pids_flat.push(pids[0]);
+            poffs_flat.push(poffs[0]);
+            mtp_pages_vec.push(s.mtp_kv_pages.clone());
+            seq_lens.push(s.mtp_seq_len);
+            s_poses.push(s_pos);
+        }
+
+        let mut tbl_offs: Vec<usize> = Vec::with_capacity(m);
+        let mut total_meta = 4 * m;
+        for pgs in &mtp_pages_vec {
+            total_meta += pgs.len();
+        }
+        assert!(total_meta <= self.scratch.h_meta.as_slice().len());
+        {
+            let hm = &mut self.scratch.h_meta.as_mut_slice()[..total_meta];
+            hm[0..m].copy_from_slice(&tokens);
+            hm[m..2 * m].copy_from_slice(&positions);
+            hm[2 * m..3 * m].copy_from_slice(&pids_flat);
+            hm[3 * m..4 * m].copy_from_slice(&poffs_flat);
+            let mut off = 4 * m;
+            for pgs in &mtp_pages_vec {
+                tbl_offs.push(off);
+                hm[off..off + pgs.len()].copy_from_slice(pgs);
+                off += pgs.len();
+            }
+        }
+        self.scratch.d_meta.copy_chunk_from_host(
+            0,
+            &self.scratch.h_meta.as_slice()[..total_meta],
+            stream,
+        )?;
+        let d_meta_base = self.scratch.d_meta.as_ptr();
+        let d_tok = d_meta_base;
+        let d_pos = unsafe { d_meta_base.add(m) };
+        let d_pids = unsafe { d_meta_base.add(2 * m) };
+        let d_poffs = unsafe { d_meta_base.add(3 * m) };
+
+        {
+            let MtpScratch {
+                tok_emb,
+                res_hc,
+                xn,
+                lo,
+                hc_gate,
+                cur,
+                inject,
+                q_full,
+                q_tmp,
+                z_gate,
+                moe_out,
+                d_meta,
+                h_meta,
+                ..
+            } = &mut self.scratch;
+            let mut work = MtpKvWorkBufs {
+                max_t: self.max_t,
+                h_in_and_res_hc: res_hc,
+                tok_emb,
+                cur_and_enorm: cur,
+                fc_e_and_kv: moe_out,
+                xn_and_hnorm: xn,
+                hc_gate,
+                lo,
+                inject,
+                d_meta,
+                h_meta,
+            };
+            self.kv_w.forward_kv_stage_with_ptrs(
+                &mut work,
+                m,
+                d_tok,
+                d_pos,
+                d_pids,
+                d_poffs,
+                target_tok_embd,
+                state_pool,
+                k,
+                stream,
+                Some((q_full, q_tmp, z_gate)),
+            )?;
+        }
+
+        let q_s = self.nh * self.hd;
+        let mtp_kv = &mut state_pool.mtp_kv_layer;
+        for bi in 0..m {
+            let d_tbl = unsafe { d_meta_base.add(tbl_offs[bi]) };
+            k.attn_dkq256_fp8(
+                stream,
+                unsafe { self.scratch.q_tmp.as_ptr().add(bi * q_s) },
+                mtp_kv.k_pages.as_ptr(),
+                mtp_kv.v_pages.as_ptr(),
+                mtp_kv.k_scales.as_mut_ptr(),
+                mtp_kv.v_scales.as_ptr(),
+                d_tbl,
+                std::ptr::null(),
+                seq_lens[bi] as i32,
+                state_pool.page_size as i32,
+                self.nh as i32,
+                self.nh_kv as i32,
+                self.hd as i32,
+                1.0 / (self.hd as f32).sqrt(),
+                s_poses[bi] as i32,
+                1,
+                unsafe { self.scratch.attn_out.as_mut_ptr().add(bi * q_s) },
+            )?;
+        }
+
+        self.forward_post_attn(m, k, stream)?;
+
+        run_hc_mix(
+            k,
+            stream,
+            &self.scratch.res_hc,
+            &self.hc_head_norm,
+            &self.hc_head_down,
+            &self.hc_head_up,
+            None,
+            &mut self.scratch.xn,
+            &mut self.scratch.lo,
+            &mut self.scratch.hc_gate,
+            &mut self.scratch.cur,
+            None,
+            self.n_embd as i32,
+            self.hc as i32,
+            m as i32,
+            self.hp_eps,
+        )?;
+
+        let n_draft = self.draft_output.ne1 as i32;
+        k.gemm_quant(
+            stream,
+            self.draft_output.as_u8_ptr(),
+            self.scratch.cur.as_ptr(),
+            logits_scratch.as_mut_ptr(),
+            n_draft,
+            self.n_embd as i32,
+            self.draft_output.qt,
+            m as u32,
+        )?;
+        let d_out_ptr = self.scratch.d_draft_out.as_mut_ptr();
+        k.argmax_mapped_prob(
+            stream,
+            logits_scratch.as_ptr(),
+            self.draft_map_ids.as_ptr(),
+            d_out_ptr as *mut i32,
+            unsafe { d_out_ptr.add(m) as *mut f32 },
+            n_draft,
+            m as u32,
+        )?;
+        self.scratch.d_draft_out.copy_slice_to_host(
+            0,
+            &mut self.scratch.h_draft_out.as_mut_slice()[..2 * m],
+            stream,
+        )?;
+        stream.synchronize()?;
+
+        let raw = self.scratch.h_draft_out.as_slice();
+        let mut out = Vec::with_capacity(m);
+        for bi in 0..m {
+            let best_tok = raw[bi];
+            let best_prob = f32::from_bits(raw[m + bi]);
+            if best_tok != eos_tok && best_prob >= 0.25 {
+                out.push(Some(best_tok));
+            } else {
+                out.push(None);
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_tokens(
+        &mut self,
+        session_id: &str,
+        anchor_tok: u32,
+        pos0: usize,
+        spec_k: usize,
+        min_p: f32,
+        eos_tok: u32,
+        target_tok_embd: &GpuTensor,
+        target_output: &GpuTensor,
+        target_logits_dev: &mut DeviceBuffer<f32>,
+        target_h_logits: &mut PinnedHostBuffer<f32>,
+        mut grammar: Option<&mut CompiledGrammar>,
+        vocab: &VocabBytes,
+        state_pool: &mut SwarmStatePool,
+        k: &HipKernels,
+        stream: &HipStream,
+    ) -> Result<Vec<u32>, ModelError> {
+        if spec_k == 0 {
+            return Ok(Vec::new());
+        }
+        let hc_dim = self.hc * self.n_embd;
+        let saved_grammar_state = grammar.as_deref().map(|g| g.state());
+
+        state_pool.truncate_mtp_kv(session_id, pos0);
+        let recr_slot = state_pool.get_session(session_id).unwrap().recr_slot;
+
+        let mut drafts = Vec::with_capacity(spec_k);
+        let mut cur_tok = anchor_tok;
+
+        for step in 0..spec_k {
+            if step == 0 {
+                self.scratch.res_hc.copy_slice_from_device(
+                    0,
+                    &state_pool.recr_slots[recr_slot].mtp_pending_h,
+                    0,
+                    hc_dim,
+                    stream,
+                )?;
+            }
+
+            let (pids, poffs, s_pos) = state_pool.prepare_mtp_append(session_id, 1, stream)?;
+            let (mtp_pages, mtp_seq_len) = {
+                let s = state_pool.get_session(session_id).unwrap();
+                (s.mtp_kv_pages.clone(), s.mtp_seq_len)
+            };
+
+            self.forward_layer(
+                &[cur_tok],
+                &[s_pos as i32],
+                &pids,
+                &poffs,
+                &mtp_pages,
+                mtp_seq_len,
+                s_pos,
+                target_tok_embd,
+                state_pool,
+                k,
+                stream,
+                false,
+                0,
+            )?;
+
+            run_hc_mix(
+                k,
+                stream,
+                &self.scratch.res_hc,
+                &self.hc_head_norm,
+                &self.hc_head_down,
+                &self.hc_head_up,
+                None,
+                &mut self.scratch.xn,
+                &mut self.scratch.lo,
+                &mut self.scratch.hc_gate,
+                &mut self.scratch.cur,
+                None,
+                self.n_embd as i32,
+                self.hc as i32,
+                1,
+                self.hp_eps,
+            )?;
+
+            let (best_tok, best_prob) = {
+                if let Some(g) = grammar.as_deref_mut() {
+                    k.gemm_quant(
+                        stream,
+                        target_output.as_u8_ptr(),
+                        self.scratch.cur.as_ptr(),
+                        target_logits_dev.as_mut_ptr(),
+                        self.vocab_size as i32,
+                        self.n_embd as i32,
+                        target_output.qt,
+                        1,
+                    )?;
+                    target_logits_dev.copy_slice_to_host(
+                        0,
+                        &mut target_h_logits.as_mut_slice()[..self.vocab_size],
+                        stream,
+                    )?;
+                    stream.synchronize()?;
+
+                    let row = &mut target_h_logits.as_mut_slice()[..self.vocab_size];
+                    g.apply_logit_mask(vocab, row);
+                    let mut best_i = 0usize;
+                    let mut best_v = f32::NEG_INFINITY;
+                    for (i, &v) in row.iter().enumerate() {
+                        if v > best_v {
+                            best_v = v;
+                            best_i = i;
+                        }
+                    }
+                    if !best_v.is_finite() {
+                        break;
+                    }
+                    let mut sum_exp = 0.0f32;
+                    for &v in row.iter() {
+                        if v.is_finite() {
+                            sum_exp += (v - best_v).exp();
+                        }
+                    }
+                    let p = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+                    (best_i as u32, p)
+                } else {
+                    let n_draft = self.draft_output.ne1 as i32;
+                    k.gemm_quant(
+                        stream,
+                        self.draft_output.as_u8_ptr(),
+                        self.scratch.cur.as_ptr(),
+                        self.draft_logits.as_mut_ptr(),
+                        n_draft,
+                        self.n_embd as i32,
+                        self.draft_output.qt,
+                        1,
+                    )?;
+                    let d_out_ptr = self.scratch.d_draft_out.as_mut_ptr();
+                    k.argmax_mapped_prob(
+                        stream,
+                        self.draft_logits.as_ptr(),
+                        self.draft_map_ids.as_ptr(),
+                        d_out_ptr as *mut i32,
+                        unsafe { d_out_ptr.add(1) as *mut f32 },
+                        n_draft,
+                        1,
+                    )?;
+                    self.scratch.d_draft_out.copy_slice_to_host(
+                        0,
+                        &mut self.scratch.h_draft_out.as_mut_slice()[..2],
+                        stream,
+                    )?;
+                    stream.synchronize()?;
+                    let raw = self.scratch.h_draft_out.as_slice();
+                    (raw[0], f32::from_bits(raw[1]))
+                }
+            };
+
+            let step_floor = if step == 0 { 0.25 } else { min_p };
+            if best_tok == eos_tok || best_prob < step_floor {
+                break;
+            }
+            drafts.push(best_tok);
+            cur_tok = best_tok;
+
+            if let Some(g) = grammar.as_deref_mut() {
+                if !g.advance_token(vocab, best_tok) || g.is_finished() {
+                    break;
+                }
+            }
+            if step + 1 < spec_k && best_prob < 0.58 {
+                break;
+            }
+        }
+
+        if let (Some(g), Some(st)) = (grammar, saved_grammar_state) {
+            g.set_state(st);
+        }
+        Ok(drafts)
+    }
+}

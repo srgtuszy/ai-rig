@@ -1,0 +1,511 @@
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn send_http_raw(addr: &str, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String), String> {
+    let mut sock = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(300)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
+    let payload = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    sock.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    sock.flush().map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    sock.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+    let Some((head, b)) = resp.split_once("\r\n\r\n") else {
+        return Err(format!("malformed HTTP response: {resp}"));
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status, b.to_owned()))
+}
+
+fn http_req(addr: &str, method: &str, path: &str, body: Option<&str>) -> String {
+    match send_http_raw(addr, method, path, body) {
+        Ok((_, body)) => body,
+        Err(e) => {
+            eprintln!("HTTP request error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn http_json(addr: &str, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    let body_str = body.map(|v| v.to_string());
+    let (status, raw) = send_http_raw(addr, method, path, body_str.as_deref())?;
+    if status != 200 {
+        return Err(format!("HTTP {status} from {method} {path}: {raw}"));
+    }
+    serde_json::from_str(&raw).map_err(|e| format!("invalid JSON from {method} {path}: {e}\n{raw}"))
+}
+
+fn http_sse_stream(addr: &str, path: &str, body: &Value) -> Result<(usize, String, Option<Value>), String> {
+    let mut sock = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(300)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
+    let payload = body.to_string();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    sock.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    sock.flush().map_err(|e| e.to_string())?;
+
+    let mut reader = BufReader::new(sock);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).map_err(|e| e.to_string())?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    loop {
+        let mut hline = String::new();
+        let n = reader.read_line(&mut hline).map_err(|e| e.to_string())?;
+        if n == 0 || hline == "\r\n" || hline == "\n" {
+            break;
+        }
+    }
+    if status != 200 {
+        let mut err_body = String::new();
+        let _ = reader.read_to_string(&mut err_body);
+        return Err(format!("SSE HTTP {status}: {err_body}"));
+    }
+
+    let mut chunks = 0usize;
+    let mut content = String::new();
+    let mut final_stats = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            break;
+        }
+        let val: Value = serde_json::from_str(data)
+            .map_err(|e| format!("bad SSE JSON chunk '{data}': {e}"))?;
+        if let Some(err) = val.get("error") {
+            return Err(format!("SSE error event: {err}"));
+        }
+        chunks += 1;
+        if let Some(delta) = val.pointer("/choices/0/delta/content").and_then(|v| v.as_str()) {
+            content.push_str(delta);
+        }
+        if let Some(fs) = val.get("airig_stats") {
+            final_stats = Some(fs.clone());
+        }
+    }
+    Ok((chunks, content, final_stats))
+}
+
+fn build_code_prompt(blocks: usize) -> String {
+    let body = "fn compute_checksum(data: &[u64], seed: u64) -> u64 { let mut acc = seed; for (idx, &val) in data.iter().enumerate() { acc = acc.wrapping_mul(6364136223846793005).wrapping_add(val ^ (idx as u64)); } acc ^ (acc >> 32) }\n".repeat(blocks);
+    format!("Review the Rust code and summarize what it computes in one sentence.\n{body}")
+}
+
+fn run_bench(addr: &str) -> Result<(), String> {
+    println!("=== AI-Rig 5-Phase Live Benchmark ({addr}) ===");
+
+    // Phase 0: Status gate + reset + warmup
+    let st = http_json(addr, "GET", "/v1/status", None)?;
+    let device = st["gpu"]["device"].as_str().unwrap_or("unknown").to_owned();
+    let moe_gpu_layers = st["gpu"]["moe_gpu_layers"].as_u64().unwrap_or(0);
+    let moe_gpu_experts = st["gpu"]["moe_gpu_experts"].as_u64().unwrap_or(0);
+    let mtp_enabled = st["gpu"]["mtp_enabled"].as_bool().unwrap_or(false);
+    let free_vram_mb = st["gpu"]["free_vram_mb"].as_u64().unwrap_or(0);
+    let total_vram_mb = st["gpu"]["total_vram_mb"].as_u64().unwrap_or(0);
+    let cpu_workers = st["scheduler"]["cpu_pinned_workers"].as_u64().unwrap_or(0);
+
+    println!(
+        "[Phase 0] GPU={device} VRAM={total_vram_mb} MiB (free={free_vram_mb} MiB), \
+         moe={moe_gpu_layers}/48 layers ({moe_gpu_experts} experts), mtp={mtp_enabled}, cpu_workers={cpu_workers}"
+    );
+    if moe_gpu_layers < 40 {
+        return Err(format!("status gate failed: moe_gpu_layers={moe_gpu_layers} < 40"));
+    }
+    if moe_gpu_experts < 10_000 {
+        return Err(format!("status gate failed: moe_gpu_experts={moe_gpu_experts} < 10000"));
+    }
+    if !mtp_enabled {
+        return Err("status gate failed: mtp_enabled == false".into());
+    }
+    if free_vram_mb < 400 {
+        return Err(format!("status gate failed: free_vram_mb={free_vram_mb} < 400"));
+    }
+
+    let _ = http_json(addr, "POST", "/v1/swarm/release", Some(&json!({"all": true})))?;
+    let _ = http_json(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "session_id": "bench-warmup-decode",
+            "reset_session": true,
+            "ephemeral": true,
+            "messages": [{"role": "user", "content": "Write fn add(a: i32, b: i32) -> i32 in Rust."}],
+            "max_tokens": 64,
+            "temperature": 0.0
+        })),
+    )?;
+    let _ = http_json(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "session_id": "bench-warmup-prefill",
+            "reset_session": true,
+            "ephemeral": true,
+            "messages": [{"role": "user", "content": build_code_prompt(15)}],
+            "max_tokens": 1,
+            "temperature": 0.0
+        })),
+    )?;
+
+    // Phase 1: Prefill (~1.9K gate + ~5.3K report)
+    let p_1k9 = build_code_prompt(20);
+    let r_1k9 = http_json(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "session_id": "bench-prefill-1k9",
+            "reset_session": true,
+            "ephemeral": true,
+            "messages": [{"role": "user", "content": p_1k9}],
+            "max_tokens": 1,
+            "temperature": 0.0
+        })),
+    )?;
+    let pt_1k9 = r_1k9["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    let pms_1k9 = r_1k9["airig_stats"]["prefill_ms"].as_f64().unwrap_or(0.0);
+    let ptoks_1k9 = if pms_1k9 > 0.0 {
+        (pt_1k9 as f64) / (pms_1k9 / 1000.0)
+    } else {
+        0.0
+    };
+    println!("[Phase 1a] ~1.9K prefill: {pt_1k9} toks in {pms_1k9:.1} ms -> {ptoks_1k9:.1} tok/s (gate > 1400.0)");
+    if pt_1k9 < 1500 {
+        return Err(format!("~1.9K prompt too short: {pt_1k9} toks"));
+    }
+    if ptoks_1k9 <= 1400.0 {
+        return Err(format!("~1.9K prefill gate failed: {ptoks_1k9:.1} <= 1400.0 tok/s"));
+    }
+
+    let p_5k3 = build_code_prompt(57);
+    let r_5k3 = http_json(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "session_id": "bench-prefill-5k3",
+            "reset_session": true,
+            "ephemeral": true,
+            "messages": [{"role": "user", "content": p_5k3}],
+            "max_tokens": 1,
+            "temperature": 0.0
+        })),
+    )?;
+    let pt_5k3 = r_5k3["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    let pms_5k3 = r_5k3["airig_stats"]["prefill_ms"].as_f64().unwrap_or(0.0);
+    let ptoks_5k3 = if pms_5k3 > 0.0 {
+        (pt_5k3 as f64) / (pms_5k3 / 1000.0)
+    } else {
+        0.0
+    };
+    println!("[Phase 1b] ~5.3K prefill: {pt_5k3} toks in {pms_5k3:.1} ms -> {ptoks_5k3:.1} tok/s");
+
+    // Phase 2: Solo 256-tok MTP decode
+    let r_solo = http_json(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "session_id": "bench-solo",
+            "reset_session": true,
+            "ephemeral": true,
+            "messages": [
+                {"role": "system", "content": "You are a concise Rust engineer. Output clean code with zero filler."},
+                {"role": "user", "content": "Write a complete, idiomatic Rust implementation of `pub fn binary_search(nums: &[i32], target: i32) -> Option<usize>` followed by two concise `#[test]` cases."}
+            ],
+            "max_tokens": 256,
+            "temperature": 0.0
+        })),
+    )?;
+    let solo_gen = r_solo["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    let solo_dec_ms = r_solo["airig_stats"]["decode_ms"].as_f64().unwrap_or(0.0);
+    let solo_tok_s = r_solo["airig_stats"]["decode_tok_s"].as_f64().unwrap_or(0.0);
+    let solo_moe_hit = r_solo["airig_stats"]["moe_hit_rate"].as_f64().unwrap_or(0.0);
+    let solo_accept = r_solo["airig_stats"]["draft_accept_rate"].as_f64().unwrap_or(0.0);
+    println!(
+        "[Phase 2] Solo 256-tok MTP: {solo_gen} toks in {solo_dec_ms:.1} ms -> {solo_tok_s:.2} tok/s \
+         (moe_hit={:.1}%, mtp_accept={:.1}%)",
+        solo_moe_hit * 100.0,
+        solo_accept * 100.0,
+    );
+    if solo_tok_s <= 65.0 {
+        return Err(format!("solo MTP gate failed: {solo_tok_s:.2} <= 65.0 tok/s"));
+    }
+    if solo_moe_hit < 0.80 {
+        return Err(format!("solo MoE hit gate failed: {:.3} < 0.80", solo_moe_hit));
+    }
+    if solo_accept < 0.40 {
+        return Err(format!("solo MTP accept gate failed: {:.3} < 0.40", solo_accept));
+    }
+
+    // Phase 3: Grammar-constrained compact JSON (96 tok)
+    let r_gram = http_json(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "session_id": "bench-grammar",
+            "reset_session": true,
+            "ephemeral": true,
+            "compact_grammar": true,
+            "messages": [
+                {"role": "system", "content": "Respond strictly with JSON fields thought (one short sentence), tool, and args."},
+                {"role": "user", "content": "Call tool read_file with path Cargo.toml."}
+            ],
+            "max_tokens": 96,
+            "temperature": 0.0
+        })),
+    )?;
+    let gram_text = r_gram["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("");
+    let gram_parsed: Value = serde_json::from_str(gram_text.trim())
+        .map_err(|e| format!("Phase 3 invalid JSON '{gram_text}': {e}"))?;
+    if !gram_parsed.is_object() {
+        return Err(format!("Phase 3 expected JSON object, got: {gram_text}"));
+    }
+    println!("[Phase 3] Grammar JSON ({} toks): {}", r_gram["usage"]["completion_tokens"], gram_parsed);
+
+    // Phase 4: CoW fork + 4-thread concurrent 128-tok swarm + SSE + release
+    let r_leader = http_json(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "session_id": "bench-leader",
+            "reset_session": true,
+            "ephemeral": false,
+            "messages": [
+                {"role": "system", "content": "You are a concise Rust engineer. Output clean code and technical analysis with zero filler."},
+                {"role": "user", "content": "Shared Rust workspace context:\npub struct RingBuffer<T> {\n    data: Vec<Option<T>>,\n    head: usize,\n    tail: usize,\n    len: usize,\n}\n\nimpl<T> RingBuffer<T> {\n    pub fn with_capacity(cap: usize) -> Self {\n        let mut data = Vec::with_capacity(cap);\n        for _ in 0..cap { data.push(None); }\n        Self { data, head: 0, tail: 0, len: 0 }\n    }\n    pub fn push(&mut self, item: T) -> Result<(), T> {\n        if self.len == self.data.len() { return Err(item); }\n        self.data[self.tail] = Some(item);\n        self.tail = (self.tail + 1) % self.data.len();\n        self.len += 1;\n        Ok(())\n    }\n    pub fn pop(&mut self) -> Option<T> {\n        if self.len == 0 { return None; }\n        let v = self.data[self.head].take();\n        self.head = (self.head + 1) % self.data.len();\n        self.len -= 1;\n        v\n    }\n}\n\nAcknowledge this code context."}
+            ],
+            "max_tokens": 0,
+            "temperature": 0.0
+        })),
+    )?;
+    let leader_pt = r_leader["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    println!(
+        "[Phase 4a] Leader prefill (max_tokens=0): {leader_pt} toks in {:.1} ms",
+        r_leader["airig_stats"]["prefill_ms"].as_f64().unwrap_or(0.0)
+    );
+
+    let mut fork_latencies_us = Vec::with_capacity(4);
+    for wi in 0..4 {
+        let child = format!("bench-w{wi}");
+        let f = http_json(
+            addr,
+            "POST",
+            "/v1/swarm/fork",
+            Some(&json!({
+                "parent_session_id": "bench-leader",
+                "child_session_id": child,
+            })),
+        )?;
+        let fus = f["fork_latency_us"].as_u64().unwrap_or(u64::MAX);
+        fork_latencies_us.push(fus);
+        if fus >= 2000 {
+            return Err(format!("CoW fork bench-w{wi} too slow: {fus} us >= 2000 us"));
+        }
+    }
+    let avg_fork_us =
+        fork_latencies_us.iter().copied().sum::<u64>() as f64 / fork_latencies_us.len() as f64;
+    println!("[Phase 4b] 4x CoW forks: {:?} us (avg {avg_fork_us:.1} us < 2000 us)", fork_latencies_us);
+
+    let prompts = [
+        "Write detailed Rust doc comments with examples for RingBuffer<T> and its methods.",
+        "Write three concise #[test] unit tests covering push, pop, wraparound, and full capacity for RingBuffer<T>.",
+        "Identify the zero-capacity bug in push/pop when cap == 0 and provide the fixed implementation.",
+        "Explain the time complexity, space layout, and Option<T> vs MaybeUninit<T> tradeoff for RingBuffer<T>.",
+    ];
+    let barrier = Arc::new(Barrier::new(5));
+    let mut handles = Vec::with_capacity(4);
+    for (wi, task_prompt) in prompts.into_iter().enumerate() {
+        let b = Arc::clone(&barrier);
+        let addr_c = addr.to_owned();
+        handles.push(thread::spawn(move || -> Result<(u64, f64), String> {
+            let payload = json!({
+                "session_id": format!("bench-w{wi}"),
+                "reset_session": false,
+                "ephemeral": true,
+                "messages": [{"role": "user", "content": task_prompt}],
+                "max_tokens": 128,
+                "temperature": 0.0
+            });
+            b.wait();
+            let resp = http_json(&addr_c, "POST", "/v1/chat/completions", Some(&payload))?;
+            let tok_cnt = resp["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+            let dt = resp["airig_stats"]["decode_tok_s"].as_f64().unwrap_or(0.0);
+            Ok((tok_cnt, dt))
+        }));
+    }
+
+    barrier.wait();
+    let t_swarm = Instant::now();
+    let mut swarm_gen = 0u64;
+    let mut per_worker_toks = Vec::with_capacity(4);
+    for (wi, h) in handles.into_iter().enumerate() {
+        let (tok_cnt, dt) = h
+            .join()
+            .map_err(|_| format!("worker {wi} thread panicked"))??;
+        if tok_cnt < 32 {
+            return Err(format!("swarm worker bench-w{wi} generated too few tokens: {tok_cnt}"));
+        }
+        swarm_gen += tok_cnt;
+        per_worker_toks.push((tok_cnt, dt));
+    }
+    let swarm_wall_ms = t_swarm.elapsed().as_secs_f64() * 1000.0;
+    let swarm_agg_tok_s = (swarm_gen as f64) / (swarm_wall_ms / 1000.0);
+    println!(
+        "[Phase 4c] 4-thread Barrier swarm (128 tok/worker): {swarm_gen} toks in {swarm_wall_ms:.1} ms -> \
+         {swarm_agg_tok_s:.2} agg tok/s (gate >= 95.0) | workers={per_worker_toks:?}"
+    );
+    if swarm_agg_tok_s < 95.0 {
+        return Err(format!("4-thread swarm gate failed: {swarm_agg_tok_s:.2} < 95.0 agg tok/s"));
+    }
+
+    let (sse_chunks, sse_text, _) = http_sse_stream(
+        addr,
+        "/v1/chat/completions",
+        &json!({
+            "session_id": "bench-sse",
+            "reset_session": true,
+            "ephemeral": true,
+            "stream": true,
+            "messages": [{"role": "user", "content": "Count from 1 to 20 separated by commas."}],
+            "max_tokens": 48,
+            "temperature": 0.0
+        }),
+    )?;
+    println!(
+        "[Phase 4d] SSE stream check: {sse_chunks} chunks ({} bytes text)",
+        sse_text.len()
+    );
+    if sse_chunks < 4 {
+        return Err(format!("SSE chunk gate failed: {sse_chunks} < 4"));
+    }
+
+    let rel = http_json(addr, "POST", "/v1/swarm/release", Some(&json!({"all": true})))?;
+    let st_after = http_json(addr, "GET", "/v1/status", None)?;
+    let act_sess = st_after["scheduler"]["active_sessions"].as_u64().unwrap_or(u64::MAX);
+    let pages_used = st_after["scheduler"]["kv_pages_used"].as_u64().unwrap_or(u64::MAX);
+    println!(
+        "[Phase 4e] release --all -> released={}, active_sessions={act_sess}, kv_pages_used={pages_used}",
+        rel["released_count"]
+    );
+    if act_sess != 0 || pages_used != 0 {
+        return Err(format!(
+            "release gate failed: active_sessions={act_sess}, kv_pages_used={pages_used}"
+        ));
+    }
+
+    // Phase 5: Markdown Summary Table
+    let dev_name = st_after["gpu"]["device"]
+        .as_str()
+        .unwrap_or("RDNA4 gfx1201");
+    println!("\n### AI-Rig Live Benchmark Summary (`{dev_name}`, `{addr}`)\n");
+    println!("| Metric | Acceptance Gate | Measured Live | Status |");
+    println!("| :--- | :--- | :--- | :--- |");
+    println!("| Solo MTP Decode (`256` tok) | `> 65.0` tok/s | **`{solo_tok_s:.2}` tok/s** (`moe_hit={:.1}%`, `accept={:.1}%`) | PASS |", solo_moe_hit * 100.0, solo_accept * 100.0);
+    println!("| Long Prefill (`~1.9K` / `~5.3K`) | `> 1400.0` tok/s | **`{ptoks_1k9:.1}` tok/s** (`{pt_1k9}` tok) / **`{ptoks_5k3:.1}` tok/s** (`{pt_5k3}` tok) | PASS |");
+    println!("| Prefix Reuse / Swarm Fork | `< 2000` us | **`{avg_fork_us:.0}` us avg** CoW KV + GDN + PLE (`4x` forks) | PASS |");
+    println!("| 4-Agent Concurrent Swarm | `>= 95.0` agg tok/s | **`{swarm_agg_tok_s:.2}` agg tok/s** (`{swarm_gen}` toks in `{swarm_wall_ms:.0}` ms) | PASS |");
+    println!("| Constrained JSON Grammar | Valid `SchemaDfa` JSON | **`compact_grammar` valid JSON object** (`SchemaDfa`) | PASS |");
+    println!("| Live SSE Streaming & Cleanup | `>= 4` chunks & `0` leaks | **`{sse_chunks}` SSE chunks**, `release --all` -> `0` sessions / `0` pages | PASS |");
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut addr = "127.0.0.1:8091".to_owned();
+    let mut rest = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--addr" && i + 1 < args.len() {
+            addr = args[i + 1].clone();
+            i += 2;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+
+    match rest.first().map(|s| s.as_str()) {
+        Some("status") | None => {
+            println!("{}", http_req(&addr, "GET", "/v1/status", None));
+        }
+        Some("models") => {
+            println!("{}", http_req(&addr, "GET", "/v1/models", None));
+        }
+        Some("fork") if rest.len() >= 3 => {
+            let body = json!({
+                "parent_session_id": rest[1],
+                "child_session_id": rest[2],
+            })
+            .to_string();
+            let t0 = Instant::now();
+            let out = http_req(&addr, "POST", "/v1/swarm/fork", Some(&body));
+            println!("HTTP {:.1} ms -> {out}", t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        Some("release") if rest.len() >= 2 => {
+            let body = if rest[1] == "--all" {
+                json!({"all": true}).to_string()
+            } else {
+                json!({"session_id": rest[1]}).to_string()
+            };
+            println!("{}", http_req(&addr, "POST", "/v1/swarm/release", Some(&body)));
+        }
+        Some("chat") if rest.len() >= 2 => {
+            let prompt = rest[1..].join(" ");
+            let body = json!({
+                "model": "default",
+                "ephemeral": true,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 64,
+                "temperature": 0.0
+            })
+            .to_string();
+            println!("{}", http_req(&addr, "POST", "/v1/chat/completions", Some(&body)));
+        }
+        Some("bench") => {
+            if let Err(e) = run_bench(&addr) {
+                eprintln!("BENCH FAILED: {e}");
+                std::process::exit(1);
+            }
+        }
+        _ => {
+            eprintln!("Usage: airig-ctl [--addr 127.0.0.1:8091] <status|models|fork PARENT CHILD|release <--all|SESSION_ID>|chat PROMPT|bench>");
+            std::process::exit(2);
+        }
+    }
+}

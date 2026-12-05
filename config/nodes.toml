@@ -1,0 +1,57 @@
+[gateway]
+listen = "127.0.0.1:8091"
+max_concurrent_prefill = 1
+default_model = "qwen3.8-flash-next"
+
+[[nodes]]
+id = "local-r9700-0"
+enabled = true
+kind = "hip_gfx1201"
+device_id = 0
+endpoint = "local://hip/0"
+model = "qwen3.8-flash-next"
+vram_gb = 32
+route_roles = ["leader", "architect", "worker"]
+
+[[nodes]]
+id = "local-r9700-1"
+enabled = false
+kind = "hip_gfx1201"
+device_id = 1
+endpoint = "local://hip/1"
+model = "qwen3.8-flash-next"
+vram_gb = 32
+route_roles = ["worker", "architect"]
+
+[[nodes]]
+id = "lan-worker-0"
+enabled = false
+kind = "openai_http"
+device_id = 0
+endpoint = "http://192.0.2.10:8084/v1"
+model = "worker-fast"
+vram_gb = 8
+route_roles = ["worker", "scout"]
+
+[[nodes]]
+id = "lan-worker-1"
+enabled = false
+kind = "openai_http"
+device_id = 0
+endpoint = "http://192.0.2.11:8085/v1"
+model = "worker-aux"
+vram_gb = 8
+route_roles = ["batch_eval", "scout"]
+
+[[nodes]]
+id = "google-colab-ultra"
+enabled = false
+kind = "colab_tailscale_openai"
+device_id = 0
+endpoint = "http://colab-worker.example.ts.net:8000/v1"
+model = "qwen3.8-flash-burst"
+vram_gb = 80
+idle_shutdown_min = 15
+max_units_per_day = 80.0
+estimated_units_per_hour = 6.5
+route_roles = ["leader_64k_overflow", "verifier_burst"]

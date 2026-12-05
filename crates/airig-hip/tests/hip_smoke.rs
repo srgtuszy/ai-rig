@@ -1,0 +1,1732 @@
+use airig_cpu::{PinnedPool, vec_dot_f32_ref};
+use airig_gguf::{GgufModelSet, QuantType, discover_model_shards, discover_mtp_path};
+use airig_hip::{DeviceBuffer, HipContext, HipKernels, HipStream, PinnedHostBuffer};
+use std::path::PathBuf;
+use std::time::Instant;
+
+fn test_shards() -> Vec<PathBuf> {
+    discover_model_shards()
+}
+
+fn test_mtp_path() -> PathBuf {
+    discover_mtp_path().expect("MTP GGUF not found in ~/.local/share/ai-rig/mtp or AIRIG_MTP_PATH")
+}
+
+fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
+    let num: f64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| ((x - y) as f64).powi(2))
+        .sum();
+    let den: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum();
+    (num.sqrt() / den.sqrt().max(1e-9)) as f32
+}
+
+#[test]
+fn test_r9700_device_bandwidth_and_hip_graph() {
+    let ctx = HipContext::init(0).expect("init GPU 0");
+    let info = ctx.info().expect("device info");
+    println!(
+        "GPU 0: {} | total={:.2} GiB | free={:.2} GiB",
+        info.name,
+        info.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        info.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+    assert!(info.total_vram_bytes > 24 * 1024 * 1024 * 1024);
+
+    let stream = HipStream::new_non_blocking().unwrap();
+    let kernels = HipKernels::load(ctx.clone()).expect("load HSACO kernels");
+
+    // Pinned H2D bandwidth test (64 MiB)
+    let len = 16 * 1024 * 1024;
+    let mut h_pinned = PinnedHostBuffer::<f32>::alloc(len).unwrap();
+    h_pinned.as_mut_slice().fill(1.25);
+    let d_buf = DeviceBuffer::<f32>::alloc(len).unwrap();
+    d_buf
+        .copy_from_host(h_pinned.as_slice(), &stream)
+        .unwrap();
+    stream.synchronize().unwrap();
+
+    let t0 = Instant::now();
+    for _ in 0..8 {
+        d_buf
+            .copy_from_host(h_pinned.as_slice(), &stream)
+            .unwrap();
+    }
+    stream.synchronize().unwrap();
+    let h2d_gb_s = (8.0 * (len * 4) as f64 / 1e9) / t0.elapsed().as_secs_f64();
+    println!("Pinned H2D bandwidth (64 MiB x8): {h2d_gb_s:.2} GB/s");
+    assert!(h2d_gb_s > 15.0, "Unexpectedly low PCIe H2D bandwidth: {h2d_gb_s}");
+
+    // HIP Graph capture + replay benchmark
+    let n = 2560i32;
+    let d_a = DeviceBuffer::from_slice(&vec![1.0f32; n as usize], &stream).unwrap();
+    let d_b = DeviceBuffer::from_slice(&vec![2.0f32; n as usize], &stream).unwrap();
+    let mut d_c = DeviceBuffer::<f32>::alloc(n as usize).unwrap();
+
+    stream.begin_capture().unwrap();
+    kernels
+        .add(&stream, d_a.as_ptr(), d_b.as_ptr(), d_c.as_mut_ptr(), n)
+        .unwrap();
+    let exec = stream.end_capture().unwrap();
+    exec.launch(&stream).unwrap();
+    stream.synchronize().unwrap();
+
+    let t1 = Instant::now();
+    for _ in 0..1000 {
+        exec.launch(&stream).unwrap();
+    }
+    stream.synchronize().unwrap();
+    let graph_us = t1.elapsed().as_secs_f64() * 1e6 / 1000.0;
+    println!("HIP Graph launch+exec overhead (1-node avg over 1000 runs): {graph_us:.2} us");
+    assert!(graph_us < 50.0, "HIP Graph replay slow: {graph_us} us");
+
+    let mut out = vec![0.0f32; n as usize];
+    d_c.copy_to_host(&mut out, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert!((out[0] - 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn test_gfx1201_kernel_groups_a_b_c_d_parity() {
+    let ctx = HipContext::init(0).unwrap();
+    let stream = HipStream::new_non_blocking().unwrap();
+    let k = HipKernels::load(ctx).unwrap();
+
+    // --- Group A: Grouped RMSNorm + hc_pre_gated + hc_post_combine ---
+    let n_embd = 2560usize;
+    let hc = 4usize;
+    let eps = 1e-6f32;
+    let x_hc: Vec<f32> = (0..hc * n_embd).map(|i| ((i as f32) * 0.017).sin()).collect();
+    let w_norm: Vec<f32> = (0..hc * n_embd)
+        .map(|i| 0.8 + 0.3 * ((i as f32) * 0.011).cos())
+        .collect();
+    let gate_hc: Vec<f32> = (0..hc * n_embd).map(|i| ((i as f32) * 0.023).cos()).collect();
+    let inject_hc = vec![0.25f32, -0.5, 1.0, 0.0];
+
+    let mut cpu_xn = vec![0.0f32; hc * n_embd];
+    for c in 0..hc {
+        let xr = &x_hc[c * n_embd..(c + 1) * n_embd];
+        let wr = &w_norm[c * n_embd..(c + 1) * n_embd];
+        let ss: f32 = xr.iter().map(|v| v * v).sum();
+        let inv = 1.0 / (ss / n_embd as f32 + eps).sqrt();
+        for d in 0..n_embd {
+            cpu_xn[c * n_embd + d] = xr[d] * inv * wr[d];
+        }
+    }
+    let mut cpu_mixed = vec![0.0f32; n_embd];
+    for d in 0..n_embd {
+        let mut s = 0.0f32;
+        for c in 0..hc {
+            let sig = 1.0 / (1.0 + (-gate_hc[c * n_embd + d]).exp());
+            s += cpu_xn[c * n_embd + d] * sig;
+        }
+        cpu_mixed[d] = s / hc as f32;
+    }
+    let mut cpu_comb = vec![0.0f32; hc * n_embd];
+    for c in 0..hc {
+        let w = 2.0 / (1.0 + (-(inject_hc[c] / hc as f32)).exp());
+        for d in 0..n_embd {
+            cpu_comb[c * n_embd + d] = x_hc[c * n_embd + d] + cpu_mixed[d] * w;
+        }
+    }
+
+    let d_x = DeviceBuffer::from_slice(&x_hc, &stream).unwrap();
+    let d_wn = DeviceBuffer::from_slice(&w_norm, &stream).unwrap();
+    let d_gate = DeviceBuffer::from_slice(&gate_hc, &stream).unwrap();
+    let d_inj = DeviceBuffer::from_slice(&inject_hc, &stream).unwrap();
+    let mut d_xn = DeviceBuffer::<f32>::alloc(hc * n_embd).unwrap();
+    let mut d_mixed = DeviceBuffer::<f32>::alloc(n_embd).unwrap();
+    let mut d_comb = DeviceBuffer::<f32>::alloc(hc * n_embd).unwrap();
+
+    k.rmsnorm_grouped(&stream, d_x.as_ptr(), d_wn.as_ptr(), d_xn.as_mut_ptr(), 4, 2560, 4, eps)
+        .unwrap();
+    k.hc_pre_gated(&stream, d_xn.as_ptr(), d_gate.as_ptr(), d_mixed.as_mut_ptr(), 2560, 4, 1)
+        .unwrap();
+    k.hc_post_combine(
+        &stream,
+        d_x.as_ptr(),
+        d_mixed.as_ptr(),
+        d_inj.as_ptr(),
+        d_comb.as_mut_ptr(),
+        2560,
+        4,
+        1,
+    )
+    .unwrap();
+    let mut gpu_mixed = vec![0.0f32; n_embd];
+    let mut gpu_comb = vec![0.0f32; hc * n_embd];
+    d_mixed.copy_to_host(&mut gpu_mixed, &stream).unwrap();
+    d_comb.copy_to_host(&mut gpu_comb, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert!(rel_l2(&gpu_mixed, &cpu_mixed) < 1e-5);
+    assert!(rel_l2(&gpu_comb, &cpu_comb) < 1e-5);
+
+    // --- Group B: ssm_conv1d_silu + Gated DeltaNet step ---
+    let s_v = 128usize;
+    let h_k = 16usize;
+    let h_v = 48usize;
+    let conv_ch = 2 * h_k * s_v + h_v * s_v; // 10240
+    let cpu_conv_state = vec![0.01f32; 3 * conv_ch];
+    let qkv: Vec<f32> = (0..conv_ch).map(|i| 0.1 * ((i as f32) * 0.05).sin()).collect();
+    let conv_w: Vec<f32> = (0..conv_ch * 4).map(|i| 0.25 * ((i as f32) * 0.03).cos()).collect();
+    let mut cpu_conv_out = vec![0.0f32; conv_ch];
+    for c in 0..conv_ch {
+        let dot = cpu_conv_state[c] * conv_w[c * 4]
+            + cpu_conv_state[conv_ch + c] * conv_w[c * 4 + 1]
+            + cpu_conv_state[2 * conv_ch + c] * conv_w[c * 4 + 2]
+            + qkv[c] * conv_w[c * 4 + 3];
+        cpu_conv_out[c] = dot / (1.0 + (-dot).exp());
+    }
+    let d_conv_state = DeviceBuffer::from_slice(&cpu_conv_state, &stream).unwrap();
+    let d_qkv = DeviceBuffer::from_slice(&qkv, &stream).unwrap();
+    let d_cw = DeviceBuffer::from_slice(&conv_w, &stream).unwrap();
+    let mut d_conv_out = DeviceBuffer::<f32>::alloc(conv_ch).unwrap();
+    k.ssm_conv1d_silu(
+        &stream,
+        d_conv_state.as_ptr() as *mut f32,
+        d_qkv.as_ptr(),
+        d_cw.as_ptr(),
+        d_conv_out.as_mut_ptr(),
+        conv_ch as i32,
+        4,
+        1,
+    )
+    .unwrap();
+
+    let alpha_proj = vec![0.2f32; h_v];
+    let dt_bias = vec![0.1f32; h_v];
+    let ssm_a = vec![-0.5f32; h_v];
+    let beta_proj = vec![0.4f32; h_v];
+    let mut cpu_gdn_state: Vec<f32> = (0..h_v * s_v * s_v).map(|i| 0.01 * ((i as f32) * 0.11).sin()).collect();
+    let mut cpu_gdn_out = vec![0.0f32; h_v * s_v];
+    for head in 0..h_v {
+        let qk_h = head % h_k;
+        let q_raw = &cpu_conv_out[qk_h * s_v..(qk_h + 1) * s_v];
+        let k_raw = &cpu_conv_out[h_k * s_v + qk_h * s_v..h_k * s_v + (qk_h + 1) * s_v];
+        let v_raw = &cpu_conv_out[2 * h_k * s_v + head * s_v..2 * h_k * s_v + (head + 1) * s_v];
+        let q_inv = 1.0 / q_raw.iter().map(|x| x * x).sum::<f32>().max(1e-12).sqrt();
+        let k_inv = 1.0 / k_raw.iter().map(|x| x * x).sum::<f32>().max(1e-12).sqrt();
+        let qn: Vec<f32> = q_raw.iter().map(|x| x * q_inv).collect();
+        let kn: Vec<f32> = k_raw.iter().map(|x| x * k_inv).collect();
+        let decay = ((alpha_proj[head] + dt_bias[head]).exp().ln_1p() * ssm_a[head]).exp();
+        let beta = 1.0 / (1.0 + (-beta_proj[head]).exp());
+        let st = &mut cpu_gdn_state[head * s_v * s_v..(head + 1) * s_v * s_v];
+        for j in 0..s_v {
+            let mut dot_sk = 0.0f32;
+            for i in 0..s_v {
+                st[j * s_v + i] *= decay;
+                dot_sk += st[j * s_v + i] * kn[i];
+            }
+            let delta = (v_raw[j] - dot_sk) * beta;
+            let mut out_j = 0.0f32;
+            for i in 0..s_v {
+                st[j * s_v + i] += delta * kn[i];
+                out_j += st[j * s_v + i] * qn[i];
+            }
+            cpu_gdn_out[head * s_v + j] = out_j / (s_v as f32).sqrt();
+        }
+    }
+
+    let d_ap = DeviceBuffer::from_slice(&alpha_proj, &stream).unwrap();
+    let d_dt = DeviceBuffer::from_slice(&dt_bias, &stream).unwrap();
+    let d_sa = DeviceBuffer::from_slice(&ssm_a, &stream).unwrap();
+    let d_bp = DeviceBuffer::from_slice(&beta_proj, &stream).unwrap();
+    let mut d_gdn_state = DeviceBuffer::from_slice(
+        &(0..h_v * s_v * s_v).map(|i| 0.01 * ((i as f32) * 0.11).sin()).collect::<Vec<_>>(),
+        &stream,
+    )
+    .unwrap();
+    let mut d_gdn_out = DeviceBuffer::<f32>::alloc(h_v * s_v).unwrap();
+    k.gdn_step(
+        &stream,
+        d_conv_out.as_ptr(),
+        d_ap.as_ptr(),
+        d_dt.as_ptr(),
+        d_sa.as_ptr(),
+        d_bp.as_ptr(),
+        d_gdn_state.as_mut_ptr(),
+        d_gdn_out.as_mut_ptr(),
+        s_v as i32,
+        h_k as i32,
+        h_v as i32,
+        1,
+        1e-6,
+    )
+    .unwrap();
+    let mut gpu_gdn_out = vec![0.0f32; h_v * s_v];
+    d_gdn_out.copy_to_host(&mut gpu_gdn_out, &stream).unwrap();
+    stream.synchronize().unwrap();
+    let gdn_err = rel_l2(&gpu_gdn_out, &cpu_gdn_out);
+    println!("Group B GDN step rel L2: {gdn_err:.3e}");
+    assert!(gdn_err < 1e-4);
+
+    // --- Group C: IMRoPE + FP8 KV Append + DKQ=256 GQA Attention ---
+    let n_head = 24usize;
+    let n_head_kv = 2usize;
+    let head_dim = 256usize;
+    let page_size = 16usize;
+    let seq_len = 24usize;
+
+    let mut q_host: Vec<f32> = (0..n_head * head_dim)
+        .map(|i| 0.5 + 0.5 * ((i as f32) * 0.019).sin())
+        .collect();
+    let k_seq: Vec<f32> = (0..seq_len * n_head_kv * head_dim)
+        .map(|i| 0.4 + 0.4 * ((i as f32) * 0.013).cos())
+        .collect();
+    let v_seq: Vec<f32> = (0..seq_len * n_head_kv * head_dim)
+        .map(|i| 0.5 + 0.3 * ((i as f32) * 0.029).sin())
+        .collect();
+
+    // Exact FP32 CPU attention reference (with pre-rotated inputs tested separately too)
+    let kq_scale = 1.0f32 / (head_dim as f32).sqrt();
+    let mut cpu_attn = vec![0.0f32; n_head * head_dim];
+    for qh in 0..n_head {
+        let kh = qh / (n_head / n_head_kv);
+        let qv = &q_host[qh * head_dim..(qh + 1) * head_dim];
+        let mut scores = vec![0.0f32; seq_len];
+        let mut max_s = -1e30f32;
+        for pos in 0..seq_len {
+            let kv = &k_seq[(pos * n_head_kv + kh) * head_dim..(pos * n_head_kv + kh + 1) * head_dim];
+            let s: f32 = qv.iter().zip(kv.iter()).map(|(a, b)| a * b).sum::<f32>() * kq_scale;
+            scores[pos] = s;
+            max_s = max_s.max(s);
+        }
+        let exps: Vec<f32> = scores.iter().map(|s| (s - max_s).exp()).collect();
+        let sum_e: f32 = exps.iter().sum();
+        for pos in 0..seq_len {
+            let p = exps[pos] / sum_e;
+            let vv = &v_seq[(pos * n_head_kv + kh) * head_dim..(pos * n_head_kv + kh + 1) * head_dim];
+            for d in 0..head_dim {
+                cpu_attn[qh * head_dim + d] += p * vv[d];
+            }
+        }
+    }
+
+    let d_q = DeviceBuffer::from_slice(&q_host, &stream).unwrap();
+    let d_ks = DeviceBuffer::from_slice(&k_seq, &stream).unwrap();
+    let d_vs = DeviceBuffer::from_slice(&v_seq, &stream).unwrap();
+    let mut d_k_pages = DeviceBuffer::<u8>::alloc(4 * page_size * n_head_kv * head_dim).unwrap();
+    let mut d_v_pages = DeviceBuffer::<u8>::alloc(4 * page_size * n_head_kv * head_dim).unwrap();
+    let mut d_k_sc = DeviceBuffer::<f32>::alloc(4 * page_size * n_head_kv).unwrap();
+    let mut d_v_sc = DeviceBuffer::<f32>::alloc(4 * page_size * n_head_kv).unwrap();
+    let page_ids: Vec<i32> = (0..seq_len).map(|p| (p / page_size) as i32).collect();
+    let page_offs: Vec<i32> = (0..seq_len).map(|p| (p % page_size) as i32).collect();
+    let block_tbl = vec![0i32, 1];
+    let d_pids = DeviceBuffer::from_slice(&page_ids, &stream).unwrap();
+    let d_poffs = DeviceBuffer::from_slice(&page_offs, &stream).unwrap();
+    let d_bt = DeviceBuffer::from_slice(&block_tbl, &stream).unwrap();
+    let mut d_attn_out = DeviceBuffer::<f32>::alloc(n_head * head_dim).unwrap();
+
+    k.kv_fp8_append(
+        &stream,
+        d_ks.as_ptr(),
+        d_vs.as_ptr(),
+        d_k_pages.as_mut_ptr(),
+        d_v_pages.as_mut_ptr(),
+        d_k_sc.as_mut_ptr(),
+        d_v_sc.as_mut_ptr(),
+        d_pids.as_ptr(),
+        d_poffs.as_ptr(),
+        n_head_kv as i32,
+        head_dim as i32,
+        page_size as i32,
+        seq_len as i32,
+    )
+    .unwrap();
+
+    k.attn_dkq256_fp8(
+        &stream,
+        d_q.as_ptr(),
+        d_k_pages.as_ptr(),
+        d_v_pages.as_ptr(),
+        d_k_sc.as_ptr(),
+        d_v_sc.as_ptr(),
+        d_bt.as_ptr(),
+        std::ptr::null(),
+        seq_len as i32,
+        page_size as i32,
+        n_head as i32,
+        n_head_kv as i32,
+        head_dim as i32,
+        kq_scale,
+        (seq_len - 1) as i32,
+        1,
+        d_attn_out.as_mut_ptr(),
+    )
+    .unwrap();
+    let mut gpu_attn = vec![0.0f32; n_head * head_dim];
+    d_attn_out.copy_to_host(&mut gpu_attn, &stream).unwrap();
+    stream.synchronize().unwrap();
+    let attn_err = rel_l2(&gpu_attn, &cpu_attn);
+    println!("Group C Paged FP8 E4M3 DKQ=256 Attn rel L2 vs F32: {attn_err:.3e}");
+    assert!(attn_err < 2e-2, "FP8 attention error too large: {attn_err}");
+
+    // Test IMRoPE parity
+    let pos_host = vec![7i32];
+    let mut cpu_rot = q_host.clone();
+    for h in 0..n_head {
+        for p in 0..32 {
+            let theta = 7.0f32 * 10_000_000.0f32.powf(-2.0 * (p as f32) / 64.0);
+            let (s, c) = theta.sin_cos();
+            let base = h * head_dim;
+            let x0 = cpu_rot[base + p];
+            let x1 = cpu_rot[base + p + 32];
+            cpu_rot[base + p] = x0 * c - x1 * s;
+            cpu_rot[base + p + 32] = x0 * s + x1 * c;
+        }
+    }
+    let d_pos = DeviceBuffer::from_slice(&pos_host, &stream).unwrap();
+    let mut d_q_rot = DeviceBuffer::from_slice(&q_host, &stream).unwrap();
+    k.imrope_neox(&stream, d_q_rot.as_mut_ptr(), d_pos.as_ptr(), n_head as i32, head_dim as i32, 64, 10_000_000.0, 1)
+        .unwrap();
+    d_q_rot.copy_to_host(&mut q_host, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert!(rel_l2(&q_host, &cpu_rot) < 1e-5);
+
+    // --- Group D: Real Shard 1 quantized GPU GEMV + MoE router ---
+    let shards = test_shards();
+    let model = GgufModelSet::open(&shards).expect("open shards");
+    let pool = PinnedPool::default_ryzen7700();
+    let _ = &pool;
+    let quant_tensors = [
+        "blk.0.ffn_gate_inp.weight",    // BF16 [2560, 512]
+        "blk.0.attn_gate.weight",       // Q4_K [2560, 6144]
+        "blk.1.attn_qkv.weight",        // Q5_K [2560, 10240]
+        "blk.0.ssm_out.weight",         // Q8_0 [6144, 2560]
+        "blk.3.attn_q.weight",          // IQ4_XS [2560, 12288]
+        "blk.0.ffn_down_exps.weight",   // IQ4_NL (slice 1st expert)
+        "blk.0.ffn_gate_exps.weight",   // IQ3_XXS (slice 1st expert)
+        "blk.1.ffn_gate_exps.weight",   // IQ2_S (slice 1st expert)
+        "blk.1.ffn_down_exps.weight",   // Q2_0 (slice 1st expert)
+        "blk.17.ffn_gate_exps.weight",  // IQ3_S (slice 1st expert)
+    ];
+
+    for tname in quant_tensors {
+        let tref = model.req_tensor(tname).unwrap();
+        let n_cols = tref.desc.ne0();
+        let n_rows = tref.desc.ne1().min(64);
+        let rb = tref.desc.quant.row_bytes(n_cols);
+        let bytes = &tref.as_bytes()[..n_rows * rb];
+        let x: Vec<f32> = (0..n_cols).map(|i| ((i as f32) * 0.017).cos()).collect();
+        let mut cpu_y = vec![0.0f32; n_rows];
+        for r in 0..n_rows {
+            cpu_y[r] = vec_dot_f32_ref(tref.desc.quant, &bytes[r * rb..(r + 1) * rb], &x);
+        }
+        let d_w = DeviceBuffer::from_slice(bytes, &stream).unwrap();
+        let d_x = DeviceBuffer::from_slice(&x, &stream).unwrap();
+        let mut d_y = DeviceBuffer::<f32>::alloc(n_rows).unwrap();
+        k.gemm_quant(
+            &stream,
+            d_w.as_ptr(),
+            d_x.as_ptr(),
+            d_y.as_mut_ptr(),
+            n_rows as i32,
+            n_cols as i32,
+            tref.desc.quant,
+            1,
+        )
+        .unwrap();
+        let mut gpu_y = vec![0.0f32; n_rows];
+        d_y.copy_to_host(&mut gpu_y, &stream).unwrap();
+        stream.synchronize().unwrap();
+        let err = rel_l2(&gpu_y, &cpu_y);
+        println!("  GPU GEMV {tname:30} ({:?}): rel_l2={err:.3e}", tref.desc.quant);
+        assert!(err < 1e-4, "GPU GEMV mismatch on {tname} ({:?}): {err}", tref.desc.quant);
+    }
+
+    // Also test Q6_K on output.weight (subset 64 rows)
+    let out_t = model.req_tensor("output.weight").unwrap();
+    let rb = out_t.desc.quant.row_bytes(2560);
+    let bytes = &out_t.as_bytes()[..64 * rb];
+    let x: Vec<f32> = (0..2560).map(|i| ((i as f32) * 0.031).sin()).collect();
+    let cpu_y: Vec<f32> = (0..64)
+        .map(|r| vec_dot_f32_ref(QuantType::Q6_K, &bytes[r * rb..(r + 1) * rb], &x))
+        .collect();
+    let d_w = DeviceBuffer::from_slice(bytes, &stream).unwrap();
+    let d_x = DeviceBuffer::from_slice(&x, &stream).unwrap();
+    let mut d_y = DeviceBuffer::<f32>::alloc(64).unwrap();
+    k.gemm_quant(&stream, d_w.as_ptr(), d_x.as_ptr(), d_y.as_mut_ptr(), 64, 2560, QuantType::Q6_K, 1)
+        .unwrap();
+    let mut gpu_y = vec![0.0f32; 64];
+    d_y.copy_to_host(&mut gpu_y, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert!(rel_l2(&gpu_y, &cpu_y) < 1e-4);
+}
+
+#[test]
+fn test_wave2_wmma_all_13_quants_and_mt_gemm() {
+    let ctx = HipContext::init(0).unwrap();
+    let stream = HipStream::new_non_blocking().unwrap();
+    let k = HipKernels::load(ctx).unwrap();
+    let shards = test_shards();
+    let model = GgufModelSet::open(&shards).expect("open shards");
+
+    // Prepare test cases across all 13 QuantTypes (F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, BF16, Q2_0)
+    let mut cases: Vec<(&str, QuantType, usize, usize, Vec<u8>)> = Vec::new();
+    for (tname, max_r) in [
+        ("blk.0.ffn_gate_inp.weight", 64usize),   // BF16 [2560, 512]
+        ("blk.0.attn_gate.weight", 64),           // Q4_K [2560, 6144]
+        ("blk.1.attn_qkv.weight", 64),            // Q5_K [2560, 10240]
+        ("output.weight", 64),                    // Q6_K [2560, 248320]
+        ("blk.0.ssm_out.weight", 64),             // Q8_0 [6144, 2560]
+        ("blk.3.attn_q.weight", 64),              // IQ4_XS [2560, 12288]
+        ("blk.0.ffn_down_exps.weight", 64),       // IQ4_NL [640, 2560, 512]
+        ("blk.0.ffn_gate_exps.weight", 64),       // IQ3_XXS [2560, 640, 512]
+        ("blk.1.ffn_gate_exps.weight", 64),       // IQ2_S [2560, 640, 512]
+        ("blk.1.ffn_down_exps.weight", 64),       // Q2_0 [640, 2560, 512]
+        ("blk.17.ffn_gate_exps.weight", 64),      // IQ3_S [2560, 640, 512]
+    ] {
+        let tr = model.req_tensor(tname).unwrap();
+        let cols = tr.desc.ne0();
+        let rb = tr.desc.quant.row_bytes(cols);
+        cases.push((tname, tr.desc.quant, max_r, cols, tr.as_bytes()[..max_r * rb].to_vec()));
+    }
+
+    // Synthetic F32 & F16 matrices `[64 rows x 320 cols]` (multiple of 32)
+    let f32_bytes: Vec<u8> = (0..64 * 320)
+        .flat_map(|i| (((i as f32) * 0.013).sin()).to_le_bytes())
+        .collect();
+    cases.push(("synthetic_f32", QuantType::F32, 64, 320, f32_bytes));
+
+    let f16_bytes: Vec<u8> = (0..64 * 320)
+        .flat_map(|i| half::f16::from_f32(((i as f32) * 0.019).cos()).to_le_bytes())
+        .collect();
+    cases.push(("synthetic_f16", QuantType::F16, 64, 320, f16_bytes));
+    assert_eq!(cases.len(), 13);
+
+    for (name, qt, n_rows, n_cols, w_bytes) in &cases {
+        let rb = qt.row_bytes(*n_cols);
+        let d_w = DeviceBuffer::from_slice(w_bytes, &stream).unwrap();
+
+        for &nt in &[5usize, 11, 19, 55] {
+            let x: Vec<f32> = (0..nt * n_cols)
+                .map(|i| 0.3 * ((i as f32) * 0.021).sin() + 0.1 * ((i as f32) * 0.007).cos())
+                .collect();
+            let mut cpu_y = vec![0.0f32; nt * n_rows];
+            for t in 0..nt {
+                let xt = &x[t * n_cols..(t + 1) * n_cols];
+                for r in 0..*n_rows {
+                    cpu_y[t * n_rows + r] = vec_dot_f32_ref(*qt, &w_bytes[r * rb..(r + 1) * rb], xt);
+                }
+            }
+            let d_x = DeviceBuffer::from_slice(&x, &stream).unwrap();
+            let mut d_y = DeviceBuffer::<f32>::alloc(nt * n_rows).unwrap();
+            k.gemm_quant(
+                &stream,
+                d_w.as_ptr(),
+                d_x.as_ptr(),
+                d_y.as_mut_ptr(),
+                *n_rows as i32,
+                *n_cols as i32,
+                *qt,
+                nt as u32,
+            )
+            .unwrap();
+            let mut gpu_y = vec![0.0f32; nt * n_rows];
+            d_y.copy_to_host(&mut gpu_y, &stream).unwrap();
+            stream.synchronize().unwrap();
+            let err = rel_l2(&gpu_y, &cpu_y);
+            let tol = if nt <= 16 { 1e-4 } else { 8e-3 };
+            assert!(
+                err < tol,
+                "GEMM mismatch on {name} ({qt:?}) nt={nt}: rel_l2={err:.3e} >= {tol}"
+            );
+        }
+        println!("  13-quant MT + WMMA verified: {name:30} ({qt:?})");
+    }
+
+    // Explicit 64x64 WMMA test at nt=64 (verifies N_SUB=2 path)
+    let tr = model.req_tensor("blk.0.attn_gate.weight").unwrap(); // Q4_K [2560, 6144]
+    let n_rows = 2048usize;
+    let n_cols = 2560usize;
+    let nt = 64usize;
+    let rb = tr.desc.quant.row_bytes(n_cols);
+    let w_bytes = &tr.as_bytes()[..n_rows * rb];
+    let x: Vec<f32> = (0..nt * n_cols).map(|i| ((i as f32) * 0.011).sin()).collect();
+    let d_w = DeviceBuffer::from_slice(w_bytes, &stream).unwrap();
+    let d_x = DeviceBuffer::from_slice(&x, &stream).unwrap();
+    let mut d_y_wmma = DeviceBuffer::<f32>::alloc(nt * n_rows).unwrap();
+    let mut d_y_ref = DeviceBuffer::<f32>::alloc(nt * n_rows).unwrap();
+    k.gemm_quant_simt(&stream, d_w.as_ptr(), d_x.as_ptr(), d_y_ref.as_mut_ptr(), n_rows as i32, n_cols as i32, tr.desc.quant, nt as u32).unwrap();
+    k.gemm_quant_wmma(&stream, d_w.as_ptr(), d_x.as_ptr(), d_y_wmma.as_mut_ptr(), n_rows as i32, n_cols as i32, tr.desc.quant, nt as u32).unwrap();
+    stream.synchronize().unwrap();
+
+    let mut y_ref = vec![0.0f32; nt * n_rows];
+    let mut y_wmma = vec![0.0f32; nt * n_rows];
+    d_y_ref.copy_to_host(&mut y_ref, &stream).unwrap();
+    d_y_wmma.copy_to_host(&mut y_wmma, &stream).unwrap();
+    stream.synchronize().unwrap();
+    let err64 = rel_l2(&y_wmma, &y_ref);
+    assert!(err64 < 6e-3, "WMMA 64x64 rel_l2={err64}");
+
+    // Benchmark SIMT vs WMMA on 128 tokens x [6144, 2560]
+    let nt_b = 128usize;
+    let d_xb = DeviceBuffer::from_slice(&vec![0.1f32; nt_b * n_cols], &stream).unwrap();
+    let mut d_yb = DeviceBuffer::<f32>::alloc(nt_b * 6144).unwrap();
+    let d_wb = DeviceBuffer::from_slice(&tr.as_bytes()[..6144 * rb], &stream).unwrap();
+    k.gemm_quant(&stream, d_wb.as_ptr(), d_xb.as_ptr(), d_yb.as_mut_ptr(), 6144, 2560, tr.desc.quant, nt_b as u32).unwrap();
+    stream.synchronize().unwrap();
+    let t_w = Instant::now();
+    for _ in 0..10 {
+        k.gemm_quant(&stream, d_wb.as_ptr(), d_xb.as_ptr(), d_yb.as_mut_ptr(), 6144, 2560, tr.desc.quant, nt_b as u32).unwrap();
+    }
+    stream.synchronize().unwrap();
+    let wmma_ms = t_w.elapsed().as_secs_f64() * 100.0;
+    let t_s = Instant::now();
+    for _ in 0..3 {
+        k.gemm_quant_simt(&stream, d_wb.as_ptr(), d_xb.as_ptr(), d_yb.as_mut_ptr(), 6144, 2560, tr.desc.quant, nt_b as u32).unwrap();
+    }
+    stream.synchronize().unwrap();
+    let simt_ms = t_s.elapsed().as_secs_f64() * 1000.0 / 3.0;
+    println!("  WMMA 64x64 rel_l2={err64:.3e} | [6144x2560 @ 128 tok]: WMMA={wmma_ms:.3} ms vs SIMT={simt_ms:.3} ms ({:.1}x faster)", simt_ms / wmma_ms);
+    assert!(wmma_ms < simt_ms * 0.25);
+
+    // Explicit 2-tile BN=128 WMMA parity check (`n_tokens = 195 > 128`, covers full + partial subtiles).
+    let nt195 = 195usize;
+    let x195: Vec<f32> = (0..nt195 * n_cols)
+        .map(|i| 0.2 * ((i as f32) * 0.017).sin() - 0.1 * ((i as f32) * 0.009).cos())
+        .collect();
+    let d_x195 = DeviceBuffer::from_slice(&x195, &stream).unwrap();
+    let mut d_y195_wmma = DeviceBuffer::<f32>::alloc(nt195 * n_rows).unwrap();
+    let mut d_y195_ref = DeviceBuffer::<f32>::alloc(nt195 * n_rows).unwrap();
+    k.gemm_quant_simt(
+        &stream,
+        d_w.as_ptr(),
+        d_x195.as_ptr(),
+        d_y195_ref.as_mut_ptr(),
+        n_rows as i32,
+        n_cols as i32,
+        tr.desc.quant,
+        nt195 as u32,
+    )
+    .unwrap();
+    k.gemm_quant(
+        &stream,
+        d_w.as_ptr(),
+        d_x195.as_ptr(),
+        d_y195_wmma.as_mut_ptr(),
+        n_rows as i32,
+        n_cols as i32,
+        tr.desc.quant,
+        nt195 as u32,
+    )
+    .unwrap();
+    let mut y195_ref = vec![0.0f32; nt195 * n_rows];
+    let mut y195_wmma = vec![0.0f32; nt195 * n_rows];
+    d_y195_ref.copy_to_host(&mut y195_ref, &stream).unwrap();
+    d_y195_wmma.copy_to_host(&mut y195_wmma, &stream).unwrap();
+    stream.synchronize().unwrap();
+    let err195 = rel_l2(&y195_wmma, &y195_ref);
+    println!("  WMMA 2-tile BN=128 (nt=195, Q4_K) rel_l2={err195:.3e}");
+    assert!(err195 < 1.5e-2, "WMMA 2-tile BN=128 rel_l2={err195}");
+}
+
+#[test]
+fn test_wave2_bucketed_moe_and_merged_q2_0() {
+    let ctx = HipContext::init(0).unwrap();
+    let stream = HipStream::new_non_blocking().unwrap();
+    let k = HipKernels::load(ctx).unwrap();
+    let shards = test_shards();
+    let model = GgufModelSet::open(&shards[..1]).expect("open shard 1");
+
+    // 1. Test bucketed split MoE on blk.0 with misses + hot bucket m >= 16 WMMA path!
+    let g_exp = model.req_tensor("blk.0.ffn_gate_exps.weight").unwrap();
+    let u_exp = model.req_tensor("blk.0.ffn_up_exps.weight").unwrap();
+    let d_exp = model.req_tensor("blk.0.ffn_down_exps.weight").unwrap();
+    let n_embd = 2560usize;
+    let n_ff = 640usize;
+    let top_k = 10usize;
+    let n_res = 8usize; // upload 8 experts into compact GPU slots 0..7!
+    let g_stride = n_ff * g_exp.desc.quant.row_bytes(n_embd);
+    let u_stride = n_ff * u_exp.desc.quant.row_bytes(n_embd);
+    let d_stride = n_embd * d_exp.desc.quant.row_bytes(n_ff);
+
+    let d_w_g = DeviceBuffer::from_slice(&g_exp.as_bytes()[..n_res * g_stride], &stream).unwrap();
+    let d_w_u = DeviceBuffer::from_slice(&u_exp.as_bytes()[..n_res * u_stride], &stream).unwrap();
+    let d_w_d = DeviceBuffer::from_slice(&d_exp.as_bytes()[..n_res * d_stride], &stream).unwrap();
+
+    // Even 0..14 mapped to GPU slots 0..7, all others -1 (CPU misses!)
+    let mut exp_to_slot = vec![-1i32; 512];
+    for s in 0..n_res {
+        exp_to_slot[s * 2] = s as i32;
+    }
+    let d_e2s = DeviceBuffer::from_slice(&exp_to_slot, &stream).unwrap();
+
+    for &nt in &[5usize, 24] {
+        let mut x = vec![0.0f32; nt * n_embd];
+        let mut top_idx = vec![0i32; nt * top_k];
+        let mut top_wts = vec![0.0f32; nt * top_k];
+        for t in 0..nt {
+            for d in 0..n_embd {
+                x[t * n_embd + d] = 0.2 * (((t * 13 + d) as f32) * 0.017).sin();
+            }
+            for ki in 0..top_k {
+                // Force expert 0 on ALL tokens (`m = nt`) so nt=24 hits WMMA >= 16 path, plus mix hits and misses!
+                top_idx[t * top_k + ki] = if ki == 0 { 0 } else { ((t + ki * 2) % 20) as i32 };
+                top_wts[t * top_k + ki] = 0.05 + 0.01 * (ki as f32);
+            }
+        }
+        let d_x = DeviceBuffer::from_slice(&x, &stream).unwrap();
+        let d_ti = DeviceBuffer::from_slice(&top_idx, &stream).unwrap();
+        let d_tw = DeviceBuffer::from_slice(&top_wts, &stream).unwrap();
+        let mut d_hid_ref = DeviceBuffer::<f32>::alloc(nt * top_k * n_ff).unwrap();
+        let mut d_hid_bkt = DeviceBuffer::<f32>::alloc(nt * top_k * n_ff).unwrap();
+        let mut d_out_ref = DeviceBuffer::<f32>::alloc(nt * n_embd).unwrap();
+        let mut d_out_bkt = DeviceBuffer::<f32>::alloc(nt * n_embd).unwrap();
+        let mut d_out_tmp = DeviceBuffer::<f32>::alloc(nt * top_k * n_embd).unwrap();
+
+        let mut d_act_slots = DeviceBuffer::<i32>::alloc(512).unwrap();
+        let mut d_bkt_offs = DeviceBuffer::<i32>::alloc(513).unwrap();
+        let mut d_bkt_assigns = DeviceBuffer::<i32>::alloc(nt * top_k).unwrap();
+        let mut d_n_act = DeviceBuffer::<i32>::alloc(1).unwrap();
+        let mut d_miss = DeviceBuffer::<i32>::alloc(1).unwrap();
+
+        d_out_ref.zero_async(&stream).unwrap();
+        d_out_bkt.zero_async(&stream).unwrap();
+
+        k.moe_gate_up_resident(
+            &stream, d_w_g.as_ptr(), d_w_u.as_ptr(), d_e2s.as_ptr(), d_ti.as_ptr(), d_x.as_ptr(),
+            d_hid_ref.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32,
+            g_exp.desc.quant, u_exp.desc.quant, nt as u32,
+        ).unwrap();
+        k.moe_down_resident_accum(
+            &stream, d_w_d.as_ptr(), d_e2s.as_ptr(), d_ti.as_ptr(), d_tw.as_ptr(), d_hid_ref.as_ptr(),
+            d_out_ref.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32,
+            d_exp.desc.quant, nt as u32,
+        ).unwrap();
+
+        let max_b = (512usize).min(nt * top_k) as u32;
+        k.moe_build_buckets(
+            &stream, d_ti.as_ptr(), d_e2s.as_ptr(), d_act_slots.as_mut_ptr(),
+            d_bkt_offs.as_mut_ptr(), d_bkt_assigns.as_mut_ptr(), d_n_act.as_mut_ptr(),
+            d_miss.as_mut_ptr(), (nt * top_k) as i32, 512,
+        ).unwrap();
+
+        if nt >= 16 {
+            k.moe_gate_up_bucketed(
+                &stream, d_w_g.as_ptr(), g_stride, d_w_u.as_ptr(), u_stride,
+                d_act_slots.as_ptr(), d_bkt_offs.as_ptr(), d_bkt_assigns.as_ptr(), d_n_act.as_ptr(),
+                d_x.as_ptr(), d_hid_bkt.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32,
+                g_exp.desc.quant, u_exp.desc.quant, max_b, 15,
+            ).unwrap();
+            k.moe_wmma_gate_up_bucketed(
+                &stream, d_w_g.as_ptr(), g_stride, d_w_u.as_ptr(), u_stride,
+                d_act_slots.as_ptr(), d_bkt_offs.as_ptr(), d_bkt_assigns.as_ptr(), d_n_act.as_ptr(),
+                d_x.as_ptr(), d_hid_bkt.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32,
+                g_exp.desc.quant, u_exp.desc.quant, max_b, 16, nt as u32,
+            ).unwrap();
+            k.moe_down_bucketed_atomic(
+                &stream, d_w_d.as_ptr(), d_stride, d_act_slots.as_ptr(), d_bkt_offs.as_ptr(),
+                d_bkt_assigns.as_ptr(), d_n_act.as_ptr(), d_tw.as_ptr(), d_hid_bkt.as_ptr(),
+                d_out_bkt.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32,
+                d_exp.desc.quant, max_b, 7,
+            ).unwrap();
+            k.moe_wmma_down_bucketed_atomic(
+                &stream, d_w_d.as_ptr(), d_stride, d_act_slots.as_ptr(), d_bkt_offs.as_ptr(),
+                d_bkt_assigns.as_ptr(), d_n_act.as_ptr(), d_tw.as_ptr(), d_hid_bkt.as_ptr(),
+                d_out_bkt.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32,
+                d_exp.desc.quant, max_b, 8, nt as u32,
+            ).unwrap();
+        } else {
+            k.moe_gate_up_bucketed(
+                &stream, d_w_g.as_ptr(), g_stride, d_w_u.as_ptr(), u_stride,
+                d_act_slots.as_ptr(), d_bkt_offs.as_ptr(), d_bkt_assigns.as_ptr(), d_n_act.as_ptr(),
+                d_x.as_ptr(), d_hid_bkt.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32,
+                g_exp.desc.quant, u_exp.desc.quant, max_b, i32::MAX,
+            ).unwrap();
+            k.moe_down_bucketed_write(
+                &stream, d_w_d.as_ptr(), d_stride, d_act_slots.as_ptr(), d_bkt_offs.as_ptr(),
+                d_bkt_assigns.as_ptr(), d_n_act.as_ptr(), d_tw.as_ptr(), d_hid_bkt.as_ptr(),
+                d_out_tmp.as_mut_ptr(), n_embd as i32, n_ff as i32, d_exp.desc.quant, max_b,
+            ).unwrap();
+            k.moe_reduce_topk(
+                &stream, d_out_tmp.as_ptr(), d_ti.as_ptr(), d_e2s.as_ptr(),
+                d_out_bkt.as_mut_ptr(), n_embd as i32, top_k as i32, nt as u32,
+            ).unwrap();
+        }
+
+        let mut miss_h = [0i32; 1];
+        let mut out_ref = vec![0.0f32; nt * n_embd];
+        let mut out_bkt = vec![0.0f32; nt * n_embd];
+        d_miss.copy_to_host(&mut miss_h, &stream).unwrap();
+        d_out_ref.copy_to_host(&mut out_ref, &stream).unwrap();
+        d_out_bkt.copy_to_host(&mut out_bkt, &stream).unwrap();
+        stream.synchronize().unwrap();
+
+        let expected_miss = top_idx.iter().filter(|&&e| exp_to_slot[e as usize] < 0).count() as i32;
+        assert_eq!(miss_h[0], expected_miss);
+        let err = rel_l2(&out_bkt, &out_ref);
+        let tol = if nt >= 16 { 6e-3 } else { 1e-4 };
+        println!("  Bucketed MoE nt={nt} miss={expected_miss}: rel_l2={err:.3e}");
+        assert!(err < tol, "Bucketed MoE mismatch nt={nt}: {err}");
+    }
+
+    // 1b. Verify 64x64 multi-tile (m=72 > 64) + coalesced SIMT atomic (m=1..8) on blk.1 (IQ2_S/Q2_0) & blk.17 (IQ3_S/IQ4_NL)
+    for (label, g_name, u_name, d_name) in [
+        ("blk.1 IQ2_S/Q2_0", "blk.1.ffn_gate_exps.weight", "blk.1.ffn_up_exps.weight", "blk.1.ffn_down_exps.weight"),
+        ("blk.17 IQ3_S/IQ4_NL", "blk.17.ffn_gate_exps.weight", "blk.17.ffn_up_exps.weight", "blk.17.ffn_down_exps.weight"),
+    ] {
+        let gt = model.req_tensor(g_name).unwrap();
+        let ut = model.req_tensor(u_name).unwrap();
+        let dt = model.req_tensor(d_name).unwrap();
+        let gs = n_ff * gt.desc.quant.row_bytes(n_embd);
+        let us = n_ff * ut.desc.quant.row_bytes(n_embd);
+        let ds = n_embd * dt.desc.quant.row_bytes(n_ff);
+        let d_wg = DeviceBuffer::from_slice(&gt.as_bytes()[..n_res * gs], &stream).unwrap();
+        let d_wu = DeviceBuffer::from_slice(&ut.as_bytes()[..n_res * us], &stream).unwrap();
+        let d_wd = DeviceBuffer::from_slice(&dt.as_bytes()[..n_res * ds], &stream).unwrap();
+        let nt_m = 72usize;
+        let x: Vec<f32> = (0..nt_m * n_embd).map(|i| 0.2 * ((i as f32) * 0.013).sin()).collect();
+        let mut ti = vec![0i32; nt_m * top_k];
+        let mut tw = vec![0.0f32; nt_m * top_k];
+        for t in 0..nt_m {
+            for ki in 0..top_k {
+                // slot 0 gets m=72 (>64), slot 1 gets m=4 (<=8), slot 2 gets m=1, slot 3 gets m=2
+                ti[t * top_k + ki] = match (ki, t) {
+                    (0, _) => 0,
+                    (1, 0..=3) => 2,
+                    (2, 0) => 4,
+                    (3, 0..=1) => 6,
+                    _ => 1, // miss
+                };
+                tw[t * top_k + ki] = 0.04 + 0.01 * (ki as f32);
+            }
+        }
+        let d_x = DeviceBuffer::from_slice(&x, &stream).unwrap();
+        let d_ti = DeviceBuffer::from_slice(&ti, &stream).unwrap();
+        let d_tw = DeviceBuffer::from_slice(&tw, &stream).unwrap();
+        let mut d_hr = DeviceBuffer::<f32>::alloc(nt_m * top_k * n_ff).unwrap();
+        let mut d_hb = DeviceBuffer::<f32>::alloc(nt_m * top_k * n_ff).unwrap();
+        let mut d_or = DeviceBuffer::<f32>::alloc(nt_m * n_embd).unwrap();
+        let mut d_ob = DeviceBuffer::<f32>::alloc(nt_m * n_embd).unwrap();
+        let mut d_as = DeviceBuffer::<i32>::alloc(512).unwrap();
+        let mut d_bo = DeviceBuffer::<i32>::alloc(513).unwrap();
+        let mut d_ba = DeviceBuffer::<i32>::alloc(nt_m * top_k).unwrap();
+        let mut d_na = DeviceBuffer::<i32>::alloc(1).unwrap();
+        let mut d_mc = DeviceBuffer::<i32>::alloc(1).unwrap();
+        d_or.zero_async(&stream).unwrap();
+        d_ob.zero_async(&stream).unwrap();
+
+        k.moe_gate_up_resident(&stream, d_wg.as_ptr(), d_wu.as_ptr(), d_e2s.as_ptr(), d_ti.as_ptr(), d_x.as_ptr(), d_hr.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32, gt.desc.quant, ut.desc.quant, nt_m as u32).unwrap();
+        k.moe_down_resident_accum(&stream, d_wd.as_ptr(), d_e2s.as_ptr(), d_ti.as_ptr(), d_tw.as_ptr(), d_hr.as_ptr(), d_or.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32, dt.desc.quant, nt_m as u32).unwrap();
+
+        let max_b = 512u32;
+        k.moe_build_buckets(&stream, d_ti.as_ptr(), d_e2s.as_ptr(), d_as.as_mut_ptr(), d_bo.as_mut_ptr(), d_ba.as_mut_ptr(), d_na.as_mut_ptr(), d_mc.as_mut_ptr(), (nt_m * top_k) as i32, 512).unwrap();
+        k.moe_gate_up_bucketed(&stream, d_wg.as_ptr(), gs, d_wu.as_ptr(), us, d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_x.as_ptr(), d_hb.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32, gt.desc.quant, ut.desc.quant, max_b, 8).unwrap();
+        k.moe_wmma_gate_up_bucketed(&stream, d_wg.as_ptr(), gs, d_wu.as_ptr(), us, d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_x.as_ptr(), d_hb.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32, gt.desc.quant, ut.desc.quant, max_b, 9, nt_m as u32).unwrap();
+        k.moe_down_bucketed_atomic(&stream, d_wd.as_ptr(), ds, d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_tw.as_ptr(), d_hb.as_ptr(), d_ob.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32, dt.desc.quant, max_b, 8).unwrap();
+        k.moe_wmma_down_bucketed_atomic(&stream, d_wd.as_ptr(), ds, d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_tw.as_ptr(), d_hb.as_ptr(), d_ob.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32, dt.desc.quant, max_b, 9, nt_m as u32).unwrap();
+
+        let mut o_ref = vec![0.0f32; nt_m * n_embd];
+        let mut o_bkt = vec![0.0f32; nt_m * n_embd];
+        d_or.copy_to_host(&mut o_ref, &stream).unwrap();
+        d_ob.copy_to_host(&mut o_bkt, &stream).unwrap();
+        stream.synchronize().unwrap();
+        let e64 = rel_l2(&o_bkt, &o_ref);
+        println!("  64x64 WMMA+SIMT MoE {label} (m=72,4,2,1): rel_l2={e64:.3e}");
+        assert!(e64 < 6e-3, "64x64 MoE mismatch {label}: {e64}");
+    }
+
+    // 2. Test merged gate_up_proj stride directly on mtp-q2_0.gguf
+    let mtp = GgufModelSet::open(&[test_mtp_path()]).expect("open mtp");
+    let m_gu = mtp.req_tensor("mtp.layers.0.mlp.experts.gate_up_proj").unwrap();
+    let rb = QuantType::Q2_0.row_bytes(2560);
+    let exp_bytes_gu = 1280 * rb;
+    let half_bytes = 640 * rb;
+    let d_gu = DeviceBuffer::from_slice(&m_gu.as_bytes()[..4 * exp_bytes_gu], &stream).unwrap();
+    let e2s = [0i32, 1, 2, 3];
+    let d_e2s4 = DeviceBuffer::from_slice(&e2s, &stream).unwrap();
+    let x_m: Vec<f32> = (0..2560).map(|i| ((i as f32) * 0.015).sin()).collect();
+    let ti = [2i32];
+    let d_xm = DeviceBuffer::from_slice(&x_m, &stream).unwrap();
+    let d_tim = DeviceBuffer::from_slice(&ti, &stream).unwrap();
+    let mut d_hidm = DeviceBuffer::<f32>::alloc(640).unwrap();
+    let mut d_as = DeviceBuffer::<i32>::alloc(4).unwrap();
+    let mut d_bo = DeviceBuffer::<i32>::alloc(5).unwrap();
+    let mut d_ba = DeviceBuffer::<i32>::alloc(1).unwrap();
+    let mut d_na = DeviceBuffer::<i32>::alloc(1).unwrap();
+    let mut d_mc = DeviceBuffer::<i32>::alloc(1).unwrap();
+    k.moe_build_buckets(&stream, d_tim.as_ptr(), d_e2s4.as_ptr(), d_as.as_mut_ptr(), d_bo.as_mut_ptr(), d_ba.as_mut_ptr(), d_na.as_mut_ptr(), d_mc.as_mut_ptr(), 1, 4).unwrap();
+    k.moe_gate_up_bucketed(
+        &stream,
+        d_gu.as_ptr(),
+        exp_bytes_gu,
+        unsafe { d_gu.as_ptr().add(half_bytes) },
+        exp_bytes_gu,
+        d_as.as_ptr(),
+        d_bo.as_ptr(),
+        d_ba.as_ptr(),
+        d_na.as_ptr(),
+        d_xm.as_ptr(),
+        d_hidm.as_mut_ptr(),
+        2560,
+        640,
+        1,
+        QuantType::Q2_0,
+        QuantType::Q2_0,
+        1,
+        i32::MAX,
+    ).unwrap();
+    let mut gpu_hidm = vec![0.0f32; 640];
+    d_hidm.copy_to_host(&mut gpu_hidm, &stream).unwrap();
+    stream.synchronize().unwrap();
+    let mut cpu_hidm = vec![0.0f32; 640];
+    let exp2_raw = &m_gu.as_bytes()[2 * exp_bytes_gu..3 * exp_bytes_gu];
+    for r in 0..640 {
+        let g = vec_dot_f32_ref(QuantType::Q2_0, &exp2_raw[r * rb..(r + 1) * rb], &x_m);
+        let u = vec_dot_f32_ref(QuantType::Q2_0, &exp2_raw[(640 + r) * rb..(640 + r + 1) * rb], &x_m);
+        cpu_hidm[r] = (g / (1.0 + (-g).exp())) * u;
+    }
+    let merr = rel_l2(&gpu_hidm, &cpu_hidm);
+    println!("  Merged MTP gate_up_proj (Q2_0) parity rel_l2={merr:.3e}");
+    assert!(merr < 1e-4);
+}
+
+#[test]
+fn test_wave2_fusions_wave32_attn_and_snap_rollback() {
+    let ctx = HipContext::init(0).unwrap();
+    let stream = HipStream::new_non_blocking().unwrap();
+    let k = HipKernels::load(ctx).unwrap();
+    let shards = test_shards();
+    let model = GgufModelSet::open(&shards[..1]).expect("open shard 1");
+
+    // 1. Wave32 DKQ=256 FP8 Attention parity (seq_len=512, nt=5) vs reference FP32
+    let nh = 24usize;
+    let nh_kv = 2usize;
+    let hd = 256usize;
+    let ps = 16usize;
+    let seq_len = 512usize;
+    let nt = 5usize;
+    let q_h: Vec<f32> = (0..nt * nh * hd).map(|i| 0.3 + 0.4 * ((i as f32) * 0.017).sin()).collect();
+    let k_seq: Vec<f32> = (0..seq_len * nh_kv * hd).map(|i| 0.3 + 0.4 * ((i as f32) * 0.011).cos()).collect();
+    let v_seq: Vec<f32> = (0..seq_len * nh_kv * hd).map(|i| 0.4 + 0.3 * ((i as f32) * 0.023).sin()).collect();
+    let pids: Vec<i32> = (0..seq_len).map(|p| (p / ps) as i32).collect();
+    let poffs: Vec<i32> = (0..seq_len).map(|p| (p % ps) as i32).collect();
+    let bt: Vec<i32> = (0..seq_len / ps).map(|p| p as i32).collect();
+    let d_q = DeviceBuffer::from_slice(&q_h, &stream).unwrap();
+    let d_ks = DeviceBuffer::from_slice(&k_seq, &stream).unwrap();
+    let d_vs = DeviceBuffer::from_slice(&v_seq, &stream).unwrap();
+    let mut d_kp = DeviceBuffer::<u8>::alloc((seq_len / ps) * ps * nh_kv * hd).unwrap();
+    let mut d_vp = DeviceBuffer::<u8>::alloc((seq_len / ps) * ps * nh_kv * hd).unwrap();
+    let mut d_ksc = DeviceBuffer::<f32>::alloc((seq_len / ps) * ps * nh_kv).unwrap();
+    let mut d_vsc = DeviceBuffer::<f32>::alloc((seq_len / ps) * ps * nh_kv).unwrap();
+    let d_pi = DeviceBuffer::from_slice(&pids, &stream).unwrap();
+    let d_po = DeviceBuffer::from_slice(&poffs, &stream).unwrap();
+    let d_bt = DeviceBuffer::from_slice(&bt, &stream).unwrap();
+    k.kv_fp8_append(&stream, d_ks.as_ptr(), d_vs.as_ptr(), d_kp.as_mut_ptr(), d_vp.as_mut_ptr(), d_ksc.as_mut_ptr(), d_vsc.as_mut_ptr(), d_pi.as_ptr(), d_po.as_ptr(), nh_kv as i32, hd as i32, ps as i32, seq_len as i32).unwrap();
+
+    let mut d_o_w32 = DeviceBuffer::<f32>::alloc(nt * nh * hd).unwrap();
+    k.attn_dkq256_fp8(&stream, d_q.as_ptr(), d_kp.as_ptr(), d_vp.as_ptr(), d_ksc.as_ptr(), d_vsc.as_ptr(), d_bt.as_ptr(), std::ptr::null(), seq_len as i32, ps as i32, nh as i32, nh_kv as i32, hd as i32, 1.0 / 16.0, (seq_len - nt) as i32, nt as u32, d_o_w32.as_mut_ptr()).unwrap();
+    // Run legacy kernel directly via function handle to compare bit parity!
+    let mut d_o_ref = DeviceBuffer::<f32>::alloc(nt * nh * hd).unwrap();
+    {
+        let sl_i = seq_len as i32;
+        let ps_i = ps as i32;
+        let nh_i = nh as i32;
+        let nkv_i = nh_kv as i32;
+        let hd_i = hd as i32;
+        let kq_s = 1.0f32 / 16.0;
+        let sp = (seq_len - nt) as i32;
+        let null_u8: *const u8 = std::ptr::null();
+        let qp = d_q.as_ptr();
+        let kpp = d_kp.as_ptr();
+        let vpp = d_vp.as_ptr();
+        let ksp = d_ksc.as_ptr();
+        let vsp = d_vsc.as_ptr();
+        let btp = d_bt.as_ptr();
+        let op = d_o_ref.as_mut_ptr();
+        let mut args: [*mut libc::c_void; 15] = [
+            &qp as *const _ as *mut _, &kpp as *const _ as *mut _, &vpp as *const _ as *mut _,
+            &ksp as *const _ as *mut _, &vsp as *const _ as *mut _, &btp as *const _ as *mut _,
+            &null_u8 as *const _ as *mut _, &sl_i as *const _ as *mut _, &ps_i as *const _ as *mut _,
+            &nh_i as *const _ as *mut _, &nkv_i as *const _ as *mut _, &hd_i as *const _ as *mut _,
+            &kq_s as *const _ as *mut _, &sp as *const _ as *mut _, &op as *const _ as *mut _,
+        ];
+        unsafe { k.attn_dkq256_fp8_f32.launch((nh as u32, nt as u32, 1), (hd as u32, 1, 1), 0, &stream, &mut args).unwrap(); }
+    }
+    let mut o_w32 = vec![0.0f32; nt * nh * hd];
+    let mut o_ref = vec![0.0f32; nt * nh * hd];
+    d_o_w32.copy_to_host(&mut o_w32, &stream).unwrap();
+    d_o_ref.copy_to_host(&mut o_ref, &stream).unwrap();
+    stream.synchronize().unwrap();
+    let attn_err = rel_l2(&o_w32, &o_ref);
+    println!("  Wave32 DKQ=256 Attn (seq=512, nt=5) rel_l2={attn_err:.3e}");
+    assert!(attn_err < 1e-5);
+
+    // GQA FlashAttention-2 WMMA parity (nh=24, nh_kv=2, hd=256, seq=256, nt=96)
+    let p_seq = 256usize;
+    let p_nt = 96usize;
+    let p_q: Vec<f32> = (0..p_nt * nh * hd).map(|i| ((i % 29) as f32 - 14.0) * 0.04).collect();
+    let p_k: Vec<f32> = (0..p_seq * nh_kv * hd).map(|i| ((i % 23) as f32 - 11.0) * 0.05).collect();
+    let p_v: Vec<f32> = (0..p_seq * nh_kv * hd).map(|i| ((i % 19) as f32 - 9.0) * 0.06).collect();
+    let p_pids: Vec<i32> = (0..p_seq).map(|p| (p / ps) as i32).collect();
+    let p_poffs: Vec<i32> = (0..p_seq).map(|p| (p % ps) as i32).collect();
+    let p_bt: Vec<i32> = (0..p_seq / ps).map(|p| p as i32).collect();
+    let dp_q = DeviceBuffer::from_slice(&p_q, &stream).unwrap();
+    let dp_ks = DeviceBuffer::from_slice(&p_k, &stream).unwrap();
+    let dp_vs = DeviceBuffer::from_slice(&p_v, &stream).unwrap();
+    let mut dp_kp = DeviceBuffer::<u8>::alloc((p_seq / ps) * ps * nh_kv * hd).unwrap();
+    let mut dp_vp = DeviceBuffer::<u8>::alloc((p_seq / ps) * ps * nh_kv * hd).unwrap();
+    let mut dp_ksc = DeviceBuffer::<f32>::alloc((p_seq / ps) * ps * nh_kv).unwrap();
+    let mut dp_vsc = DeviceBuffer::<f32>::alloc((p_seq / ps) * ps * nh_kv).unwrap();
+    let dp_pi = DeviceBuffer::from_slice(&p_pids, &stream).unwrap();
+    let dp_po = DeviceBuffer::from_slice(&p_poffs, &stream).unwrap();
+    let dp_bt = DeviceBuffer::from_slice(&p_bt, &stream).unwrap();
+    k.kv_fp8_append(&stream, dp_ks.as_ptr(), dp_vs.as_ptr(), dp_kp.as_mut_ptr(), dp_vp.as_mut_ptr(), dp_ksc.as_mut_ptr(), dp_vsc.as_mut_ptr(), dp_pi.as_ptr(), dp_po.as_ptr(), nh_kv as i32, hd as i32, ps as i32, p_seq as i32).unwrap();
+
+    let mut dp_o_wmma = DeviceBuffer::<f32>::alloc(p_nt * nh * hd).unwrap();
+    k.attn_dkq256_fp8(&stream, dp_q.as_ptr(), dp_kp.as_ptr(), dp_vp.as_ptr(), dp_ksc.as_ptr(), dp_vsc.as_ptr(), dp_bt.as_ptr(), std::ptr::null(), p_seq as i32, ps as i32, nh as i32, nh_kv as i32, hd as i32, 1.0 / 16.0, (p_seq - p_nt) as i32, p_nt as u32, dp_o_wmma.as_mut_ptr()).unwrap();
+    let mut dp_o_w32 = DeviceBuffer::<f32>::alloc(p_nt * nh * hd).unwrap();
+    {
+        let sl_i = p_seq as i32;
+        let ps_i = ps as i32;
+        let nh_i = nh as i32;
+        let nkv_i = nh_kv as i32;
+        let hd_i = hd as i32;
+        let kq_s = 1.0f32 / 16.0;
+        let sp = (p_seq - p_nt) as i32;
+        let null_u8: *const u8 = std::ptr::null();
+        let qp = dp_q.as_ptr();
+        let kpp = dp_kp.as_ptr();
+        let vpp = dp_vp.as_ptr();
+        let ksp = dp_ksc.as_ptr();
+        let vsp = dp_vsc.as_ptr();
+        let btp = dp_bt.as_ptr();
+        let op = dp_o_w32.as_mut_ptr();
+        let mut args: [*mut libc::c_void; 15] = [
+            &qp as *const _ as *mut _, &kpp as *const _ as *mut _, &vpp as *const _ as *mut _,
+            &ksp as *const _ as *mut _, &vsp as *const _ as *mut _, &btp as *const _ as *mut _,
+            &null_u8 as *const _ as *mut _, &sl_i as *const _ as *mut _, &ps_i as *const _ as *mut _,
+            &nh_i as *const _ as *mut _, &nkv_i as *const _ as *mut _, &hd_i as *const _ as *mut _,
+            &kq_s as *const _ as *mut _, &sp as *const _ as *mut _, &op as *const _ as *mut _,
+        ];
+        unsafe { k.attn_dkq256_fp8_wave32.launch((nh as u32, p_nt as u32, 1), (128, 1, 1), 0, &stream, &mut args).unwrap(); }
+    }
+    let mut po_wmma = vec![0.0f32; p_nt * nh * hd];
+    let mut po_w32 = vec![0.0f32; p_nt * nh * hd];
+    dp_o_wmma.copy_to_host(&mut po_wmma, &stream).unwrap();
+    dp_o_w32.copy_to_host(&mut po_w32, &stream).unwrap();
+    stream.synchronize().unwrap();
+    let wmma_attn_err = rel_l2(&po_wmma, &po_w32);
+    println!("  GQA WMMA FA DKQ=256 (seq={p_seq}, nt={p_nt}) rel_l2={wmma_attn_err:.3e}");
+    assert!(wmma_attn_err < 5e-3);
+
+    // 2. Fused qkv_prep_rope_kv_fp8 vs split kernels
+    let q_full: Vec<f32> = (0..nt * nh * 2 * hd).map(|i| 0.3 * ((i as f32) * 0.019).sin()).collect();
+    let k_proj: Vec<f32> = (0..nt * nh_kv * hd).map(|i| 0.3 * ((i as f32) * 0.029).cos()).collect();
+    let v_proj: Vec<f32> = (0..nt * nh_kv * hd).map(|i| 0.3 * ((i as f32) * 0.037).sin()).collect();
+    let q_nw = vec![1.2f32; hd];
+    let k_nw = vec![0.9f32; hd];
+    let pos_v: Vec<i32> = (0..nt as i32).map(|i| 10 + i).collect();
+    let p_ids: Vec<i32> = vec![0i32; nt];
+    let p_offs: Vec<i32> = (0..nt as i32).collect();
+
+    let d_qf = DeviceBuffer::from_slice(&q_full, &stream).unwrap();
+    let d_kpj = DeviceBuffer::from_slice(&k_proj, &stream).unwrap();
+    let d_vpj = DeviceBuffer::from_slice(&v_proj, &stream).unwrap();
+    let d_qnw = DeviceBuffer::from_slice(&q_nw, &stream).unwrap();
+    let d_knw = DeviceBuffer::from_slice(&k_nw, &stream).unwrap();
+    let d_pos = DeviceBuffer::from_slice(&pos_v, &stream).unwrap();
+    let d_pid = DeviceBuffer::from_slice(&p_ids, &stream).unwrap();
+    let d_pof = DeviceBuffer::from_slice(&p_offs, &stream).unwrap();
+
+    let mut d_q1 = DeviceBuffer::<f32>::alloc(nt * nh * hd).unwrap();
+    let mut d_g1 = DeviceBuffer::<f32>::alloc(nt * nh * hd).unwrap();
+    let mut d_k1 = DeviceBuffer::<f32>::alloc(nt * nh_kv * hd).unwrap();
+    let mut d_kp1 = DeviceBuffer::<u8>::alloc(ps * nh_kv * hd).unwrap();
+    let mut d_vp1 = DeviceBuffer::<u8>::alloc(ps * nh_kv * hd).unwrap();
+    let mut d_ks1 = DeviceBuffer::<f32>::alloc(ps * nh_kv).unwrap();
+    let mut d_vs1 = DeviceBuffer::<f32>::alloc(ps * nh_kv).unwrap();
+    k.split_q_gate(&stream, d_qf.as_ptr(), d_q1.as_mut_ptr(), d_g1.as_mut_ptr(), nh as i32, hd as i32, nt as i32).unwrap();
+    k.rmsnorm_grouped(&stream, d_q1.as_ptr(), d_qnw.as_ptr(), d_q1.as_mut_ptr(), (nt * nh) as u32, hd as i32, 1, 1e-6).unwrap();
+    k.rmsnorm_grouped(&stream, d_kpj.as_ptr(), d_knw.as_ptr(), d_k1.as_mut_ptr(), (nt * nh_kv) as u32, hd as i32, 1, 1e-6).unwrap();
+    k.imrope_neox(&stream, d_q1.as_mut_ptr(), d_pos.as_ptr(), nh as i32, hd as i32, 64, 10_000_000.0, nt as i32).unwrap();
+    k.imrope_neox(&stream, d_k1.as_mut_ptr(), d_pos.as_ptr(), nh_kv as i32, hd as i32, 64, 10_000_000.0, nt as i32).unwrap();
+    k.kv_fp8_append(&stream, d_k1.as_ptr(), d_vpj.as_ptr(), d_kp1.as_mut_ptr(), d_vp1.as_mut_ptr(), d_ks1.as_mut_ptr(), d_vs1.as_mut_ptr(), d_pid.as_ptr(), d_pof.as_ptr(), nh_kv as i32, hd as i32, ps as i32, nt as i32).unwrap();
+
+    let mut d_q2 = DeviceBuffer::<f32>::alloc(nt * nh * hd).unwrap();
+    let mut d_g2 = DeviceBuffer::<f32>::alloc(nt * nh * hd).unwrap();
+    let mut d_kp2 = DeviceBuffer::<u8>::alloc(ps * nh_kv * hd).unwrap();
+    let mut d_vp2 = DeviceBuffer::<u8>::alloc(ps * nh_kv * hd).unwrap();
+    let mut d_ks2 = DeviceBuffer::<f32>::alloc(ps * nh_kv).unwrap();
+    let mut d_vs2 = DeviceBuffer::<f32>::alloc(ps * nh_kv).unwrap();
+    k.qkv_prep_rope_kv_fp8(&stream, d_qf.as_ptr(), d_kpj.as_ptr(), d_vpj.as_ptr(), d_qnw.as_ptr(), d_knw.as_ptr(), d_pos.as_ptr(), d_pid.as_ptr(), d_pof.as_ptr(), d_q2.as_mut_ptr(), d_g2.as_mut_ptr(), d_kp2.as_mut_ptr(), d_vp2.as_mut_ptr(), d_ks2.as_mut_ptr(), d_vs2.as_mut_ptr(), nh as i32, nh_kv as i32, hd as i32, 64, ps as i32, 10_000_000.0, 1e-6, nt as i32).unwrap();
+    let mut q1 = vec![0.0f32; nt * nh * hd];
+    let mut q2 = vec![0.0f32; nt * nh * hd];
+    let mut kp1 = vec![0u8; nt * nh_kv * hd];
+    let mut kp2 = vec![0u8; nt * nh_kv * hd];
+    d_q1.copy_to_host(&mut q1, &stream).unwrap();
+    d_q2.copy_to_host(&mut q2, &stream).unwrap();
+    d_kp1.copy_to_host(&mut kp1, &stream).unwrap();
+    d_kp2.copy_to_host(&mut kp2, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert!(rel_l2(&q1, &q2) < 1e-5);
+    assert_eq!(kp1, kp2);
+
+    // 3. Fused hc_up_pregated_mt & shexp_gate_up_glu_mt on real weights
+    let w_up = model.req_tensor("blk.0.hc_attn_up.weight").unwrap(); // BF16 [320, 10240]
+    let d_wu = DeviceBuffer::from_slice(w_up.as_bytes(), &stream).unwrap();
+    let lo_h: Vec<f32> = (0..nt * 320).map(|i| ((i as f32) * 0.023).sin()).collect();
+    let xn_h: Vec<f32> = (0..nt * 10240).map(|i| ((i as f32) * 0.011).cos()).collect();
+    let d_lo = DeviceBuffer::from_slice(&lo_h, &stream).unwrap();
+    let d_xn = DeviceBuffer::from_slice(&xn_h, &stream).unwrap();
+    let mut d_gate_u = DeviceBuffer::<f32>::alloc(nt * 10240).unwrap();
+    let mut d_cur_r = DeviceBuffer::<f32>::alloc(nt * 2560).unwrap();
+    let mut d_cur_f = DeviceBuffer::<f32>::alloc(nt * 2560).unwrap();
+    k.gemm_quant(&stream, d_wu.as_ptr(), d_lo.as_ptr(), d_gate_u.as_mut_ptr(), 10240, 320, w_up.desc.quant, nt as u32).unwrap();
+    k.hc_pre_gated(&stream, d_xn.as_ptr(), d_gate_u.as_ptr(), d_cur_r.as_mut_ptr(), 2560, 4, nt as i32).unwrap();
+    k.hc_up_pregated_mt(&stream, d_wu.as_ptr(), d_lo.as_ptr(), d_xn.as_ptr(), d_cur_f.as_mut_ptr(), 2560, 4, 320, w_up.desc.quant, nt as i32).unwrap();
+    let mut cur_r = vec![0.0f32; nt * 2560];
+    let mut cur_f = vec![0.0f32; nt * 2560];
+    d_cur_r.copy_to_host(&mut cur_r, &stream).unwrap();
+    d_cur_f.copy_to_host(&mut cur_f, &stream).unwrap();
+    stream.synchronize().unwrap();
+    let hce = rel_l2(&cur_f, &cur_r);
+    println!("  Fused hc_up_pregated_mt rel_l2={hce:.3e}");
+    assert!(hce < 1e-4);
+
+    let sg = model.req_tensor("blk.0.ffn_gate_shexp.weight").unwrap();
+    let su = model.req_tensor("blk.0.ffn_up_shexp.weight").unwrap();
+    let d_sg = DeviceBuffer::from_slice(sg.as_bytes(), &stream).unwrap();
+    let d_su = DeviceBuffer::from_slice(su.as_bytes(), &stream).unwrap();
+    let cur_h: Vec<f32> = (0..nt * 2560).map(|i| 0.2 * ((i as f32) * 0.017).sin()).collect();
+    let d_c = DeviceBuffer::from_slice(&cur_h, &stream).unwrap();
+    let mut d_g_r = DeviceBuffer::<f32>::alloc(nt * 640).unwrap();
+    let mut d_u_r = DeviceBuffer::<f32>::alloc(nt * 640).unwrap();
+    let mut d_h_f = DeviceBuffer::<f32>::alloc(nt * 640).unwrap();
+    k.gemm_quant(&stream, d_sg.as_ptr(), d_c.as_ptr(), d_g_r.as_mut_ptr(), 640, 2560, sg.desc.quant, nt as u32).unwrap();
+    k.gemm_quant(&stream, d_su.as_ptr(), d_c.as_ptr(), d_u_r.as_mut_ptr(), 640, 2560, su.desc.quant, nt as u32).unwrap();
+    k.silu_glu(&stream, d_g_r.as_ptr(), d_u_r.as_ptr(), d_g_r.as_mut_ptr(), (nt * 640) as i32).unwrap();
+    k.shexp_gate_up_glu_mt(&stream, d_sg.as_ptr(), d_su.as_ptr(), d_c.as_ptr(), d_h_f.as_mut_ptr(), 640, 2560, sg.desc.quant, su.desc.quant, nt as i32).unwrap();
+    let mut hr = vec![0.0f32; nt * 640];
+    let mut hf = vec![0.0f32; nt * 640];
+    d_g_r.copy_to_host(&mut hr, &stream).unwrap();
+    d_h_f.copy_to_host(&mut hf, &stream).unwrap();
+    stream.synchronize().unwrap();
+    let she = rel_l2(&hf, &hr);
+    println!("  Fused shexp_gate_up_glu_mt rel_l2={she:.3e}");
+    assert!(she < 1e-4);
+
+    // 4. Snapshot rollback parity on GDN + conv1d (`t=2` out of 5 == fresh 3-token run `[0,1,2]`)
+    let s_v = 128usize;
+    let h_k = 16usize;
+    let h_v = 48usize;
+    let conv_ch = 2 * h_k * s_v + h_v * s_v;
+    let gdn_len = h_v * s_v * s_v;
+    let conv_len = 3 * conv_ch;
+    let init_conv: Vec<f32> = (0..conv_len).map(|i| 0.01 * ((i as f32) * 0.07).sin()).collect();
+    let init_gdn: Vec<f32> = (0..gdn_len).map(|i| 0.01 * ((i as f32) * 0.03).cos()).collect();
+    let qkv5: Vec<f32> = (0..5 * conv_ch).map(|i| 0.05 * ((i as f32) * 0.02).sin()).collect();
+    let cw: Vec<f32> = (0..conv_ch * 4).map(|i| 0.2 * ((i as f32) * 0.05).cos()).collect();
+    let ap5 = vec![0.15f32; 5 * h_v];
+    let dtb = vec![0.1f32; h_v];
+    let sa = vec![-0.4f32; h_v];
+    let bp5 = vec![0.3f32; 5 * h_v];
+
+    let d_qkv5 = DeviceBuffer::from_slice(&qkv5, &stream).unwrap();
+    let d_cw = DeviceBuffer::from_slice(&cw, &stream).unwrap();
+    let d_ap5 = DeviceBuffer::from_slice(&ap5, &stream).unwrap();
+    let d_dtb = DeviceBuffer::from_slice(&dtb, &stream).unwrap();
+    let d_sa = DeviceBuffer::from_slice(&sa, &stream).unwrap();
+    let d_bp5 = DeviceBuffer::from_slice(&bp5, &stream).unwrap();
+
+    // Run 5 tokens with snapshot buffer (`4` snapshot slots for t = 0,1,2,3)
+    let mut d_cs5 = DeviceBuffer::from_slice(&init_conv, &stream).unwrap();
+    let mut d_gs5 = DeviceBuffer::from_slice(&init_gdn, &stream).unwrap();
+    let mut d_co5 = DeviceBuffer::<f32>::alloc(5 * conv_ch).unwrap();
+    let mut d_go5 = DeviceBuffer::<f32>::alloc(5 * h_v * s_v).unwrap();
+    let mut d_snap_c = DeviceBuffer::<f32>::alloc(4 * conv_len).unwrap();
+    let mut d_snap_g = DeviceBuffer::<f32>::alloc(4 * gdn_len).unwrap();
+
+    k.ssm_conv1d_silu_with_snap(&stream, d_cs5.as_mut_ptr(), d_qkv5.as_ptr(), d_cw.as_ptr(), d_co5.as_mut_ptr(), conv_ch as i32, 4, 5, d_snap_c.as_mut_ptr(), conv_len, 0).unwrap();
+    k.gdn_step_with_snap(&stream, d_co5.as_ptr(), d_ap5.as_ptr(), d_dtb.as_ptr(), d_sa.as_ptr(), d_bp5.as_ptr(), d_gs5.as_mut_ptr(), d_go5.as_mut_ptr(), s_v as i32, h_k as i32, h_v as i32, 5, 1e-6, d_snap_g.as_mut_ptr(), gdn_len, 0).unwrap();
+
+    // Run only 3 tokens (`[0,1,2]`) from same initial state
+    let mut d_cs3 = DeviceBuffer::from_slice(&init_conv, &stream).unwrap();
+    let mut d_gs3 = DeviceBuffer::from_slice(&init_gdn, &stream).unwrap();
+    k.ssm_conv1d_silu(&stream, d_cs3.as_mut_ptr(), d_qkv5.as_ptr(), d_cw.as_ptr(), d_co5.as_mut_ptr(), conv_ch as i32, 4, 3).unwrap();
+    k.gdn_step(&stream, d_co5.as_ptr(), d_ap5.as_ptr(), d_dtb.as_ptr(), d_sa.as_ptr(), d_bp5.as_ptr(), d_gs3.as_mut_ptr(), d_go5.as_mut_ptr(), s_v as i32, h_k as i32, h_v as i32, 3, 1e-6).unwrap();
+
+    let mut snap_c2 = vec![0.0f32; conv_len];
+    let mut ref_c3 = vec![0.0f32; conv_len];
+    let mut snap_g2 = vec![0.0f32; gdn_len];
+    let mut ref_g3 = vec![0.0f32; gdn_len];
+    d_snap_c.copy_slice_to_host(2 * conv_len, &mut snap_c2, &stream).unwrap();
+    d_cs3.copy_to_host(&mut ref_c3, &stream).unwrap();
+    d_snap_g.copy_slice_to_host(2 * gdn_len, &mut snap_g2, &stream).unwrap();
+    d_gs3.copy_to_host(&mut ref_g3, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert!(rel_l2(&snap_c2, &ref_c3) < 1e-7);
+    assert!(rel_l2(&snap_g2, &ref_g3) < 1e-7);
+    println!("  GDN + Conv1d snapshot rollback exact parity at t=2 verified!");
+
+    // 5. argmax_mapped_prob parity
+    let map_ids: Vec<i32> = (0..1024).map(|i| i * 7 + 3).collect();
+    let mut logits = vec![-2.0f32; 2 * 1024];
+    logits[123] = 5.0;
+    logits[1024 + 777] = 10.0;
+    let d_log = DeviceBuffer::from_slice(&logits, &stream).unwrap();
+    let d_map = DeviceBuffer::from_slice(&map_ids, &stream).unwrap();
+    let mut d_ids = DeviceBuffer::<i32>::alloc(2).unwrap();
+    let mut d_probs = DeviceBuffer::<f32>::alloc(2).unwrap();
+    k.argmax_mapped_prob(&stream, d_log.as_ptr(), d_map.as_ptr(), d_ids.as_mut_ptr(), d_probs.as_mut_ptr(), 1024, 2).unwrap();
+    let mut got_ids = [0i32; 2];
+    let mut got_probs = [0.0f32; 2];
+    d_ids.copy_to_host(&mut got_ids, &stream).unwrap();
+    d_probs.copy_to_host(&mut got_probs, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(got_ids, [123 * 7 + 3, 777 * 7 + 3]);
+    let exp_p0 = 1.0f32 / (1.0 + 1023.0 * (-7.0f32).exp());
+    assert!((got_probs[0] - exp_p0).abs() < 1e-4);
+
+    // 6. Full-vocab null-map argmax_mapped_prob (`248320`, 1024-thread block) + moe_pack_d2h parity
+    let mut full_logits = vec![-5.0f32; 248_320];
+    full_logits[248_068] = 7.5;
+    let d_full = DeviceBuffer::from_slice(&full_logits, &stream).unwrap();
+    k.argmax_mapped_prob(
+        &stream,
+        d_full.as_ptr(),
+        std::ptr::null(),
+        d_ids.as_mut_ptr(),
+        d_probs.as_mut_ptr(),
+        248_320,
+        1,
+    )
+    .unwrap();
+    d_ids.copy_to_host(&mut got_ids, &stream).unwrap();
+    d_probs.copy_to_host(&mut got_probs, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(got_ids[0], 248_068);
+    assert!(got_probs[0] > 0.45 && got_probs[0] < 0.60);
+
+    let d_pm = DeviceBuffer::from_slice(&[7i32], &stream).unwrap();
+    let d_pi = DeviceBuffer::from_slice(&[11i32, 22, 33, 44], &stream).unwrap();
+    let d_pw = DeviceBuffer::from_slice(&[0.25f32, 0.5, 0.75, -1.25], &stream).unwrap();
+    let d_pc = DeviceBuffer::from_slice(&[1.5f32, -2.5, 3.25], &stream).unwrap();
+    let mut d_out_pk = DeviceBuffer::<u32>::alloc(12).unwrap();
+    k.moe_pack_d2h(
+        &stream,
+        d_pm.as_ptr(),
+        d_pi.as_ptr(),
+        d_pw.as_ptr(),
+        d_pc.as_ptr(),
+        d_out_pk.as_mut_ptr(),
+        4,
+        3,
+    )
+    .unwrap();
+    let mut pk_h = [0u32; 12];
+    d_out_pk.copy_to_host(&mut pk_h, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(pk_h[0], 7);
+    assert_eq!(&pk_h[1..5], &[11, 22, 33, 44]);
+    assert_eq!(f32::from_bits(pk_h[8]), -1.25f32);
+    assert_eq!(f32::from_bits(pk_h[9]), 1.5f32);
+    assert_eq!(f32::from_bits(pk_h[11]), 3.25f32);
+
+    // Step 4E-1 parity: specialized 2-rows/warp GEMM, Split-K, hc_down_silu_inject_bf16, shared-LUT MoE & 512-expert topk
+    let full_shards = test_shards();
+    let full_model = GgufModelSet::open(&full_shards).expect("open shards");
+
+    // A. Specialized 2-rows/warp GEMM (n_rows=520 > 512, n_cols=2048..12288) across 6 quants x nt in [1, 4, 8]
+    for tname in [
+        "blk.0.attn_gate.weight",   // Q4_K
+        "blk.1.attn_qkv.weight",    // Q5_K
+        "output.weight",            // Q6_K
+        "blk.0.ssm_out.weight",     // Q8_0
+        "blk.3.attn_q.weight",      // IQ4_XS
+        "blk.0.ffn_gate_inp.weight",// BF16 (512 rows -> tile 13x40=520 rows via repeat)
+    ] {
+        let tr = full_model.req_tensor(tname).unwrap();
+        let qt = tr.desc.quant;
+        let cols = tr.desc.ne0();
+        let rb = qt.row_bytes(cols);
+        let n_rows = 520usize;
+        let avail_rows = tr.desc.ne1();
+        let mut w_bytes = Vec::with_capacity(n_rows * rb);
+        for r in 0..n_rows {
+            let sr = r % avail_rows;
+            w_bytes.extend_from_slice(&tr.as_bytes()[sr * rb..(sr + 1) * rb]);
+        }
+        let d_w = DeviceBuffer::from_slice(&w_bytes, &stream).unwrap();
+        for &nt_s in &[1usize, 4, 8] {
+            let x_s: Vec<f32> = (0..nt_s * cols)
+                .map(|i| 0.25 * ((i as f32) * 0.019).sin() - 0.1 * ((i as f32) * 0.007).cos())
+                .collect();
+            let mut cpu_y = vec![0.0f32; nt_s * n_rows];
+            for t in 0..nt_s {
+                let xt = &x_s[t * cols..(t + 1) * cols];
+                for r in 0..n_rows {
+                    cpu_y[t * n_rows + r] = vec_dot_f32_ref(qt, &w_bytes[r * rb..(r + 1) * rb], xt);
+                }
+            }
+            let d_x = DeviceBuffer::from_slice(&x_s, &stream).unwrap();
+            let mut d_y = DeviceBuffer::<f32>::alloc(nt_s * n_rows).unwrap();
+            k.gemm_quant(&stream, d_w.as_ptr(), d_x.as_ptr(), d_y.as_mut_ptr(), n_rows as i32, cols as i32, qt, nt_s as u32).unwrap();
+            let mut gpu_y = vec![0.0f32; nt_s * n_rows];
+            d_y.copy_to_host(&mut gpu_y, &stream).unwrap();
+            stream.synchronize().unwrap();
+            let err = rel_l2(&gpu_y, &cpu_y);
+            println!("  2-rows/warp {qt:?} ({tname}) nt={nt_s}: rel_l2={err:.3e}");
+            assert!(err < 2e-4, "2-rows/warp GEMM mismatch {qt:?} nt={nt_s}: {err}");
+        }
+    }
+
+    // B. Specialized Split-K GEMM (n_rows=16 <= 512, n_cols >= 2048) for BF16 & Q8_0
+    for &(tname, rows) in &[("blk.0.ffn_gate_inp.weight", 32usize), ("blk.0.ssm_out.weight", 32usize)] {
+        let tr = full_model.req_tensor(tname).unwrap();
+        let qt = tr.desc.quant;
+        let cols = tr.desc.ne0();
+        let rb = qt.row_bytes(cols);
+        let w_slice = &tr.as_bytes()[..rows * rb];
+        let d_w = DeviceBuffer::from_slice(w_slice, &stream).unwrap();
+        for &nt_s in &[1usize, 5] {
+            let x_s: Vec<f32> = (0..nt_s * cols).map(|i| 0.2 * ((i as f32) * 0.013).cos()).collect();
+            let mut cpu_y = vec![0.0f32; nt_s * rows];
+            for t in 0..nt_s {
+                for r in 0..rows {
+                    cpu_y[t * rows + r] = vec_dot_f32_ref(qt, &w_slice[r * rb..(r + 1) * rb], &x_s[t * cols..(t + 1) * cols]);
+                }
+            }
+            let d_x = DeviceBuffer::from_slice(&x_s, &stream).unwrap();
+            let mut d_y = DeviceBuffer::<f32>::alloc(nt_s * rows).unwrap();
+            k.gemm_quant(&stream, d_w.as_ptr(), d_x.as_ptr(), d_y.as_mut_ptr(), rows as i32, cols as i32, qt, nt_s as u32).unwrap();
+            let mut gpu_y = vec![0.0f32; nt_s * rows];
+            d_y.copy_to_host(&mut gpu_y, &stream).unwrap();
+            stream.synchronize().unwrap();
+            let err = rel_l2(&gpu_y, &cpu_y);
+            println!("  Split-K {qt:?} nt={nt_s}: rel_l2={err:.3e}");
+            assert!(err < 2e-4, "Split-K mismatch {qt:?} nt={nt_s}: {err}");
+        }
+    }
+
+    // C. Fused hc_down_silu_inject_bf16 (with & without inject, nt=1 and nt=4) vs gemm_quant_simt + silu_scale
+    {
+        let n_cols = 2048usize;
+        let hc_lr = 16usize;
+        let hc = 4usize;
+        let w_down_b: Vec<u8> = (0..hc_lr * n_cols)
+            .flat_map(|i| half::bf16::from_f32(0.15 * ((i as f32) * 0.011).sin()).to_le_bytes())
+            .collect();
+        let w_inj_b: Vec<u8> = (0..hc * n_cols)
+            .flat_map(|i| half::bf16::from_f32(0.2 * ((i as f32) * 0.017).cos()).to_le_bytes())
+            .collect();
+        let d_wd = DeviceBuffer::from_slice(&w_down_b, &stream).unwrap();
+        let d_wi = DeviceBuffer::from_slice(&w_inj_b, &stream).unwrap();
+        for &nt_s in &[1usize, 4] {
+            let xn_h: Vec<f32> = (0..nt_s * n_cols).map(|i| 0.3 * ((i as f32) * 0.029).sin()).collect();
+            let d_xn = DeviceBuffer::from_slice(&xn_h, &stream).unwrap();
+            let mut d_lo_ref = DeviceBuffer::<f32>::alloc(nt_s * hc_lr).unwrap();
+            let mut d_inj_ref = DeviceBuffer::<f32>::alloc(nt_s * hc).unwrap();
+            let mut d_lo_fused = DeviceBuffer::<f32>::alloc(nt_s * hc_lr).unwrap();
+            let mut d_inj_fused = DeviceBuffer::<f32>::alloc(nt_s * hc).unwrap();
+            let scale = 1.0f32 / (hc as f32);
+            k.gemm_quant_simt(&stream, d_wd.as_ptr(), d_xn.as_ptr(), d_lo_ref.as_mut_ptr(), hc_lr as i32, n_cols as i32, QuantType::BF16, nt_s as u32).unwrap();
+            k.silu_scale_inplace(&stream, d_lo_ref.as_mut_ptr(), scale, (nt_s * hc_lr) as i32).unwrap();
+            k.gemm_quant_simt(&stream, d_wi.as_ptr(), d_xn.as_ptr(), d_inj_ref.as_mut_ptr(), hc as i32, n_cols as i32, QuantType::BF16, nt_s as u32).unwrap();
+
+            k.hc_down_silu_inject_bf16(&stream, d_wd.as_ptr(), d_wi.as_ptr(), d_xn.as_ptr(), d_lo_fused.as_mut_ptr(), d_inj_fused.as_mut_ptr(), hc_lr as i32, hc as i32, n_cols as i32, scale, nt_s as i32).unwrap();
+            let mut lo_ref = vec![0.0f32; nt_s * hc_lr];
+            let mut lo_fused = vec![0.0f32; nt_s * hc_lr];
+            let mut inj_ref = vec![0.0f32; nt_s * hc];
+            let mut inj_fused = vec![0.0f32; nt_s * hc];
+            d_lo_ref.copy_to_host(&mut lo_ref, &stream).unwrap();
+            d_lo_fused.copy_to_host(&mut lo_fused, &stream).unwrap();
+            d_inj_ref.copy_to_host(&mut inj_ref, &stream).unwrap();
+            d_inj_fused.copy_to_host(&mut inj_fused, &stream).unwrap();
+
+            k.hc_down_silu_inject_bf16(&stream, d_wd.as_ptr(), std::ptr::null(), d_xn.as_ptr(), d_lo_fused.as_mut_ptr(), std::ptr::null_mut(), hc_lr as i32, hc as i32, n_cols as i32, scale, nt_s as i32).unwrap();
+            let mut lo_noinj = vec![0.0f32; nt_s * hc_lr];
+            d_lo_fused.copy_to_host(&mut lo_noinj, &stream).unwrap();
+            stream.synchronize().unwrap();
+            assert!(rel_l2(&lo_fused, &lo_ref) < 1e-5);
+            assert!(rel_l2(&inj_fused, &inj_ref) < 1e-5);
+            assert!(rel_l2(&lo_noinj, &lo_ref) < 1e-5);
+        }
+    }
+
+    // D. Specialized __shared__ LUT MoE gate_up & down_write across IQ3_XXS+IQ4_NL, IQ2_S+Q2_0, IQ3_S+IQ3_S
+    for layer_idx in [0usize, 1, 17] {
+        let g_t = full_model.req_tensor(&format!("blk.{layer_idx}.ffn_gate_exps.weight")).unwrap();
+        let u_t = full_model.req_tensor(&format!("blk.{layer_idx}.ffn_up_exps.weight")).unwrap();
+        let d_t = full_model.req_tensor(&format!("blk.{layer_idx}.ffn_down_exps.weight")).unwrap();
+        let n_embd = 2560usize;
+        let n_ff = 640usize;
+        let top_k = 4usize;
+        let n_res = 4usize;
+        let gs = n_ff * g_t.desc.quant.row_bytes(n_embd);
+        let us = n_ff * u_t.desc.quant.row_bytes(n_embd);
+        let ds = n_embd * d_t.desc.quant.row_bytes(n_ff);
+        let d_wg = DeviceBuffer::from_slice(&g_t.as_bytes()[..n_res * gs], &stream).unwrap();
+        let d_wu = DeviceBuffer::from_slice(&u_t.as_bytes()[..n_res * us], &stream).unwrap();
+        let d_wd = DeviceBuffer::from_slice(&d_t.as_bytes()[..n_res * ds], &stream).unwrap();
+        let mut e2s = vec![-1i32; 512];
+        for s in 0..n_res {
+            e2s[s] = s as i32;
+        }
+        let d_e2s = DeviceBuffer::from_slice(&e2s, &stream).unwrap();
+        let nt_m = 4usize;
+        let x_m: Vec<f32> = (0..nt_m * n_embd).map(|i| 0.2 * ((i as f32) * 0.015).sin()).collect();
+        // Mix of m=1, m=3, and m=2 buckets
+        let top_idx = [
+            0i32, 1, 2, 3,
+            0, 1, 2, 3,
+            0, 1, 9, 10,
+            2, 9, 10, 11,
+        ];
+        let top_wts: Vec<f32> = (0..nt_m * top_k).map(|i| 0.1 + 0.02 * (i as f32)).collect();
+        let d_xm = DeviceBuffer::from_slice(&x_m, &stream).unwrap();
+        let d_tim = DeviceBuffer::from_slice(&top_idx, &stream).unwrap();
+        let d_twm = DeviceBuffer::from_slice(&top_wts, &stream).unwrap();
+        let mut d_hid_ref = DeviceBuffer::<f32>::alloc(nt_m * top_k * n_ff).unwrap();
+        let mut d_hid_bkt = DeviceBuffer::<f32>::alloc(nt_m * top_k * n_ff).unwrap();
+        let mut d_out_tmp = DeviceBuffer::<f32>::alloc(nt_m * top_k * n_embd).unwrap();
+        let mut d_out_ref = DeviceBuffer::<f32>::alloc(nt_m * n_embd).unwrap();
+        let mut d_out_bkt = DeviceBuffer::<f32>::alloc(nt_m * n_embd).unwrap();
+        d_out_ref.zero_async(&stream).unwrap();
+        d_out_bkt.zero_async(&stream).unwrap();
+        let mut d_as = DeviceBuffer::<i32>::alloc(512).unwrap();
+        let mut d_bo = DeviceBuffer::<i32>::alloc(513).unwrap();
+        let mut d_ba = DeviceBuffer::<i32>::alloc(nt_m * top_k).unwrap();
+        let mut d_na = DeviceBuffer::<i32>::alloc(1).unwrap();
+        let mut d_mc = DeviceBuffer::<i32>::alloc(1).unwrap();
+
+        k.moe_gate_up_resident(&stream, d_wg.as_ptr(), d_wu.as_ptr(), d_e2s.as_ptr(), d_tim.as_ptr(), d_xm.as_ptr(), d_hid_ref.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32, g_t.desc.quant, u_t.desc.quant, nt_m as u32).unwrap();
+        k.moe_down_resident_accum(&stream, d_wd.as_ptr(), d_e2s.as_ptr(), d_tim.as_ptr(), d_twm.as_ptr(), d_hid_ref.as_ptr(), d_out_ref.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32, d_t.desc.quant, nt_m as u32).unwrap();
+
+        k.moe_build_buckets(&stream, d_tim.as_ptr(), d_e2s.as_ptr(), d_as.as_mut_ptr(), d_bo.as_mut_ptr(), d_ba.as_mut_ptr(), d_na.as_mut_ptr(), d_mc.as_mut_ptr(), (nt_m * top_k) as i32, 512).unwrap();
+        k.moe_gate_up_bucketed(&stream, d_wg.as_ptr(), gs, d_wu.as_ptr(), us, d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_xm.as_ptr(), d_hid_bkt.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32, g_t.desc.quant, u_t.desc.quant, 4, i32::MAX).unwrap();
+        k.moe_down_bucketed_write(&stream, d_wd.as_ptr(), ds, d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_twm.as_ptr(), d_hid_bkt.as_ptr(), d_out_tmp.as_mut_ptr(), n_embd as i32, n_ff as i32, d_t.desc.quant, 4).unwrap();
+        k.moe_reduce_topk(&stream, d_out_tmp.as_ptr(), d_tim.as_ptr(), d_e2s.as_ptr(), d_out_bkt.as_mut_ptr(), n_embd as i32, top_k as i32, nt_m as u32).unwrap();
+
+        let mut out_ref = vec![0.0f32; nt_m * n_embd];
+        let mut out_bkt = vec![0.0f32; nt_m * n_embd];
+        d_out_ref.copy_to_host(&mut out_ref, &stream).unwrap();
+        d_out_bkt.copy_to_host(&mut out_bkt, &stream).unwrap();
+        stream.synchronize().unwrap();
+        let err = rel_l2(&out_bkt, &out_ref);
+        println!("  Shared-LUT MoE blk.{layer_idx} ({:?}/{:?}): rel_l2={err:.3e}", g_t.desc.quant, d_t.desc.quant);
+        assert!(err < 1e-4, "Shared-LUT MoE mismatch blk.{layer_idx}: {err}");
+    }
+
+    // E. 512-expert unrolled moe_topk_softmax_f32 fast path parity vs CPU sort+softmax
+    {
+        let nt_r = 5usize;
+        let ne = 512usize;
+        let tk = 10usize;
+        let logits: Vec<f32> = (0..nt_r * ne)
+            .map(|i| 3.0 * ((i as f32) * 0.037).sin() + 1.5 * ((i as f32) * 0.113).cos())
+            .collect();
+        let d_logits = DeviceBuffer::from_slice(&logits, &stream).unwrap();
+        let mut d_ti = DeviceBuffer::<i32>::alloc(nt_r * tk).unwrap();
+        let mut d_tw = DeviceBuffer::<f32>::alloc(nt_r * tk).unwrap();
+        k.moe_topk_softmax(&stream, d_logits.as_ptr(), d_ti.as_mut_ptr(), d_tw.as_mut_ptr(), ne as i32, tk as i32, nt_r as u32).unwrap();
+        let mut gpu_ti = vec![0i32; nt_r * tk];
+        let mut gpu_tw = vec![0.0f32; nt_r * tk];
+        d_ti.copy_to_host(&mut gpu_ti, &stream).unwrap();
+        d_tw.copy_to_host(&mut gpu_tw, &stream).unwrap();
+        stream.synchronize().unwrap();
+        for t in 0..nt_r {
+            let row = &logits[t * ne..(t + 1) * ne];
+            let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = row.iter().map(|&v| (v - max_v).exp()).collect();
+            let sum_e: f32 = exps.iter().sum();
+            let probs: Vec<f32> = exps.iter().map(|&e| e / sum_e).collect();
+            let mut ranked: Vec<(usize, f32)> = probs.iter().copied().enumerate().collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let cpu_idx: Vec<i32> = ranked[..tk].iter().map(|(i, _)| *i as i32).collect();
+            let raw_wt: Vec<f32> = ranked[..tk].iter().map(|(_, p)| *p).collect();
+            let wt_sum: f32 = raw_wt.iter().sum();
+            let cpu_wt: Vec<f32> = raw_wt.iter().map(|&w| w / wt_sum).collect();
+            assert_eq!(&gpu_ti[t * tk..(t + 1) * tk], cpu_idx.as_slice(), "topk idx mismatch t={t}");
+            assert!(rel_l2(&gpu_tw[t * tk..(t + 1) * tk], &cpu_wt) < 1e-5, "topk wt mismatch t={t}");
+        }
+    }
+
+    // F. Fused hc_post_combine_rmsnorm (bitwise parity vs separate kernels)
+    {
+        let nt_f = 5usize;
+        let hc_f = 4usize;
+        let ne_f = 2560usize;
+        let res_h: Vec<f32> = (0..nt_f * hc_f * ne_f).map(|i| 0.3 * ((i as f32) * 0.017).sin()).collect();
+        let blk_h: Vec<f32> = (0..nt_f * ne_f).map(|i| 0.4 * ((i as f32) * 0.023).cos()).collect();
+        let inj_h: Vec<f32> = (0..nt_f * hc_f).map(|i| 0.5 * ((i as f32) * 0.13).sin()).collect();
+        let nw_h: Vec<f32> = (0..hc_f * ne_f).map(|i| 0.8 + 0.2 * ((i as f32) * 0.011).sin()).collect();
+
+        let d_res = DeviceBuffer::from_slice(&res_h, &stream).unwrap();
+        let mut d_res_fused = DeviceBuffer::from_slice(&res_h, &stream).unwrap();
+        let d_blk = DeviceBuffer::from_slice(&blk_h, &stream).unwrap();
+        let d_inj = DeviceBuffer::from_slice(&inj_h, &stream).unwrap();
+        let d_nw = DeviceBuffer::from_slice(&nw_h, &stream).unwrap();
+        let mut d_res_ref = DeviceBuffer::<f32>::alloc(res_h.len()).unwrap();
+        let mut d_xn_ref = DeviceBuffer::<f32>::alloc(res_h.len()).unwrap();
+        let mut d_xn_fused = DeviceBuffer::<f32>::alloc(res_h.len()).unwrap();
+
+        k.hc_post_combine(&stream, d_res.as_ptr(), d_blk.as_ptr(), d_inj.as_ptr(), d_res_ref.as_mut_ptr(), ne_f as i32, hc_f as i32, nt_f as i32).unwrap();
+        k.rmsnorm_grouped(&stream, d_res_ref.as_ptr(), d_nw.as_ptr(), d_xn_ref.as_mut_ptr(), (nt_f * hc_f) as u32, ne_f as i32, hc_f as i32, 1e-6).unwrap();
+        k.hc_post_combine_rmsnorm(&stream, d_res_fused.as_ptr(), d_blk.as_ptr(), d_inj.as_ptr(), d_nw.as_ptr(), d_res_fused.as_mut_ptr(), d_xn_fused.as_mut_ptr(), ne_f as i32, hc_f as i32, nt_f as i32, 1e-6).unwrap();
+
+        let mut rr = vec![0.0f32; res_h.len()];
+        let mut rf = vec![0.0f32; res_h.len()];
+        let mut xr = vec![0.0f32; res_h.len()];
+        let mut xf = vec![0.0f32; res_h.len()];
+        d_res_ref.copy_to_host(&mut rr, &stream).unwrap();
+        d_res_fused.copy_to_host(&mut rf, &stream).unwrap();
+        d_xn_ref.copy_to_host(&mut xr, &stream).unwrap();
+        d_xn_fused.copy_to_host(&mut xf, &stream).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(rf, rr, "hc_post_combine_rmsnorm res mismatch");
+        assert_eq!(xf, xr, "hc_post_combine_rmsnorm xn mismatch");
+    }
+
+    // G. Fused shexp_gate_up_glu_mt_with_gate + shexp_down_sigmoid_acc_mt (Q8_0 blk.0 + BF16 synthetic, nt=1 vs nt=5 bit-identical)
+    {
+        let wg_t = full_model.req_tensor("blk.0.ffn_gate_shexp.weight").unwrap();
+        let wu_t = full_model.req_tensor("blk.0.ffn_up_shexp.weight").unwrap();
+        let wd_t = full_model.req_tensor("blk.0.ffn_down_shexp.weight").unwrap();
+        let gi_t = full_model.req_tensor("blk.0.ffn_gate_inp_shexp.weight").unwrap();
+        let n_embd = 2560usize;
+        let n_ff = wg_t.desc.ne1();
+        let nt_s = 5usize;
+        let x_s: Vec<f32> = (0..nt_s * n_embd).map(|i| 0.25 * ((i as f32) * 0.013).sin()).collect();
+        let init_out: Vec<f32> = (0..nt_s * n_embd).map(|i| 0.05 * ((i as f32) * 0.019).cos()).collect();
+        let d_wg = DeviceBuffer::from_slice(wg_t.as_bytes(), &stream).unwrap();
+        let d_wu = DeviceBuffer::from_slice(wu_t.as_bytes(), &stream).unwrap();
+        let d_wd = DeviceBuffer::from_slice(wd_t.as_bytes(), &stream).unwrap();
+        let d_gi = DeviceBuffer::from_slice(gi_t.as_bytes(), &stream).unwrap();
+        let d_x = DeviceBuffer::from_slice(&x_s, &stream).unwrap();
+
+        let mut d_hid_ref = DeviceBuffer::<f32>::alloc(nt_s * n_ff).unwrap();
+        let mut d_g_ref = DeviceBuffer::<f32>::alloc(nt_s).unwrap();
+        let mut d_o_ref = DeviceBuffer::<f32>::alloc(nt_s * n_embd).unwrap();
+        let mut d_moe_ref = DeviceBuffer::from_slice(&init_out, &stream).unwrap();
+        k.shexp_gate_up_glu_mt(&stream, d_wg.as_ptr(), d_wu.as_ptr(), d_x.as_ptr(), d_hid_ref.as_mut_ptr(), n_ff as i32, n_embd as i32, wg_t.desc.quant, wu_t.desc.quant, nt_s as i32).unwrap();
+        k.gemm_quant(&stream, d_gi.as_ptr(), d_x.as_ptr(), d_g_ref.as_mut_ptr(), 1, n_embd as i32, gi_t.desc.quant, nt_s as u32).unwrap();
+        k.gemm_quant(&stream, d_wd.as_ptr(), d_hid_ref.as_ptr(), d_o_ref.as_mut_ptr(), n_embd as i32, n_ff as i32, wd_t.desc.quant, nt_s as u32).unwrap();
+        k.scale_sigmoid_mul_acc(&stream, d_o_ref.as_ptr(), d_g_ref.as_ptr(), d_moe_ref.as_mut_ptr(), n_embd as i32, nt_s as i32).unwrap();
+
+        let mut d_hid_fused = DeviceBuffer::<f32>::alloc(nt_s * n_ff).unwrap();
+        let mut d_g_fused = DeviceBuffer::<f32>::alloc(nt_s).unwrap();
+        let mut d_moe_fused = DeviceBuffer::from_slice(&init_out, &stream).unwrap();
+        k.shexp_gate_up_glu_mt_with_gate(&stream, d_wg.as_ptr(), d_wu.as_ptr(), d_x.as_ptr(), d_hid_fused.as_mut_ptr(), n_ff as i32, n_embd as i32, wg_t.desc.quant, wu_t.desc.quant, nt_s as i32, d_gi.as_ptr(), gi_t.desc.quant, d_g_fused.as_mut_ptr()).unwrap();
+        k.shexp_down_sigmoid_acc_mt(&stream, d_wd.as_ptr(), d_hid_fused.as_ptr(), d_g_fused.as_ptr(), d_moe_fused.as_mut_ptr(), n_embd as i32, n_ff as i32, wd_t.desc.quant, nt_s as i32).unwrap();
+
+        // Also run nt=1 slice to confirm exact bitwise identity with row 0 of nt=5
+        let mut d_hid_1 = DeviceBuffer::<f32>::alloc(n_ff).unwrap();
+        let mut d_g_1 = DeviceBuffer::<f32>::alloc(1).unwrap();
+        let mut d_moe_1 = DeviceBuffer::from_slice(&init_out[..n_embd], &stream).unwrap();
+        k.shexp_gate_up_glu_mt_with_gate(&stream, d_wg.as_ptr(), d_wu.as_ptr(), d_x.as_ptr(), d_hid_1.as_mut_ptr(), n_ff as i32, n_embd as i32, wg_t.desc.quant, wu_t.desc.quant, 1, d_gi.as_ptr(), gi_t.desc.quant, d_g_1.as_mut_ptr()).unwrap();
+        k.shexp_down_sigmoid_acc_mt(&stream, d_wd.as_ptr(), d_hid_1.as_ptr(), d_g_1.as_ptr(), d_moe_1.as_mut_ptr(), n_embd as i32, n_ff as i32, wd_t.desc.quant, 1).unwrap();
+
+        let mut moe_ref = vec![0.0f32; nt_s * n_embd];
+        let mut moe_fused = vec![0.0f32; nt_s * n_embd];
+        let mut moe_1 = vec![0.0f32; n_embd];
+        d_moe_ref.copy_to_host(&mut moe_ref, &stream).unwrap();
+        d_moe_fused.copy_to_host(&mut moe_fused, &stream).unwrap();
+        d_moe_1.copy_to_host(&mut moe_1, &stream).unwrap();
+        stream.synchronize().unwrap();
+        let err = rel_l2(&moe_fused, &moe_ref);
+        println!("  Fused shexp {:?} rel_l2={err:.3e}", wd_t.desc.quant);
+        assert!(err < 1e-5, "Fused shexp mismatch: {err}");
+        assert_eq!(&moe_fused[..n_embd], moe_1.as_slice(), "shexp nt=1 vs nt=5 bitwise parity mismatch");
+
+        // Also check BF16 & Q6_K variants of shexp_down_sigmoid_acc_mt
+        let bf16_w: Vec<u8> = (0..64 * 256)
+            .flat_map(|i| half::bf16::from_f32(0.1 * ((i as f32) * 0.017).sin()).to_le_bytes())
+            .collect();
+        let x256: Vec<f32> = (0..256).map(|i| 0.2 * ((i as f32) * 0.023).cos()).collect();
+        let d_bw = DeviceBuffer::from_slice(&bf16_w, &stream).unwrap();
+        let d_x256 = DeviceBuffer::from_slice(&x256, &stream).unwrap();
+        let d_g256 = DeviceBuffer::from_slice(&[0.35f32], &stream).unwrap();
+        let mut d_o256 = DeviceBuffer::<f32>::alloc(64).unwrap();
+        d_o256.zero_async(&stream).unwrap();
+        k.shexp_down_sigmoid_acc_mt(&stream, d_bw.as_ptr(), d_x256.as_ptr(), d_g256.as_ptr(), d_o256.as_mut_ptr(), 64, 256, QuantType::BF16, 1).unwrap();
+        let mut gpu_bf = vec![0.0f32; 64];
+        d_o256.copy_to_host(&mut gpu_bf, &stream).unwrap();
+        stream.synchronize().unwrap();
+        let sig = 1.0f32 / (1.0f32 + (-0.35f32).exp());
+        let rb_bf = QuantType::BF16.row_bytes(256);
+        let cpu_bf: Vec<f32> = (0..64).map(|r| vec_dot_f32_ref(QuantType::BF16, &bf16_w[r * rb_bf..(r + 1) * rb_bf], &x256) * sig).collect();
+        assert!(rel_l2(&gpu_bf, &cpu_bf) < 1e-5, "shexp_down_sigmoid_acc_mt BF16 mismatch");
+    }
+
+    // H. Fused moe_topk_buckets_pack_f32 parity vs moe_topk_softmax + moe_build_buckets + moe_pack_meta_d2h (nt=5)
+    {
+        let n_experts = 512usize;
+        let top_k = 10usize;
+        let nt_m = 5usize;
+        let topk_len = nt_m * top_k;
+        let xfer_len = 1 + 2 * topk_len;
+
+        let logits: Vec<f32> = (0..nt_m * n_experts)
+            .map(|i| (((i * 37) % 193) as f32 - 96.0) * 0.05)
+            .collect();
+        let exp_to_slot: Vec<i32> = (0..n_experts)
+            .map(|e| if e % 2 == 0 { (e / 2) as i32 } else { -1 })
+            .collect();
+
+        let d_logits = DeviceBuffer::from_slice(&logits, &stream).unwrap();
+        let d_e2s = DeviceBuffer::from_slice(&exp_to_slot, &stream).unwrap();
+
+        let mut d_idx_ref = DeviceBuffer::<i32>::alloc(topk_len).unwrap();
+        let mut d_wts_ref = DeviceBuffer::<f32>::alloc(topk_len).unwrap();
+        let mut d_as_ref = DeviceBuffer::<i32>::alloc(n_experts).unwrap();
+        let mut d_bo_ref = DeviceBuffer::<i32>::alloc(n_experts + 1).unwrap();
+        let mut d_ba_ref = DeviceBuffer::<i32>::alloc(topk_len).unwrap();
+        let mut d_na_ref = DeviceBuffer::<i32>::alloc(1).unwrap();
+        let mut d_dm_ref = DeviceBuffer::<i32>::alloc(1).unwrap();
+        let mut d_xf_ref = DeviceBuffer::<u32>::alloc(xfer_len).unwrap();
+
+        k.moe_topk_softmax(&stream, d_logits.as_ptr(), d_idx_ref.as_mut_ptr(), d_wts_ref.as_mut_ptr(), n_experts as i32, top_k as i32, nt_m as u32).unwrap();
+        k.moe_build_buckets(&stream, d_idx_ref.as_ptr(), d_e2s.as_ptr(), d_as_ref.as_mut_ptr(), d_bo_ref.as_mut_ptr(), d_ba_ref.as_mut_ptr(), d_na_ref.as_mut_ptr(), d_dm_ref.as_mut_ptr(), topk_len as i32, n_experts as i32).unwrap();
+        k.moe_pack_meta_d2h(&stream, d_dm_ref.as_ptr(), d_idx_ref.as_ptr(), d_wts_ref.as_ptr(), d_xf_ref.as_mut_ptr(), topk_len as i32).unwrap();
+
+        let mut d_idx_f = DeviceBuffer::<i32>::alloc(topk_len).unwrap();
+        let mut d_wts_f = DeviceBuffer::<f32>::alloc(topk_len).unwrap();
+        let mut d_as_f = DeviceBuffer::<i32>::alloc(n_experts).unwrap();
+        let mut d_bo_f = DeviceBuffer::<i32>::alloc(n_experts + 1).unwrap();
+        let mut d_ba_f = DeviceBuffer::<i32>::alloc(topk_len).unwrap();
+        let mut d_na_f = DeviceBuffer::<i32>::alloc(1).unwrap();
+        let mut d_dm_f = DeviceBuffer::<i32>::alloc(1).unwrap();
+        let mut d_xf_f = DeviceBuffer::<u32>::alloc(xfer_len).unwrap();
+
+        k.moe_topk_buckets_pack(
+            &stream,
+            d_logits.as_ptr(),
+            d_e2s.as_ptr(),
+            d_idx_f.as_mut_ptr(),
+            d_wts_f.as_mut_ptr(),
+            d_as_f.as_mut_ptr(),
+            d_bo_f.as_mut_ptr(),
+            d_ba_f.as_mut_ptr(),
+            d_na_f.as_mut_ptr(),
+            d_dm_f.as_mut_ptr(),
+            d_xf_f.as_mut_ptr(),
+            n_experts as i32,
+            top_k as i32,
+            nt_m as i32,
+        )
+        .unwrap();
+
+        let mut h_na_r = vec![0i32; 1];
+        let mut h_na_f = vec![0i32; 1];
+        let mut h_dm_r = vec![0i32; 1];
+        let mut h_dm_f = vec![0i32; 1];
+        let mut h_idx_r = vec![0i32; topk_len];
+        let mut h_idx_f = vec![0i32; topk_len];
+        let mut h_wts_r = vec![0.0f32; topk_len];
+        let mut h_wts_f = vec![0.0f32; topk_len];
+        let mut h_as_r = vec![0i32; n_experts];
+        let mut h_as_f = vec![0i32; n_experts];
+        let mut h_bo_r = vec![0i32; n_experts + 1];
+        let mut h_bo_f = vec![0i32; n_experts + 1];
+        let mut h_xf_r = vec![0u32; xfer_len];
+        let mut h_xf_f = vec![0u32; xfer_len];
+        d_na_ref.copy_to_host(&mut h_na_r, &stream).unwrap();
+        d_na_f.copy_to_host(&mut h_na_f, &stream).unwrap();
+        d_dm_ref.copy_to_host(&mut h_dm_r, &stream).unwrap();
+        d_dm_f.copy_to_host(&mut h_dm_f, &stream).unwrap();
+        d_idx_ref.copy_to_host(&mut h_idx_r, &stream).unwrap();
+        d_idx_f.copy_to_host(&mut h_idx_f, &stream).unwrap();
+        d_wts_ref.copy_to_host(&mut h_wts_r, &stream).unwrap();
+        d_wts_f.copy_to_host(&mut h_wts_f, &stream).unwrap();
+        d_as_ref.copy_to_host(&mut h_as_r, &stream).unwrap();
+        d_as_f.copy_to_host(&mut h_as_f, &stream).unwrap();
+        d_bo_ref.copy_to_host(&mut h_bo_r, &stream).unwrap();
+        d_bo_f.copy_to_host(&mut h_bo_f, &stream).unwrap();
+        d_xf_ref.copy_to_host(&mut h_xf_r, &stream).unwrap();
+        d_xf_f.copy_to_host(&mut h_xf_f, &stream).unwrap();
+        stream.synchronize().unwrap();
+
+        let na = h_na_r[0] as usize;
+        assert_eq!(h_na_f, h_na_r, "n_active mismatch");
+        assert_eq!(h_dm_f, h_dm_r, "miss_count mismatch");
+        assert_eq!(h_idx_f, h_idx_r, "top_idx mismatch");
+        assert!(rel_l2(&h_wts_f, &h_wts_r) < 1e-6, "top_wts mismatch");
+        assert_eq!(h_as_f[..na], h_as_r[..na], "active_slots mismatch");
+        assert_eq!(h_bo_f[..=na], h_bo_r[..=na], "bucket_offsets mismatch");
+        assert_eq!(h_xf_f[0], h_xf_r[0], "packed miss_count mismatch");
+        assert_eq!(h_xf_f[1..1 + topk_len], h_xf_r[1..1 + topk_len], "packed top_idx mismatch");
+
+        // Also verify nullable out_u32 mode (MTP path)
+        k.moe_topk_buckets_pack(
+            &stream,
+            d_logits.as_ptr(),
+            d_e2s.as_ptr(),
+            d_idx_f.as_mut_ptr(),
+            d_wts_f.as_mut_ptr(),
+            d_as_f.as_mut_ptr(),
+            d_bo_f.as_mut_ptr(),
+            d_ba_f.as_mut_ptr(),
+            d_na_f.as_mut_ptr(),
+            d_dm_f.as_mut_ptr(),
+            std::ptr::null_mut(),
+            n_experts as i32,
+            top_k as i32,
+            nt_m as i32,
+        )
+        .unwrap();
+        d_na_f.copy_to_host(&mut h_na_f, &stream).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(h_na_f, h_na_r, "nullable moe_topk_buckets_pack mismatch");
+
+        // Verify direct UVA pinned-host out_u32 write + HipEvent sync + direct pinned-host k.add read
+        let mut h_pinned = PinnedHostBuffer::<u32>::alloc(xfer_len).unwrap();
+        let ev = airig_hip::HipEvent::new_disable_timing().unwrap();
+        k.moe_topk_buckets_pack(
+            &stream,
+            d_logits.as_ptr(),
+            d_e2s.as_ptr(),
+            d_idx_f.as_mut_ptr(),
+            d_wts_f.as_mut_ptr(),
+            d_as_f.as_mut_ptr(),
+            d_bo_f.as_mut_ptr(),
+            d_ba_f.as_mut_ptr(),
+            d_na_f.as_mut_ptr(),
+            d_dm_f.as_mut_ptr(),
+            h_pinned.as_mut_ptr(),
+            n_experts as i32,
+            top_k as i32,
+            nt_m as i32,
+        )
+        .unwrap();
+        ev.record(&stream).unwrap();
+        ev.synchronize().unwrap();
+        assert_eq!(h_pinned.as_slice(), h_xf_r.as_slice(), "direct UVA pinned out_u32 mismatch");
+
+        let mut h_add_in = PinnedHostBuffer::<f32>::alloc(64).unwrap();
+        for (i, v) in h_add_in.as_mut_slice().iter_mut().enumerate() {
+            *v = (i as f32) * 0.5;
+        }
+        let d_add_base = DeviceBuffer::from_slice(&vec![2.0f32; 64], &stream).unwrap();
+        let mut d_add_out = DeviceBuffer::<f32>::alloc(64).unwrap();
+        k.add(&stream, d_add_base.as_ptr(), h_add_in.as_ptr(), d_add_out.as_mut_ptr(), 64).unwrap();
+        let mut h_add_out = vec![0.0f32; 64];
+        d_add_out.copy_to_host(&mut h_add_out, &stream).unwrap();
+        stream.synchronize().unwrap();
+        for (i, &v) in h_add_out.iter().enumerate() {
+            assert!((v - (2.0 + (i as f32) * 0.5)).abs() < 1e-6);
+        }
+
+        // Verify scatter_add_rows_f32 with PinnedHostBuffer compact inputs -> DeviceBuffer
+        let mut h_toks = PinnedHostBuffer::<i32>::alloc(2).unwrap();
+        h_toks.as_mut_slice().copy_from_slice(&[3, 1]);
+        let mut h_rows = PinnedHostBuffer::<f32>::alloc(2 * 64).unwrap();
+        for i in 0..64 {
+            h_rows.as_mut_slice()[i] = 10.0 + i as f32;
+            h_rows.as_mut_slice()[64 + i] = -5.0 + i as f32;
+        }
+        let mut d_dst = DeviceBuffer::from_slice(&vec![1.0f32; 5 * 64], &stream).unwrap();
+        k.scatter_add_rows(&stream, d_dst.as_mut_ptr(), h_rows.as_ptr(), h_toks.as_ptr(), 64, 2)
+            .unwrap();
+        let mut h_dst = vec![0.0f32; 5 * 64];
+        d_dst.copy_to_host(&mut h_dst, &stream).unwrap();
+        stream.synchronize().unwrap();
+        for i in 0..64 {
+            assert!((h_dst[1 * 64 + i] - (1.0 - 5.0 + i as f32)).abs() < 1e-6);
+            assert!((h_dst[3 * 64 + i] - (1.0 + 10.0 + i as f32)).abs() < 1e-6);
+            assert!((h_dst[0 * 64 + i] - 1.0).abs() < 1e-6);
+        }
+    }
+}
