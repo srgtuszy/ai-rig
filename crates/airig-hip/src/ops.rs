@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 const FLASH_DECODE_MAX_SPLITS: usize = 64;
 const FLASH_DECODE_MAX_TOK_Q: usize = 16;
-const FLASH_DECODE_MAX_HEADS: usize = 16;
+const FLASH_DECODE_MAX_HEADS: usize = 24;
 
 pub struct FlashDecodeWorkspace {
     pub partial_acc: DeviceBuffer<f32>,
@@ -1468,12 +1468,14 @@ impl HipKernels {
                     )
                 };
             }
+            let gqa = if n_head_kv > 0 { n_head / n_head_kv } else { 0 };
             if active_mask.is_null()
                 && page_size == 16
                 && (1..=FLASH_DECODE_MAX_TOK_Q as u32).contains(&n_tokens_q)
                 && n_head_kv > 0
                 && n_head <= FLASH_DECODE_MAX_HEADS as i32
-                && n_head == n_head_kv * 8
+                && n_head == n_head_kv * gqa
+                && (gqa == 8 || gqa == 12)
                 && seq_len > 0
             {
                 let total_pages = (seq_len as u32).div_ceil(16);
@@ -1509,7 +1511,7 @@ impl HipKernels {
                 unsafe {
                     self.attn_gqa_flash_decode_split_fp8_gfx12.launch(
                         (num_splits, (n_head_kv as u32) * n_tokens_q, 1),
-                        (256, 1, 1),
+                        ((gqa as u32) * 32, 1, 1),
                         0,
                         stream,
                         &mut split_args,
