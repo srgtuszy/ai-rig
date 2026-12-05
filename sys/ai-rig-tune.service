@@ -1,0 +1,12 @@
+[Unit]
+Description=AI-Rig RDNA4 Multi-GPU & Zen4 AVX-512 Runtime Tuning
+After=multi-user.target local-fs.target systemd-modules-load.service
+Wants=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/ai-rig-tune --apply
+
+[Install]
+WantedBy=multi-user.target

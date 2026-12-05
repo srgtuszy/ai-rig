@@ -1,0 +1,9 @@
+/target/
+/backups/
+pi-extension/node_modules/
+.pi/
+**/__pycache__/
+*.pyc
+*.log
+*.profraw
+.DS_Store

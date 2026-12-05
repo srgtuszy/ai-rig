@@ -1,0 +1,12 @@
+[package]
+name = "airig-grammar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ahash.workspace = true
+airig-gguf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

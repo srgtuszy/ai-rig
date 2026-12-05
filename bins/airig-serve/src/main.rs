@@ -1,0 +1,179 @@
+use airig_models::{EngineConfig, Qwen4ExpEngine};
+use airig_router::SwarmConfig;
+use std::path::PathBuf;
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut listen: Option<String> = None;
+    let mut config_path = PathBuf::from("config/nodes.toml");
+    let mut calibrate_out: Option<PathBuf> = None;
+    let mut eng_cfg = EngineConfig::default();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--listen" if i + 1 < args.len() => {
+                listen = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--config" if i + 1 < args.len() => {
+                config_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--kv-pages" if i + 1 < args.len() => {
+                eng_cfg.kv_pages = args[i + 1].parse().expect("invalid --kv-pages");
+                i += 2;
+            }
+            "--recr-slots" if i + 1 < args.len() => {
+                eng_cfg.recr_slots = args[i + 1].parse().expect("invalid --recr-slots");
+                i += 2;
+            }
+            "--max-gpu-moe-layers" if i + 1 < args.len() => {
+                eng_cfg.max_gpu_moe_layers =
+                    Some(args[i + 1].parse().expect("invalid --max-gpu-moe-layers"));
+                i += 2;
+            }
+            "--no-mtp" => {
+                eng_cfg.enable_mtp = false;
+                eng_cfg.spec_k = 0;
+                i += 1;
+            }
+            "--spec-k" if i + 1 < args.len() => {
+                let k: usize = args[i + 1].parse().expect("invalid --spec-k");
+                eng_cfg.spec_k = k;
+                if k == 0 {
+                    eng_cfg.enable_mtp = false;
+                }
+                i += 2;
+            }
+            "--calibrate-experts" if i + 1 < args.len() => {
+                calibrate_out = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--shard" if i + 1 < args.len() => {
+                if i == 1 || args.iter().take(i).all(|a| a != "--shard") {
+                    eng_cfg.model_shards.clear();
+                }
+                eng_cfg.model_shards.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--mtp" if i + 1 < args.len() => {
+                eng_cfg.mtp_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--expert-ranks" if i + 1 < args.len() => {
+                eng_cfg.expert_rank_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--help" | "-h" => {
+                eprintln!(
+                    "Usage: airig-serve [OPTIONS]\n\
+                     \n\
+                     Options:\n\
+                       --listen <HOST:PORT>         Bind address (default: config/nodes.toml or 127.0.0.1:8091)\n\
+                       --config <PATH>              Swarm TOML config path (default: config/nodes.toml)\n\
+                       --shard <PATH>               GGUF shard path (repeatable; overrides AIRIG_MODEL_SHARDS)\n\
+                       --mtp <PATH>                 MTP draft GGUF path (overrides AIRIG_MTP_PATH)\n\
+                       --expert-ranks <PATH>        Calibrated AREX expert rank table path\n\
+                       --kv-pages <N>               Paged FP8 KV pool pages (16 tok/page; default: 8192 = 131K)\n\
+                       --recr-slots <N>             Recurrent GDN/Conv/PLE slot count (default: 5)\n\
+                       --max-gpu-moe-layers <N>     Cap resident GPU MoE layer count\n\
+                       --spec-k <K>                 Speculative draft length (default: 4; 0 disables MTP)\n\
+                       --no-mtp                     Disable Multi-Token Prediction drafting\n\
+                       --calibrate-experts <OUT>    Run offline AREX expert calibration and write binary table"
+                );
+                return;
+            }
+            other => {
+                eprintln!("Unknown flag: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    if calibrate_out.is_some() {
+        eng_cfg.enable_mtp = false;
+        eng_cfg.spec_k = 0;
+    }
+
+    let mut swarm_cfg = if config_path.exists() {
+        SwarmConfig::load_toml(&config_path).expect("load config")
+    } else {
+        SwarmConfig::default()
+    };
+    if let Some(l) = listen {
+        swarm_cfg.gateway.listen = l;
+    }
+
+    if eng_cfg.model_shards.is_empty() {
+        eprintln!(
+            "No GGUF model shards found.\n\
+             Pass --shard <PATH> (repeatable), set AIRIG_MODEL_SHARDS=<p1>:<p2>,\n\
+             or place/symlink your .gguf shards under ${{AIRIG_DATA_DIR:-~/.local/share/ai-rig}}/models/."
+        );
+        std::process::exit(2);
+    }
+
+    eprintln!(
+        "AI-Rig starting on {} (loading {} shards)...",
+        swarm_cfg.gateway.listen,
+        eng_cfg.model_shards.len()
+    );
+    let t0 = std::time::Instant::now();
+    let mut engine = Qwen4ExpEngine::load(eng_cfg).expect("load Qwen4ExpEngine");
+    let st = engine.stats();
+    eprintln!(
+        "Loaded in {:.2} s on {} | VRAM free={}/{} MiB | GPU MoE={}/{} layers ({}/{} experts, {} MiB) | MTP={} ({} MiB, spec_k={}) | CPU workers={}",
+        t0.elapsed().as_secs_f64(),
+        st.device_name,
+        st.free_vram_mb,
+        st.total_vram_mb,
+        st.moe_gpu_layers,
+        st.moe_total_layers,
+        st.moe_gpu_experts,
+        st.moe_total_experts,
+        st.moe_vram_mb,
+        st.mtp_enabled,
+        st.mtp_vram_mb,
+        engine.default_spec_k(),
+        engine.cpu_pool.num_workers()
+    );
+
+    if let Some(out_path) = calibrate_out {
+        let t_cal = std::time::Instant::now();
+        let entries = engine
+            .save_calibrated_expert_ranks(&out_path, CALIBRATION_CORPUS)
+            .expect("calibrate expert ranks");
+        eprintln!(
+            "Calibrated {} AREX entries to {} in {:.2} s",
+            entries.len(),
+            out_path.display(),
+            t_cal.elapsed().as_secs_f64()
+        );
+        return;
+    }
+
+    airig_router::serve(engine, swarm_cfg)
+        .await
+        .expect("airig-serve failed");
+}
+
+const CALIBRATION_CORPUS: &[&str] = &[
+    "<|im_start|>system\nYou are a software systems engineer.<|im_end|>\n<|im_start|>user\nExplain the design of a lock-free multi-producer ring buffer in C++20 with cache-line padding to prevent false sharing, memory_order_acquire/release semantics, and a short benchmark harness.<|im_end|>\n<|im_start|>assistant\n<think>\nWe need a single-consumer/multi-producer or MPMC bounded ring buffer using std::atomic sequence numbers per slot, alignas(64) head/tail indices, and explicit acquire/release barriers.\n</think>\n```cpp\n#include <atomic>\n#include <cstddef>\n#include <vector>\ntemplate <typename T>\nclass MpmcQueue {\n  struct Slot { std::atomic<size_t> seq; T val; };\n  alignas(64) std::atomic<size_t> head_{0};\n  alignas(64) std::atomic<size_t> tail_{0};\n  std::vector<Slot> buf_;\n  size_t mask_;\npublic:\n  explicit MpmcQueue(size_t pow2) : buf_(pow2), mask_(pow2 - 1) {\n    for (size_t i = 0; i < pow2; ++i) buf_[i].seq.store(i, std::memory_order_relaxed);\n  }\n};\n```<|im_end|>",
+    "<|im_start|>user\nWrite an async Python FastAPI + SQLAlchemy Core service that batches webhook deliveries with exponential backoff, idempotency keys in PostgreSQL, and Prometheus latency histograms.<|im_end|>\n<|im_start|>assistant\nWe can model deliveries in a Postgres `webhook_outbox` table indexed by `(status, next_attempt_at)` using `SELECT ... FOR UPDATE SKIP LOCKED` inside an async worker loop:\n```python\nimport asyncio, random\nasync def dispatch_batch(pool, client):\n    async with pool.acquire() as conn:\n        rows = await conn.fetch(\"\"\"\n            SELECT id, endpoint, payload, attempt\n            FROM webhook_outbox\n            WHERE status = 'pending' AND next_attempt_at <= now()\n            ORDER BY next_attempt_at LIMIT 64 FOR UPDATE SKIP LOCKED\n        \"\"\")\n        return len(rows)\n```<|im_end|>",
+    "<|im_start|>user\nGiven a TypeScript AST transformer using the compiler API, rewrite deprecated React class components to functional hooks while preserving ref forwarding and strict props interfaces.<|im_end|>\n<|im_start|>assistant\n```ts\nimport ts from 'typescript';\nexport function transformFile(sf: ts.SourceFile): ts.SourceFile {\n  const factory = ts.factory;\n  const visit: ts.Visitor = (node) => {\n    if (ts.isClassDeclaration(node) && node.heritageClauses) {\n      return factory.createVariableStatement(undefined, factory.createVariableDeclarationList([], ts.NodeFlags.Const));\n    }\n    return ts.visitEachChild(node, visit, undefined);\n  };\n  return ts.visitNode(sf, visit) as ts.SourceFile;\n}\n```<|im_end|>",
+    "<|im_start|>user\nDerive the closed-form solution for ridge regression `(X^T X + lambda I)^{-1} X^T y`, prove why the matrix `X^T X + lambda I` is strictly positive definite for `lambda > 0`, and implement QR decomposition via Householder reflections.<|im_end|>\n<|im_start|>assistant\nFor any nonzero vector `v`, `v^T (X^T X + lambda I) v = ||Xv||_2^2 + lambda ||v||_2^2 >= lambda ||v||_2^2 > 0`, establishing strict positive definiteness and invertibility. Householder QR avoids squaring the condition number `kappa(X)` during Cholesky factorization.<|im_end|>",
+    "<|im_start|>user\nDebug a Linux kernel eBPF verifier failure `R1 offset is outside of the packet` when parsing nested VLAN 802.1Q tags inside an XDP program.<|im_end|>\n<|im_start|>assistant\nThe verifier requires explicit bounds checks against `data_end` after reloading `data` and advancing `nh.pos` per header layer: `if ((void *)(eth + 1) > data_end) return XDP_PASS;`. Also ensure signed 32-bit offsets are zero-extended before pointer arithmetic.<|im_end|>",
+    "<|im_start|>user\nDesign a strict OpenAPI 3.1 JSON Schema contract for distributed task scheduling with DAG dependencies, cron expressions, retry policies, and artifact URIs.<|im_end|>\n<|im_start|>assistant\n```json\n{\"task_id\":\"dag-etl-01\",\"schedule\":\"*/15 * * * *\",\"dependencies\":[\"extract-s3\",\"validate-parquet\"],\"retry\":{\"max_attempts\":4,\"backoff_sec\":30},\"artifacts\":[{\"name\":\"summary\",\"uri\":\"s3://bucket/out.json\"}]}\n```<|im_end|>",
+    "<|im_start|>user\nWrite SQLite window-function queries to compute 7-day rolling retention cohorts, session funnel drop-off rates, and p95 latency per endpoint.<|im_end|>\n<|im_start|>assistant\n```sql\nWITH cohorts AS (\n  SELECT user_id, date(min(created_at)) AS cohort_day FROM events GROUP BY user_id\n)\nSELECT c.cohort_day, count(DISTINCT e.user_id) AS active_users\nFROM cohorts c JOIN events e ON e.user_id = c.user_id\nGROUP BY c.cohort_day ORDER BY c.cohort_day;\n```<|im_end|>",
+    "<|im_start|>user\nExplain the trade-offs between Raft leader lease reads, ReadIndex heartbeats, and follower reads in geo-distributed key-value stores under asymmetric network partitions.<|im_end|>\n<|im_start|>assistant\nReadIndex avoids clock-skew dependence by forcing a round of AppendEntries heartbeats to confirm leadership before serving linearizable reads at `commitIndex`, whereas lease reads cut read latency in half inside a single datacenter at the cost of bounded monotonic clock assumptions.<|im_end|>",
+    "<|im_start|>user\nSummarize best practices for optimizing AMD RDNA4 wave32 compute shaders: occupancy vs VGPR pressure, LDS bank conflict avoidance, and coalesced 128-bit vector loads.<|im_end|>\n<|im_start|>assistant\nPrefer wave32 subgroup reductions (`__shfl_xor`) over shared-memory barriers when data stays within 32 lanes, align LDS structs or pad strides to avoid 32-bank conflicts, and vectorize global memory accesses via `float4`/`uint4` (`global_load_b128`).<|im_end|>",
+    "<|im_start|>user\nWrite a concise analysis comparing HTTP/2 HPACK stream multiplexing head-of-line blocking vs HTTP/3 QUIC independent stream recovery over lossy mobile links.<|im_end|>\n<|im_start|>assistant\nBecause HTTP/2 multiplexes all logical streams over a single TCP byte sequence, losing one packet stalls delivery of every active stream at the kernel socket buffer. QUIC places each stream's frames independently inside UDP datagrams so packet loss affects only the stream carried in that datagram, while 0-RTT connection migration via Connection IDs keeps uploads intact across Wi-Fi to LTE handoffs.<|im_end|>",
+    "<|im_start|>user\nImplement a bounded worker pool in Go using context cancellation, buffered job channels, error propagation with errgroup semantics, and graceful drain on SIGTERM.<|im_end|>\n<|im_start|>assistant\n```go\npackage pool\nimport (\n  \"context\"\n  \"sync\"\n)\nfunc RunPool[T any](ctx context.Context, workers int, jobs <-chan T, fn func(context.Context, T) error) error {\n  ctx, cancel := context.WithCancel(ctx)\n  defer cancel()\n  var wg sync.WaitGroup\n  var once sync.Once\n  var firstErr error\n  for i := 0; i < workers; i++ {\n    wg.Add(1)\n    go func() {\n      defer wg.Done()\n      for j := range jobs {\n        if err := fn(ctx, j); err != nil {\n          once.Do(func() { firstErr = err; cancel() })\n        }\n      }\n    }()\n  }\n  wg.Wait()\n  return firstErr\n}\n```<|im_end|>",
+    "<|im_start|>user\nExplain Linux virtual memory page fault handling for read-only mmap files: page cache hit vs major fault, transparent hugepages with MADV_HUGEPAGE, and why vm.swappiness=1 prevents anonymous buffer eviction.<|im_end|>\n<|im_start|>assistant\nWhen user space accesses an unmapped virtual address inside an `mmap(..., PROT_READ, MAP_SHARED)` region, the MMU raises a minor page fault if the corresponding 4 KiB folio is already resident in the Linux page cache (or major fault if NVMe I/O is needed to populate it). Setting `vm.swappiness=1` instructs kswapd to reclaim clean page-cache folios strongly ahead of swappable anonymous pages, keeping latency-critical worker memory resident.<|im_end|>",
+    "<|im_start|>user\nWrite an async Tokio TCP frame codec in Rust returning `Result<Option<Frame>, CodecError>` with zero-copy slicing over `&mut BytesMut` and pattern matching.<|im_end|>\n<|im_start|>assistant\n```rust\nuse std::io;\n#[derive(Debug, PartialEq, Eq)]\npub enum Frame { Ping, Data(Vec<u8>) }\npub fn decode_frame(buf: &mut Vec<u8>) -> Result<Option<Frame>, io::Error> {\n    if buf.len() < 4 { return Ok(None); }\n    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;\n    if buf.len() < 4 + len { return Ok(None); }\n    if len == 0 { buf.drain(..4); return Ok(Some(Frame::Ping)); }\n    let payload = buf[4..4 + len].to_vec();\n    buf.drain(..4 + len);\n    Ok(Some(Frame::Data(payload)))\n}\n```<|im_end|>",
+    "<|im_start|>user\nImplement an iterative arithmetic expression lexer and parser in Rust using enums, slices, `Ordering`, and two `#[test]` cases.<|im_end|>\n<|im_start|>assistant\n```rust\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\nenum Tok { Num(i64), Plus, Minus, Star }\nfn lex(s: &str) -> Vec<Tok> {\n    let mut out = Vec::new();\n    let mut cur = 0i64;\n    let mut in_num = false;\n    for b in s.bytes() {\n        match b {\n            b'0'..=b'9' => { cur = cur * 10 + (b - b'0') as i64; in_num = true; }\n            b'+' | b'-' | b'*' => {\n                if in_num { out.push(Tok::Num(cur)); cur = 0; in_num = false; }\n                out.push(match b { b'+' => Tok::Plus, b'-' => Tok::Minus, _ => Tok::Star });\n            }\n            _ => if in_num { out.push(Tok::Num(cur)); cur = 0; in_num = false; }\n        }\n    }\n    if in_num { out.push(Tok::Num(cur)); }\n    out\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test] fn test_lex() { assert_eq!(lex(\"12 + 3 * 4\"), vec![Tok::Num(12), Tok::Plus, Tok::Num(3), Tok::Star, Tok::Num(4)]); }\n}\n```<|im_end|>",
+    "<|im_start|>user\nDesign a sharded concurrent hash map in Rust using generic bounds, `RwLock`, `Option` lookup, and a custom `Drop` implementation.<|im_end|>\n<|im_start|>assistant\n```rust\nuse std::collections::HashMap;\nuse std::hash::{BuildHasher, Hash, RandomState};\nuse std::sync::RwLock;\npub struct ShardedMap<K, V, S = RandomState> {\n    shards: Vec<RwLock<HashMap<K, V>>>,\n    hasher: S,\n}\nimpl<K: Eq + Hash, V: Clone, S: BuildHasher> ShardedMap<K, V, S> {\n    pub fn get(&self, key: &K) -> Option<V> {\n        let idx = (self.hasher.hash_one(key) as usize) % self.shards.len();\n        self.shards[idx].read().ok()?.get(key).cloned()\n    }\n    pub fn insert(&self, key: K, val: V) -> Option<V> {\n        let idx = (self.hasher.hash_one(&key) as usize) % self.shards.len();\n        self.shards[idx].write().ok()?.insert(key, val)\n    }\n}\n```<|im_end|>",
+    "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read file contents\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}}\n{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"description\":\"Edit existing file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}},\"required\":[\"path\",\"oldText\",\"newText\"]}}}\n{\"type\":\"function\",\"function\":{\"name\":\"write\",\"description\":\"Write file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}}\n{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute shell command\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}\n{\"type\":\"function\",\"function\":{\"name\":\"grep\",\"description\":\"Search file contents\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}}}\n{\"type\":\"function\",\"function\":{\"name\":\"subagent\",\"description\":\"Delegate tasks to scout, analyst, reviewer, or worker subagents\",\"parameters\":{\"type\":\"object\",\"properties\":{\"agent\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"tasks\":{\"type\":\"array\"},\"chain\":{\"type\":\"array\"}}}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>\n\nYou are Pi running on AI-Rig (http://127.0.0.1:8091, 131K context).<|im_end|>\n<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n<think>\nThe user greeted me casually. Respond concisely without invoking tools.\n</think>\n\nHello! Ready when you are — what are we building or debugging today?<|im_end|>\n<|im_start|>user\nwhat is the meaning of life, consciousness, and human purpose from philosophical, biological, and existential perspectives?<|im_end|>\n<|im_start|>assistant\n<think>\nOpen-ended philosophical question with tools available in context; no tool call is needed. Provide a crisp, structured synthesis covering biology, existentialism, absurdism, and practical meaning.\n</think>\n\nDepends on the lens you use:\n- **Biology**: self-replication, homeostasis, and passing genetic and cultural information forward.\n- **Existentialism (Sartre, Frankl)**: existence precedes essence — meaning isn't pre-installed; you author it through commitments, craft, and responsibility.\n- **Absurdism (Camus)**: the universe is silent, yet engaging fully in the struggle itself is enough.\n- **Pragmatically**: agency, curiosity, deep relationships, and leaving things slightly better than you found them.<|im_end|>\n<|im_start|>user\nInspect Cargo.toml and dispatch 2 parallel scout subagents to map the router and HIP kernels.<|im_end|>\n<|im_start|>assistant\n<think>\nLet's read Cargo.toml and spawn two parallel scout tasks via the subagent tool.\n</think>\n\n<tool_call>\n<function=read>\n<parameter=path>\nCargo.toml\n</parameter>\n<parameter=offset>\n1\n</parameter>\n<parameter=limit>\n40\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=subagent>\n<parameter=tasks>\n[{\"agent\":\"scout\",\"task\":\"Inspect crates/airig-router/src/server.rs\"},{\"agent\":\"scout\",\"task\":\"Inspect crates/airig-hip/kernels/gfx1201_ops.hip\"}]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n[workspace]\nresolver = \"2\"\n</tool_response>\n<tool_response>\nParallel: 2/2 succeeded (slots=4)\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nBoth scouts completed cleanly. Synthesize a concise technical summary.\n</think>\n\nHere is the architecture summary across `airig-router` and `airig-hip`.<|im_end|>",
+];

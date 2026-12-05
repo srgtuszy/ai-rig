@@ -1,0 +1,230 @@
+use serde::Serialize;
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GatewayConfig {
+    pub listen: String,
+    pub max_concurrent_prefill: usize,
+    pub default_model: String,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8091".into(),
+            max_concurrent_prefill: 1,
+            default_model: "qwen3.8-flash-next".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeConfig {
+    pub id: String,
+    pub enabled: bool,
+    pub kind: String,
+    pub device_id: i32,
+    pub endpoint: String,
+    pub model: String,
+    pub vram_gb: usize,
+    pub idle_shutdown_min: usize,
+    pub max_units_per_day: f64,
+    pub estimated_units_per_hour: f64,
+    pub route_roles: Vec<String>,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: false,
+            kind: "openai_http".into(),
+            device_id: 0,
+            endpoint: String::new(),
+            model: String::new(),
+            vram_gb: 0,
+            idle_shutdown_min: 15,
+            max_units_per_day: 80.0,
+            estimated_units_per_hour: 6.5,
+            route_roles: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SwarmConfig {
+    pub gateway: GatewayConfig,
+    pub nodes: Vec<NodeConfig>,
+}
+
+impl SwarmConfig {
+    pub fn load_toml(path: impl AsRef<Path>) -> Result<Self, String> {
+        let raw = fs::read_to_string(path.as_ref())
+            .map_err(|e| format!("failed to read {}: {e}", path.as_ref().display()))?;
+        Ok(Self::parse_toml_str(&raw))
+    }
+
+    /// Clean, dependency-free TOML parser tailored to `[gateway]` and `[[nodes]]`.
+    pub fn parse_toml_str(raw: &str) -> Self {
+        let mut cfg = Self::default();
+        enum Section {
+            None,
+            Gateway,
+            Node(usize),
+        }
+        let mut sec = Section::None;
+
+        for line_raw in raw.lines() {
+            let line = match line_raw.split('#').next() {
+                Some(s) => s.trim(),
+                None => continue,
+            };
+            if line.is_empty() {
+                continue;
+            }
+            if line == "[gateway]" {
+                sec = Section::Gateway;
+                continue;
+            }
+            if line == "[[nodes]]" {
+                cfg.nodes.push(NodeConfig::default());
+                sec = Section::Node(cfg.nodes.len() - 1);
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                match sec {
+                    Section::Gateway => match key {
+                        "listen" => cfg.gateway.listen = unquote(val),
+                        "max_concurrent_prefill" => {
+                            if let Ok(n) = val.parse() {
+                                cfg.gateway.max_concurrent_prefill = n;
+                            }
+                        }
+                        "default_model" => cfg.gateway.default_model = unquote(val),
+                        _ => {}
+                    },
+                    Section::Node(idx) => {
+                        let node = &mut cfg.nodes[idx];
+                        match key {
+                            "id" => node.id = unquote(val),
+                            "enabled" => node.enabled = val == "true",
+                            "kind" => node.kind = unquote(val),
+                            "device_id" => {
+                                if let Ok(n) = val.parse() {
+                                    node.device_id = n;
+                                }
+                            }
+                            "endpoint" => node.endpoint = unquote(val),
+                            "model" => node.model = unquote(val),
+                            "vram_gb" => {
+                                if let Ok(n) = val.parse() {
+                                    node.vram_gb = n;
+                                }
+                            }
+                            "idle_shutdown_min" => {
+                                if let Ok(n) = val.parse() {
+                                    node.idle_shutdown_min = n;
+                                }
+                            }
+                            "max_units_per_day" => {
+                                if let Ok(n) = val.parse() {
+                                    node.max_units_per_day = n;
+                                }
+                            }
+                            "estimated_units_per_hour" => {
+                                if let Ok(n) = val.parse() {
+                                    node.estimated_units_per_hour = n;
+                                }
+                            }
+                            "route_roles" => {
+                                node.route_roles = parse_str_array(val);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Section::None => {}
+                }
+            }
+        }
+        cfg
+    }
+}
+
+fn unquote(s: &str) -> String {
+    s.trim().trim_matches('"').trim_matches('\'').to_owned()
+}
+
+fn parse_str_array(s: &str) -> Vec<String> {
+    let trimmed = s.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return Vec::new();
+    }
+    trimmed[1..trimmed.len() - 1]
+        .split(',')
+        .map(unquote)
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ColabCircuitBreaker {
+    pub enabled: bool,
+    pub max_units_per_day: f64,
+    pub estimated_units_per_hour: f64,
+    pub units_used_today: f64,
+    pub idle_shutdown_min: usize,
+    #[serde(skip)]
+    day_start: Instant,
+    #[serde(skip)]
+    last_used: Option<Instant>,
+}
+
+impl ColabCircuitBreaker {
+    pub fn from_config(cfg: &SwarmConfig) -> Self {
+        let colab = cfg
+            .nodes
+            .iter()
+            .find(|n| n.kind == "colab_tailscale_openai");
+        match colab {
+            Some(c) => Self {
+                enabled: c.enabled,
+                max_units_per_day: c.max_units_per_day,
+                estimated_units_per_hour: c.estimated_units_per_hour,
+                units_used_today: 0.0,
+                idle_shutdown_min: c.idle_shutdown_min,
+                day_start: Instant::now(),
+                last_used: None,
+            },
+            None => Self {
+                enabled: false,
+                max_units_per_day: 80.0,
+                estimated_units_per_hour: 6.5,
+                units_used_today: 0.0,
+                idle_shutdown_min: 15,
+                day_start: Instant::now(),
+                last_used: None,
+            },
+        }
+    }
+
+    pub fn allow_burst(&mut self, duration_sec: f64) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.day_start.elapsed().as_secs() >= 86_400 {
+            self.units_used_today = 0.0;
+            self.day_start = Instant::now();
+        }
+        let est = (duration_sec / 3600.0) * self.estimated_units_per_hour;
+        if self.units_used_today + est > self.max_units_per_day {
+            return false;
+        }
+        self.units_used_today += est;
+        self.last_used = Some(Instant::now());
+        true
+    }
+}

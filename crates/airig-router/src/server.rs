@@ -1,0 +1,2218 @@
+use crate::config::{ColabCircuitBreaker, SwarmConfig};
+use crate::qwen_chat::{
+    ParsedDelta, QwenPromptOptions, QwenStreamParser, extract_qwen_options, format_qwen38_prompt,
+    is_rich_openai_request, render_message_text, tool_call_to_openai_json,
+};
+use airig_gguf::ChatMessage;
+use airig_grammar::{CompiledGrammar, SchemaDfa};
+use airig_models::{
+    BatchPrefillReq, EngineStats, GenerationStats, Qwen4ExpEngine, SamplingParams, SwarmStepItem,
+};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, mpsc as tokio_mpsc, oneshot};
+
+const MAX_ACTIVE_SLOTS: usize = 4;
+const COALESCE_WINDOW: Duration = Duration::from_millis(5);
+const IDLE_EVICT_TIMEOUT: Duration = Duration::from_secs(3600);
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const SYSCACHE_PREFIX: &str = "__syscache_";
+const MAX_SYSCACHE_SLOTS: usize = 2;
+const HEADER_CAP_BYTES: usize = 256 * 1024;
+
+pub struct RouterMetrics {
+    pub requests_total: AtomicU64,
+    pub tokens_generated_total: AtomicU64,
+    pub forks_total: AtomicU64,
+}
+
+impl Default for RouterMetrics {
+    fn default() -> Self {
+        Self {
+            requests_total: AtomicU64::new(0),
+            tokens_generated_total: AtomicU64::new(0),
+            forks_total: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TelemetrySnapshot {
+    pub estats: EngineStats,
+    pub kv_pages_used: usize,
+    pub kv_pages_total: usize,
+    pub active_sessions: usize,
+    pub active_decode_slots: usize,
+    pub cpu_pinned_workers: usize,
+    pub default_spec_k: usize,
+}
+
+impl TelemetrySnapshot {
+    fn from_engine(eng: &Qwen4ExpEngine, estats: EngineStats, active_decode_slots: usize) -> Self {
+        Self {
+            estats,
+            kv_pages_used: eng.state_pool.used_pages(),
+            kv_pages_total: eng.state_pool.num_pages,
+            active_sessions: eng.state_pool.active_sessions(),
+            active_decode_slots,
+            cpu_pinned_workers: eng.cpu_pool.num_workers(),
+            default_spec_k: eng.default_spec_k(),
+        }
+    }
+}
+
+enum ChatStreamEvent {
+    Delta(String),
+    Finished {
+        full_text: String,
+        stats: GenerationStats,
+        total_prompt_tokens: usize,
+        cached_tokens: usize,
+        stopped_by_eos: bool,
+    },
+    Error(String),
+}
+
+enum PromptInput {
+    Legacy(Vec<ChatMessage>),
+    RichQwen {
+        messages: Vec<Value>,
+        opts: QwenPromptOptions,
+    },
+}
+
+struct ReleaseResult {
+    released: Vec<String>,
+    active_sessions: usize,
+    kv_pages_used: usize,
+}
+
+enum EngineCmd {
+    Chat {
+        session_id: String,
+        parent_id: Option<String>,
+        reset: bool,
+        ephemeral: bool,
+        is_stream: bool,
+        prompt: PromptInput,
+        thinking_budget: usize,
+        sampling: SamplingParams,
+        grammar: Option<CompiledGrammar>,
+        event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
+    },
+    Fork {
+        parent_id: String,
+        child_id: String,
+        reply: oneshot::Sender<Result<(String, u64, usize), String>>,
+    },
+    Release {
+        session_id: Option<String>,
+        reply: oneshot::Sender<ReleaseResult>,
+    },
+}
+
+pub struct RouterState {
+    pub config: SwarmConfig,
+    pub colab_breaker: Mutex<ColabCircuitBreaker>,
+    pub metrics: RouterMetrics,
+    pub session_counter: AtomicU64,
+    cmd_tx: mpsc::Sender<EngineCmd>,
+    pub telemetry: Arc<RwLock<TelemetrySnapshot>>,
+}
+
+pub struct RouterHandle {
+    pub local_addr: std::net::SocketAddr,
+    pub state: Arc<RouterState>,
+}
+
+fn spawn_engine_worker(engine: Qwen4ExpEngine) -> (mpsc::Sender<EngineCmd>, Arc<RwLock<TelemetrySnapshot>>) {
+    let init_stats = engine.stats();
+    let init_snap = TelemetrySnapshot::from_engine(&engine, init_stats, 0);
+    let telemetry = Arc::new(RwLock::new(init_snap));
+    let telem_worker = Arc::clone(&telemetry);
+    let (tx, rx) = mpsc::channel::<EngineCmd>();
+
+    std::thread::Builder::new()
+        .name("airig-engine-worker".into())
+        .spawn(move || engine_worker_loop(engine, rx, telem_worker))
+        .expect("failed to spawn airig-engine-worker");
+
+    (tx, telemetry)
+}
+
+struct ActiveDecodeSlot {
+    session_id: String,
+    ephemeral: bool,
+    is_stream: bool,
+    keep_special_tokens: bool,
+    closed_think: bool,
+    thinking_budget: usize,
+    anchor_tok: u32,
+    sampling: SamplingParams,
+    grammar: Option<CompiledGrammar>,
+    generated: Vec<u32>,
+    emitted_utf8_len: usize,
+    prompt_tokens: usize,
+    total_prompt_tokens: usize,
+    cached_tokens: usize,
+    prefill_ms: f64,
+    t_start: Instant,
+    t_decode: Instant,
+    drafts_proposed: usize,
+    drafts_accepted: usize,
+    moe_lookups_start: u64,
+    moe_hits_start: u64,
+    event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
+}
+
+fn refresh_telemetry(
+    eng: &Qwen4ExpEngine,
+    telem: &RwLock<TelemetrySnapshot>,
+    active_decode_slots: usize,
+    query_hip: bool,
+) {
+    let estats = if query_hip {
+        eng.stats()
+    } else {
+        eng.stats_cached()
+    };
+    let snap = TelemetrySnapshot::from_engine(eng, estats, active_decode_slots);
+    if let Ok(mut w) = telem.write() {
+        *w = snap;
+    }
+}
+
+fn is_slot_active(active: &[ActiveDecodeSlot], sid: &str) -> bool {
+    active.iter().any(|s| s.session_id == sid)
+}
+
+fn sweep_idle_and_lru(
+    eng: &mut Qwen4ExpEngine,
+    last_used: &mut HashMap<String, Instant>,
+    active: &[ActiveDecodeSlot],
+    protected: &[&str],
+    need_slot_room: bool,
+) {
+    let now = Instant::now();
+    let existing = eng.state_pool.session_ids();
+    for sid in existing {
+        if is_slot_active(active, &sid) || protected.contains(&sid.as_str()) {
+            continue;
+        }
+        let stale = last_used
+            .get(&sid)
+            .is_some_and(|t| now.duration_since(*t) > IDLE_EVICT_TIMEOUT);
+        if stale {
+            eng.state_pool.release_session(&sid);
+            last_used.remove(&sid);
+        }
+    }
+
+    if !need_slot_room {
+        return;
+    }
+
+    let max_recr = eng.state_pool.recr_slots.len();
+    let high_pages = (eng.state_pool.num_pages * 85) / 100;
+    while eng.state_pool.active_sessions() >= max_recr
+        || (max_recr > 0 && eng.state_pool.used_pages() > high_pages && eng.state_pool.active_sessions() > 1)
+    {
+        let victim = eng
+            .state_pool
+            .session_ids()
+            .into_iter()
+            .filter(|sid| !is_slot_active(active, sid) && !protected.contains(&sid.as_str()))
+            .min_by_key(|sid| {
+                let is_sys = u8::from(sid.starts_with(SYSCACHE_PREFIX));
+                (is_sys, last_used.get(sid).copied().unwrap_or(now))
+            });
+        let Some(v) = victim else {
+            break;
+        };
+        eng.state_pool.release_session(&v);
+        last_used.remove(&v);
+    }
+}
+
+fn build_prompt_ids_and_cache(
+    eng: &Qwen4ExpEngine,
+    session_id: &str,
+    did_fork: bool,
+    reset: bool,
+    prompt: &PromptInput,
+    max_tokens: usize,
+) -> (Vec<u32>, usize, usize, bool) {
+    let add_gen = max_tokens > 0;
+    let session_open_turn = |sess_tokens: &[u32]| -> bool {
+        let im_start = eng.tokenizer.token_id("<|im_start|>");
+        let im_end = eng.tokenizer.token_id("<|im_end|>");
+        let last_start = im_start.and_then(|id| sess_tokens.iter().rposition(|&t| t == id));
+        let last_end = im_end.and_then(|id| sess_tokens.iter().rposition(|&t| t == id));
+        match (last_start, last_end) {
+            (Some(s), Some(e)) => s > e,
+            (Some(_), None) => true,
+            _ => false,
+        }
+    };
+
+    match prompt {
+        PromptInput::Legacy(messages) => {
+            if did_fork || (!reset && eng.state_pool.get_session(session_id).is_some()) {
+                let tail: Vec<ChatMessage> = messages.last().cloned().into_iter().collect();
+                let mut formatted = eng.tokenizer.format_chat_prompt(&tail, add_gen);
+                let cached = if let Some(sess) = eng.state_pool.get_session(session_id) {
+                    if session_open_turn(&sess.tokens) {
+                        formatted = format!("<|im_end|>\n{formatted}");
+                    }
+                    sess.tokens.len()
+                } else {
+                    0
+                };
+                let ids = eng.tokenizer.encode(&formatted, true);
+                let total = cached + ids.len();
+                (ids, total, cached, false)
+            } else {
+                let formatted = eng.tokenizer.format_chat_prompt(messages, add_gen);
+                let ids = eng.tokenizer.encode(&formatted, true);
+                let total = ids.len();
+                (ids, total, 0, true)
+            }
+        }
+        PromptInput::RichQwen { messages, opts } => {
+            let full_formatted = format_qwen38_prompt(messages, opts, add_gen);
+            let full_ids = eng.tokenizer.encode(&full_formatted, true);
+
+            if !reset
+                && let Some(sess) = eng.state_pool.get_session(session_id)
+                && !sess.tokens.is_empty()
+            {
+                if full_ids.len() > sess.tokens.len() && full_ids.starts_with(&sess.tokens) {
+                    let cached = sess.tokens.len();
+                    let delta = full_ids[cached..].to_vec();
+                    return (delta, full_ids.len(), cached, false);
+                }
+                // Preserve 100% KV+GDN prefix reuse when the user toggles `/thinking` effort
+                // (`low` <-> `medium` <-> `high`/`xhigh`) mid-conversation in Pi!
+                for alt_effort in ["low", "medium", "xhigh"] {
+                    for alt_sys_think in [true, false] {
+                        if alt_sys_think == opts.enable_thinking
+                            && (!alt_sys_think || alt_effort == opts.reasoning_effort)
+                        {
+                            continue;
+                        }
+                        let sys_opts = QwenPromptOptions {
+                            enable_thinking: alt_sys_think,
+                            reasoning_effort: alt_effort.to_owned(),
+                            ..opts.clone()
+                        };
+                        let mut alt_formatted = format_qwen38_prompt(messages, &sys_opts, false);
+                        if add_gen {
+                            alt_formatted.push_str("<|im_start|>assistant\n");
+                            if opts.enable_thinking {
+                                alt_formatted.push_str("<think>\n");
+                            } else {
+                                alt_formatted.push_str("<think>\n\n</think>\n\n");
+                            }
+                        }
+                        let alt_ids = eng.tokenizer.encode(&alt_formatted, true);
+                        if alt_ids.len() > sess.tokens.len() && alt_ids.starts_with(&sess.tokens) {
+                            let cached = sess.tokens.len();
+                            let delta = alt_ids[cached..].to_vec();
+                            return (delta, alt_ids.len(), cached, false);
+                        }
+                    }
+                }
+                if did_fork && messages.len() == 1 {
+                    let tail_opts = QwenPromptOptions {
+                        tools: Vec::new(),
+                        ..opts.clone()
+                    };
+                    let mut formatted = format_qwen38_prompt(messages, &tail_opts, add_gen);
+                    if session_open_turn(&sess.tokens) {
+                        formatted = format!("<|im_end|>\n{formatted}");
+                    }
+                    let delta = eng.tokenizer.encode(&formatted, true);
+                    let delta_len = delta.len();
+                    let cached = sess.tokens.len();
+                    return (delta, cached + delta_len, cached, false);
+                }
+            }
+
+            let total = full_ids.len();
+            (full_ids, total, 0, true)
+        }
+    }
+}
+
+fn finish_slot_stats(eng: &Qwen4ExpEngine, slot: &ActiveDecodeSlot) -> GenerationStats {
+    let decode_ms = slot.t_decode.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = slot.t_start.elapsed().as_secs_f64() * 1000.0;
+    let decode_tok_s = if decode_ms > 0.0 && slot.generated.len() > 1 {
+        ((slot.generated.len() - 1) as f64) / (decode_ms / 1000.0)
+    } else if decode_ms > 0.0 {
+        (slot.generated.len() as f64) / (decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let cur = eng.stats_cached();
+    let moe_lookups = cur.moe_lookups.saturating_sub(slot.moe_lookups_start);
+    let moe_hits = cur.moe_hits.saturating_sub(slot.moe_hits_start);
+    let moe_hit_rate = if moe_lookups > 0 {
+        moe_hits as f64 / moe_lookups as f64
+    } else {
+        1.0
+    };
+    let draft_accept_rate = if slot.drafts_proposed > 0 {
+        slot.drafts_accepted as f64 / slot.drafts_proposed as f64
+    } else {
+        0.0
+    };
+    GenerationStats {
+        prompt_tokens: slot.prompt_tokens,
+        generated_tokens: slot.generated.len(),
+        prefill_ms: slot.prefill_ms,
+        decode_ms,
+        decode_tok_s,
+        total_ms,
+        drafts_proposed: slot.drafts_proposed,
+        drafts_accepted: slot.drafts_accepted,
+        draft_accept_rate,
+        moe_lookups,
+        moe_hits,
+        moe_hit_rate,
+    }
+}
+
+fn emit_utf8_delta(
+    eng: &Qwen4ExpEngine,
+    slot: &mut ActiveDecodeSlot,
+    done: bool,
+) -> String {
+    let decoded = eng.tokenizer.decode(&slot.generated, !slot.keep_special_tokens);
+    let stable = if done {
+        decoded.as_str()
+    } else {
+        decoded.trim_end_matches('\u{FFFD}')
+    };
+    if stable.len() > slot.emitted_utf8_len && stable.is_char_boundary(slot.emitted_utf8_len) {
+        let delta = stable[slot.emitted_utf8_len..].to_owned();
+        if !delta.is_empty() {
+            let _ = slot.event_tx.send(ChatStreamEvent::Delta(delta));
+        }
+        slot.emitted_utf8_len = stable.len();
+    }
+    decoded
+}
+
+fn handle_fork_cmd(
+    eng: &mut Qwen4ExpEngine,
+    last_used: &mut HashMap<String, Instant>,
+    active_slots: &[ActiveDecodeSlot],
+    parent_id: &str,
+    child_id: &str,
+) -> Result<(String, u64, usize), String> {
+    if is_slot_active(active_slots, child_id) {
+        return Err(format!("child session '{child_id}' is currently active"));
+    }
+    if eng.state_pool.get_session(child_id).is_some() && parent_id != child_id {
+        eng.state_pool.release_session(child_id);
+        last_used.remove(child_id);
+    }
+    let need_room = eng.state_pool.get_session(child_id).is_none();
+    sweep_idle_and_lru(
+        eng,
+        last_used,
+        active_slots,
+        &[parent_id, child_id],
+        need_room,
+    );
+    let us = eng
+        .state_pool
+        .fork_session(parent_id, child_id, &eng.stream)
+        .map_err(|e| e.to_string())?;
+    let inherited = eng
+        .state_pool
+        .get_session(child_id)
+        .map(|s| s.tokens.len())
+        .unwrap_or(0);
+    let now = Instant::now();
+    last_used.insert(parent_id.to_owned(), now);
+    last_used.insert(child_id.to_owned(), now);
+    Ok((child_id.to_owned(), us, inherited))
+}
+
+fn handle_release_cmd(
+    eng: &mut Qwen4ExpEngine,
+    last_used: &mut HashMap<String, Instant>,
+    active_slots: &[ActiveDecodeSlot],
+    session_id: Option<String>,
+) -> ReleaseResult {
+    let mut released = Vec::new();
+    match session_id {
+        Some(sid) => {
+            if !is_slot_active(active_slots, &sid) && eng.state_pool.get_session(&sid).is_some() {
+                eng.state_pool.release_session(&sid);
+                last_used.remove(&sid);
+                released.push(sid);
+            }
+        }
+        None => {
+            for sid in eng.state_pool.session_ids() {
+                if !is_slot_active(active_slots, &sid) {
+                    eng.state_pool.release_session(&sid);
+                    last_used.remove(&sid);
+                    released.push(sid);
+                }
+            }
+        }
+    }
+    ReleaseResult {
+        released,
+        active_sessions: eng.state_pool.active_sessions(),
+        kv_pages_used: eng.state_pool.used_pages(),
+    }
+}
+
+struct PendingChat {
+    session_id: String,
+    parent_id: Option<String>,
+    reset: bool,
+    ephemeral: bool,
+    is_stream: bool,
+    prompt: PromptInput,
+    thinking_budget: usize,
+    sampling: SamplingParams,
+    grammar: Option<CompiledGrammar>,
+    event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
+}
+
+struct PreparedChat {
+    session_id: String,
+    did_fork: bool,
+    ephemeral: bool,
+    is_stream: bool,
+    keep_special_tokens: bool,
+    prompt_opens_think: bool,
+    thinking_budget: usize,
+    prompt_ids: Vec<u32>,
+    total_prompt_tokens: usize,
+    cached_tokens: usize,
+    actual_reset: bool,
+    sampling: SamplingParams,
+    grammar: Option<CompiledGrammar>,
+    t_start: Instant,
+    moe_lookups_start: u64,
+    moe_hits_start: u64,
+    event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
+}
+
+fn detect_syscache_prefix(eng: &Qwen4ExpEngine, full_ids: &[u32]) -> Option<(String, usize)> {
+    let im_start = eng.tokenizer.token_id("<|im_start|>")?;
+    let im_end = eng.tokenizer.token_id("<|im_end|>")?;
+    if full_ids.first().copied() != Some(im_start) {
+        return None;
+    }
+    let end_idx = full_ids.iter().position(|&t| t == im_end)?;
+    let sys_len = end_idx + 1;
+    if sys_len < 256 || sys_len >= full_ids.len() {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &tok in &full_ids[..sys_len] {
+        h ^= tok as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some((format!("{SYSCACHE_PREFIX}{h:016x}__"), sys_len))
+}
+
+fn admit_chat_batch(
+    eng: &mut Qwen4ExpEngine,
+    last_used: &mut HashMap<String, Instant>,
+    active_slots: &mut Vec<ActiveDecodeSlot>,
+    newly_admitted: &mut Vec<usize>,
+    batch: Vec<PendingChat>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+
+    let mut protected_owned: Vec<String> = Vec::with_capacity(batch.len() * 2);
+    for c in &batch {
+        protected_owned.push(c.session_id.clone());
+        if let Some(ref pid) = c.parent_id {
+            protected_owned.push(pid.clone());
+        }
+    }
+    let prot_refs: Vec<&str> = protected_owned.iter().map(|s| s.as_str()).collect();
+
+    let estats_start = eng.stats_cached();
+    let moe_lookups_start = estats_start.moe_lookups;
+    let moe_hits_start = estats_start.moe_hits;
+
+    let mut prepared: Vec<PreparedChat> = Vec::with_capacity(batch.len());
+    for c in batch {
+        let t_start = Instant::now();
+        let mut did_fork = false;
+        if let Some(ref pid) = c.parent_id
+            && (c.reset || eng.state_pool.get_session(&c.session_id).is_none())
+        {
+            if pid != &c.session_id && eng.state_pool.get_session(&c.session_id).is_some() {
+                eng.state_pool.release_session(&c.session_id);
+                last_used.remove(&c.session_id);
+            }
+            sweep_idle_and_lru(eng, last_used, active_slots, &prot_refs, true);
+            if let Err(e) = eng.state_pool.fork_session(pid, &c.session_id, &eng.stream) {
+                let _ = c.event_tx.send(ChatStreamEvent::Error(e.to_string()));
+                continue;
+            }
+            last_used.insert(pid.clone(), t_start);
+            did_fork = true;
+        } else if c.reset || eng.state_pool.get_session(&c.session_id).is_none() {
+            if eng.state_pool.get_session(&c.session_id).is_some() {
+                eng.state_pool.release_session(&c.session_id);
+                last_used.remove(&c.session_id);
+            }
+            sweep_idle_and_lru(eng, last_used, active_slots, &prot_refs, true);
+        } else {
+            sweep_idle_and_lru(eng, last_used, active_slots, &prot_refs, false);
+        }
+
+        let (mut prompt_ids, total_prompt_tokens, mut cached_tokens, mut actual_reset) =
+            build_prompt_ids_and_cache(
+                eng,
+                &c.session_id,
+                did_fork,
+                c.reset,
+                &c.prompt,
+                c.sampling.max_tokens,
+            );
+        if actual_reset && eng.state_pool.get_session(&c.session_id).is_some() {
+            eng.state_pool.release_session(&c.session_id);
+            last_used.remove(&c.session_id);
+            sweep_idle_and_lru(eng, last_used, active_slots, &prot_refs, true);
+        }
+
+        // Automatic System-Prefix CoW Cache (`__syscache_<hash>__`):
+        // Caches large leading `<|im_start|>system...<|im_end|>` blocks (e.g. Pi's 6.6K tool schema)
+        // in VRAM once and CoW-forks every new session / subagent in ~430 us instead of re-prefilling!
+        if actual_reset
+            && !did_fork
+            && let Some((sys_sid, sys_len)) = detect_syscache_prefix(eng, &prompt_ids)
+        {
+            let mut ext_prot: Vec<&str> = prot_refs.clone();
+            ext_prot.push(sys_sid.as_str());
+            for p in &prepared {
+                ext_prot.push(p.session_id.as_str());
+            }
+
+            if eng.state_pool.get_session(&sys_sid).is_none() {
+                let mut existing_sys: Vec<String> = eng
+                    .state_pool
+                    .session_ids()
+                    .into_iter()
+                    .filter(|s| s.starts_with(SYSCACHE_PREFIX) && !ext_prot.contains(&s.as_str()))
+                    .collect();
+                existing_sys.sort_by_key(|s| last_used.get(s).copied().unwrap_or(t_start));
+                while existing_sys.len() >= MAX_SYSCACHE_SLOTS {
+                    let old = existing_sys.remove(0);
+                    eng.state_pool.release_session(&old);
+                    last_used.remove(&old);
+                }
+                while eng.state_pool.active_sessions() + 2 > eng.state_pool.recr_slots.len() {
+                    let prev_n = eng.state_pool.active_sessions();
+                    sweep_idle_and_lru(eng, last_used, active_slots, &ext_prot, true);
+                    if eng.state_pool.active_sessions() >= prev_n {
+                        break;
+                    }
+                }
+                if eng.state_pool.active_sessions() + 2 <= eng.state_pool.recr_slots.len() {
+                    let sys_sp = SamplingParams {
+                        max_tokens: 0,
+                        temperature: 0.0,
+                        top_k: 1,
+                        top_p: 1.0,
+                    };
+                    if eng
+                        .prefill_session(&sys_sid, &prompt_ids[..sys_len], true, &sys_sp, None)
+                        .is_ok()
+                    {
+                        last_used.insert(sys_sid.clone(), t_start);
+                    }
+                }
+            }
+
+            if eng.state_pool.get_session(&sys_sid).is_some() {
+                if eng.state_pool.active_sessions() >= eng.state_pool.recr_slots.len() {
+                    sweep_idle_and_lru(eng, last_used, active_slots, &ext_prot, true);
+                }
+                if eng
+                    .state_pool
+                    .fork_session(&sys_sid, &c.session_id, &eng.stream)
+                    .is_ok()
+                {
+                    last_used.insert(sys_sid, t_start);
+                    did_fork = true;
+                    actual_reset = false;
+                    cached_tokens = sys_len;
+                    prompt_ids = prompt_ids[sys_len..].to_vec();
+                }
+            }
+        }
+        let (keep_special_tokens, prompt_opens_think) = match &c.prompt {
+            PromptInput::RichQwen { opts, .. } => (true, opts.enable_thinking),
+            PromptInput::Legacy(_) => (false, false),
+        };
+        prepared.push(PreparedChat {
+            session_id: c.session_id,
+            did_fork,
+            ephemeral: c.ephemeral,
+            is_stream: c.is_stream,
+            keep_special_tokens,
+            prompt_opens_think,
+            thinking_budget: c.thinking_budget,
+            prompt_ids,
+            total_prompt_tokens,
+            cached_tokens,
+            actual_reset,
+            sampling: c.sampling,
+            grammar: c.grammar,
+            t_start,
+            moe_lookups_start,
+            moe_hits_start,
+            event_tx: c.event_tx,
+        });
+    }
+
+    if prepared.is_empty() {
+        return;
+    }
+
+    let prefill_res = {
+        let mut reqs: Vec<BatchPrefillReq<'_>> = prepared
+            .iter_mut()
+            .map(|p| BatchPrefillReq {
+                session_id: &p.session_id,
+                prompt_tokens: &p.prompt_ids,
+                reset_session: p.actual_reset,
+                params: &p.sampling,
+                grammar: p.grammar.as_mut(),
+            })
+            .collect();
+        eng.prefill_sessions_batch(&mut reqs)
+    };
+
+    let (first_toks, prefill_ms) = match prefill_res {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = e.to_string();
+            for p in prepared {
+                if p.ephemeral || p.did_fork {
+                    eng.state_pool.release_session(&p.session_id);
+                    last_used.remove(&p.session_id);
+                }
+                let _ = p.event_tx.send(ChatStreamEvent::Error(msg.clone()));
+            }
+            return;
+        }
+    };
+
+    let end_think_tok = eng.tokenizer.token_id("</think>");
+    let now_touch = Instant::now();
+    for (prep, first_tok) in prepared.into_iter().zip(first_toks) {
+        last_used.insert(prep.session_id.clone(), now_touch);
+
+        let mut slot = ActiveDecodeSlot {
+            session_id: prep.session_id,
+            ephemeral: prep.ephemeral,
+            is_stream: prep.is_stream,
+            keep_special_tokens: prep.keep_special_tokens,
+            closed_think: !prep.prompt_opens_think || end_think_tok == Some(first_tok),
+            thinking_budget: prep.thinking_budget,
+            anchor_tok: first_tok,
+            sampling: prep.sampling,
+            grammar: prep.grammar,
+            generated: Vec::new(),
+            emitted_utf8_len: 0,
+            prompt_tokens: prep.prompt_ids.len(),
+            total_prompt_tokens: prep.total_prompt_tokens,
+            cached_tokens: prep.cached_tokens,
+            prefill_ms,
+            t_start: prep.t_start,
+            t_decode: Instant::now(),
+            drafts_proposed: 0,
+            drafts_accepted: 0,
+            moe_lookups_start: prep.moe_lookups_start,
+            moe_hits_start: prep.moe_hits_start,
+            event_tx: prep.event_tx,
+        };
+
+        if slot.sampling.max_tokens == 0 || first_tok == eng.tokenizer.eos_token_id {
+            let stats = finish_slot_stats(eng, &slot);
+            let _ = slot.event_tx.send(ChatStreamEvent::Finished {
+                full_text: String::new(),
+                stats,
+                total_prompt_tokens: slot.total_prompt_tokens,
+                cached_tokens: slot.cached_tokens,
+                stopped_by_eos: first_tok == eng.tokenizer.eos_token_id,
+            });
+            if slot.ephemeral {
+                eng.state_pool.release_session(&slot.session_id);
+                last_used.remove(&slot.session_id);
+            }
+            continue;
+        }
+
+        slot.generated.push(first_tok);
+        let grammar_done = if let Some(ref mut g) = slot.grammar {
+            let ok = g.advance_token(&eng.vocab_bytes, first_tok);
+            !ok || g.is_finished()
+        } else {
+            false
+        };
+        let done = grammar_done || slot.generated.len() >= slot.sampling.max_tokens;
+        let decoded = if slot.is_stream {
+            emit_utf8_delta(eng, &mut slot, done)
+        } else if done {
+            eng.tokenizer.decode(&slot.generated, !slot.keep_special_tokens)
+        } else {
+            String::new()
+        };
+        if done {
+            let stats = finish_slot_stats(eng, &slot);
+            let _ = slot.event_tx.send(ChatStreamEvent::Finished {
+                full_text: decoded,
+                stats,
+                total_prompt_tokens: slot.total_prompt_tokens,
+                cached_tokens: slot.cached_tokens,
+                stopped_by_eos: grammar_done,
+            });
+            if slot.ephemeral {
+                eng.state_pool.release_session(&slot.session_id);
+                last_used.remove(&slot.session_id);
+            }
+            continue;
+        }
+
+        active_slots.push(slot);
+        newly_admitted.push(active_slots.len() - 1);
+    }
+}
+
+fn engine_worker_loop(
+    mut eng: Qwen4ExpEngine,
+    rx: mpsc::Receiver<EngineCmd>,
+    telem: Arc<RwLock<TelemetrySnapshot>>,
+) {
+    let _ = eng.hip.bind_thread();
+    let mut last_used: HashMap<String, Instant> = HashMap::new();
+    let mut active_slots: Vec<ActiveDecodeSlot> = Vec::with_capacity(MAX_ACTIVE_SLOTS);
+    let mut pending: VecDeque<EngineCmd> = VecDeque::new();
+    let mut step_counter: u64 = 0;
+    refresh_telemetry(&eng, &telem, 0, true);
+
+    loop {
+        while let Ok(cmd) = rx.try_recv() {
+            pending.push_back(cmd);
+        }
+
+        if active_slots.is_empty() && pending.is_empty() {
+            match rx.recv_timeout(IDLE_SWEEP_INTERVAL) {
+                Ok(cmd) => {
+                    pending.push_back(cmd);
+                    if matches!(pending.front(), Some(EngineCmd::Chat { .. })) {
+                        let deadline = Instant::now() + COALESCE_WINDOW;
+                        while pending.len() < MAX_ACTIVE_SLOTS {
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            match rx.recv_timeout(rem) {
+                                Ok(next_cmd) => pending.push_back(next_cmd),
+                                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    sweep_idle_and_lru(&mut eng, &mut last_used, &active_slots, &[], false);
+                    refresh_telemetry(&eng, &telem, 0, true);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        let mut state_mutated = false;
+        let mut newly_admitted: Vec<usize> = Vec::new();
+        let mut deferred = VecDeque::new();
+        let mut chat_batch: Vec<PendingChat> = Vec::new();
+
+        while let Some(cmd) = pending.pop_front() {
+            match cmd {
+                EngineCmd::Fork {
+                    parent_id,
+                    child_id,
+                    reply,
+                } => {
+                    if !chat_batch.is_empty() {
+                        admit_chat_batch(
+                            &mut eng,
+                            &mut last_used,
+                            &mut active_slots,
+                            &mut newly_admitted,
+                            std::mem::take(&mut chat_batch),
+                        );
+                    }
+                    let res = handle_fork_cmd(
+                        &mut eng,
+                        &mut last_used,
+                        &active_slots,
+                        &parent_id,
+                        &child_id,
+                    );
+                    state_mutated = true;
+                    let _ = reply.send(res);
+                }
+                EngineCmd::Release { session_id, reply } => {
+                    if !chat_batch.is_empty() {
+                        admit_chat_batch(
+                            &mut eng,
+                            &mut last_used,
+                            &mut active_slots,
+                            &mut newly_admitted,
+                            std::mem::take(&mut chat_batch),
+                        );
+                    }
+                    let res = handle_release_cmd(&mut eng, &mut last_used, &active_slots, session_id);
+                    state_mutated = true;
+                    let _ = reply.send(res);
+                }
+                EngineCmd::Chat {
+                    session_id,
+                    parent_id,
+                    reset,
+                    ephemeral,
+                    is_stream,
+                    prompt,
+                    thinking_budget,
+                    sampling,
+                    grammar,
+                    event_tx,
+                } => {
+                    let dup_in_batch = chat_batch.iter().any(|c| c.session_id == session_id);
+                    if active_slots.len() + chat_batch.len() >= MAX_ACTIVE_SLOTS
+                        || is_slot_active(&active_slots, &session_id)
+                        || dup_in_batch
+                    {
+                        deferred.push_back(EngineCmd::Chat {
+                            session_id,
+                            parent_id,
+                            reset,
+                            ephemeral,
+                            is_stream,
+                            prompt,
+                            thinking_budget,
+                            sampling,
+                            grammar,
+                            event_tx,
+                        });
+                        continue;
+                    }
+                    chat_batch.push(PendingChat {
+                        session_id,
+                        parent_id,
+                        reset,
+                        ephemeral,
+                        is_stream,
+                        prompt,
+                        thinking_budget,
+                        sampling,
+                        grammar,
+                        event_tx,
+                    });
+                }
+            }
+        }
+        if !chat_batch.is_empty() {
+            admit_chat_batch(
+                &mut eng,
+                &mut last_used,
+                &mut active_slots,
+                &mut newly_admitted,
+                chat_batch,
+            );
+            state_mutated = true;
+            while let Ok(next_cmd) = rx.try_recv() {
+                pending.push_back(next_cmd);
+            }
+        }
+        while let Some(c) = deferred.pop_front() {
+            pending.push_back(c);
+        }
+
+        if !newly_admitted.is_empty() {
+            let now_decode = Instant::now();
+            for idx in newly_admitted {
+                active_slots[idx].t_decode = now_decode;
+            }
+        }
+
+        if state_mutated && active_slots.is_empty() {
+            refresh_telemetry(&eng, &telem, 0, true);
+        } else if state_mutated {
+            refresh_telemetry(&eng, &telem, active_slots.len(), false);
+        }
+
+        // Drop any slots whose HTTP client disconnected (e.g. interactive Ctrl+C / Escape abort).
+        let mut dropped_any = false;
+        for idx in (0..active_slots.len()).rev() {
+            if active_slots[idx].event_tx.is_closed() {
+                let slot = active_slots.remove(idx);
+                if slot.ephemeral {
+                    eng.state_pool.release_session(&slot.session_id);
+                    last_used.remove(&slot.session_id);
+                }
+                dropped_any = true;
+            }
+        }
+        if dropped_any {
+            refresh_telemetry(&eng, &telem, active_slots.len(), active_slots.is_empty());
+        }
+
+        if active_slots.is_empty() {
+            continue;
+        }
+
+        let d = eng.default_spec_k();
+        let batch_spec_k = match active_slots.len() {
+            1 => d,
+            2 => d.min(2),
+            _ => d.min(1),
+        };
+
+        let step_res = {
+            let mut items: Vec<SwarmStepItem<'_>> = active_slots
+                .iter_mut()
+                .map(|slot| SwarmStepItem {
+                    session_id: slot.session_id.clone(),
+                    anchor_tok: slot.anchor_tok,
+                    max_new_tokens: slot.sampling.max_tokens.saturating_sub(slot.generated.len()),
+                    spec_k: batch_spec_k,
+                    temperature: slot.sampling.temperature,
+                    top_k: slot.sampling.top_k,
+                    top_p: slot.sampling.top_p,
+                    grammar: slot.grammar.as_mut(),
+                })
+                .collect();
+            eng.step_swarm_batch(&mut items)
+        };
+
+        match step_res {
+            Ok(outputs) => {
+                let end_think_tok = eng.tokenizer.token_id("</think>");
+                let close_think_ids = eng.tokenizer.encode("\n</think>\n\n", true);
+                let mut completed_indices = Vec::new();
+                for (idx, out) in outputs.into_iter().enumerate() {
+                    let slot = &mut active_slots[idx];
+                    slot.drafts_proposed += out.drafts_proposed;
+                    slot.drafts_accepted += out.drafts_accepted;
+                    for tok in out.emitted_tokens {
+                        if slot.generated.len() >= slot.sampling.max_tokens {
+                            break;
+                        }
+                        if end_think_tok == Some(tok) {
+                            slot.closed_think = true;
+                        }
+                        slot.generated.push(tok);
+                    }
+                    slot.anchor_tok = out.next_anchor_tok;
+                    let mut done = out.finished || slot.generated.len() >= slot.sampling.max_tokens;
+                    let mut stopped_by_eos =
+                        out.finished && out.next_anchor_tok == eng.tokenizer.eos_token_id;
+
+                    // Enforce `thinking_budget_tokens`: if the `<think>` phase hits its token ceiling,
+                    // cleanly append `\n</think>\n\n` into both KV/GDN state and `slot.generated` so the
+                    // model transitions immediately into streaming the visible response/tool call.
+                    if !done
+                        && !slot.closed_think
+                        && slot.thinking_budget > 0
+                        && slot.generated.len() >= slot.thinking_budget
+                        && slot.generated.len() + close_think_ids.len() + 1 < slot.sampling.max_tokens
+                    {
+                        let mut force_seq = Vec::with_capacity(1 + close_think_ids.len());
+                        force_seq.push(slot.anchor_tok);
+                        force_seq.extend_from_slice(&close_think_ids);
+                        if let Ok((after_think_tok, _)) = eng.prefill_session(
+                            &slot.session_id,
+                            &force_seq,
+                            false,
+                            &slot.sampling,
+                            slot.grammar.as_mut(),
+                        ) {
+                            slot.generated.extend_from_slice(&close_think_ids);
+                            slot.closed_think = true;
+                            slot.anchor_tok = after_think_tok;
+                            if after_think_tok == eng.tokenizer.eos_token_id {
+                                done = true;
+                                stopped_by_eos = true;
+                            } else {
+                                slot.generated.push(after_think_tok);
+                                if slot.generated.len() >= slot.sampling.max_tokens {
+                                    done = true;
+                                }
+                            }
+                        }
+                    }
+
+                    let decoded = if slot.is_stream {
+                        emit_utf8_delta(&eng, slot, done)
+                    } else if done {
+                        eng.tokenizer.decode(&slot.generated, !slot.keep_special_tokens)
+                    } else {
+                        String::new()
+                    };
+                    last_used.insert(slot.session_id.clone(), Instant::now());
+                    if done {
+                        completed_indices.push((idx, decoded, stopped_by_eos));
+                    }
+                }
+
+                for (idx, full_text, stopped_by_eos) in completed_indices.iter().rev() {
+                    let slot = active_slots.remove(*idx);
+                    let stats = finish_slot_stats(&eng, &slot);
+                    let _ = slot.event_tx.send(ChatStreamEvent::Finished {
+                        full_text: full_text.clone(),
+                        stats,
+                        total_prompt_tokens: slot.total_prompt_tokens,
+                        cached_tokens: slot.cached_tokens,
+                        stopped_by_eos: *stopped_by_eos,
+                    });
+                    if slot.ephemeral {
+                        eng.state_pool.release_session(&slot.session_id);
+                        last_used.remove(&slot.session_id);
+                    }
+                }
+                step_counter += 1;
+                if !completed_indices.is_empty() || (step_counter & 15) == 0 {
+                    refresh_telemetry(&eng, &telem, active_slots.len(), active_slots.is_empty());
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                for slot in active_slots.drain(..) {
+                    let _ = slot.event_tx.send(ChatStreamEvent::Error(msg.clone()));
+                    if slot.ephemeral {
+                        eng.state_pool.release_session(&slot.session_id);
+                        last_used.remove(&slot.session_id);
+                    }
+                }
+                refresh_telemetry(&eng, &telem, 0, true);
+            }
+        }
+    }
+}
+
+pub async fn serve(engine: Qwen4ExpEngine, config: SwarmConfig) -> std::io::Result<()> {
+    let listener = TcpListener::bind(&config.gateway.listen).await?;
+    let colab = ColabCircuitBreaker::from_config(&config);
+    let (cmd_tx, telemetry) = spawn_engine_worker(engine);
+    let state = Arc::new(RouterState {
+        config,
+        colab_breaker: Mutex::new(colab),
+        metrics: RouterMetrics::default(),
+        session_counter: AtomicU64::new(1),
+        cmd_tx,
+        telemetry,
+    });
+
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = handle_conn(stream, st).await;
+        });
+    }
+}
+
+pub async fn start_background(
+    engine: Qwen4ExpEngine,
+    config: SwarmConfig,
+) -> std::io::Result<(RouterHandle, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind(&config.gateway.listen).await?;
+    let local_addr = listener.local_addr()?;
+    let colab = ColabCircuitBreaker::from_config(&config);
+    let (cmd_tx, telemetry) = spawn_engine_worker(engine);
+    let state = Arc::new(RouterState {
+        config,
+        colab_breaker: Mutex::new(colab),
+        metrics: RouterMetrics::default(),
+        session_counter: AtomicU64::new(1),
+        cmd_tx,
+        telemetry,
+    });
+    let st_loop = Arc::clone(&state);
+    let join = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nodelay(true);
+                    let st = Arc::clone(&st_loop);
+                    tokio::spawn(async move {
+                        let _ = handle_conn(stream, st).await;
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok((RouterHandle { local_addr, state }, join))
+}
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> std::io::Result<Option<(String, String, HashMap<String, String>, Vec<u8>)>> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+        if buf.len() > HEADER_CAP_BYTES {
+            return Ok(None);
+        }
+    }
+
+    let head_str = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head_str.lines();
+    let req_line = match lines.next() {
+        Some(l) => l,
+        None => return Ok(None),
+    };
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_owned();
+    let path = parts
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .to_owned();
+
+    let mut content_len = 0usize;
+    let mut headers = HashMap::new();
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if key == "content-length" {
+                content_len = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_len {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_len);
+    Ok(Some((method, path, headers, body)))
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await
+}
+
+async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io::Result<()> {
+    let Some((method, path, headers, body)) = read_http_request(&mut stream).await? else {
+        return Ok(());
+    };
+
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/v1/status") | ("GET", "/health") => {
+            let snap = state.telemetry.read().unwrap().clone();
+            let est = &snap.estats;
+            let mut val = json!({
+                "status": "ok",
+                "engine": "ai-rig",
+                "model": state.config.gateway.default_model,
+                "gpu": {
+                    "device": est.device_name,
+                    "total_vram_mb": est.total_vram_mb,
+                    "free_vram_mb": est.free_vram_mb,
+                    "dense_vram_mb": est.dense_vram_mb,
+                    "mtp_vram_mb": est.mtp_vram_mb,
+                    "moe_gpu_layers": est.moe_gpu_layers,
+                    "moe_total_layers": est.moe_total_layers,
+                    "moe_gpu_experts": est.moe_gpu_experts,
+                    "moe_total_experts": est.moe_total_experts,
+                    "moe_vram_mb": est.moe_vram_mb,
+                    "kv_state_vram_mb": est.kv_state_vram_mb,
+                    "mtp_enabled": est.mtp_enabled,
+                },
+                "moe": {
+                    "lookups": est.moe_lookups,
+                    "hits": est.moe_hits,
+                    "hit_rate": est.moe_hit_rate,
+                },
+                "speculative": {
+                    "mtp_enabled": est.mtp_enabled,
+                    "default_spec_k": snap.default_spec_k,
+                    "drafts_proposed": est.drafts_proposed,
+                    "drafts_accepted": est.drafts_accepted,
+                    "accept_rate": est.draft_accept_rate,
+                },
+                "scheduler": {
+                    "kv_pages_used": snap.kv_pages_used,
+                    "kv_pages_total": snap.kv_pages_total,
+                    "kv_page_size": 16,
+                    "max_context_tokens": snap.kv_pages_total * 16,
+                    "max_active_slots": MAX_ACTIVE_SLOTS,
+                    "active_sessions": snap.active_sessions,
+                    "active_decode_slots": snap.active_decode_slots,
+                    "cpu_pinned_workers": snap.cpu_pinned_workers,
+                },
+                "nodes": state.config.nodes,
+            });
+            val["colab_budget"] = json!(*state.colab_breaker.lock().await);
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                serde_json::to_string_pretty(&val).unwrap().as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", "/v1/models") => {
+            let model_id = state.config.gateway.default_model.clone();
+            let now = unix_ts();
+            let resp = json!({
+                "object": "list",
+                "data": [
+                    { "id": model_id, "object": "model", "created": now, "owned_by": "ai-rig" },
+                    { "id": "default", "object": "model", "created": now, "owned_by": "ai-rig" },
+                    { "id": "architect", "object": "model", "created": now, "owned_by": "ai-rig" },
+                    { "id": "worker", "object": "model", "created": now, "owned_by": "ai-rig" }
+                ]
+            });
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                resp.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", "/metrics") => {
+            let snap = state.telemetry.read().unwrap().clone();
+            let est = &snap.estats;
+            let txt = format!(
+                "# TYPE airig_vram_total_mb gauge\nairig_vram_total_mb {}\n\
+                 # TYPE airig_vram_free_mb gauge\nairig_vram_free_mb {}\n\
+                 # TYPE airig_kv_pages_used gauge\nairig_kv_pages_used {}\n\
+                 # TYPE airig_kv_pages_total gauge\nairig_kv_pages_total {}\n\
+                 # TYPE airig_active_sessions gauge\nairig_active_sessions {}\n\
+                 # TYPE airig_active_decode_slots gauge\nairig_active_decode_slots {}\n\
+                 # TYPE airig_moe_gpu_experts gauge\nairig_moe_gpu_experts {}\n\
+                 # TYPE airig_moe_lookups_total counter\nairig_moe_lookups_total {}\n\
+                 # TYPE airig_moe_hits_total counter\nairig_moe_hits_total {}\n\
+                 # TYPE airig_moe_hit_rate gauge\nairig_moe_hit_rate {:.6}\n\
+                 # TYPE airig_mtp_drafts_proposed_total counter\nairig_mtp_drafts_proposed_total {}\n\
+                 # TYPE airig_mtp_drafts_accepted_total counter\nairig_mtp_drafts_accepted_total {}\n\
+                 # TYPE airig_mtp_accept_rate gauge\nairig_mtp_accept_rate {:.6}\n\
+                 # TYPE airig_requests_total counter\nairig_requests_total {}\n\
+                 # TYPE airig_tokens_generated_total counter\nairig_tokens_generated_total {}\n\
+                 # TYPE airig_forks_total counter\nairig_forks_total {}\n",
+                est.total_vram_mb,
+                est.free_vram_mb,
+                snap.kv_pages_used,
+                snap.kv_pages_total,
+                snap.active_sessions,
+                snap.active_decode_slots,
+                est.moe_gpu_experts,
+                est.moe_lookups,
+                est.moe_hits,
+                est.moe_hit_rate,
+                est.drafts_proposed,
+                est.drafts_accepted,
+                est.draft_accept_rate,
+                state.metrics.requests_total.load(Ordering::Relaxed),
+                state.metrics.tokens_generated_total.load(Ordering::Relaxed),
+                state.metrics.forks_total.load(Ordering::Relaxed),
+            );
+            write_http_response(&mut stream, "200 OK", "text/plain; version=0.0.4", txt.as_bytes()).await?;
+        }
+        ("POST", "/v1/swarm/fork") => {
+            let req: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": e.to_string()}).to_string().as_bytes(),
+                    )
+                    .await;
+                }
+            };
+            let parent = req["parent_session_id"].as_str().unwrap_or("default").to_owned();
+            let child = req["child_session_id"]
+                .as_str()
+                .map(|s| s.to_owned())
+                .unwrap_or_else(|| {
+                    format!(
+                        "fork-{}",
+                        state.session_counter.fetch_add(1, Ordering::Relaxed)
+                    )
+                });
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if state
+                .cmd_tx
+                .send(EngineCmd::Fork {
+                    parent_id: parent,
+                    child_id: child,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    br#"{"error":"engine worker stopped"}"#,
+                )
+                .await;
+            }
+            match reply_rx.await {
+                Ok(Ok((child_id, fork_us, inherited))) => {
+                    state.metrics.forks_total.fetch_add(1, Ordering::Relaxed);
+                    let resp = json!({
+                        "child_session_id": child_id,
+                        "fork_latency_us": fork_us,
+                        "inherited_tokens": inherited,
+                    });
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        resp.to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Ok(Err(msg)) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": msg}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(_) => {
+                    write_http_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "application/json",
+                        br#"{"error":"engine worker dropped fork"}"#,
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/v1/swarm/release") => {
+            let req: Value = if body.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            json!({"error": e.to_string()}).to_string().as_bytes(),
+                        )
+                        .await;
+                    }
+                }
+            };
+            let release_all = req.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let session_id = if release_all {
+                None
+            } else {
+                req.get("session_id").and_then(|v| v.as_str()).map(|s| s.to_owned())
+            };
+            if !release_all && session_id.is_none() {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"specify session_id or all=true"}"#,
+                )
+                .await;
+            }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if state
+                .cmd_tx
+                .send(EngineCmd::Release {
+                    session_id,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    br#"{"error":"engine worker stopped"}"#,
+                )
+                .await;
+            }
+            match reply_rx.await {
+                Ok(res) => {
+                    let resp = json!({
+                        "released": res.released,
+                        "released_count": res.released.len(),
+                        "active_sessions": res.active_sessions,
+                        "kv_pages_used": res.kv_pages_used,
+                    });
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        resp.to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(_) => {
+                    write_http_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "application/json",
+                        br#"{"error":"engine worker dropped release"}"#,
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/v1/chat/completions") => {
+            handle_chat_completions(&mut stream, state, &headers, &body).await?
+        }
+        ("POST", "/v1/messages") => handle_anthropic_messages(&mut stream, state, &body).await?,
+        _ => {
+            write_http_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json",
+                br#"{"error":"not_found"}"#,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+fn build_grammar_from_openai(req: &Value) -> Result<Option<CompiledGrammar>, String> {
+    if req.get("compact_grammar").and_then(|v| v.as_bool()) == Some(true) {
+        let dfa = SchemaDfa::compact_v1_schema().map_err(|e| e.to_string())?;
+        return Ok(Some(CompiledGrammar::new(dfa)));
+    }
+    let Some(rf) = req.get("response_format") else {
+        return Ok(None);
+    };
+    let rtype = rf.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match rtype {
+        "json_schema" => {
+            let schema = rf
+                .pointer("/json_schema/schema")
+                .or_else(|| rf.get("schema"))
+                .ok_or_else(|| "response_format.json_schema missing schema".to_owned())?;
+            let dfa = SchemaDfa::from_json_schema(schema).map_err(|e| e.to_string())?;
+            Ok(Some(CompiledGrammar::new(dfa)))
+        }
+        "json_object" => {
+            let dfa = SchemaDfa::from_json_schema(&json!({"type": "object"}))
+                .map_err(|e| e.to_string())?;
+            Ok(Some(CompiledGrammar::new(dfa)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn airig_stats_json(session_id: &str, stats: &GenerationStats) -> Value {
+    json!({
+        "session_id": session_id,
+        "prefill_ms": stats.prefill_ms,
+        "decode_ms": stats.decode_ms,
+        "decode_tok_s": stats.decode_tok_s,
+        "total_ms": stats.total_ms,
+        "drafts_proposed": stats.drafts_proposed,
+        "drafts_accepted": stats.drafts_accepted,
+        "draft_accept_rate": stats.draft_accept_rate,
+        "moe_lookups": stats.moe_lookups,
+        "moe_hits": stats.moe_hits,
+        "moe_hit_rate": stats.moe_hit_rate,
+    })
+}
+
+async fn handle_chat_completions(
+    stream: &mut TcpStream,
+    state: Arc<RouterState>,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let req: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_http_response(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                json!({"error": e.to_string()}).to_string().as_bytes(),
+            )
+            .await;
+        }
+    };
+    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+
+    let model = req
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&state.config.gateway.default_model)
+        .to_owned();
+    let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let role_hint = req
+        .get("role")
+        .or_else(|| req.pointer("/extra_body/role"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("default")
+        .to_owned();
+
+    // Optional Google Colab Tailscale burst if role or model explicitly targets enabled burst node.
+    if let Some(node) = state
+        .config
+        .nodes
+        .iter()
+        .find(|n| n.enabled && n.kind == "colab_tailscale_openai" && (n.model == model || n.route_roles.contains(&role_hint)))
+        && state.colab_breaker.lock().await.allow_burst(10.0)
+        && let Ok(remote_resp) = forward_http_post(&node.endpoint, "/chat/completions", body).await
+    {
+        return write_http_response(stream, "200 OK", "application/json", &remote_resp).await;
+    }
+
+    let grammar = match build_grammar_from_openai(&req) {
+        Ok(g) => g,
+        Err(e) => {
+            return write_http_response(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                json!({"error": e}).to_string().as_bytes(),
+            )
+            .await;
+        }
+    };
+
+    let msgs_val = req
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let rich_mode = is_rich_openai_request(&req);
+    let qwen_opts = if rich_mode {
+        Some(extract_qwen_options(&req))
+    } else {
+        None
+    };
+    let prompt_opens_think = qwen_opts.as_ref().is_some_and(|o| o.enable_thinking);
+    let tools_for_parser = qwen_opts
+        .as_ref()
+        .map(|o| o.tools.clone())
+        .unwrap_or_default();
+
+    let prompt = if let Some(opts) = qwen_opts {
+        PromptInput::RichQwen {
+            messages: msgs_val,
+            opts,
+        }
+    } else {
+        let messages: Vec<ChatMessage> = msgs_val
+            .iter()
+            .map(|m| ChatMessage {
+                role: m["role"].as_str().unwrap_or("user").to_owned(),
+                content: render_message_text(m.get("content").unwrap_or(&Value::Null)),
+            })
+            .collect();
+        PromptInput::Legacy(messages)
+    };
+
+    let default_max = match role_hint.as_str() {
+        "scout" => 256,
+        "architect" | "leader" => 1024,
+        _ => 512,
+    };
+    let max_tokens = req
+        .get("max_tokens")
+        .or_else(|| req.get("max_completion_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(default_max);
+    let sampling = SamplingParams {
+        max_tokens,
+        temperature: req
+            .get("temperature")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32,
+        top_k: req.get("top_k").and_then(|v| v.as_u64()).unwrap_or(20) as usize,
+        top_p: req.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32,
+    };
+
+    let header_sid = headers
+        .get("x-session-affinity")
+        .or_else(|| headers.get("x-session-id"))
+        .or_else(|| headers.get("session_id"))
+        .filter(|s| !s.is_empty())
+        .cloned();
+    let explicit_sid = req
+        .get("session_id")
+        .or_else(|| req.pointer("/extra_body/session_id"))
+        .or_else(|| req.get("prompt_cache_key"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_owned())
+        .or(header_sid);
+    let has_explicit_sid = explicit_sid.is_some();
+    let req_seq = state.session_counter.fetch_add(1, Ordering::Relaxed);
+    let session_id = explicit_sid.unwrap_or_else(|| format!("req-{req_seq}"));
+    let ephemeral_from_compat = req
+        .get("airig_ephemeral")
+        .or_else(|| req.pointer("/extra_body/airig_ephemeral"))
+        .and_then(|v| v.as_bool());
+    let ephemeral = req
+        .get("ephemeral")
+        .or_else(|| req.pointer("/extra_body/ephemeral"))
+        .and_then(|v| v.as_bool())
+        .or(ephemeral_from_compat)
+        .unwrap_or(!has_explicit_sid);
+    let parent_id = req
+        .get("parent_session_id")
+        .or_else(|| req.pointer("/extra_body/parent_session_id"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_owned());
+    let reset = req
+        .get("reset_session")
+        .or_else(|| req.pointer("/extra_body/reset_session"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let thinking_budget = req
+        .get("thinking_budget_tokens")
+        .or_else(|| req.get("thinking_budget"))
+        .or_else(|| req.get("thinking_token_budget"))
+        .or_else(|| req.get("reasoning_budget_tokens"))
+        .and_then(|v| v.as_i64())
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0);
+
+    let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
+    if state
+        .cmd_tx
+        .send(EngineCmd::Chat {
+            session_id: session_id.clone(),
+            parent_id,
+            reset,
+            ephemeral,
+            is_stream,
+            prompt,
+            thinking_budget,
+            sampling,
+            grammar,
+            event_tx,
+        })
+        .is_err()
+    {
+        return write_http_response(
+            stream,
+            "503 Service Unavailable",
+            "application/json",
+            br#"{"error":"engine worker stopped"}"#,
+        )
+        .await;
+    }
+
+    let now = unix_ts();
+    let cmpl_id = format!("chatcmpl-{now}-{req_seq}");
+
+    if is_stream {
+        let mut headers_sent = false;
+        let mut role_sent = false;
+        let mut parser = rich_mode
+            .then(|| QwenStreamParser::new(prompt_opens_think, &tools_for_parser, req_seq));
+
+        let write_sse_delta = |delta_obj: Value| -> String {
+            let chunk = json!({
+                "id": cmpl_id,
+                "object": "chat.completion.chunk",
+                "created": now,
+                "model": model,
+                "choices": [{"index": 0, "delta": delta_obj, "finish_reason": null}]
+            });
+            format!("data: {chunk}\n\n")
+        };
+
+        while let Some(ev) = event_rx.recv().await {
+            match ev {
+                ChatStreamEvent::Delta(delta) => {
+                    if let Some(ref mut p) = parser {
+                        let parsed = p.push(&delta);
+                        for item in parsed {
+                            if !headers_sent {
+                                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                                stream.write_all(hdr.as_bytes()).await?;
+                                headers_sent = true;
+                            }
+                            let mut delta_obj = serde_json::Map::new();
+                            if !role_sent {
+                                role_sent = true;
+                                delta_obj.insert("role".into(), json!("assistant"));
+                            }
+                            match item {
+                                ParsedDelta::Reasoning(r) => {
+                                    delta_obj.insert("reasoning_content".into(), json!(r));
+                                }
+                                ParsedDelta::Content(c) => {
+                                    delta_obj.insert("content".into(), json!(c));
+                                }
+                                ParsedDelta::ToolCall(tc) => {
+                                    delta_obj.insert(
+                                        "tool_calls".into(),
+                                        json!([tool_call_to_openai_json(&tc)]),
+                                    );
+                                }
+                            }
+                            stream
+                                .write_all(write_sse_delta(Value::Object(delta_obj)).as_bytes())
+                                .await?;
+                            stream.flush().await?;
+                        }
+                    } else {
+                        if !headers_sent {
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                            stream.write_all(hdr.as_bytes()).await?;
+                            headers_sent = true;
+                        }
+                        let delta_obj = if !role_sent {
+                            role_sent = true;
+                            json!({"role": "assistant", "content": delta})
+                        } else {
+                            json!({"content": delta})
+                        };
+                        stream
+                            .write_all(write_sse_delta(delta_obj).as_bytes())
+                            .await?;
+                        stream.flush().await?;
+                    }
+                }
+                ChatStreamEvent::Finished {
+                    stats,
+                    total_prompt_tokens,
+                    cached_tokens,
+                    stopped_by_eos,
+                    ..
+                } => {
+                    state
+                        .metrics
+                        .tokens_generated_total
+                        .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
+                    if !headers_sent {
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                        stream.write_all(hdr.as_bytes()).await?;
+                    }
+                    let mut tool_calls_emitted = 0usize;
+                    if let Some(ref mut p) = parser {
+                        for item in p.finish() {
+                            let mut delta_obj = serde_json::Map::new();
+                            if !role_sent {
+                                role_sent = true;
+                                delta_obj.insert("role".into(), json!("assistant"));
+                            }
+                            match item {
+                                ParsedDelta::Reasoning(r) => {
+                                    delta_obj.insert("reasoning_content".into(), json!(r));
+                                }
+                                ParsedDelta::Content(c) => {
+                                    delta_obj.insert("content".into(), json!(c));
+                                }
+                                ParsedDelta::ToolCall(tc) => {
+                                    delta_obj.insert(
+                                        "tool_calls".into(),
+                                        json!([tool_call_to_openai_json(&tc)]),
+                                    );
+                                }
+                            }
+                            stream
+                                .write_all(write_sse_delta(Value::Object(delta_obj)).as_bytes())
+                                .await?;
+                        }
+                        tool_calls_emitted = p.tool_call_count();
+                    }
+                    if !role_sent {
+                        stream
+                            .write_all(
+                                write_sse_delta(json!({"role": "assistant", "content": ""}))
+                                    .as_bytes(),
+                            )
+                            .await?;
+                    }
+                    let finish_reason = if tool_calls_emitted > 0 {
+                        "tool_calls"
+                    } else if !stopped_by_eos && max_tokens > 0 && stats.generated_tokens >= max_tokens
+                    {
+                        "length"
+                    } else {
+                        "stop"
+                    };
+                    let chunk_end = json!({
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": now,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                        "usage": {
+                            "prompt_tokens": total_prompt_tokens,
+                            "completion_tokens": stats.generated_tokens,
+                            "total_tokens": total_prompt_tokens + stats.generated_tokens,
+                            "prompt_tokens_details": {
+                                "cached_tokens": cached_tokens
+                            }
+                        },
+                        "airig_stats": airig_stats_json(&session_id, &stats)
+                    });
+                    stream
+                        .write_all(format!("data: {chunk_end}\n\ndata: [DONE]\n\n").as_bytes())
+                        .await?;
+                    return stream.flush().await;
+                }
+                ChatStreamEvent::Error(msg) => {
+                    if !headers_sent {
+                        return write_http_response(
+                            stream,
+                            "500 Internal Server Error",
+                            "application/json",
+                            json!({"error": msg}).to_string().as_bytes(),
+                        )
+                        .await;
+                    }
+                    let err_chunk = json!({"error": msg});
+                    stream
+                        .write_all(format!("data: {err_chunk}\n\ndata: [DONE]\n\n").as_bytes())
+                        .await?;
+                    return stream.flush().await;
+                }
+            }
+        }
+        Ok(())
+    } else {
+        while let Some(ev) = event_rx.recv().await {
+            match ev {
+                ChatStreamEvent::Delta(_) => {}
+                ChatStreamEvent::Finished {
+                    full_text,
+                    stats,
+                    total_prompt_tokens,
+                    cached_tokens,
+                    stopped_by_eos,
+                } => {
+                    state
+                        .metrics
+                        .tokens_generated_total
+                        .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
+
+                    let (message_val, finish_reason) = if rich_mode {
+                        let parsed = QwenStreamParser::parse_full(
+                            &full_text,
+                            prompt_opens_think,
+                            &tools_for_parser,
+                            req_seq,
+                        );
+                        let mut msg = serde_json::Map::new();
+                        msg.insert("role".into(), json!("assistant"));
+                        if parsed.content.is_empty() && !parsed.tool_calls.is_empty() {
+                            msg.insert("content".into(), Value::Null);
+                        } else {
+                            msg.insert("content".into(), json!(parsed.content));
+                        }
+                        if !parsed.reasoning.is_empty() {
+                            msg.insert("reasoning_content".into(), json!(parsed.reasoning));
+                        }
+                        let fr = if !parsed.tool_calls.is_empty() {
+                            let tcs: Vec<Value> = parsed
+                                .tool_calls
+                                .iter()
+                                .map(tool_call_to_openai_json)
+                                .collect();
+                            msg.insert("tool_calls".into(), Value::Array(tcs));
+                            "tool_calls"
+                        } else if !stopped_by_eos
+                            && max_tokens > 0
+                            && stats.generated_tokens >= max_tokens
+                        {
+                            "length"
+                        } else {
+                            "stop"
+                        };
+                        (Value::Object(msg), fr)
+                    } else {
+                        let fr = if !stopped_by_eos
+                            && max_tokens > 0
+                            && stats.generated_tokens >= max_tokens
+                        {
+                            "length"
+                        } else {
+                            "stop"
+                        };
+                        (json!({"role": "assistant", "content": full_text}), fr)
+                    };
+
+                    let resp = json!({
+                        "id": cmpl_id,
+                        "object": "chat.completion",
+                        "created": now,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "message": message_val,
+                            "finish_reason": finish_reason
+                        }],
+                        "usage": {
+                            "prompt_tokens": total_prompt_tokens,
+                            "completion_tokens": stats.generated_tokens,
+                            "total_tokens": total_prompt_tokens + stats.generated_tokens,
+                            "prompt_tokens_details": {
+                                "cached_tokens": cached_tokens
+                            }
+                        },
+                        "airig_stats": airig_stats_json(&session_id, &stats)
+                    });
+                    return write_http_response(
+                        stream,
+                        "200 OK",
+                        "application/json",
+                        resp.to_string().as_bytes(),
+                    )
+                    .await;
+                }
+                ChatStreamEvent::Error(msg) => {
+                    return write_http_response(
+                        stream,
+                        "500 Internal Server Error",
+                        "application/json",
+                        json!({"error": msg}).to_string().as_bytes(),
+                    )
+                    .await;
+                }
+            }
+        }
+        write_http_response(
+            stream,
+            "503 Service Unavailable",
+            "application/json",
+            br#"{"error":"engine worker terminated"}"#,
+        )
+        .await
+    }
+}
+
+async fn handle_anthropic_messages(
+    stream: &mut TcpStream,
+    state: Arc<RouterState>,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let req: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_http_response(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                json!({"error": {"type": "invalid_request_error", "message": e.to_string()}})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await;
+        }
+    };
+    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    let mut messages = Vec::new();
+    if let Some(sys) = req.get("system").and_then(|v| v.as_str()) {
+        messages.push(ChatMessage {
+            role: "system".into(),
+            content: sys.to_owned(),
+        });
+    }
+    if let Some(arr) = req.get("messages").and_then(|v| v.as_array()) {
+        for m in arr {
+            let content = if let Some(s) = m.get("content").and_then(|v| v.as_str()) {
+                s.to_owned()
+            } else {
+                m["content"].to_string()
+            };
+            messages.push(ChatMessage {
+                role: m["role"].as_str().unwrap_or("user").to_owned(),
+                content,
+            });
+        }
+    }
+    let sampling = SamplingParams {
+        max_tokens: req.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(512) as usize,
+        temperature: req.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+        top_k: 20,
+        top_p: 0.95,
+    };
+    let model = req
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&state.config.gateway.default_model)
+        .to_owned();
+    let sid = format!(
+        "msg-{}",
+        state.session_counter.fetch_add(1, Ordering::Relaxed)
+    );
+    let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
+    if state
+        .cmd_tx
+        .send(EngineCmd::Chat {
+            session_id: sid,
+            parent_id: None,
+            reset: true,
+            ephemeral: true,
+            is_stream: false,
+            prompt: PromptInput::Legacy(messages),
+            thinking_budget: 0,
+            sampling,
+            grammar: None,
+            event_tx,
+        })
+        .is_err()
+    {
+        return write_http_response(
+            stream,
+            "503 Service Unavailable",
+            "application/json",
+            br#"{"error":{"type":"api_error","message":"engine worker stopped"}}"#,
+        )
+        .await;
+    }
+
+    while let Some(ev) = event_rx.recv().await {
+        match ev {
+            ChatStreamEvent::Delta(_) => {}
+            ChatStreamEvent::Finished {
+                full_text, stats, ..
+            } => {
+                state
+                    .metrics
+                    .tokens_generated_total
+                    .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
+                let resp = json!({
+                    "id": format!("msg_{}", unix_ts()),
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model,
+                    "content": [{"type": "text", "text": full_text}],
+                    "stop_reason": "end_turn",
+                    "usage": {
+                        "input_tokens": stats.prompt_tokens,
+                        "output_tokens": stats.generated_tokens
+                    }
+                });
+                return write_http_response(
+                    stream,
+                    "200 OK",
+                    "application/json",
+                    resp.to_string().as_bytes(),
+                )
+                .await;
+            }
+            ChatStreamEvent::Error(msg) => {
+                return write_http_response(
+                    stream,
+                    "500 Internal Server Error",
+                    "application/json",
+                    json!({"error": {"type": "api_error", "message": msg}})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .await;
+            }
+        }
+    }
+    write_http_response(
+        stream,
+        "503 Service Unavailable",
+        "application/json",
+        br#"{"error":{"type":"api_error","message":"engine worker terminated"}}"#,
+    )
+    .await
+}
+
+async fn forward_http_post(base_endpoint: &str, suffix: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    let url = format!("{}{}", base_endpoint.trim_end_matches('/'), suffix);
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "only http:// endpoints supported directly".to_owned())?;
+    let (host_port, req_path) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut conn = TcpStream::connect(host_port)
+        .await
+        .map_err(|e| format!("connect {host_port}: {e}"))?;
+    let req = format!(
+        "POST /{req_path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    conn.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+    conn.write_all(body).await.map_err(|e| e.to_string())?;
+    conn.flush().await.map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    conn.read_to_end(&mut resp).await.map_err(|e| e.to_string())?;
+    if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+        Ok(resp[pos + 4..].to_vec())
+    } else {
+        Ok(resp)
+    }
+}
+
+fn unix_ts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}

@@ -1,0 +1,10 @@
+[package]
+name = "airig-serve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+airig-models.workspace = true
+airig-router.workspace = true
+tokio.workspace = true

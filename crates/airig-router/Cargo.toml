@@ -1,0 +1,17 @@
+[package]
+name = "airig-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ahash.workspace = true
+airig-gguf.workspace = true
+airig-grammar.workspace = true
+airig-hip.workspace = true
+airig-models.workspace = true
+airig-scheduler.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

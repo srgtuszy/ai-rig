@@ -1,0 +1,10 @@
+[package]
+name = "airig-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ahash.workspace = true
+airig-hip.workspace = true
+thiserror.workspace = true
