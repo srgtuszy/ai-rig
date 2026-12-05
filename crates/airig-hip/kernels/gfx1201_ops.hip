@@ -132,7 +132,7 @@ __device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float x) {
     return sign | (uint8_t)((e << 3) | (m & 7));
 }
 
-__device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
+__device__ __forceinline__ float fp8_e4m3_to_f32_sw(uint8_t b) {
     float s = (b & 0x80u) ? -1.0f : 1.0f;
     int e = (b >> 3) & 0x0f;
     int m = b & 0x07;
@@ -140,6 +140,36 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
         return s * ((float)m * (1.0f / 512.0f));
     }
     return s * ldexpf(1.0f + (float)m * 0.125f, e - 7);
+}
+
+// Hardware RDNA4 (`gfx12`) `v_cvt_f32_fp8` single-cycle SDWA OCP E4M3 -> F32 conversion.
+// Note: uses single-element `cvt_f32_fp8` rather than `cvt_pk_f32_fp8` to avoid ROCm LLVM SWDEV-532959.
+__device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
+#if defined(__gfx12__) || defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_cvt_f32_fp8((uint32_t)b, 0);
+#else
+    return fp8_e4m3_to_f32_sw(b);
+#endif
+}
+
+__device__ __forceinline__ void fp8x8_e4m3_to_f32(uint64_t packed, float out[8]) {
+#if defined(__gfx12__) || defined(__gfx1200__) || defined(__gfx1201__)
+    uint32_t lo = (uint32_t)packed;
+    uint32_t hi = (uint32_t)(packed >> 32);
+    out[0] = __builtin_amdgcn_cvt_f32_fp8(lo, 0);
+    out[1] = __builtin_amdgcn_cvt_f32_fp8(lo, 1);
+    out[2] = __builtin_amdgcn_cvt_f32_fp8(lo, 2);
+    out[3] = __builtin_amdgcn_cvt_f32_fp8(lo, 3);
+    out[4] = __builtin_amdgcn_cvt_f32_fp8(hi, 0);
+    out[5] = __builtin_amdgcn_cvt_f32_fp8(hi, 1);
+    out[6] = __builtin_amdgcn_cvt_f32_fp8(hi, 2);
+    out[7] = __builtin_amdgcn_cvt_f32_fp8(hi, 3);
+#else
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        out[i] = fp8_e4m3_to_f32_sw((uint8_t)((packed >> (8 * i)) & 0xffu));
+    }
+#endif
 }
 
 // ========================= GROUP A: NORMS & MHC & ELEMENTWISE =========================
@@ -1029,8 +1059,8 @@ extern "C" __global__ void attn_dkq256_fp8_f32(
         size_t s_idx = ((size_t)pg * (size_t)page_size + (size_t)off) * (size_t)n_head_kv + (size_t)kh;
         size_t kv_off = s_idx * (size_t)head_dim + (size_t)d;
 
-        float kd = fp8_e4m3_to_f32(k_pages[kv_off]) * k_scales[s_idx];
-        float vd = fp8_e4m3_to_f32(v_pages[kv_off]) * v_scales[s_idx];
+        float kd = fp8_e4m3_to_f32_sw(k_pages[kv_off]) * k_scales[s_idx];
+        float vd = fp8_e4m3_to_f32_sw(v_pages[kv_off]) * v_scales[s_idx];
 
         float p = warp_reduce_sum(qd * kd);
         if (lane == 0) sh_warp[wid] = p;
@@ -1121,12 +1151,14 @@ extern "C" __global__ void attn_dkq256_fp8_wave32(
 
             uint64_t k8 = *(const uint64_t*)(k_pages + kv_off);
             uint64_t v8 = *(const uint64_t*)(v_pages + kv_off);
+            float kf8[8], vf8[8];
+            fp8x8_e4m3_to_f32(k8, kf8);
+            fp8x8_e4m3_to_f32(v8, vf8);
 
             float dot_part = 0.0f;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                float kf = fp8_e4m3_to_f32((uint8_t)((k8 >> (8 * i)) & 0xffu)) * ksc;
-                dot_part += q_reg[i] * kf;
+                dot_part += q_reg[i] * (kf8[i] * ksc);
             }
             float score = warp_reduce_sum(dot_part) * kq_scale;
             float m_new = fmaxf(m_run, score);
@@ -1135,10 +1167,10 @@ extern "C" __global__ void attn_dkq256_fp8_wave32(
             l_run = l_run * alpha + prob;
             m_run = m_new;
 
+            float pv = prob * vsc;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                float vf = fp8_e4m3_to_f32((uint8_t)((v8 >> (8 * i)) & 0xffu)) * vsc;
-                acc_reg[i] = acc_reg[i] * alpha + prob * vf;
+                acc_reg[i] = acc_reg[i] * alpha + pv * vf8[i];
             }
         }
 
@@ -1168,12 +1200,14 @@ extern "C" __global__ void attn_dkq256_fp8_wave32(
 
         uint64_t k8 = *(const uint64_t*)(k_pages + kv_off);
         uint64_t v8 = *(const uint64_t*)(v_pages + kv_off);
+        float kf8[8], vf8[8];
+        fp8x8_e4m3_to_f32(k8, kf8);
+        fp8x8_e4m3_to_f32(v8, vf8);
 
         float dot_part = 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            float kf = fp8_e4m3_to_f32((uint8_t)((k8 >> (8 * i)) & 0xffu)) * ksc;
-            dot_part += q_reg[i] * kf;
+            dot_part += q_reg[i] * (kf8[i] * ksc);
         }
         float score = warp_reduce_sum(dot_part) * kq_scale;
         float m_new = fmaxf(m_w, score);
@@ -1182,10 +1216,10 @@ extern "C" __global__ void attn_dkq256_fp8_wave32(
         l_w = l_w * alpha + prob;
         m_w = m_new;
 
+        float pv = prob * vsc;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            float vf = fp8_e4m3_to_f32((uint8_t)((v8 >> (8 * i)) & 0xffu)) * vsc;
-            acc_reg[i] = acc_reg[i] * alpha + prob * vf;
+            acc_reg[i] = acc_reg[i] * alpha + pv * vf8[i];
         }
     }
 
@@ -1320,24 +1354,26 @@ extern "C" __global__ void __launch_bounds__(384, 2) attn_gqa_flash_decode_split
             int j_off = (j << 8) + d_base;
             uint64_t k8 = *(const uint64_t*)(sh_k + j_off);
             uint64_t v8 = *(const uint64_t*)(sh_v + j_off);
+            float kf8[8], vf8[8];
+            fp8x8_e4m3_to_f32(k8, kf8);
+            fp8x8_e4m3_to_f32(v8, vf8);
 
             float dot_part = 0.0f;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                float kf = fp8_e4m3_to_f32((uint8_t)((k8 >> (8 * i)) & 0xffu)) * ksc;
-                dot_part += q_reg[i] * kf;
+                dot_part += q_reg[i] * kf8[i];
             }
-            float score = warp_reduce_sum(dot_part) * kq_scale;
+            float score = warp_reduce_sum(dot_part) * (ksc * kq_scale);
             float m_new = fmaxf(m_run, score);
             float alpha = expf(m_run - m_new);
             float prob = expf(score - m_new);
             l_run = l_run * alpha + prob;
             m_run = m_new;
 
+            float pv = prob * vsc;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                float vf = fp8_e4m3_to_f32((uint8_t)((v8 >> (8 * i)) & 0xffu)) * vsc;
-                acc_reg[i] = acc_reg[i] * alpha + prob * vf;
+                acc_reg[i] = acc_reg[i] * alpha + pv * vf8[i];
             }
         }
         __syncthreads();
@@ -1510,10 +1546,11 @@ extern "C" __global__ void __launch_bounds__(128, 1) attn_prefill_gqa_wmma_fp8_g
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 uint64_t k8 = *(const uint64_t*)(kp + u * 8);
+                float kf8[8];
+                fp8x8_e4m3_to_f32(k8, kf8);
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    float kf = fp8_e4m3_to_f32((uint8_t)((k8 >> (8 * j)) & 0xffu)) * ksc;
-                    sh_kv.k[kv_sub][d32 + u * 8 + j] = f32_to_bf16_rtne(kf);
+                    sh_kv.k[kv_sub][d32 + u * 8 + j] = f32_to_bf16_rtne(kf8[j] * ksc);
                 }
             }
         } else {
@@ -1568,10 +1605,11 @@ extern "C" __global__ void __launch_bounds__(128, 1) attn_prefill_gqa_wmma_fp8_g
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 uint64_t v8 = *(const uint64_t*)(vp + u * 8);
+                float vf8[8];
+                fp8x8_e4m3_to_f32(v8, vf8);
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    float vf = fp8_e4m3_to_f32((uint8_t)((v8 >> (8 * j)) & 0xffu)) * vsc;
-                    sh_kv.vt[d32 + u * 8 + j][kv_sub] = f32_to_bf16_rtne(vf);
+                    sh_kv.vt[d32 + u * 8 + j][kv_sub] = f32_to_bf16_rtne(vf8[j] * vsc);
                 }
             }
         } else {
@@ -6973,4 +7011,244 @@ extern "C" __global__ void scatter_add_rows_f32(
     if (r >= n_rows_compact || col >= n_embd) return;
     int tok = tok_ids[r];
     dst[(size_t)tok * (size_t)n_embd + (size_t)col] += src_rows[(size_t)r * (size_t)n_embd + (size_t)col];
+}
+
+// 2-stage exact Top-K (`top_k <= 64`, `vocab_size <= 262144`) over `logits[nt, vocab_size]`.
+// Stage 1 (`grid = (32, nt, 1), block = (256, 1, 1)`): each block holds <= 32 floats/thread in VGPRs
+// and iteratively extracts exact sorted top-`top_k` `(id, val)` pairs with only the winning thread rescanning.
+extern "C" __global__ void __launch_bounds__(256, 2) topk_logits_stage1_f32(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ s1_ids,
+    float* __restrict__ s1_vals,
+    int vocab_size,
+    int top_k
+) {
+    int blk = (int)blockIdx.x; // 0..31
+    int t = (int)blockIdx.y;
+    int tid = (int)threadIdx.x; // 0..255
+    int lane = tid & 31;
+    int wid = tid >> 5;
+
+    const float* row = logits + (size_t)t * (size_t)vocab_size;
+    int chunk_elems = (((vocab_size + 127) >> 7) << 2);
+    int start = blk * chunk_elems;
+    int end = min(vocab_size, start + chunk_elems);
+
+    float vals[32];
+    int n_local = 0;
+    bool aligned4 = ((start & 3) == 0) && ((end & 3) == 0);
+    if (aligned4 && start < end) {
+        int s4 = start >> 2;
+        int e4 = end >> 2;
+        const float4* row4 = (const float4*)row;
+        for (int i4 = s4 + tid; i4 < e4 && n_local + 4 <= 32; i4 += 256) {
+            float4 v4 = row4[i4];
+            vals[n_local + 0] = isfinite(v4.x) ? v4.x : -1e30f;
+            vals[n_local + 1] = isfinite(v4.y) ? v4.y : -1e30f;
+            vals[n_local + 2] = isfinite(v4.z) ? v4.z : -1e30f;
+            vals[n_local + 3] = isfinite(v4.w) ? v4.w : -1e30f;
+            n_local += 4;
+        }
+    } else if (start < end) {
+        for (int idx = start + tid; idx < end && n_local < 32; idx += 256) {
+            float v = row[idx];
+            vals[n_local] = isfinite(v) ? v : -1e30f;
+            n_local += 1;
+        }
+    }
+
+    float my_v = -1e30f;
+    int my_id = vocab_size;
+    int my_slot = -1;
+    for (int s = 0; s < n_local; ++s) {
+        int gid = aligned4 ? (((start >> 2) + tid + (s >> 2) * 256) << 2) + (s & 3)
+                           : (start + tid + s * 256);
+        float v = vals[s];
+        if (v > my_v || (v == my_v && gid < my_id)) {
+            my_v = v;
+            my_id = gid;
+            my_slot = s;
+        }
+    }
+
+    __shared__ float sh_v[8];
+    __shared__ int32_t sh_i[8];
+    __shared__ int32_t sh_t[8];
+    __shared__ int32_t sh_win_tid;
+
+    size_t out_base = ((size_t)t * 32u + (size_t)blk) * (size_t)top_k;
+    for (int r = 0; r < top_k; ++r) {
+        float wv = my_v;
+        int wi = my_id;
+        int wt = tid;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor(wv, off, 32);
+            int oi = __shfl_xor(wi, off, 32);
+            int ot = __shfl_xor(wt, off, 32);
+            if (ov > wv || (ov == wv && oi < wi)) {
+                wv = ov;
+                wi = oi;
+                wt = ot;
+            }
+        }
+        if (lane == 0) {
+            sh_v[wid] = wv;
+            sh_i[wid] = wi;
+            sh_t[wid] = wt;
+        }
+        __syncthreads();
+
+        if (wid == 0) {
+            float gv = (lane < 8) ? sh_v[lane] : -1e30f;
+            int gi = (lane < 8) ? sh_i[lane] : vocab_size;
+            int gt = (lane < 8) ? sh_t[lane] : -1;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_xor(gv, off, 32);
+                int oi = __shfl_xor(gi, off, 32);
+                int ot = __shfl_xor(gt, off, 32);
+                if (ov > gv || (ov == gv && oi < gi)) {
+                    gv = ov;
+                    gi = oi;
+                    gt = ot;
+                }
+            }
+            if (lane == 0) {
+                s1_ids[out_base + (size_t)r] = (gi < vocab_size) ? gi : -1;
+                s1_vals[out_base + (size_t)r] = gv;
+                sh_win_tid = (gi < vocab_size) ? gt : -1;
+            }
+        }
+        __syncthreads();
+
+        if (tid == sh_win_tid && my_slot >= 0) {
+            vals[my_slot] = -1e30f;
+            my_v = -1e30f;
+            my_id = vocab_size;
+            my_slot = -1;
+            for (int s = 0; s < n_local; ++s) {
+                int gid = aligned4 ? (((start >> 2) + tid + (s >> 2) * 256) << 2) + (s & 3)
+                                   : (start + tid + s * 256);
+                float v = vals[s];
+                if (v > my_v || (v == my_v && gid < my_id)) {
+                    my_v = v;
+                    my_id = gid;
+                    my_slot = s;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Stage 2 (`grid = (nt, 1, 1), block = (256, 1, 1)`): merges `32 * top_k` (`<= 2048`) candidates into exact `top_k`.
+extern "C" __global__ void __launch_bounds__(256, 2) topk_logits_stage2_f32(
+    const int32_t* __restrict__ s1_ids,
+    const float* __restrict__ s1_vals,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_vals,
+    int vocab_size,
+    int top_k
+) {
+    int t = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+
+    int total_cand = 32 * top_k;
+    size_t in_base = (size_t)t * (size_t)total_cand;
+    float vals[8];
+    int32_t ids[8];
+    int n_local = 0;
+    for (int idx = tid; idx < total_cand && n_local < 8; idx += 256) {
+        int32_t id = s1_ids[in_base + (size_t)idx];
+        float v = s1_vals[in_base + (size_t)idx];
+        ids[n_local] = (id >= 0) ? id : vocab_size;
+        vals[n_local] = (id >= 0) ? v : -1e30f;
+        n_local += 1;
+    }
+
+    float my_v = -1e30f;
+    int my_id = vocab_size;
+    int my_slot = -1;
+    for (int s = 0; s < n_local; ++s) {
+        float v = vals[s];
+        int gid = ids[s];
+        if (gid < vocab_size && (v > my_v || (v == my_v && gid < my_id))) {
+            my_v = v;
+            my_id = gid;
+            my_slot = s;
+        }
+    }
+
+    __shared__ float sh_v[8];
+    __shared__ int32_t sh_i[8];
+    __shared__ int32_t sh_t[8];
+    __shared__ int32_t sh_win_tid;
+
+    size_t out_base = (size_t)t * (size_t)top_k;
+    for (int r = 0; r < top_k; ++r) {
+        float wv = my_v;
+        int wi = my_id;
+        int wt = tid;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor(wv, off, 32);
+            int oi = __shfl_xor(wi, off, 32);
+            int ot = __shfl_xor(wt, off, 32);
+            if (ov > wv || (ov == wv && oi < wi)) {
+                wv = ov;
+                wi = oi;
+                wt = ot;
+            }
+        }
+        if (lane == 0) {
+            sh_v[wid] = wv;
+            sh_i[wid] = wi;
+            sh_t[wid] = wt;
+        }
+        __syncthreads();
+
+        if (wid == 0) {
+            float gv = (lane < 8) ? sh_v[lane] : -1e30f;
+            int gi = (lane < 8) ? sh_i[lane] : vocab_size;
+            int gt = (lane < 8) ? sh_t[lane] : -1;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_xor(gv, off, 32);
+                int oi = __shfl_xor(gi, off, 32);
+                int ot = __shfl_xor(gt, off, 32);
+                if (ov > gv || (ov == gv && oi < gi)) {
+                    gv = ov;
+                    gi = oi;
+                    gt = ot;
+                }
+            }
+            if (lane == 0) {
+                out_ids[out_base + (size_t)r] = (gi < vocab_size) ? gi : -1;
+                out_vals[out_base + (size_t)r] = gv;
+                sh_win_tid = (gi < vocab_size) ? gt : -1;
+            }
+        }
+        __syncthreads();
+
+        if (tid == sh_win_tid && my_slot >= 0) {
+            vals[my_slot] = -1e30f;
+            ids[my_slot] = vocab_size;
+            my_v = -1e30f;
+            my_id = vocab_size;
+            my_slot = -1;
+            for (int s = 0; s < n_local; ++s) {
+                float v = vals[s];
+                int gid = ids[s];
+                if (gid < vocab_size && (v > my_v || (v == my_v && gid < my_id))) {
+                    my_v = v;
+                    my_id = gid;
+                    my_slot = s;
+                }
+            }
+        }
+        __syncthreads();
+    }
 }

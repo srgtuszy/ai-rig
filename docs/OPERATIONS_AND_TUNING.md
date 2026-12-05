@@ -126,4 +126,13 @@ Always clean up `/tmp/prof_run` and `.rocprofv3/` artifacts after profiling.
 - **`libamdhip64.so` not found at runtime**: Export `LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}"`.
 - **`hipcc --genco` GCC header/linker failure during `cargo build`**: Ensure `${ROCM_PATH:-/opt/rocm}/bin` is in `PATH` and GCC C++ standard library runtime headers/libs (`libstdc++-13-dev` on Ubuntu 24.04) are installed.
 - **Cold first-request prefill slower than `1,400 tok/s`**: Immediately after starting `airig-serve`, the first pass over `mmap`ped Shard 1 (`55 GB`) and Shard 2 (`28.8 GB`) incurs Linux minor PTE faults (`~80–100 ms`). `airig-ctl bench` runs a warm-up decode + prefill pass in Phase 0 before timing Phase 1a.
-- **Out of KV pages or recurrent slots under heavy concurrency**: Either pass `"ephemeral": true` on stateless calls, call `./target/release/airig-ctl release --all`, or adjust `--kv-pages` / `--recr-slots` (note each recurrent slot uses `~108 MiB` VRAM).
+- **Out of KV pages or recurrent slots under heavy concurrency**: Either pass `"ephemeral": true` on stateless calls, call `./target/release/airig-ctl release --all`, or adjust `--kv-pages` / `--recr-slots` (note each recurrent slot uses `~108 MiB` VRAM). Non-ephemeral sessions evicted under `--recr-slots 5` pressure automatically spill to NVMe and restore transparently on their next turn.
+
+### Persistent NVMe Session & `__syscache__` Cache (`~/.cache/ai-rig/sessions/`)
+`airig-router` persists binary `.airs` snapshots (`tokens` + active FP8 KV/MTP pages + `RecurrentSlot` GPU buffers) under `${AIRIG_CACHE_DIR:-$HOME/.cache/ai-rig}/sessions/g_<geom>/`:
+- **Environment knobs**:
+  - `AIRIG_CACHE_DIR`: Override base cache directory (defaults to `$XDG_CACHE_HOME/ai-rig` or `~/.cache/ai-rig`).
+  - `AIRIG_DISK_CACHE_MB`: Maximum disk budget in MiB before oldest `.airs` snapshots are LRU-pruned (default: `16384` = `16 GiB`; set `AIRIG_DISK_CACHE_MB=0` to disable disk snapshots completely). User session snapshots are pruned ahead of `__syscache_*.airs` prefixes.
+- **Lifecycle**:
+  - `POST /v1/swarm/release` with `{"session_id": "<id>"}` deletes both the VRAM session and `<id>.airs`.
+  - `POST /v1/swarm/release` with `{"all": true}` clears all inactive VRAM sessions and non-syscache `.airs` files while retaining `__syscache_*.airs` on NVMe so subsequent sessions and daemon restarts skip cold system-prompt prefill (`~398 ms` TTFT on a `6.7K` tool schema vs `~5.1 s` cold).

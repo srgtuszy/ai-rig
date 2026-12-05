@@ -3,13 +3,15 @@ use crate::qwen_chat::{
     ParsedDelta, QwenPromptOptions, QwenStreamParser, extract_qwen_options, format_qwen38_prompt,
     is_rich_openai_request, render_message_text, tool_call_to_openai_json,
 };
-use airig_gguf::ChatMessage;
+use airig_gguf::{ChatMessage, resolve_cache_home};
 use airig_grammar::{CompiledGrammar, SchemaDfa};
 use airig_models::{
     BatchPrefillReq, EngineStats, GenerationStats, Qwen4ExpEngine, SamplingParams, SwarmStepItem,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,7 +25,183 @@ const IDLE_EVICT_TIMEOUT: Duration = Duration::from_secs(3600);
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const SYSCACHE_PREFIX: &str = "__syscache_";
 const MAX_SYSCACHE_SLOTS: usize = 2;
+const DEFAULT_DISK_CACHE_MB: u64 = 16 * 1024;
 const HEADER_CAP_BYTES: usize = 256 * 1024;
+
+struct DiskSessionCache {
+    dir: PathBuf,
+    max_bytes: u64,
+}
+
+impl DiskSessionCache {
+    fn from_engine(eng: &Qwen4ExpEngine) -> Self {
+        let mb = std::env::var("AIRIG_DISK_CACHE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_DISK_CACHE_MB);
+        let max_bytes = mb.saturating_mul(1024 * 1024);
+        let gdn_b = eng
+            .state_pool
+            .recr_slots
+            .first()
+            .map_or(0, |r| r.gdn_states.byte_len());
+        let conv_b = eng
+            .state_pool
+            .recr_slots
+            .first()
+            .map_or(0, |r| r.conv_states.byte_len());
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for v in [
+            eng.hp.vocab_size as u64,
+            eng.hp.block_count as u64,
+            eng.state_pool.page_size as u64,
+            eng.state_pool.n_attn_layers as u64,
+            gdn_b as u64,
+            conv_b as u64,
+        ] {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let dir = resolve_cache_home()
+            .join("sessions")
+            .join(format!("g_{h:016x}"));
+        if max_bytes > 0 {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        Self { dir, max_bytes }
+    }
+
+    fn file_path(&self, session_id: &str) -> PathBuf {
+        let safe = !session_id.is_empty()
+            && session_id.len() <= 80
+            && session_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if safe {
+            return self.dir.join(format!("{session_id}.airs"));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(session_id.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        if session_id.starts_with(SYSCACHE_PREFIX) {
+            self.dir.join(format!("{SYSCACHE_PREFIX}{hex}.airs"))
+        } else {
+            self.dir.join(format!("sess_{hex}.airs"))
+        }
+    }
+
+    fn has_session(&self, session_id: &str) -> bool {
+        self.max_bytes > 0 && self.file_path(session_id).is_file()
+    }
+
+    fn spill_session(&self, eng: &Qwen4ExpEngine, session_id: &str) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        if !eng
+            .state_pool
+            .get_session(session_id)
+            .is_some_and(|s| !s.tokens.is_empty())
+        {
+            return;
+        }
+        let path = self.file_path(session_id);
+        if eng
+            .state_pool
+            .save_session_to_file(session_id, &path, &eng.stream)
+            .is_ok()
+        {
+            self.enforce_budget();
+        }
+    }
+
+    fn restore_file_as(&self, eng: &mut Qwen4ExpEngine, disk_sid: &str, target_sid: &str) -> bool {
+        if self.max_bytes == 0 {
+            return false;
+        }
+        let path = self.file_path(disk_sid);
+        if !path.is_file() {
+            return false;
+        }
+        if eng
+            .state_pool
+            .load_session_from_file(target_sid, &path, &eng.stream)
+            .is_ok()
+        {
+            return true;
+        }
+        let _ = std::fs::remove_file(&path);
+        false
+    }
+
+    fn remove_session(&self, session_id: &str) {
+        if self.max_bytes > 0 {
+            let _ = std::fs::remove_file(self.file_path(session_id));
+        }
+    }
+
+    fn clear_user_sessions(&self) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".airs") && !name.starts_with(SYSCACHE_PREFIX) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    fn enforce_budget(&self) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut entries: Vec<(PathBuf, u64, u8, SystemTime)> = Vec::new();
+        let mut total = 0u64;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".airs") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                let is_sys = u8::from(name.starts_with(SYSCACHE_PREFIX));
+                total = total.saturating_add(len);
+                entries.push((p, len, is_sys, mtime));
+            }
+        }
+        if total <= self.max_bytes {
+            return;
+        }
+        entries.sort_by_key(|(_, _, is_sys, mtime)| (*is_sys, *mtime));
+        for (p, len, _, _) in entries {
+            if total <= self.max_bytes {
+                break;
+            }
+            if std::fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
+    }
+}
 
 pub struct RouterMetrics {
     pub requests_total: AtomicU64,
@@ -193,6 +371,7 @@ fn is_slot_active(active: &[ActiveDecodeSlot], sid: &str) -> bool {
 
 fn sweep_idle_and_lru(
     eng: &mut Qwen4ExpEngine,
+    disk_cache: &DiskSessionCache,
     last_used: &mut HashMap<String, Instant>,
     active: &[ActiveDecodeSlot],
     protected: &[&str],
@@ -208,6 +387,7 @@ fn sweep_idle_and_lru(
             .get(&sid)
             .is_some_and(|t| now.duration_since(*t) > IDLE_EVICT_TIMEOUT);
         if stale {
+            disk_cache.spill_session(eng, &sid);
             eng.state_pool.release_session(&sid);
             last_used.remove(&sid);
         }
@@ -234,6 +414,7 @@ fn sweep_idle_and_lru(
         let Some(v) = victim else {
             break;
         };
+        disk_cache.spill_session(eng, &v);
         eng.state_pool.release_session(&v);
         last_used.remove(&v);
     }
@@ -411,6 +592,7 @@ fn emit_utf8_delta(
 
 fn handle_fork_cmd(
     eng: &mut Qwen4ExpEngine,
+    disk_cache: &DiskSessionCache,
     last_used: &mut HashMap<String, Instant>,
     active_slots: &[ActiveDecodeSlot],
     parent_id: &str,
@@ -423,9 +605,21 @@ fn handle_fork_cmd(
         eng.state_pool.release_session(child_id);
         last_used.remove(child_id);
     }
+    if eng.state_pool.get_session(parent_id).is_none() && disk_cache.has_session(parent_id) {
+        sweep_idle_and_lru(
+            eng,
+            disk_cache,
+            last_used,
+            active_slots,
+            &[parent_id, child_id],
+            true,
+        );
+        let _ = disk_cache.restore_file_as(eng, parent_id, parent_id);
+    }
     let need_room = eng.state_pool.get_session(child_id).is_none();
     sweep_idle_and_lru(
         eng,
+        disk_cache,
         last_used,
         active_slots,
         &[parent_id, child_id],
@@ -448,6 +642,7 @@ fn handle_fork_cmd(
 
 fn handle_release_cmd(
     eng: &mut Qwen4ExpEngine,
+    disk_cache: &DiskSessionCache,
     last_used: &mut HashMap<String, Instant>,
     active_slots: &[ActiveDecodeSlot],
     session_id: Option<String>,
@@ -455,15 +650,22 @@ fn handle_release_cmd(
     let mut released = Vec::new();
     match session_id {
         Some(sid) => {
-            if !is_slot_active(active_slots, &sid) && eng.state_pool.get_session(&sid).is_some() {
-                eng.state_pool.release_session(&sid);
-                last_used.remove(&sid);
-                released.push(sid);
+            if !is_slot_active(active_slots, &sid) {
+                disk_cache.remove_session(&sid);
+                if eng.state_pool.get_session(&sid).is_some() {
+                    eng.state_pool.release_session(&sid);
+                    last_used.remove(&sid);
+                    released.push(sid);
+                }
             }
         }
         None => {
+            disk_cache.clear_user_sessions();
             for sid in eng.state_pool.session_ids() {
                 if !is_slot_active(active_slots, &sid) {
+                    if sid.starts_with(SYSCACHE_PREFIX) && !disk_cache.has_session(&sid) {
+                        disk_cache.spill_session(eng, &sid);
+                    }
                     eng.state_pool.release_session(&sid);
                     last_used.remove(&sid);
                     released.push(sid);
@@ -512,11 +714,11 @@ struct PreparedChat {
 }
 
 fn detect_syscache_prefix(eng: &Qwen4ExpEngine, full_ids: &[u32]) -> Option<(String, usize)> {
-    let im_start = eng.tokenizer.token_id("<|im_start|>")?;
-    let im_end = eng.tokenizer.token_id("<|im_end|>")?;
-    if full_ids.first().copied() != Some(im_start) {
+    let sys_hdr = eng.tokenizer.encode("<|im_start|>system\n", true);
+    if sys_hdr.is_empty() || !full_ids.starts_with(&sys_hdr) {
         return None;
     }
+    let im_end = eng.tokenizer.token_id("<|im_end|>")?;
     let end_idx = full_ids.iter().position(|&t| t == im_end)?;
     let sys_len = end_idx + 1;
     if sys_len < 256 || sys_len >= full_ids.len() {
@@ -532,6 +734,7 @@ fn detect_syscache_prefix(eng: &Qwen4ExpEngine, full_ids: &[u32]) -> Option<(Str
 
 fn admit_chat_batch(
     eng: &mut Qwen4ExpEngine,
+    disk_cache: &DiskSessionCache,
     last_used: &mut HashMap<String, Instant>,
     active_slots: &mut Vec<ActiveDecodeSlot>,
     newly_admitted: &mut Vec<usize>,
@@ -565,21 +768,42 @@ fn admit_chat_batch(
                 eng.state_pool.release_session(&c.session_id);
                 last_used.remove(&c.session_id);
             }
-            sweep_idle_and_lru(eng, last_used, active_slots, &prot_refs, true);
-            if let Err(e) = eng.state_pool.fork_session(pid, &c.session_id, &eng.stream) {
-                let _ = c.event_tx.send(ChatStreamEvent::Error(e.to_string()));
-                continue;
+            if eng.state_pool.get_session(pid).is_none() && disk_cache.has_session(pid) {
+                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
+                if pid == &c.session_id {
+                    if disk_cache.restore_file_as(eng, pid, &c.session_id) {
+                        last_used.insert(c.session_id.clone(), t_start);
+                        did_fork = true;
+                    }
+                } else {
+                    let _ = disk_cache.restore_file_as(eng, pid, pid);
+                }
             }
-            last_used.insert(pid.clone(), t_start);
-            did_fork = true;
+            if !did_fork {
+                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
+                if let Err(e) = eng.state_pool.fork_session(pid, &c.session_id, &eng.stream) {
+                    let _ = c.event_tx.send(ChatStreamEvent::Error(e.to_string()));
+                    continue;
+                }
+                last_used.insert(pid.clone(), t_start);
+                did_fork = true;
+            }
         } else if c.reset || eng.state_pool.get_session(&c.session_id).is_none() {
-            if eng.state_pool.get_session(&c.session_id).is_some() {
-                eng.state_pool.release_session(&c.session_id);
-                last_used.remove(&c.session_id);
+            if c.reset {
+                disk_cache.remove_session(&c.session_id);
+                if eng.state_pool.get_session(&c.session_id).is_some() {
+                    eng.state_pool.release_session(&c.session_id);
+                    last_used.remove(&c.session_id);
+                }
+                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
+            } else {
+                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
+                if !c.ephemeral && disk_cache.restore_file_as(eng, &c.session_id, &c.session_id) {
+                    last_used.insert(c.session_id.clone(), t_start);
+                }
             }
-            sweep_idle_and_lru(eng, last_used, active_slots, &prot_refs, true);
         } else {
-            sweep_idle_and_lru(eng, last_used, active_slots, &prot_refs, false);
+            sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, false);
         }
 
         let (mut prompt_ids, total_prompt_tokens, mut cached_tokens, mut actual_reset) =
@@ -592,14 +816,15 @@ fn admit_chat_batch(
                 c.sampling.max_tokens,
             );
         if actual_reset && eng.state_pool.get_session(&c.session_id).is_some() {
+            disk_cache.remove_session(&c.session_id);
             eng.state_pool.release_session(&c.session_id);
             last_used.remove(&c.session_id);
-            sweep_idle_and_lru(eng, last_used, active_slots, &prot_refs, true);
+            sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
         }
 
-        // Automatic System-Prefix CoW Cache (`__syscache_<hash>__`):
+        // Automatic System-Prefix CoW + NVMe Snapshot Cache (`__syscache_<hash>__`):
         // Caches large leading `<|im_start|>system...<|im_end|>` blocks (e.g. Pi's 6.6K tool schema)
-        // in VRAM once and CoW-forks every new session / subagent in ~430 us instead of re-prefilling!
+        // in VRAM once (~430 us CoW fork) AND persists `.airs` snapshots on NVMe (~20 ms cold-restart restore).
         if actual_reset
             && !did_fork
             && let Some((sys_sid, sys_len)) = detect_syscache_prefix(eng, &prompt_ids)
@@ -610,6 +835,7 @@ fn admit_chat_batch(
                 ext_prot.push(p.session_id.as_str());
             }
 
+            let mut restored_direct = false;
             if eng.state_pool.get_session(&sys_sid).is_none() {
                 let mut existing_sys: Vec<String> = eng
                     .state_pool
@@ -620,17 +846,36 @@ fn admit_chat_batch(
                 existing_sys.sort_by_key(|s| last_used.get(s).copied().unwrap_or(t_start));
                 while existing_sys.len() >= MAX_SYSCACHE_SLOTS {
                     let old = existing_sys.remove(0);
+                    disk_cache.spill_session(eng, &old);
                     eng.state_pool.release_session(&old);
                     last_used.remove(&old);
                 }
                 while eng.state_pool.active_sessions() + 2 > eng.state_pool.recr_slots.len() {
                     let prev_n = eng.state_pool.active_sessions();
-                    sweep_idle_and_lru(eng, last_used, active_slots, &ext_prot, true);
+                    sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &ext_prot, true);
                     if eng.state_pool.active_sessions() >= prev_n {
                         break;
                     }
                 }
-                if eng.state_pool.active_sessions() + 2 <= eng.state_pool.recr_slots.len() {
+                if disk_cache.has_session(&sys_sid) {
+                    if eng.state_pool.active_sessions() + 2 <= eng.state_pool.recr_slots.len() {
+                        if disk_cache.restore_file_as(eng, &sys_sid, &sys_sid) {
+                            last_used.insert(sys_sid.clone(), t_start);
+                        }
+                    } else if eng.state_pool.active_sessions() < eng.state_pool.recr_slots.len()
+                        && disk_cache.restore_file_as(eng, &sys_sid, &c.session_id)
+                    {
+                        restored_direct = true;
+                        did_fork = true;
+                        actual_reset = false;
+                        cached_tokens = sys_len;
+                        prompt_ids = prompt_ids[sys_len..].to_vec();
+                    }
+                }
+                if !restored_direct
+                    && eng.state_pool.get_session(&sys_sid).is_none()
+                    && eng.state_pool.active_sessions() + 2 <= eng.state_pool.recr_slots.len()
+                {
                     let sys_sp = SamplingParams {
                         max_tokens: 0,
                         temperature: 0.0,
@@ -641,14 +886,15 @@ fn admit_chat_batch(
                         .prefill_session(&sys_sid, &prompt_ids[..sys_len], true, &sys_sp, None)
                         .is_ok()
                     {
+                        disk_cache.spill_session(eng, &sys_sid);
                         last_used.insert(sys_sid.clone(), t_start);
                     }
                 }
             }
 
-            if eng.state_pool.get_session(&sys_sid).is_some() {
+            if !restored_direct && eng.state_pool.get_session(&sys_sid).is_some() {
                 if eng.state_pool.active_sessions() >= eng.state_pool.recr_slots.len() {
-                    sweep_idle_and_lru(eng, last_used, active_slots, &ext_prot, true);
+                    sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &ext_prot, true);
                 }
                 if eng
                     .state_pool
@@ -809,6 +1055,7 @@ fn engine_worker_loop(
     telem: Arc<RwLock<TelemetrySnapshot>>,
 ) {
     let _ = eng.hip.bind_thread();
+    let disk_cache = DiskSessionCache::from_engine(&eng);
     let mut last_used: HashMap<String, Instant> = HashMap::new();
     let mut active_slots: Vec<ActiveDecodeSlot> = Vec::with_capacity(MAX_ACTIVE_SLOTS);
     let mut pending: VecDeque<EngineCmd> = VecDeque::new();
@@ -839,7 +1086,7 @@ fn engine_worker_loop(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    sweep_idle_and_lru(&mut eng, &mut last_used, &active_slots, &[], false);
+                    sweep_idle_and_lru(&mut eng, &disk_cache, &mut last_used, &active_slots, &[], false);
                     refresh_telemetry(&eng, &telem, 0, true);
                     continue;
                 }
@@ -862,6 +1109,7 @@ fn engine_worker_loop(
                     if !chat_batch.is_empty() {
                         admit_chat_batch(
                             &mut eng,
+                            &disk_cache,
                             &mut last_used,
                             &mut active_slots,
                             &mut newly_admitted,
@@ -870,6 +1118,7 @@ fn engine_worker_loop(
                     }
                     let res = handle_fork_cmd(
                         &mut eng,
+                        &disk_cache,
                         &mut last_used,
                         &active_slots,
                         &parent_id,
@@ -882,13 +1131,20 @@ fn engine_worker_loop(
                     if !chat_batch.is_empty() {
                         admit_chat_batch(
                             &mut eng,
+                            &disk_cache,
                             &mut last_used,
                             &mut active_slots,
                             &mut newly_admitted,
                             std::mem::take(&mut chat_batch),
                         );
                     }
-                    let res = handle_release_cmd(&mut eng, &mut last_used, &active_slots, session_id);
+                    let res = handle_release_cmd(
+                        &mut eng,
+                        &disk_cache,
+                        &mut last_used,
+                        &active_slots,
+                        session_id,
+                    );
                     state_mutated = true;
                     let _ = reply.send(res);
                 }
@@ -941,6 +1197,7 @@ fn engine_worker_loop(
         if !chat_batch.is_empty() {
             admit_chat_batch(
                 &mut eng,
+                &disk_cache,
                 &mut last_used,
                 &mut active_slots,
                 &mut newly_admitted,

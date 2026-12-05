@@ -3,7 +3,9 @@ use ahash::AHashMap;
 use memmap2::{Advice, Mmap};
 use std::fs::File;
 use std::io;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
@@ -279,7 +281,7 @@ impl<'a> Cursor<'a> {
 pub struct GgufFile {
     path: PathBuf,
     file: File,
-    mmap: Mmap,
+    mmap: Arc<Mmap>,
     pub version: u32,
     pub alignment: u64,
     pub data_offset: usize,
@@ -296,10 +298,10 @@ impl GgufFile {
             source,
         })?;
         // Read-only mmap over static GGUF weight files.
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|source| GgufError::Io {
+        let mmap = Arc::new(unsafe { Mmap::map(&file) }.map_err(|source| GgufError::Io {
             path: path.clone(),
             source,
-        })?;
+        })?);
 
         let mut cur = Cursor::new(&mmap);
         if cur.take(4)? != GGUF_MAGIC {
@@ -406,6 +408,57 @@ impl GgufFile {
         &self.file
     }
 
+    pub fn mmap_arc(&self) -> Arc<Mmap> {
+        Arc::clone(&self.mmap)
+    }
+
+    /// Release clean Linux page-cache pages for `[abs_offset, abs_offset + byte_len)` after a tensor
+    /// (or run of MoE experts) has been uploaded to GPU VRAM. Uses inward 4 KiB page alignment so
+    /// boundary pages shared with adjacent CPU-resident tensors are never evicted.
+    pub fn advise_dontneed_range(&self, abs_offset: usize, byte_len: usize) {
+        const PAGE_SIZE: usize = 4096;
+        let end = abs_offset.saturating_add(byte_len).min(self.mmap.len());
+        let aligned_start = (abs_offset.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
+        let aligned_end = end & !(PAGE_SIZE - 1);
+        if aligned_end <= aligned_start {
+            return;
+        }
+        let aligned_len = aligned_end - aligned_start;
+        unsafe {
+            let _ = libc::madvise(
+                self.mmap.as_ptr().add(aligned_start) as *mut libc::c_void,
+                aligned_len,
+                libc::MADV_DONTNEED,
+            );
+            let _ = libc::posix_fadvise(
+                self.file.as_raw_fd(),
+                aligned_start as libc::off_t,
+                aligned_len as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
+    }
+
+    /// Release all clean Linux page-cache pages for this shard (used for 100%-GPU sidecars like MTP).
+    pub fn advise_dontneed_all(&self) {
+        if self.mmap.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = libc::madvise(
+                self.mmap.as_ptr() as *mut libc::c_void,
+                self.mmap.len(),
+                libc::MADV_DONTNEED,
+            );
+            let _ = libc::posix_fadvise(
+                self.file.as_raw_fd(),
+                0,
+                0,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
+    }
+
     pub fn tensor(&self, name: &str) -> Option<&TensorDesc> {
         self.tensor_index.get(name).map(|&i| &self.tensors[i])
     }
@@ -446,6 +499,12 @@ impl<'a> TensorRef<'a> {
         let rb = self.desc.quant.row_bytes(self.desc.ne0());
         let start = row * rb;
         &self.as_bytes()[start..start + rb]
+    }
+
+    /// Hint the OS kernel to drop clean host page-cache pages for this tensor once resident in VRAM.
+    pub fn advise_dontneed(&self) {
+        self.shard
+            .advise_dontneed_range(self.desc.abs_offset, self.desc.byte_len);
     }
 }
 
@@ -514,6 +573,26 @@ pub fn resolve_data_home() -> std::path::PathBuf {
         return std::path::PathBuf::from(home).join(".local/share/ai-rig");
     }
     std::path::PathBuf::from(".local/share/ai-rig")
+}
+
+/// Resolve the XDG/default cache directory (`AIRIG_CACHE_DIR` -> `$XDG_CACHE_HOME/ai-rig` -> `~/.cache/ai-rig`).
+pub fn resolve_cache_home() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("AIRIG_CACHE_DIR")
+        && !dir.trim().is_empty()
+    {
+        return std::path::PathBuf::from(dir);
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return std::path::PathBuf::from(xdg).join("ai-rig");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return std::path::PathBuf::from(home).join(".cache/ai-rig");
+    }
+    std::path::PathBuf::from(".cache/ai-rig")
 }
 
 fn collect_gguf_files(dir: &Path, skip_aux: bool) -> Vec<std::path::PathBuf> {

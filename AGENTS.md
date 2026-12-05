@@ -53,13 +53,13 @@ Any change touching `airig-hip`, `airig-cpu`, `airig-models`, `airig-scheduler`,
 
 | Gate | Target | Where Verified |
 | :--- | :--- | :--- |
-| GPU MoE Placement | `moe_gpu_layers >= 40` (`48/48`), `moe_gpu_experts >= 10,000` (`12,385`), `mtp_enabled == true`, `free_vram_mb >= 400` (`534 MiB`) | `model_smoke`, `airig-ctl bench` Phase 0 |
-| `~1.9K` Single-Chunk Prefill | **`> 1,400.0 tok/s`** (`1,862–1,866` tok, `<= max_chunk_tokens = 2048`) | `model_smoke` (~1,446 tok/s), `airig-ctl bench` Phase 1a (~1,475 tok/s) |
-| Solo `256`-tok MTP Decode | **`> 65.0 tok/s`**, `moe_hit >= 80%`, `mtp_accept >= 40%` | `model_smoke` (~66–70 tok/s), `airig-ctl bench` Phase 2 (~70.1 tok/s) |
+| GPU MoE Placement | `moe_gpu_layers >= 40` (`48/48`), `moe_gpu_experts >= 10,000` (`11,628` at `8,192` KV pages), `mtp_enabled == true`, `free_vram_mb >= 512` (`524 MiB`) | `model_smoke`, `airig-ctl bench` Phase 0 |
+| `~1.9K` Single-Chunk Prefill | **`> 1,400.0 tok/s`** (`1,862–1,866` tok, `<= max_chunk_tokens = 2048`) | `model_smoke` (~1,446 tok/s), `airig-ctl bench` Phase 1a (~1,443–1,475 tok/s) |
+| Solo `256`-tok MTP Decode | **`> 65.0 tok/s`**, `moe_hit >= 80%`, `mtp_accept >= 40%` | `model_smoke` (~67–72 tok/s), `airig-ctl bench` Phase 2 (~68.0 tok/s at `131K` KV) |
 | Speculative Greedy Parity | `spec_k = 4` token IDs **identical** to `spec_k = 0` over 64 greedy tokens | `model_smoke` |
-| CoW KV + GDN/PLE Fork | **`< 2,000 µs`** (`~414–448 µs` observed) | `scheduler_smoke`, `model_smoke`, `airig-ctl bench` Phase 4b |
+| CoW KV + GDN/PLE Fork | **`< 2,000 µs`** (`~406–441 µs` observed) + NVMe `.airs` round-trip parity | `scheduler_smoke`, `model_smoke`, `airig-ctl bench` Phase 4b |
 | Constrained JSON Grammar | Valid JSON object under `SchemaDfa` / `compact_grammar` | `grammar_smoke`, `model_smoke`, `airig-ctl bench` Phase 3 |
-| 4-Agent Concurrent Swarm | **`>= 95.0 agg tok/s`** end-to-end wall clock across 4 Barrier-synced 128-tok workers (`~108.3 agg tok/s` observed) | `airig-ctl bench` Phase 4c |
+| 4-Agent Concurrent Swarm | **`>= 95.0 agg tok/s`** end-to-end wall clock across 4 Barrier-synced 128-tok workers (`~114.0 agg tok/s` observed) | `airig-ctl bench` Phase 4c |
 | SSE & Session Cleanup | `>= 4` live SSE chunks; `POST /v1/swarm/release {"all":true}` → `active_sessions == 0 && kv_pages_used == 0` | `airig-ctl bench` Phases 4d–4e |
 
 ---
@@ -80,8 +80,10 @@ Do **not** break these empirically proven RDNA4 (`gfx1201`) + Zen 4 (`Ryzen 7 77
 5. **MTP Single-Pass Prefill Scratch Reuse & Compact Draft Head** (`crates/airig-models/src/mtp.rs`):
    - `MtpDraftEngine::process_accepted` accepts `Option<MtpKvWorkBufs<'_>>` so `> max_t (16)` prefills reuse idle trunk scratch buffers instead of running 30+ serial chunks. Keep `MtpKvWeights` split from `MtpScratch` to avoid Rust borrow/lifetime conflicts.
    - `MtpScratch::d_draft_out` / `h_draft_out` are sized `2 * dec_t` (`16` u32s) and `meta_cap` is `4 * 512 + 8 * max_kv_pages.max(64)` to support batched `draft_step0_batch`.
-6. **VRAM Headroom & `SpecSnapBuffers`** (`crates/airig-models/src/qwen4exp.rs`):
-   - Each GDN recurrent slot costs `~108 MiB` VRAM (`5 recr_slots + 4 spec_snaps + 544 KV pages = 1,125 MiB`). Do not increase `spec_snaps` beyond `4` on a single 32 GiB card without trading off promoted GPU experts.
+6. **VRAM Headroom, `SpecSnapBuffers` & Host Page-Cache Hygiene** (`crates/airig-models/src/qwen4exp.rs`):
+   - Each GDN recurrent slot costs `~108 MiB` VRAM (`5 recr_slots + 4 spec_snaps + 8,192 KV pages = 2,703 MiB`). Keep `--recr-slots 5` and rely on `DiskSessionCache` (`.airs` NVMe swap) for idle/overflow sessions rather than inflating recurrent slots.
+   - Keep `advise_dontneed` strictly on permanently GPU-resident dense and MTP weights (`~5.4 GiB`); do **not** drop swappable Clock MoE experts from the Linux page cache or call synchronous `madvise(MADV_WILLNEED)` on the engine worker thread during decode promotions (`hits >= 4`, max `2`/step).
+   - On RDNA4 (`gfx12`), decode FP8 E4M3 via single-element `__builtin_amdgcn_cvt_f32_fp8(u32, byte_sel)` — do **not** switch to `__builtin_amdgcn_cvt_pk_f32_fp8` (ROCm LLVM bug `SWDEV-532959`).
 7. **Single Engine Owner Thread in `airig-router`** (`crates/airig-router/src/server.rs`):
    - `Qwen4ExpEngine` must live exclusively on the `"airig-engine-worker"` OS thread (`hip.bind_thread()` once at startup). Never lock the engine directly from HTTP `GET /v1/status`, `/health`, or `/metrics` handlers — serve them strictly from `Arc<RwLock<TelemetrySnapshot>>`.
    - Keep `!is_stream` decoding free of per-step `tokenizer.decode` and `tokio_mpsc` `Delta` wakeups; only emit UTF-8 deltas incrementally when `is_stream == true`.

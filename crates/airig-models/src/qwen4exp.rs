@@ -238,22 +238,28 @@ struct GpuMoeWeights {
 }
 
 impl GpuMoeWeights {
-    /// Select `count` least-recently-used victim slots via 2-bit Clock sweep (`slot_stamp != cur_stamp`).
+    /// Select `count` least-recently-used victim slots via 2-bit Clock sweep (`slot_stamp != cur_stamp`),
+    /// skipping permanently pinned hot slots (`slot_ref == 255`).
     fn alloc_victims(&mut self, count: usize) -> Vec<usize> {
         let k_res = self.slot_to_exp.len();
         let stamp = self.cur_stamp;
         let mut victims = Vec::with_capacity(count);
         while victims.len() < count {
+            let mut spins = 0usize;
             loop {
                 let h = self.clock_hand;
                 self.clock_hand += 1;
                 if self.clock_hand == k_res {
                     self.clock_hand = 0;
                 }
-                if self.slot_stamp[h] == stamp {
+                spins += 1;
+                if self.slot_ref[h] == 255 && spins <= k_res * 4 {
                     continue;
                 }
-                if self.slot_ref[h] > 0 {
+                if self.slot_stamp[h] == stamp && spins <= k_res * 6 {
+                    continue;
+                }
+                if self.slot_ref[h] > 0 && self.slot_ref[h] < 255 {
                     self.slot_ref[h] -= 1;
                     continue;
                 }
@@ -476,6 +482,41 @@ impl ColdMoeGpu {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadOutMode {
+    Greedy,
+    TopK(usize),
+    FullLogits,
+}
+
+impl HeadOutMode {
+    fn for_single(vocab_size: usize, temperature: f32, top_k: usize, has_grammar: bool) -> Self {
+        if has_grammar {
+            Self::FullLogits
+        } else if temperature > 0.0 {
+            let k = top_k.max(1);
+            if k <= airig_hip::ops::TOPK_LOGITS_MAX_K
+                && vocab_size <= airig_hip::ops::TOPK_LOGITS_MAX_VOCAB
+            {
+                Self::TopK(k)
+            } else {
+                Self::FullLogits
+            }
+        } else {
+            Self::Greedy
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::FullLogits, _) | (_, Self::FullLogits) => Self::FullLogits,
+            (Self::TopK(a), Self::TopK(b)) => Self::TopK(a.max(b)),
+            (Self::TopK(a), Self::Greedy) | (Self::Greedy, Self::TopK(a)) => Self::TopK(a),
+            (Self::Greedy, Self::Greedy) => Self::Greedy,
+        }
+    }
+}
+
 struct ScratchBuffers {
     res_hc: DeviceBuffer<f32>,
     xn: DeviceBuffer<f32>,
@@ -502,6 +543,8 @@ struct ScratchBuffers {
     max_out_logits: usize,
     logits: DeviceBuffer<f32>,
     argmax_out: DeviceBuffer<i32>,
+    d_topk_ids: DeviceBuffer<i32>,
+    d_topk_vals: DeviceBuffer<f32>,
     // Small pinned host staging buffers
     h_top_idx: PinnedHostBuffer<i32>,
     h_top_wts: PinnedHostBuffer<f32>,
@@ -514,6 +557,8 @@ struct ScratchBuffers {
     h_meta: PinnedHostBuffer<i32>,
     h_logits: PinnedHostBuffer<f32>,
     h_argmax: PinnedHostBuffer<i32>,
+    h_topk_ids: PinnedHostBuffer<i32>,
+    h_topk_vals: PinnedHostBuffer<f32>,
 }
 
 impl ScratchBuffers {
@@ -556,6 +601,8 @@ impl ScratchBuffers {
             max_out_logits,
             logits: DeviceBuffer::alloc(max_out_logits * hp.vocab_size)?,
             argmax_out: DeviceBuffer::alloc(max_out_logits)?,
+            d_topk_ids: DeviceBuffer::alloc(max_out_logits * airig_hip::ops::TOPK_LOGITS_MAX_K)?,
+            d_topk_vals: DeviceBuffer::alloc(max_out_logits * airig_hip::ops::TOPK_LOGITS_MAX_K)?,
             h_top_idx: PinnedHostBuffer::alloc(max_t * hp.expert_used_count)?,
             h_top_wts: PinnedHostBuffer::alloc(max_t * hp.expert_used_count)?,
             h_moe_xfer: PinnedHostBuffer::alloc(xfer_len)?,
@@ -573,6 +620,8 @@ impl ScratchBuffers {
             h_meta: PinnedHostBuffer::alloc(meta_cap)?,
             h_logits: PinnedHostBuffer::alloc(max_out_logits * hp.vocab_size)?,
             h_argmax: PinnedHostBuffer::alloc(max_out_logits)?,
+            h_topk_ids: PinnedHostBuffer::alloc(max_out_logits * airig_hip::ops::TOPK_LOGITS_MAX_K)?,
+            h_topk_vals: PinnedHostBuffer::alloc(max_out_logits * airig_hip::ops::TOPK_LOGITS_MAX_K)?,
         })
     }
 }
@@ -1185,7 +1234,7 @@ impl Qwen4ExpEngine {
         session_id: &str,
         tokens: &[u32],
         n_out: usize,
-        need_full_logits: bool,
+        head_mode: HeadOutMode,
         snap_slots_offset: Option<usize>,
         sync_mtp: bool,
     ) -> Result<Vec<u32>, ModelError> {
@@ -1790,7 +1839,7 @@ impl Qwen4ExpEngine {
         }
 
         // Compute final head on the trailing `n_out` rows of `self.scratch.res_hc`!
-        let greedy_ids = self.eval_tail_output_head(nt, n_out, need_full_logits)?;
+        let greedy_ids = self.eval_tail_output_head(nt, n_out, head_mode)?;
 
         if sync_mtp && let Some(ref mut mtp_eng) = self.mtp {
             let large_scratch = (tokens.len() > mtp_eng.max_t()).then_some(MtpKvWorkBufs {
@@ -2854,7 +2903,7 @@ impl Qwen4ExpEngine {
                                         step_seen[w] |= bit;
                                         let hits = gpu_moe.miss_hits[ex].saturating_add(1);
                                         gpu_moe.miss_hits[ex] = hits;
-                                        if hits >= 2 && promo.len() < 6 {
+                                        if hits >= 4 && promo.len() < 2 {
                                             gpu_moe.miss_hits[ex] = 0;
                                             promo.push(ex);
                                         }
@@ -3405,7 +3454,7 @@ impl Qwen4ExpEngine {
         &mut self,
         nt: usize,
         n_out: usize,
-        need_full_logits: bool,
+        head_mode: HeadOutMode,
     ) -> Result<Vec<u32>, ModelError> {
         let k = &self.kernels;
         let stream = &self.stream;
@@ -3513,32 +3562,60 @@ impl Qwen4ExpEngine {
             n_out_u,
         )?;
 
-        if need_full_logits {
-            self.scratch.logits.copy_slice_to_host(
-                0,
-                &mut self.scratch.h_logits.as_mut_slice()[..n_out * self.hp.vocab_size],
-                stream,
-            )?;
-            stream.synchronize()?;
-            Ok(vec![0u32; n_out])
-        } else {
-            k.argmax_batch(
-                stream,
-                self.scratch.logits.as_ptr(),
-                self.scratch.argmax_out.as_mut_ptr(),
-                self.hp.vocab_size as i32,
-                n_out_u,
-            )?;
-            self.scratch.argmax_out.copy_slice_to_host(
-                0,
-                &mut self.scratch.h_argmax.as_mut_slice()[..n_out],
-                stream,
-            )?;
-            stream.synchronize()?;
-            Ok(self.scratch.h_argmax.as_slice()[..n_out]
-                .iter()
-                .map(|&v| v as u32)
-                .collect())
+        match head_mode {
+            HeadOutMode::FullLogits => {
+                self.scratch.logits.copy_slice_to_host(
+                    0,
+                    &mut self.scratch.h_logits.as_mut_slice()[..n_out * self.hp.vocab_size],
+                    stream,
+                )?;
+                stream.synchronize()?;
+                Ok(vec![0u32; n_out])
+            }
+            HeadOutMode::TopK(k_req) => {
+                let k_top = k_req.clamp(1, airig_hip::ops::TOPK_LOGITS_MAX_K);
+                k.topk_logits(
+                    stream,
+                    self.scratch.logits.as_ptr(),
+                    self.scratch.d_topk_ids.as_mut_ptr(),
+                    self.scratch.d_topk_vals.as_mut_ptr(),
+                    self.hp.vocab_size as i32,
+                    k_top as i32,
+                    n_out_u,
+                )?;
+                self.scratch.d_topk_ids.copy_slice_to_host(
+                    0,
+                    &mut self.scratch.h_topk_ids.as_mut_slice()[..n_out * k_top],
+                    stream,
+                )?;
+                self.scratch.d_topk_vals.copy_slice_to_host(
+                    0,
+                    &mut self.scratch.h_topk_vals.as_mut_slice()[..n_out * k_top],
+                    stream,
+                )?;
+                stream.synchronize()?;
+                let ids_s = self.scratch.h_topk_ids.as_slice();
+                Ok((0..n_out).map(|r| ids_s[r * k_top].max(0) as u32).collect())
+            }
+            HeadOutMode::Greedy => {
+                k.argmax_batch(
+                    stream,
+                    self.scratch.logits.as_ptr(),
+                    self.scratch.argmax_out.as_mut_ptr(),
+                    self.hp.vocab_size as i32,
+                    n_out_u,
+                )?;
+                self.scratch.argmax_out.copy_slice_to_host(
+                    0,
+                    &mut self.scratch.h_argmax.as_mut_slice()[..n_out],
+                    stream,
+                )?;
+                stream.synchronize()?;
+                Ok(self.scratch.h_argmax.as_slice()[..n_out]
+                    .iter()
+                    .map(|&v| v as u32)
+                    .collect())
+            }
         }
     }
 
@@ -3549,7 +3626,12 @@ impl Qwen4ExpEngine {
         tokens: &[u32],
         need_full_logits: bool,
     ) -> Result<u32, ModelError> {
-        let ids = self.forward_trunk_single(session_id, tokens, 1, need_full_logits, None, true)?;
+        let mode = if need_full_logits {
+            HeadOutMode::FullLogits
+        } else {
+            HeadOutMode::Greedy
+        };
+        let ids = self.forward_trunk_single(session_id, tokens, 1, mode, None, true)?;
         Ok(ids[0])
     }
 
@@ -3570,7 +3652,7 @@ impl Qwen4ExpEngine {
                     continue;
                 }
                 for chunk in toks.chunks(self.max_chunk_tokens) {
-                    self.forward_trunk_single(sid, chunk, 1, false, None, false)?;
+                    self.forward_trunk_single(sid, chunk, 1, HeadOutMode::Greedy, None, false)?;
                 }
             }
             Ok(())
@@ -3642,29 +3724,44 @@ impl Qwen4ExpEngine {
             self.state_pool.create_session(session_id, &self.stream)?;
         }
 
-        let need_logits = grammar.is_some() || params.temperature > 0.0;
+        let last_mode = HeadOutMode::for_single(
+            self.hp.vocab_size,
+            params.temperature,
+            params.top_k,
+            grammar.is_some(),
+        );
         let t0 = Instant::now();
         let mut next_tok = 0u32;
         for (ci, chunk) in prompt_tokens.chunks(self.max_chunk_tokens).enumerate() {
             let is_last = (ci + 1) * self.max_chunk_tokens >= prompt_tokens.len();
+            let mode = if is_last { last_mode } else { HeadOutMode::Greedy };
             let res = self.forward_trunk_single(
                 session_id,
                 chunk,
                 1,
-                is_last && need_logits,
+                mode,
                 None,
                 true,
             )?;
             if is_last {
-                next_tok = if need_logits {
-                    sample_from_logits(
+                next_tok = match last_mode {
+                    HeadOutMode::FullLogits => sample_from_logits(
                         &mut self.scratch.h_logits.as_mut_slice()[..self.hp.vocab_size],
                         params,
                         grammar.as_deref_mut(),
                         &self.vocab_bytes,
-                    )
-                } else {
-                    res[0]
+                    ),
+                    HeadOutMode::TopK(k_req) => {
+                        let k_top = k_req.clamp(1, airig_hip::ops::TOPK_LOGITS_MAX_K);
+                        sample_or_verify_topk(
+                            &self.scratch.h_topk_ids.as_slice()[..k_top],
+                            &self.scratch.h_topk_vals.as_slice()[..k_top],
+                            None,
+                            params,
+                            &self.vocab_bytes,
+                        )
+                    }
+                    HeadOutMode::Greedy => res[0],
                 };
             }
         }
@@ -3775,21 +3872,43 @@ impl Qwen4ExpEngine {
             &self.stream,
         )?;
 
-        let need_logits = reqs
-            .iter()
-            .any(|r| r.grammar.is_some() || r.params.temperature > 0.0);
-        let greedy = self.eval_tail_output_head(b_cnt, b_cnt, need_logits)?;
+        let mut head_mode = HeadOutMode::Greedy;
+        for r in reqs.iter() {
+            head_mode = head_mode.merge(HeadOutMode::for_single(
+                self.hp.vocab_size,
+                r.params.temperature,
+                r.params.top_k,
+                r.grammar.is_some(),
+            ));
+        }
+        let greedy = self.eval_tail_output_head(b_cnt, b_cnt, head_mode)?;
         let vocab_sz = self.hp.vocab_size;
         let mut next_toks = Vec::with_capacity(b_cnt);
         for (bi, r) in reqs.iter_mut().enumerate() {
-            let tok = if need_logits {
-                let row_start = bi * vocab_sz;
-                sample_from_logits(
-                    &mut self.scratch.h_logits.as_mut_slice()[row_start..row_start + vocab_sz],
-                    r.params,
-                    r.grammar.as_deref_mut(),
-                    &self.vocab_bytes,
-                )
+            let tok = if r.grammar.is_some() || r.params.temperature > 0.0 {
+                match head_mode {
+                    HeadOutMode::TopK(k_stride) => {
+                        let k_top = k_stride.clamp(1, airig_hip::ops::TOPK_LOGITS_MAX_K);
+                        let k_item = r.params.top_k.max(1).min(k_top);
+                        let base = bi * k_top;
+                        sample_or_verify_topk(
+                            &self.scratch.h_topk_ids.as_slice()[base..base + k_item],
+                            &self.scratch.h_topk_vals.as_slice()[base..base + k_item],
+                            None,
+                            r.params,
+                            &self.vocab_bytes,
+                        )
+                    }
+                    _ => {
+                        let row_start = bi * vocab_sz;
+                        sample_from_logits(
+                            &mut self.scratch.h_logits.as_mut_slice()[row_start..row_start + vocab_sz],
+                            r.params,
+                            r.grammar.as_deref_mut(),
+                            &self.vocab_bytes,
+                        )
+                    }
+                }
             } else {
                 greedy[bi]
             };
@@ -4493,15 +4612,18 @@ impl Qwen4ExpEngine {
         let mut snap_offsets: Vec<Option<usize>> = Vec::with_capacity(b_cnt);
         let mut step0_drafted: Vec<bool> = Vec::with_capacity(b_cnt);
         let mut snap_cursor = 0usize;
-        let mut need_full_logits = false;
+        let mut head_mode = HeadOutMode::Greedy;
 
         let mut k_budgets = Vec::with_capacity(b_cnt);
         let mut pos0s = Vec::with_capacity(b_cnt);
         let mut batch_step0_idxs = Vec::new();
         for (bi, item) in items.iter().enumerate() {
-            if item.temperature > 0.0 || item.grammar.is_some() {
-                need_full_logits = true;
-            }
+            head_mode = head_mode.merge(HeadOutMode::for_single(
+                self.hp.vocab_size,
+                item.temperature,
+                item.top_k,
+                item.grammar.is_some(),
+            ));
             let max_drafts_by_rem = item.max_new_tokens.saturating_sub(1);
             let k_budget = item
                 .spec_k
@@ -4576,7 +4698,10 @@ impl Qwen4ExpEngine {
             };
             step0_drafted.push(ran_step0);
 
-            if dvec.len() < k_budget && item.grammar.is_none() && item.temperature <= 0.0 {
+            if dvec.len() < k_budget
+                && item.grammar.is_none()
+                && (item.temperature <= 0.0 || (dvec.is_empty() && item.temperature <= 0.25))
+            {
                 let sess_toks = &self.state_pool.get_session(&item.session_id).unwrap().tokens;
                 let cur_len = sess_toks.len() + 1 + dvec.len();
                 if cur_len >= 4 && sess_toks.len() >= 5 {
@@ -4636,7 +4761,7 @@ impl Qwen4ExpEngine {
                 &items[0].session_id,
                 vtoks,
                 vtoks.len(),
-                need_full_logits,
+                head_mode,
                 snap_offsets[0],
                 false, // we sync MTP AFTER checking acceptance A!
             )?;
@@ -4652,7 +4777,7 @@ impl Qwen4ExpEngine {
             let (slices, _, total_nt) = self.forward_trunk_multi(&seqs)?;
             assert!(total_nt <= max_total);
             row_slices = slices;
-            greedy_all = self.eval_tail_output_head(total_nt, total_nt, need_full_logits)?;
+            greedy_all = self.eval_tail_output_head(total_nt, total_nt, head_mode)?;
         }
 
         // 3. Verify each session's drafts, apply exact KV + GDN/PLE rollback, and sync MTP KV!
@@ -4681,14 +4806,31 @@ impl Qwen4ExpEngine {
             for idx in 0..w_len {
                 let draft_cand = (idx < k_len).then(|| dvec[idx]);
                 let pred = if item_needs_logits {
-                    let row_start = (row_off + idx) * vocab_sz;
-                    verify_or_sample_from_logits(
-                        &mut self.scratch.h_logits.as_mut_slice()[row_start..row_start + vocab_sz],
-                        draft_cand,
-                        &sp,
-                        item.grammar.as_deref_mut(),
-                        &self.vocab_bytes,
-                    )
+                    match head_mode {
+                        HeadOutMode::TopK(k_stride) => {
+                            let k_top = k_stride.clamp(1, airig_hip::ops::TOPK_LOGITS_MAX_K);
+                            let k_item = sp.top_k.max(1).min(k_top);
+                            let base = (row_off + idx) * k_top;
+                            sample_or_verify_topk(
+                                &self.scratch.h_topk_ids.as_slice()[base..base + k_item],
+                                &self.scratch.h_topk_vals.as_slice()[base..base + k_item],
+                                draft_cand,
+                                &sp,
+                                &self.vocab_bytes,
+                            )
+                        }
+                        _ => {
+                            let row_start = (row_off + idx) * vocab_sz;
+                            verify_or_sample_from_logits(
+                                &mut self.scratch.h_logits.as_mut_slice()
+                                    [row_start..row_start + vocab_sz],
+                                draft_cand,
+                                &sp,
+                                item.grammar.as_deref_mut(),
+                                &self.vocab_bytes,
+                            )
+                        }
+                    }
                 } else {
                     greedy_all[row_off + idx]
                 };
@@ -4894,6 +5036,127 @@ impl Qwen4ExpEngine {
     }
 }
 
+#[inline]
+fn next_u01() -> f32 {
+    static RNG_STATE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let mut z = RNG_STATE
+        .fetch_add(0x9E37_79B9_7F4A_7C15, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z & 0x00ff_ffff) as f32) * (1.0 / 16_777_216.0)
+}
+
+/// Lossless speculative rejection sampler (Chen et al. / Leviathan et al.) over GPU-extracted
+/// sorted Top-K `(id, logit)` pairs (`K <= 64`, `< 1 KB` D2H instead of `5 MB`).
+/// For deterministic draft `d` (`q(d) = 1`), accepts `d` with exact target probability `p(d)` and,
+/// on rejection, samples from residual `p'(x != d) = p(x) / (1 - p(d))`, preserving `p` identically.
+fn sample_or_verify_topk(
+    top_ids: &[i32],
+    top_vals: &[f32],
+    draft_tok: Option<u32>,
+    params: &SamplingParams,
+    vocab: &VocabBytes,
+) -> u32 {
+    let mut ids = [0u32; airig_hip::ops::TOPK_LOGITS_MAX_K];
+    let mut probs = [0.0f32; airig_hip::ops::TOPK_LOGITS_MAX_K];
+    let mut n = 0usize;
+    let limit = top_ids
+        .len()
+        .min(top_vals.len())
+        .min(airig_hip::ops::TOPK_LOGITS_MAX_K);
+    for i in 0..limit {
+        let id = top_ids[i];
+        let v = top_vals[i];
+        if id >= 0 && v.is_finite() && v > -1e29 {
+            ids[n] = id as u32;
+            probs[n] = v;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return vocab.eos_id;
+    }
+    if params.temperature <= 0.0 || n == 1 {
+        return ids[0];
+    }
+
+    let max_v = probs[0];
+    let inv_t = 1.0 / params.temperature;
+    let mut sum_p = 0.0f32;
+    for p in &mut probs[..n] {
+        *p = ((*p - max_v) * inv_t).exp();
+        sum_p += *p;
+    }
+    if sum_p <= 0.0 {
+        return ids[0];
+    }
+    for p in &mut probs[..n] {
+        *p /= sum_p;
+    }
+
+    let top_p = params.top_p.clamp(0.05, 1.0);
+    if top_p < 1.0 {
+        let mut cum = 0.0f32;
+        let mut keep = 0usize;
+        for (i, &p) in probs[..n].iter().enumerate() {
+            cum += p;
+            keep = i + 1;
+            if cum >= top_p {
+                break;
+            }
+        }
+        n = keep.max(1);
+        if cum > 0.0 {
+            let inv_cum = 1.0 / cum;
+            for p in &mut probs[..n] {
+                *p *= inv_cum;
+            }
+        }
+    }
+
+    if let Some(d) = draft_tok {
+        if ids[0] == d {
+            return d;
+        }
+        let pos_d = ids[..n].iter().position(|&id| id == d);
+        let p_d = pos_d.map_or(0.0, |idx| probs[idx]);
+        if next_u01() < p_d {
+            return d;
+        }
+        let rem = 1.0 - p_d;
+        if rem <= 1e-7 {
+            return d;
+        }
+        let target = next_u01() * rem;
+        let mut cdf = 0.0f32;
+        let mut fallback = ids[0];
+        for i in 0..n {
+            if Some(i) == pos_d {
+                continue;
+            }
+            fallback = ids[i];
+            cdf += probs[i];
+            if cdf >= target {
+                return ids[i];
+            }
+        }
+        return fallback;
+    }
+
+    let r = next_u01();
+    let mut cdf = 0.0f32;
+    for i in 0..n {
+        cdf += probs[i];
+        if cdf >= r {
+            return ids[i];
+        }
+    }
+    ids[0]
+}
+
 fn verify_or_sample_from_logits(
     logits: &mut [f32],
     draft_tok: Option<u32>,
@@ -4904,16 +5167,16 @@ fn verify_or_sample_from_logits(
     if grammar.is_some() || params.temperature <= 0.0 || draft_tok.is_none() {
         return sample_from_logits(logits, params, grammar, vocab);
     }
-    let d = draft_tok.unwrap() as usize;
+    let d = draft_tok.unwrap();
     let k = params.top_k.max(1).min(logits.len());
-    let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
+    let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
     let mut min_top = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
         if v <= min_top || !v.is_finite() {
             continue;
         }
         let pos = top.partition_point(|&(_, tv)| tv > v);
-        top.insert(pos, (i, v));
+        top.insert(pos, (i as u32, v));
         if top.len() > k {
             top.pop();
         }
@@ -4924,43 +5187,68 @@ fn verify_or_sample_from_logits(
     if top.is_empty() {
         return vocab.eos_id;
     }
-    // Typical / Posterior-Threshold Speculative Acceptance (Cai et al., ICML 2024):
-    // Accept greedy MTP draft `d` immediately if it is the target's top-1 prediction,
-    // or if `d` lies inside the target's high-probability typical set (`p_d >= 0.12` and `p_d >= 0.30 * p_max`).
-    if top[0].0 == d {
-        return d as u32;
+    if top.len() == 1 {
+        return top[0].0;
     }
     let max_v = top[0].1;
     let inv_t = 1.0 / params.temperature;
-    let mut probs: Vec<(usize, f32)> = top
+    let mut probs: Vec<(u32, f32)> = top
         .into_iter()
         .map(|(i, v)| (i, ((v - max_v) * inv_t).exp()))
         .collect();
     let sum_p: f32 = probs.iter().map(|&(_, p)| p).sum();
     if sum_p <= 0.0 {
-        return probs[0].0 as u32;
+        return probs[0].0;
     }
     for (_, p) in &mut probs {
         *p /= sum_p;
     }
-
-    static RNG_STATE2: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0xD1B5_4A32_D192_ED03);
-    let mut z = RNG_STATE2
-        .fetch_add(0x9E37_79B9_7F4A_7C15, std::sync::atomic::Ordering::Relaxed)
-        .wrapping_add(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    let r = ((z & 0x00ff_ffff) as f32) / (0x0100_0000 as f32) * params.top_p.clamp(0.05, 1.0);
-    let mut cdf = 0.0f32;
-    for (idx, p) in &probs {
-        cdf += *p;
-        if cdf >= r {
-            return *idx as u32;
+    let top_p = params.top_p.clamp(0.05, 1.0);
+    if top_p < 1.0 {
+        let mut cum = 0.0f32;
+        let mut keep = 0usize;
+        for (i, &(_, p)) in probs.iter().enumerate() {
+            cum += p;
+            keep = i + 1;
+            if cum >= top_p {
+                break;
+            }
+        }
+        probs.truncate(keep.max(1));
+        if cum > 0.0 {
+            let inv_cum = 1.0 / cum;
+            for (_, p) in &mut probs {
+                *p *= inv_cum;
+            }
         }
     }
-    probs[0].0 as u32
+
+    if probs[0].0 == d {
+        return d;
+    }
+    let pos_d = probs.iter().position(|&(id, _)| id == d);
+    let p_d = pos_d.map_or(0.0, |idx| probs[idx].1);
+    if next_u01() < p_d {
+        return d;
+    }
+    let rem = 1.0 - p_d;
+    if rem <= 1e-7 {
+        return d;
+    }
+    let target = next_u01() * rem;
+    let mut cdf = 0.0f32;
+    let mut fallback = probs[0].0;
+    for (i, &(id, p)) in probs.iter().enumerate() {
+        if Some(i) == pos_d {
+            continue;
+        }
+        fallback = id;
+        cdf += p;
+        if cdf >= target {
+            return id;
+        }
+    }
+    fallback
 }
 
 fn sample_from_logits(

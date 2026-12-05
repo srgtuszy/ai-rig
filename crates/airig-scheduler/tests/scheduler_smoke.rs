@@ -73,5 +73,48 @@ fn test_cow_radix_kv_and_gdn_fork_sub_ms() {
     assert_eq!(pool.get_session("worker-mtp").unwrap().mtp_seq_len, 15);
     assert_eq!(pool.get_session("worker-mtp").unwrap().mtp_kv_pages.len(), 1);
 
+    // Test NVMe `.airs` snapshot round-trip (KV + MTP KV + GDN/Conv1d/PLE recurrent slot)
+    let rslot = pool.get_session("leader").unwrap().recr_slot;
+    let gdn_len = pool.recr_slots[rslot].gdn_states.len();
+    let sample_gdn: Vec<f32> = (0..gdn_len).map(|i| ((i % 97) as f32) * 0.125 - 3.0).collect();
+    pool.recr_slots[rslot]
+        .gdn_states
+        .copy_from_host(&sample_gdn, &stream)
+        .unwrap();
+    stream.synchronize().unwrap();
+
+    let snap_path = std::env::temp_dir().join(format!("airig_sched_smoke_{}.airs", std::process::id()));
+    let t_save = std::time::Instant::now();
+    let snap_bytes = pool
+        .save_session_to_file("leader", &snap_path, &stream)
+        .expect("save .airs snapshot");
+    let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
+
+    pool.release_session("leader");
+    assert!(pool.get_session("leader").is_none());
+
+    let t_load = std::time::Instant::now();
+    let restored_len = pool
+        .load_session_from_file("leader_restored", &snap_path, &stream)
+        .expect("load .airs snapshot");
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let _ = std::fs::remove_file(&snap_path);
+
+    println!(
+        "NVMe .airs snapshot ({:.1} MiB): save={save_ms:.2} ms, load={load_ms:.2} ms",
+        snap_bytes as f64 / (1024.0 * 1024.0)
+    );
+    assert_eq!(restored_len, 20);
+    let rest = pool.get_session("leader_restored").unwrap();
+    assert_eq!(rest.tokens, tokens);
+    assert_eq!(rest.mtp_seq_len, 20);
+    let mut restored_gdn = vec![0.0f32; gdn_len];
+    pool.recr_slots[rest.recr_slot]
+        .gdn_states
+        .copy_to_host(&mut restored_gdn, &stream)
+        .unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(restored_gdn[..1024], sample_gdn[..1024]);
+
     let _ = ctx;
 }
