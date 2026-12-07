@@ -456,6 +456,7 @@ impl SchemaDfa {
 pub struct VocabBytes {
     bytes_per_tok: Vec<Vec<u8>>,
     pub eos_id: u32,
+    pub eos_ids: Vec<u32>,
 }
 
 impl VocabBytes {
@@ -468,7 +469,13 @@ impl VocabBytes {
         Self {
             bytes_per_tok,
             eos_id: tok.eos_token_id,
+            eos_ids: tok.eos_token_ids.clone(),
         }
+    }
+
+    #[inline]
+    pub fn is_eos(&self, id: u32) -> bool {
+        self.eos_ids.contains(&id)
     }
 
     pub fn token_bytes(&self, id: u32) -> &[u8] {
@@ -507,7 +514,7 @@ impl CompiledGrammar {
     }
 
     pub fn advance_token(&mut self, vocab: &VocabBytes, token_id: u32) -> bool {
-        if token_id == vocab.eos_id {
+        if vocab.is_eos(token_id) {
             return self.is_finished();
         }
         let next = self.dfa.advance_bytes(self.state, vocab.token_bytes(token_id));
@@ -526,7 +533,7 @@ impl CompiledGrammar {
         let bits = self.mask_cache.entry(state).or_insert_with(|| {
             let mut bm = vec![0u64; n_words];
             for (tid, tok_b) in vocab.bytes_per_tok.iter().enumerate() {
-                let allow = if tid as u32 == vocab.eos_id {
+                let allow = if vocab.is_eos(tid as u32) {
                     dfa.is_accepting(state)
                 } else if tok_b.is_empty() {
                     false

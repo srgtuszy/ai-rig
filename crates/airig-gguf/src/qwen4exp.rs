@@ -41,6 +41,8 @@ pub struct Qwen4ExpHyperParams {
     pub ple_layer_multipliers: Vec<u64>,
     pub ple_head_offsets: Vec<u64>,
     pub ple_head_vocab_sizes: Vec<u64>,
+    pub layer_expert_counts: Vec<usize>,
+    pub compact_to_orig: Vec<u32>,
 }
 
 impl Qwen4ExpHyperParams {
@@ -107,6 +109,45 @@ impl Qwen4ExpHyperParams {
             .and_then(|m| m.as_u64_vec())
             .unwrap_or_default();
 
+        let meta_expert_count = u32_k("expert_count")?;
+        let mut layer_expert_counts = if let Some(arr) = gguf
+            .meta("airig.moe.expert_counts")
+            .and_then(|m| m.as_u32_vec())
+        {
+            arr.into_iter().map(|x| x as usize).collect::<Vec<_>>()
+        } else {
+            (0..block_count)
+                .map(|il| {
+                    gguf.tensor(&format!("blk.{il}.ffn_gate_inp.weight"))
+                        .map(|t| t.desc.ne1())
+                        .unwrap_or(meta_expert_count)
+                })
+                .collect()
+        };
+        if layer_expert_counts.len() < block_count {
+            layer_expert_counts.resize(block_count, meta_expert_count);
+        }
+        let expert_count = layer_expert_counts
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(meta_expert_count)
+            .max(1);
+
+        let compact_to_orig = gguf
+            .meta("airig.vocab.compact_to_orig")
+            .and_then(|m| m.as_u32_vec())
+            .unwrap_or_default();
+
+        let hc_count = gguf
+            .meta(&format!("{p}.hyper_connection.count"))
+            .and_then(|m| m.as_u32())
+            .unwrap_or(1) as usize;
+        let hc_low_rank = gguf
+            .meta(&format!("{p}.hyper_connection.low_rank"))
+            .and_then(|m| m.as_u32())
+            .unwrap_or(0) as usize;
+
         Ok(Self {
             architecture: arch.clone(),
             block_count,
@@ -121,21 +162,30 @@ impl Qwen4ExpHyperParams {
             rope_freq_base: f32_k("rope.freq_base")?,
             rope_dim_count: u32_k("rope.dimension_count")?,
             rope_sections,
-            expert_count: u32_k("expert_count")?,
+            expert_count,
             expert_used_count: u32_k("expert_used_count")?,
             n_ff_exp: u32_k("expert_feed_forward_length")?,
             n_ff_shexp: u32_k("expert_shared_feed_forward_length")?,
             full_attention_interval: u32_k("full_attention_interval")?,
-            hc_count: u32_k("hyper_connection.count")?,
-            hc_low_rank: u32_k("hyper_connection.low_rank")?,
+            hc_count,
+            hc_low_rank,
             ssm_conv_kernel: u32_k("ssm.conv_kernel")?,
             ssm_d_inner: u32_k("ssm.inner_size")?,
             ssm_d_state: u32_k("ssm.state_size")?,
             ssm_dt_rank: u32_k("ssm.time_step_rank")?,
             ssm_n_group: u32_k("ssm.group_count")?,
-            indexer_n_head: u32_k("attention.indexer.head_count")?,
-            indexer_head_size: u32_k("attention.indexer.key_length")?,
-            indexer_top_k: u32_k("attention.indexer.top_k")?,
+            indexer_n_head: gguf
+                .meta(&format!("{p}.attention.indexer.head_count"))
+                .and_then(|m| m.as_u32())
+                .unwrap_or(0) as usize,
+            indexer_head_size: gguf
+                .meta(&format!("{p}.attention.indexer.key_length"))
+                .and_then(|m| m.as_u32())
+                .unwrap_or(0) as usize,
+            indexer_top_k: gguf
+                .meta(&format!("{p}.attention.indexer.top_k"))
+                .and_then(|m| m.as_u32())
+                .unwrap_or(0) as usize,
             compress_ratios,
             ple_layers,
             ple_ngram_size: gguf
@@ -165,7 +215,24 @@ impl Qwen4ExpHyperParams {
             ple_layer_multipliers,
             ple_head_offsets,
             ple_head_vocab_sizes,
+            layer_expert_counts,
+            compact_to_orig,
         })
+    }
+
+    #[inline]
+    pub fn layer_expert_count(&self, layer: usize) -> usize {
+        self.layer_expert_counts
+            .get(layer)
+            .copied()
+            .unwrap_or(self.expert_count)
+    }
+
+    pub fn total_routed_experts(&self) -> usize {
+        self.layer_expert_counts
+            .iter()
+            .take(self.block_count)
+            .sum()
     }
 
     #[inline]

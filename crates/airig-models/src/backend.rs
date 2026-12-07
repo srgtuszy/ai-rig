@@ -1,4 +1,4 @@
-use crate::common::ModelError;
+use crate::common::{ModelError, ReapLayerProfile};
 use crate::glm5next::Glm5NextEngine;
 use crate::qwen4exp::{
     BatchPrefillReq, EngineConfig, EngineStats, GenerationStats, Qwen4ExpEngine, SamplingParams,
@@ -38,7 +38,7 @@ impl EngineBackend {
             .get("general.architecture")
             .and_then(|v| v.as_str())
             .unwrap_or("qwen4exp");
-        if arch == "glm5-next" || arch == "glm5_next" {
+        if matches!(arch, "glm5-next" | "glm5_next" | "glm_moe_dsa" | "glm5_dsa") {
             Ok(Self::Glm5Next(Box::new(Glm5NextEngine::load(cfg)?)))
         } else {
             Ok(Self::Qwen4Exp(Box::new(Qwen4ExpEngine::load(cfg)?)))
@@ -134,12 +134,12 @@ impl EngineBackend {
                     .first()
                     .map_or(0, |r| r.conv_states.byte_len());
                 [
-                    e.hp.vocab_size as u64,
+                    (e.hp.vocab_size as u64) ^ ((e.hp.total_routed_experts() as u64) << 32),
                     e.hp.block_count as u64,
                     e.state_pool.page_size as u64,
                     e.state_pool.n_attn_layers as u64,
                     gdn_b as u64,
-                    conv_b as u64,
+                    (conv_b as u64) ^ e.lora.active_hash64(),
                 ]
             }
             Self::Glm5Next(e) => {
@@ -154,12 +154,12 @@ impl EngineBackend {
                     .first()
                     .map_or(0, |r| r.conv_states.byte_len());
                 [
-                    e.hp.vocab_size as u64,
+                    (e.hp.vocab_size as u64) ^ ((e.hp.total_trunk_routed_experts() as u64) << 32),
                     (e.hp.block_count as u64) ^ 0x676c_6d35,
                     e.state_pool.page_size as u64,
                     e.state_pool.n_mla_layers as u64,
                     kda_b as u64,
-                    conv_b as u64,
+                    (conv_b as u64) ^ e.lora.active_hash64(),
                 ]
             }
         }
@@ -321,6 +321,75 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.save_calibrated_expert_ranks(out_path, corpus),
             Self::Glm5Next(e) => e.save_calibrated_expert_ranks(out_path, corpus),
+        }
+    }
+
+    pub fn profile_reap_saliency(
+        &mut self,
+        domain_corpus: &[&str],
+        think_corpus: &[&str],
+    ) -> Result<Vec<ReapLayerProfile>, ModelError> {
+        match self {
+            Self::Qwen4Exp(e) => e.profile_reap_saliency(domain_corpus, think_corpus),
+            Self::Glm5Next(e) => e.profile_reap_saliency(domain_corpus, think_corpus),
+        }
+    }
+
+    pub fn compact_to_orig(&self) -> &[u32] {
+        match self {
+            Self::Qwen4Exp(e) => e.compact_to_orig(),
+            Self::Glm5Next(e) => e.compact_to_orig(),
+        }
+    }
+
+    pub fn eval_tail_logits(
+        &mut self,
+        tokens: &[u32],
+        n_out: usize,
+    ) -> Result<Vec<f32>, ModelError> {
+        match self {
+            Self::Qwen4Exp(e) => e.eval_tail_logits(tokens, n_out),
+            Self::Glm5Next(e) => e.eval_tail_logits(tokens, n_out),
+        }
+    }
+
+    pub fn active_adapter_hash64(&self) -> u64 {
+        match self {
+            Self::Qwen4Exp(e) => e.lora.active_hash64(),
+            Self::Glm5Next(e) => e.lora.active_hash64(),
+        }
+    }
+
+    pub fn active_adapter_name(&self) -> Option<&str> {
+        match self {
+            Self::Qwen4Exp(e) => e.lora.active().map(|a| a.name.as_str()),
+            Self::Glm5Next(e) => e.lora.active().map(|a| a.name.as_str()),
+        }
+    }
+
+    pub fn clear_active_adapter(&mut self) {
+        match self {
+            Self::Qwen4Exp(e) => e.lora.clear_active(),
+            Self::Glm5Next(e) => e.lora.clear_active(),
+        }
+    }
+
+    pub fn load_and_activate_adapter(
+        &mut self,
+        key: &str,
+        path: &Path,
+    ) -> Result<u64, ModelError> {
+        match self {
+            Self::Qwen4Exp(e) => {
+                let a = e.lora.load_and_activate(key, path, e.hp.block_count, &e.stream)?;
+                Ok(a.hash64)
+            }
+            Self::Glm5Next(e) => {
+                let a = e
+                    .lora
+                    .load_and_activate(key, path, e.hp.trunk_block_count, &e.stream)?;
+                Ok(a.hash64)
+            }
         }
     }
 }

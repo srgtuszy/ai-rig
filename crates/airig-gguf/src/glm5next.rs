@@ -20,6 +20,8 @@ pub struct Glm5NextHyperParams {
     pub key_length_mla: usize,
     pub value_length_mla: usize,
     pub rope_dim_count: usize,
+    pub rope_freq_base: f32,
+    pub rope_interleave: bool,
     pub ssm_conv_kernel: usize,
     pub kda_head_dim: usize,
     pub kda_gate_lower_bound: f32,
@@ -43,6 +45,8 @@ pub struct Glm5NextHyperParams {
     pub expert_gating_func: u32,
     pub swiglu_clamp_exp: Vec<f32>,
     pub swiglu_clamp_shexp: Vec<f32>,
+    pub layer_expert_counts: Vec<usize>,
+    pub compact_to_orig: Vec<u32>,
 }
 
 fn meta_bool(v: &MetaValue) -> Option<bool> {
@@ -114,15 +118,21 @@ impl Glm5NextHyperParams {
         };
 
         let n_head = req_u32("attention.head_count")?;
+        let is_dsa_arch = matches!(arch.as_str(), "glm_moe_dsa" | "glm5_dsa" | "deepseek2");
         let head_count_kv = {
             let key = format!("{p}.attention.head_count_kv");
-            let m = gguf.req_meta(&key)?;
-            if let Some(v) = m.as_i32_vec() {
-                v
-            } else if let Some(v) = m.as_u32_vec() {
-                v.into_iter().map(|x| x as i32).collect()
-            } else if let Some(s) = m.as_u32() {
-                vec![s as i32; block_count]
+            if let Some(m) = gguf.meta(&key) {
+                if let Some(v) = m.as_i32_vec() {
+                    v
+                } else if let Some(v) = m.as_u32_vec() {
+                    v.into_iter().map(|x| x as i32).collect()
+                } else if let Some(s) = m.as_u32() {
+                    vec![s as i32; block_count]
+                } else {
+                    return Err(GgufError::MissingMeta(key));
+                }
+            } else if is_dsa_arch {
+                vec![1; block_count]
             } else {
                 return Err(GgufError::MissingMeta(key));
             }
@@ -135,7 +145,15 @@ impl Glm5NextHyperParams {
         let kv_lora_rank = req_u32("attention.kv_lora_rank")?;
         let key_length_mla = opt_u32(&["attention.key_length_mla"], 256);
         let value_length_mla = opt_u32(&["attention.value_length_mla"], 256);
-        let rope_dim_count = opt_u32(&["rope.dimension_count"], 0);
+        let rope_dim_count = opt_u32(
+            &["rope.dimension_count", "attention.qk_rope_head_dim"],
+            if is_dsa_arch { 64 } else { 0 },
+        );
+        let rope_freq_base = opt_f32(&["rope.freq_base"], 8_000_000.0);
+        let rope_interleave = opt_bool(
+            &["rope.interleave", "attention.indexer.rope_interleave"],
+            true,
+        );
 
         let ssm_conv_kernel = opt_u32(&["ssm.conv_kernel"], 4);
         let kda_head_dim = opt_u32(&["kda.head_dim"], 128);
@@ -144,8 +162,12 @@ impl Glm5NextHyperParams {
         let indexer_n_head = opt_u32(&["attention.indexer.head_count"], 32);
         let indexer_head_size = opt_u32(&["attention.indexer.key_length"], 128);
         let indexer_top_k = opt_u32(&["attention.indexer.top_k"], 2048);
-        let indexer_kpool = opt_u32(&["attention.indexer.kpool"], 4);
-        let indexer_select_tail = opt_bool(&["attention.indexer.kpool_select_tail"], true);
+        let indexer_kpool = opt_u32(
+            &["attention.indexer.kpool"],
+            if is_dsa_arch { 1 } else { 4 },
+        )
+        .max(1);
+        let indexer_select_tail = opt_bool(&["attention.indexer.kpool_select_tail"], !is_dsa_arch);
         let index_share_mtp = opt_bool(&["attention.indexer.index_share_mtp"], true);
 
         let is_indexer_full = if let Some(m) = gguf.meta(&format!("{p}.attention.indexer_types")) {
@@ -162,7 +184,11 @@ impl Glm5NextHyperParams {
             vec![true; block_count]
         };
 
-        let hc_count = opt_u32(&["hyper_connection.count", "attention.hc.mult"], 4);
+        let hc_count = opt_u32(
+            &["hyper_connection.count", "attention.hc.mult"],
+            if is_dsa_arch { 1 } else { 4 },
+        )
+        .max(1);
         let hc_sinkhorn_iters = opt_u32(
             &[
                 "hyper_connection.sinkhorn_iterations",
@@ -172,7 +198,40 @@ impl Glm5NextHyperParams {
         );
         let hc_eps = opt_f32(&["hyper_connection.epsilon", "attention.hc.eps"], 1e-6);
 
-        let expert_count = req_u32("expert_count")?;
+        let meta_expert_count = req_u32("expert_count")?;
+        let mut layer_expert_counts = if let Some(arr) = gguf
+            .meta("airig.moe.expert_counts")
+            .and_then(|m| m.as_u32_vec())
+        {
+            arr.into_iter().map(|x| x as usize).collect::<Vec<_>>()
+        } else {
+            (0..block_count)
+                .map(|il| {
+                    if il < leading_dense_block_count {
+                        0
+                    } else {
+                        gguf.tensor(&format!("blk.{il}.ffn_gate_inp.weight"))
+                            .map(|t| t.desc.ne1())
+                            .unwrap_or(meta_expert_count)
+                    }
+                })
+                .collect()
+        };
+        if layer_expert_counts.len() < block_count {
+            layer_expert_counts.resize(block_count, meta_expert_count);
+        }
+        let expert_count = layer_expert_counts[leading_dense_block_count..trunk_block_count]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(meta_expert_count)
+            .max(1);
+
+        let compact_to_orig = gguf
+            .meta("airig.vocab.compact_to_orig")
+            .and_then(|m| m.as_u32_vec())
+            .unwrap_or_default();
+
         let expert_used_count = req_u32("expert_used_count")?;
         let expert_shared_count = opt_u32(&["expert_shared_count"], 1);
         let n_ff_exp = opt_u32(&["expert_feed_forward_length"], 2048);
@@ -184,7 +243,7 @@ impl Glm5NextHyperParams {
         let expert_weights_norm = opt_bool(&["expert_weights_norm"], true);
         let expert_gating_func = opt_u32(&["expert_gating_func"], 2) as u32;
 
-        let default_clamp = opt_f32(&["swiglu_limit"], 10.0);
+        let default_clamp = opt_f32(&["swiglu_limit"], if is_dsa_arch { 1.0e9 } else { 10.0 });
         let parse_clamp_arr = |suf: &str, fallback: Vec<f32>| -> Vec<f32> {
             let key = format!("{p}.{suf}");
             if let Some(m) = gguf.meta(&key) {
@@ -223,6 +282,8 @@ impl Glm5NextHyperParams {
             key_length_mla,
             value_length_mla,
             rope_dim_count,
+            rope_freq_base,
+            rope_interleave,
             ssm_conv_kernel,
             kda_head_dim,
             kda_gate_lower_bound,
@@ -246,7 +307,27 @@ impl Glm5NextHyperParams {
             expert_gating_func,
             swiglu_clamp_exp,
             swiglu_clamp_shexp,
+            layer_expert_counts,
+            compact_to_orig,
         })
+    }
+
+    #[inline]
+    pub fn layer_expert_count(&self, il: usize) -> usize {
+        if il < self.leading_dense_block_count {
+            0
+        } else {
+            self.layer_expert_counts
+                .get(il)
+                .copied()
+                .unwrap_or(self.expert_count)
+        }
+    }
+
+    pub fn total_trunk_routed_experts(&self) -> usize {
+        (self.leading_dense_block_count..self.trunk_block_count)
+            .map(|il| self.layer_expert_count(il))
+            .sum()
     }
 
     #[inline]

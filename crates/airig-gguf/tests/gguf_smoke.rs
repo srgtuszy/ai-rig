@@ -183,8 +183,21 @@ fn test_quantize_q2_0_and_iq2_s_roundtrip() {
     let mut dec_iq2s = vec![0.0f32; 2048];
     quant::dequantize_row(QuantType::IQ2_S, &iq2s_buf, &mut dec_iq2s);
     let cos_iq2s = cosine_sim(&src, &dec_iq2s);
-    eprintln!("Roundtrip cosine: Q2_0={cos_q2:.4}, IQ2_S={cos_iq2s:.4}");
+
+    let imat: Vec<f32> = (0..2048).map(|i| 1.0 + ((i % 7) as f32) * 0.25).collect();
+    let mut iq2xxs_buf = vec![0u8; QuantType::IQ2_XXS.row_bytes(2048)];
+    quant::quantize_row_iq2_xxs_imatrix(&src, Some(&imat), &mut iq2xxs_buf);
+    let mut dec_iq2xxs = vec![0.0f32; 2048];
+    quant::dequantize_row(QuantType::IQ2_XXS, &iq2xxs_buf, &mut dec_iq2xxs);
+    let cos_iq2xxs = cosine_sim(&src, &dec_iq2xxs);
+    eprintln!(
+        "Roundtrip cosine: Q2_0={cos_q2:.4}, IQ2_S={cos_iq2s:.4}, IQ2_XXS={cos_iq2xxs:.4}"
+    );
     assert!(cos_iq2s > 0.95, "IQ2_S cosine similarity too low: {cos_iq2s}");
+    assert!(
+        cos_iq2xxs > 0.93,
+        "IQ2_XXS cosine similarity too low: {cos_iq2xxs}"
+    );
 
     // Zero block must round-trip cleanly without NaNs
     let zeros = vec![0.0f32; 256];
@@ -343,4 +356,104 @@ fn test_glm5next_hparams_and_glm4_pretokenizer() {
     assert_eq!(ids, vec![4]);
 
     let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn test_imatrix_quant_encoders_and_streaming_writer_roundtrip() {
+    use airig_gguf::quant::{dequantize_row, quantize_row_with_imatrix};
+    use airig_gguf::{MetaValue, PlannedWriteTensor, QuantType, write_gguf_shards_streaming};
+    use std::collections::BTreeMap;
+    use std::io::Write;
+
+    let cols = 512usize;
+    let src: Vec<f32> = (0..cols)
+        .map(|i| {
+            let t = i as f32 * 0.137;
+            0.35 * t.sin() - 0.18 * (2.3 * t).cos() + if i % 37 == 0 { 0.85 } else { 0.0 }
+        })
+        .collect();
+    let imat: Vec<f32> = (0..cols)
+        .map(|i| if i % 37 == 0 { 64.0 } else { 1.0 })
+        .collect();
+
+    let cos_sim = |a: &[f32], b: &[f32]| -> f32 {
+        let mut dot = 0.0f32;
+        let mut na = 0.0f32;
+        let mut nb = 0.0f32;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += x * y;
+            na += x * x;
+            nb += y * y;
+        }
+        dot / (na.sqrt() * nb.sqrt())
+    };
+
+    for (qt, min_cos) in [
+        (QuantType::Q8_0, 0.9995),
+        (QuantType::Q4_K, 0.992),
+        (QuantType::IQ4_NL, 0.991),
+        (QuantType::IQ3_S, 0.980),
+        (QuantType::BF16, 0.9999),
+    ] {
+        let mut qbuf = vec![0u8; qt.row_bytes(cols)];
+        let mut dec = vec![0.0f32; cols];
+        quantize_row_with_imatrix(qt, &src, Some(&imat), &mut qbuf).unwrap();
+        dequantize_row(qt, &qbuf, &mut dec);
+        let c = cos_sim(&src, &dec);
+        println!("imatrix {:?} cosine = {c:.5}", qt);
+        assert!(c >= min_cos, "{:?} cosine {c} < {min_cos}", qt);
+    }
+
+    // Verify multi-shard streaming writer + reopen round-trip
+    let tmp_dir = std::env::temp_dir().join(format!("airig_writer_smoke_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let mut meta = BTreeMap::new();
+    meta.insert(
+        "general.architecture".to_owned(),
+        MetaValue::Str("qwen4exp".to_owned()),
+    );
+    meta.insert("general.alignment".to_owned(), MetaValue::U64(32));
+
+    let mut q_iq3 = vec![0u8; QuantType::IQ3_S.row_bytes(cols)];
+    quantize_row_with_imatrix(QuantType::IQ3_S, &src, Some(&imat), &mut q_iq3).unwrap();
+    let mut q_iq4 = vec![0u8; QuantType::IQ4_NL.row_bytes(cols)];
+    quantize_row_with_imatrix(QuantType::IQ4_NL, &src, None, &mut q_iq4).unwrap();
+
+    let planned = vec![
+        PlannedWriteTensor::new("blk.0.ffn_gate_exps.weight", vec![cols as u64, 1], QuantType::IQ3_S),
+        PlannedWriteTensor::new("token_embd.weight", vec![cols as u64, 1], QuantType::IQ4_NL),
+    ];
+
+    // Force 2 shards by setting max_shard_bytes = 256
+    let paths = write_gguf_shards_streaming(
+        &tmp_dir,
+        "forged_test",
+        &meta,
+        planned,
+        256,
+        32,
+        |pt, w| {
+            let payload = if pt.name.starts_with("blk.0") {
+                &q_iq3[..]
+            } else {
+                &q_iq4[..]
+            };
+            w.write_all(payload).unwrap();
+            Ok(payload.len())
+        },
+    )
+    .unwrap();
+    assert_eq!(paths.len(), 2);
+
+    let reopened = GgufModelSet::open(&paths).unwrap();
+    assert_eq!(reopened.total_tensors(), 2);
+    assert_eq!(
+        reopened.req_tensor("blk.0.ffn_gate_exps.weight").unwrap().as_bytes(),
+        &q_iq3[..]
+    );
+    assert_eq!(
+        reopened.req_tensor("token_embd.weight").unwrap().as_bytes(),
+        &q_iq4[..]
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

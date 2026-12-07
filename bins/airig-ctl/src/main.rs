@@ -1,3 +1,4 @@
+mod forge_cli;
 mod repack_glm5;
 
 use serde_json::{Value, json};
@@ -511,8 +512,14 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("forge") => {
+            if let Err(e) = forge_cli::run_cli(&rest[1..]) {
+                eprintln!("FORGE FAILED: {e}");
+                std::process::exit(1);
+            }
+        }
         _ => {
-            eprintln!("Usage: airig-ctl [--addr 127.0.0.1:8091] <status|models|fork PARENT CHILD|release <--all|SESSION_ID>|chat PROMPT|bench|repack-glm5 --in-dir DIR --out-dir DIR [--max-shard-gb 45] [--keep-down-layers ...] [--overwrite]>");
+            eprintln!("Usage: airig-ctl [--addr 127.0.0.1:8091] <status|models|fork PARENT CHILD|release <--all|SESSION_ID>|chat PROMPT|bench|repack-glm5 ...|forge <build|prune|merge|ingest|verify-rust|re-factory|learn> ...>");
             std::process::exit(2);
         }
     }

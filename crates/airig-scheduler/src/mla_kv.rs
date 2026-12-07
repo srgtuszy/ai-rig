@@ -12,7 +12,10 @@ const SNAPSHOT_HEADER_LEN: usize = 96;
 pub struct LayerMlaGpu {
     pub c_pages: DeviceBuffer<u8>,
     pub c_scales: DeviceBuffer<f32>,
+    pub k_pe_pages: DeviceBuffer<u16>,
     pub kpool_pages: DeviceBuffer<u16>,
+    pub kpe_bytes_per_page: usize,
+    pub kp_bytes_per_page: usize,
 }
 
 impl LayerMlaGpu {
@@ -21,19 +24,46 @@ impl LayerMlaGpu {
         page_size: usize,
         kpool: usize,
         kv_lora_rank: usize,
+        rope_dim_count: usize,
         indexer_head_size: usize,
+        has_indexer: bool,
     ) -> Result<Self, HipError> {
         assert!(page_size > 0 && kpool > 0 && page_size % kpool == 0);
         let pools_per_page = page_size / kpool;
+        let kpe_elems_per_page = page_size * rope_dim_count;
+        let kp_elems_per_page = if has_indexer {
+            pools_per_page * indexer_head_size
+        } else {
+            0
+        };
         Ok(Self {
-            c_pages: DeviceBuffer::alloc(num_pages * page_size * kv_lora_rank)?,
-            c_scales: DeviceBuffer::alloc(num_pages * page_size)?,
-            kpool_pages: DeviceBuffer::alloc(num_pages * pools_per_page * indexer_head_size)?,
+            c_pages: DeviceBuffer::alloc((num_pages * page_size * kv_lora_rank).max(16))?,
+            c_scales: DeviceBuffer::alloc((num_pages * page_size).max(16))?,
+            k_pe_pages: DeviceBuffer::alloc((num_pages * kpe_elems_per_page).max(16))?,
+            kpool_pages: DeviceBuffer::alloc((num_pages * kp_elems_per_page).max(16))?,
+            kpe_bytes_per_page: kpe_elems_per_page * 2,
+            kp_bytes_per_page: kp_elems_per_page * 2,
         })
     }
 
+    #[inline]
+    pub fn page_byte_strides(&self, num_pages: usize) -> (usize, usize, usize, usize) {
+        if num_pages == 0 {
+            return (0, 0, 0, 0);
+        }
+        (
+            self.c_pages.byte_len() / num_pages,
+            self.c_scales.byte_len() / num_pages,
+            self.kpe_bytes_per_page,
+            self.kp_bytes_per_page,
+        )
+    }
+
     pub fn byte_size(&self) -> usize {
-        self.c_pages.byte_len() + self.c_scales.byte_len() + self.kpool_pages.byte_len()
+        self.c_pages.byte_len()
+            + self.c_scales.byte_len()
+            + self.k_pe_pages.byte_len()
+            + self.kpool_pages.byte_len()
     }
 }
 
@@ -129,6 +159,7 @@ pub struct MlaSwarmStatePool {
     pub kpool: usize,
     pub n_mla_layers: usize,
     pub kv_lora_rank: usize,
+    pub rope_dim_count: usize,
     pub indexer_head_size: usize,
     pub n_kda_layers: usize,
     pub kda_elems_per_layer: usize,
@@ -160,14 +191,52 @@ impl MlaSwarmStatePool {
         n_embd: usize,
         num_recr_slots: usize,
     ) -> Result<Self, RadixKvError> {
+        Self::alloc_ext(
+            num_pages,
+            page_size,
+            kpool,
+            n_mla_layers,
+            kv_lora_rank,
+            0,
+            indexer_head_size,
+            &vec![true; n_mla_layers],
+            true,
+            n_kda_layers,
+            kda_elems_per_layer,
+            conv_elems_per_layer,
+            n_embd,
+            num_recr_slots,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_ext(
+        num_pages: usize,
+        page_size: usize,
+        kpool: usize,
+        n_mla_layers: usize,
+        kv_lora_rank: usize,
+        rope_dim_count: usize,
+        indexer_head_size: usize,
+        mla_has_indexer: &[bool],
+        mtp_has_indexer: bool,
+        n_kda_layers: usize,
+        kda_elems_per_layer: usize,
+        conv_elems_per_layer: usize,
+        n_embd: usize,
+        num_recr_slots: usize,
+    ) -> Result<Self, RadixKvError> {
         let mut mla_layers = Vec::with_capacity(n_mla_layers);
-        for _ in 0..n_mla_layers {
+        for i in 0..n_mla_layers {
+            let has_idx = mla_has_indexer.get(i).copied().unwrap_or(true);
             mla_layers.push(LayerMlaGpu::alloc(
                 num_pages,
                 page_size,
                 kpool,
                 kv_lora_rank,
+                rope_dim_count,
                 indexer_head_size,
+                has_idx,
             )?);
         }
         let mtp_mla_layer = LayerMlaGpu::alloc(
@@ -175,7 +244,9 @@ impl MlaSwarmStatePool {
             page_size,
             kpool,
             kv_lora_rank,
+            rope_dim_count,
             indexer_head_size,
+            mtp_has_indexer,
         )?;
         let mut recr_slots = Vec::with_capacity(num_recr_slots);
         for _ in 0..num_recr_slots {
@@ -197,6 +268,7 @@ impl MlaSwarmStatePool {
             kpool,
             n_mla_layers,
             kv_lora_rank,
+            rope_dim_count,
             indexer_head_size,
             n_kda_layers,
             kda_elems_per_layer,
@@ -325,31 +397,44 @@ impl MlaSwarmStatePool {
         let src_u = src_page as usize;
         let dst_u = dst_page as usize;
         for layer in layers {
-            let c_bytes = layer.c_pages.byte_len() / num_pages;
-            let sc_bytes = layer.c_scales.byte_len() / num_pages;
-            let kp_bytes = layer.kpool_pages.byte_len() / num_pages;
+            let (c_bytes, sc_bytes, kpe_bytes, kp_bytes) = layer.page_byte_strides(num_pages);
             unsafe {
-                airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                    (layer.c_pages.as_ptr() as *mut u8).add(dst_u * c_bytes) as *mut _,
-                    layer.c_pages.as_ptr().add(src_u * c_bytes) as *const _,
-                    c_bytes,
-                    airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
-                    stream.handle,
-                ))?;
-                airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                    (layer.c_scales.as_ptr() as *mut u8).add(dst_u * sc_bytes) as *mut _,
-                    (layer.c_scales.as_ptr() as *const u8).add(src_u * sc_bytes) as *const _,
-                    sc_bytes,
-                    airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
-                    stream.handle,
-                ))?;
-                airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                    (layer.kpool_pages.as_ptr() as *mut u8).add(dst_u * kp_bytes) as *mut _,
-                    (layer.kpool_pages.as_ptr() as *const u8).add(src_u * kp_bytes) as *const _,
-                    kp_bytes,
-                    airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
-                    stream.handle,
-                ))?;
+                if c_bytes > 0 {
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        (layer.c_pages.as_ptr() as *mut u8).add(dst_u * c_bytes) as *mut _,
+                        layer.c_pages.as_ptr().add(src_u * c_bytes) as *const _,
+                        c_bytes,
+                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        stream.handle,
+                    ))?;
+                }
+                if sc_bytes > 0 {
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        (layer.c_scales.as_ptr() as *mut u8).add(dst_u * sc_bytes) as *mut _,
+                        (layer.c_scales.as_ptr() as *const u8).add(src_u * sc_bytes) as *const _,
+                        sc_bytes,
+                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        stream.handle,
+                    ))?;
+                }
+                if kpe_bytes > 0 {
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        (layer.k_pe_pages.as_ptr() as *mut u8).add(dst_u * kpe_bytes) as *mut _,
+                        (layer.k_pe_pages.as_ptr() as *const u8).add(src_u * kpe_bytes) as *const _,
+                        kpe_bytes,
+                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        stream.handle,
+                    ))?;
+                }
+                if kp_bytes > 0 {
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        (layer.kpool_pages.as_ptr() as *mut u8).add(dst_u * kp_bytes) as *mut _,
+                        (layer.kpool_pages.as_ptr() as *const u8).add(src_u * kp_bytes) as *const _,
+                        kp_bytes,
+                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        stream.handle,
+                    ))?;
+                }
             }
         }
         Ok(())
@@ -575,19 +660,15 @@ impl MlaSwarmStatePool {
         }
     }
 
-    fn page_byte_strides(&self) -> (usize, usize, usize) {
+    fn page_byte_strides(&self) -> (usize, usize, usize, usize) {
         if self.num_pages == 0 {
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
         }
         let layer = self.mla_layers.first().unwrap_or(&self.mtp_mla_layer);
-        (
-            layer.c_pages.byte_len() / self.num_pages,
-            layer.c_scales.byte_len() / self.num_pages,
-            layer.kpool_pages.byte_len() / self.num_pages,
-        )
+        layer.page_byte_strides(self.num_pages)
     }
 
-    /// Persist tokens, paged FP8 NoPE MLA + BF16 KPool pages, and KDA recurrent slot to NVMe (`AIRS` v2).
+    /// Persist tokens, paged FP8 MLA + RoPE/Indexer pages, and KDA recurrent slot to NVMe (`AIRS` v2).
     pub fn save_session_to_file(
         &self,
         session_id: &str,
@@ -599,8 +680,7 @@ impl MlaSwarmStatePool {
             .get(session_id)
             .ok_or_else(|| RadixKvError::SessionNotFound(session_id.to_owned()))?;
         let slot = &self.recr_slots[s.recr_slot];
-        let (c_b, sc_b, kp_b) = self.page_byte_strides();
-        let per_page_bytes = c_b + sc_b + kp_b;
+        let (c_b, sc_b, kpe_b, kp_b) = self.page_byte_strides();
 
         let kda_b = slot.kda_states.byte_len();
         let conv_b = slot.conv_states.byte_len();
@@ -609,8 +689,19 @@ impl MlaSwarmStatePool {
         let mtp_h_b = slot.mtp_pending_h.byte_len();
 
         let tok_bytes = s.tokens.len() * 4;
-        let kv_total_bytes = s.kv_pages.len() * self.n_mla_layers * per_page_bytes;
-        let mtp_kv_total_bytes = s.mtp_kv_pages.len() * per_page_bytes;
+        let kv_total_bytes: usize = self
+            .mla_layers
+            .iter()
+            .map(|l| {
+                let (lc, lsc, lkpe, lkp) = l.page_byte_strides(self.num_pages);
+                s.kv_pages.len() * (lc + lsc + lkpe + lkp)
+            })
+            .sum();
+        let mtp_per_page = {
+            let (lc, lsc, lkpe, lkp) = self.mtp_mla_layer.page_byte_strides(self.num_pages);
+            lc + lsc + lkpe + lkp
+        };
+        let mtp_kv_total_bytes = s.mtp_kv_pages.len() * mtp_per_page;
         let recr_total_bytes = kda_b + conv_b + tail_ik_b + tail_ig_b + mtp_h_b;
         let total_bytes =
             SNAPSHOT_HEADER_LEN + tok_bytes + kv_total_bytes + mtp_kv_total_bytes + recr_total_bytes;
@@ -633,7 +724,7 @@ impl MlaSwarmStatePool {
         buf[64..68].copy_from_slice(&(mtp_h_b as u32).to_le_bytes());
         buf[68..72].copy_from_slice(&(s.kv_pages.len() as u32).to_le_bytes());
         buf[72..76].copy_from_slice(&(s.mtp_kv_pages.len() as u32).to_le_bytes());
-        buf[76..80].copy_from_slice(&0u32.to_le_bytes());
+        buf[76..80].copy_from_slice(&(kpe_b as u32).to_le_bytes());
         buf[80..88].copy_from_slice(&(s.tokens.len() as u64).to_le_bytes());
         buf[88..96].copy_from_slice(&(s.mtp_seq_len as u64).to_le_bytes());
 
@@ -645,30 +736,44 @@ impl MlaSwarmStatePool {
 
         let copy_layer_page_d2h = |layer: &LayerMlaGpu, page_id: i32, dst: &mut [u8]| -> Result<(), HipError> {
             let pid = page_id as usize;
+            let (lc, lsc, lkpe, lkp) = layer.page_byte_strides(self.num_pages);
+            let mut off = 0usize;
             unsafe {
-                if c_b > 0 {
+                if lc > 0 {
                     airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        dst.as_mut_ptr() as *mut _,
-                        layer.c_pages.as_ptr().add(pid * c_b) as *const _,
-                        c_b,
+                        dst.as_mut_ptr().add(off) as *mut _,
+                        layer.c_pages.as_ptr().add(pid * lc) as *const _,
+                        lc,
                         airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
                         stream.handle,
                     ))?;
+                    off += lc;
                 }
-                if sc_b > 0 {
+                if lsc > 0 {
                     airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        dst.as_mut_ptr().add(c_b) as *mut _,
-                        (layer.c_scales.as_ptr() as *const u8).add(pid * sc_b) as *const _,
-                        sc_b,
+                        dst.as_mut_ptr().add(off) as *mut _,
+                        (layer.c_scales.as_ptr() as *const u8).add(pid * lsc) as *const _,
+                        lsc,
                         airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
                         stream.handle,
                     ))?;
+                    off += lsc;
                 }
-                if kp_b > 0 {
+                if lkpe > 0 {
                     airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        dst.as_mut_ptr().add(c_b + sc_b) as *mut _,
-                        (layer.kpool_pages.as_ptr() as *const u8).add(pid * kp_b) as *const _,
-                        kp_b,
+                        dst.as_mut_ptr().add(off) as *mut _,
+                        (layer.k_pe_pages.as_ptr() as *const u8).add(pid * lkpe) as *const _,
+                        lkpe,
+                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+                        stream.handle,
+                    ))?;
+                    off += lkpe;
+                }
+                if lkp > 0 {
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        dst.as_mut_ptr().add(off) as *mut _,
+                        (layer.kpool_pages.as_ptr() as *const u8).add(pid * lkp) as *const _,
+                        lkp,
                         airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
                         stream.handle,
                     ))?;
@@ -678,14 +783,16 @@ impl MlaSwarmStatePool {
         };
 
         for layer in &self.mla_layers {
+            let (lc, lsc, lkpe, lkp) = layer.page_byte_strides(self.num_pages);
+            let lp_b = lc + lsc + lkpe + lkp;
             for &pid in &s.kv_pages {
-                copy_layer_page_d2h(layer, pid, &mut buf[cur..cur + per_page_bytes])?;
-                cur += per_page_bytes;
+                copy_layer_page_d2h(layer, pid, &mut buf[cur..cur + lp_b])?;
+                cur += lp_b;
             }
         }
         for &pid in &s.mtp_kv_pages {
-            copy_layer_page_d2h(&self.mtp_mla_layer, pid, &mut buf[cur..cur + per_page_bytes])?;
-            cur += per_page_bytes;
+            copy_layer_page_d2h(&self.mtp_mla_layer, pid, &mut buf[cur..cur + mtp_per_page])?;
+            cur += mtp_per_page;
         }
 
         for (dev_ptr, len) in [
@@ -756,10 +863,11 @@ impl MlaSwarmStatePool {
         let snap_mtp_h_b = u32::from_le_bytes(buf[64..68].try_into().unwrap()) as usize;
         let n_kv_pages = u32::from_le_bytes(buf[68..72].try_into().unwrap()) as usize;
         let n_mtp_pages = u32::from_le_bytes(buf[72..76].try_into().unwrap()) as usize;
+        let snap_kpe_b = u32::from_le_bytes(buf[76..80].try_into().unwrap()) as usize;
         let n_tokens = u64::from_le_bytes(buf[80..88].try_into().unwrap()) as usize;
         let mtp_seq_len = u64::from_le_bytes(buf[88..96].try_into().unwrap()) as usize;
 
-        let (c_b, sc_b, kp_b) = self.page_byte_strides();
+        let (c_b, sc_b, kpe_b, kp_b) = self.page_byte_strides();
         let Some(proto_slot) = self.recr_slots.first() else {
             return Err(RadixKvError::OutOfRecurrentSlots(0));
         };
@@ -770,6 +878,7 @@ impl MlaSwarmStatePool {
             || snap_idx_head != self.indexer_head_size
             || snap_c_b != c_b
             || snap_sc_b != sc_b
+            || snap_kpe_b != kpe_b
             || snap_kp_b != kp_b
             || snap_kda_b != proto_slot.kda_states.byte_len()
             || snap_conv_b != proto_slot.conv_states.byte_len()
@@ -780,11 +889,22 @@ impl MlaSwarmStatePool {
             return Err(RadixKvError::InvalidSnapshot("model/pool geometry mismatch".into()));
         }
 
-        let per_page_bytes = c_b + sc_b + kp_b;
+        let kv_expected_bytes: usize = self
+            .mla_layers
+            .iter()
+            .map(|l| {
+                let (lc, lsc, lkpe, lkp) = l.page_byte_strides(self.num_pages);
+                n_kv_pages.saturating_mul(lc + lsc + lkpe + lkp)
+            })
+            .sum();
+        let mtp_per_page = {
+            let (lc, lsc, lkpe, lkp) = self.mtp_mla_layer.page_byte_strides(self.num_pages);
+            lc + lsc + lkpe + lkp
+        };
         let expected_len = SNAPSHOT_HEADER_LEN
             .checked_add(n_tokens.saturating_mul(4))
-            .and_then(|x| x.checked_add(n_kv_pages.saturating_mul(self.n_mla_layers).saturating_mul(per_page_bytes)))
-            .and_then(|x| x.checked_add(n_mtp_pages.saturating_mul(per_page_bytes)))
+            .and_then(|x| x.checked_add(kv_expected_bytes))
+            .and_then(|x| x.checked_add(n_mtp_pages.saturating_mul(mtp_per_page)))
             .and_then(|x| x.checked_add(snap_kda_b + snap_conv_b + snap_tail_ik_b + snap_tail_ig_b + snap_mtp_h_b))
             .ok_or_else(|| RadixKvError::InvalidSnapshot("size overflow".into()))?;
         if buf.len() != expected_len {
@@ -830,30 +950,44 @@ impl MlaSwarmStatePool {
 
         let copy_layer_page_h2d = |layer: &LayerMlaGpu, page_id: i32, src: &[u8]| -> Result<(), HipError> {
             let pid = page_id as usize;
+            let (lc, lsc, lkpe, lkp) = layer.page_byte_strides(self.num_pages);
+            let mut off = 0usize;
             unsafe {
-                if c_b > 0 {
+                if lc > 0 {
                     airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        (layer.c_pages.as_ptr() as *mut u8).add(pid * c_b) as *mut _,
-                        src.as_ptr() as *const _,
-                        c_b,
+                        (layer.c_pages.as_ptr() as *mut u8).add(pid * lc) as *mut _,
+                        src.as_ptr().add(off) as *const _,
+                        lc,
                         airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
                         stream.handle,
                     ))?;
+                    off += lc;
                 }
-                if sc_b > 0 {
+                if lsc > 0 {
                     airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        (layer.c_scales.as_ptr() as *mut u8).add(pid * sc_b) as *mut _,
-                        src.as_ptr().add(c_b) as *const _,
-                        sc_b,
+                        (layer.c_scales.as_ptr() as *mut u8).add(pid * lsc) as *mut _,
+                        src.as_ptr().add(off) as *const _,
+                        lsc,
                         airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
                         stream.handle,
                     ))?;
+                    off += lsc;
                 }
-                if kp_b > 0 {
+                if lkpe > 0 {
                     airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        (layer.kpool_pages.as_ptr() as *mut u8).add(pid * kp_b) as *mut _,
-                        src.as_ptr().add(c_b + sc_b) as *const _,
-                        kp_b,
+                        (layer.k_pe_pages.as_ptr() as *mut u8).add(pid * lkpe) as *mut _,
+                        src.as_ptr().add(off) as *const _,
+                        lkpe,
+                        airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
+                        stream.handle,
+                    ))?;
+                    off += lkpe;
+                }
+                if lkp > 0 {
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        (layer.kpool_pages.as_ptr() as *mut u8).add(pid * lkp) as *mut _,
+                        src.as_ptr().add(off) as *const _,
+                        lkp,
                         airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
                         stream.handle,
                     ))?;
@@ -864,14 +998,16 @@ impl MlaSwarmStatePool {
 
         let upload_res = (|| -> Result<(), HipError> {
             for layer in &self.mla_layers {
+                let (lc, lsc, lkpe, lkp) = layer.page_byte_strides(self.num_pages);
+                let lp_b = lc + lsc + lkpe + lkp;
                 for &pid in &kv_pages {
-                    copy_layer_page_h2d(layer, pid, &buf[cur..cur + per_page_bytes])?;
-                    cur += per_page_bytes;
+                    copy_layer_page_h2d(layer, pid, &buf[cur..cur + lp_b])?;
+                    cur += lp_b;
                 }
             }
             for &pid in &mtp_kv_pages {
-                copy_layer_page_h2d(&self.mtp_mla_layer, pid, &buf[cur..cur + per_page_bytes])?;
-                cur += per_page_bytes;
+                copy_layer_page_h2d(&self.mtp_mla_layer, pid, &buf[cur..cur + mtp_per_page])?;
+                cur += mtp_per_page;
             }
             let slot = &mut self.recr_slots[recr_slot];
             for (dev_ptr, len) in [

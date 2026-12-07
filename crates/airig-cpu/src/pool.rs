@@ -270,6 +270,25 @@ fn worker_loop(shared: Arc<Shared>, _worker_idx: usize) {
     }
 }
 
+/// Pin the engine host dispatch thread strictly to logical CPU 0 during small-batch decode
+/// (leaving CPU 8 for GPU MSI IRQ and physical cores 1..=7 for `PinnedPool` AVX-512 workers).
+pub fn pin_host_dispatch_thread() -> bool {
+    pin_current_thread(0)
+}
+
+/// Restore full logical CPU affinity (`0..16`) during large-chunk prefill so `ColdMoeGpu` `host_fn`
+/// packing does not contend with Core 0's SMT sibling (`CPU 8` GPU MSI IRQ).
+pub fn unpin_host_dispatch_thread() -> bool {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for c in 0..16 {
+            libc::CPU_SET(c, &mut set);
+        }
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
 fn pin_current_thread(cpu_id: usize) -> bool {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();

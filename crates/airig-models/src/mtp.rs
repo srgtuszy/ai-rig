@@ -52,6 +52,7 @@ struct MtpScratch {
 impl MtpScratch {
     fn alloc(
         hp: &Qwen4ExpHyperParams,
+        mtp_expert_count: usize,
         max_t: usize,
         max_kv_pages: usize,
     ) -> Result<(Self, usize), ModelError> {
@@ -67,7 +68,7 @@ impl MtpScratch {
             tok_emb: DeviceBuffer::alloc(max_t * hp.n_embd)?,
             res_hc: DeviceBuffer::alloc(max_t * hc_dim)?,
             xn: DeviceBuffer::alloc(max_t * hc_dim.max(2 * hp.n_ff_shexp))?,
-            lo: DeviceBuffer::alloc(max_t * hp.hc_low_rank)?,
+            lo: DeviceBuffer::alloc(max_t * hp.hc_low_rank.max(1))?,
             hc_gate: DeviceBuffer::alloc(max_t * hc_dim.max(hp.n_embd))?,
             cur: DeviceBuffer::alloc(max_t * hp.n_embd)?,
             inject: DeviceBuffer::alloc(max_t * hp.hc_count)?,
@@ -75,11 +76,11 @@ impl MtpScratch {
             q_tmp: DeviceBuffer::alloc(dec_t * q_dim)?,
             z_gate: DeviceBuffer::alloc(dec_t * q_dim)?,
             attn_out: DeviceBuffer::alloc(dec_t * q_dim)?,
-            router_logits: DeviceBuffer::alloc(dec_t * hp.expert_count)?,
+            router_logits: DeviceBuffer::alloc(dec_t * mtp_expert_count)?,
             top_idx: DeviceBuffer::alloc(dec_t * hp.expert_used_count)?,
             top_wts: DeviceBuffer::alloc(dec_t * hp.expert_used_count)?,
-            act_slots: DeviceBuffer::alloc(hp.expert_count)?,
-            bkt_offs: DeviceBuffer::alloc(hp.expert_count + 1)?,
+            act_slots: DeviceBuffer::alloc(mtp_expert_count)?,
+            bkt_offs: DeviceBuffer::alloc(mtp_expert_count + 1)?,
             bkt_assigns: DeviceBuffer::alloc(dec_t * hp.expert_used_count)?,
             d_n_act: DeviceBuffer::alloc(1)?,
             d_miss: DeviceBuffer::alloc(1)?,
@@ -494,7 +495,8 @@ impl MtpDraftEngine {
         let rb_d = ffn_down_exps.qt.row_bytes(hp.n_ff_exp);
         let down_exp_stride = hp.n_embd * rb_d;
 
-        let e2s_host: Vec<i32> = (0..hp.expert_count as i32).collect();
+        let mtp_expert_count = ffn_gate.ne1;
+        let e2s_host: Vec<i32> = (0..mtp_expert_count as i32).collect();
         let exp_to_slot = DeviceBuffer::from_slice(&e2s_host, stream)?;
 
         let shexp_gate_inp = GpuTensor::upload_staged(
@@ -538,7 +540,12 @@ impl MtpDraftEngine {
         let mut selected = vec![false; hp.vocab_size];
         let mut compact_ids: Vec<i32> = Vec::with_capacity(cap);
         for id in 0..hp.vocab_size {
-            if (id >= 248_000 || id as u32 == vocab.eos_id) && compact_ids.len() < cap {
+            let orig_id = hp
+                .compact_to_orig
+                .get(id)
+                .copied()
+                .unwrap_or(id as u32) as usize;
+            if (orig_id >= 248_000 || id as u32 == vocab.eos_id) && compact_ids.len() < cap {
                 selected[id] = true;
                 compact_ids.push(id as i32);
             }
@@ -626,7 +633,7 @@ impl MtpDraftEngine {
         let draft_logits = DeviceBuffer::<f32>::alloc(n_draft)?;
 
         let max_t = 16usize;
-        let (mut scratch, scratch_bytes) = MtpScratch::alloc(hp, max_t, max_kv_pages)?;
+        let (mut scratch, scratch_bytes) = MtpScratch::alloc(hp, mtp_expert_count, max_t, max_kv_pages)?;
         scratch.q_full.zero_async(stream)?;
 
         let weight_bytes = pre_fc_norm_embd.buf.byte_len()
@@ -667,7 +674,7 @@ impl MtpDraftEngine {
             nh: hp.n_head,
             nh_kv: hp.n_head_kv,
             hd: hp.key_length,
-            expert_count: hp.expert_count,
+            expert_count: mtp_expert_count,
             top_k: hp.expert_used_count,
             n_ff_exp: hp.n_ff_exp,
             vocab_size: hp.vocab_size,

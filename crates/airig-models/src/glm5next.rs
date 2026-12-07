@@ -1,7 +1,8 @@
-use crate::common::{GpuTensor, ModelError};
+use crate::common::{GpuTensor, ModelError, ReapLayerProfile, build_think_token_mask};
+use crate::lora::{GpuLoraPair, GpuLoraRegistry, LayerLoraSlots};
 use crate::qwen4exp::{BatchPrefillReq, EngineConfig, EngineStats, GenerationStats, SamplingParams, SwarmStepItem, SwarmStepOutput};
 use airig_cpu::{
-    ExpertRankEntry, PinnedPool, load_expert_rank_table,
+    ExpertRankEntry, PinnedPool, load_expert_rank_table, load_expert_rank_table_header,
     moe_ffn_cpu_missed_ext_clamped, moe_ffn_cpu_sparse_compact_with_host_clamped,
     save_expert_rank_table,
 };
@@ -132,6 +133,8 @@ impl GlmCpuMoeRef {
 struct GlmCalibStats {
     counts: Vec<[u64; 512]>,
     weights: Vec<[f64; 512]>,
+    think_weights: Vec<[f64; 512]>,
+    think_mask: Vec<bool>,
 }
 
 struct GlmKdaWeights {
@@ -179,8 +182,8 @@ struct GlmIndexerWeights {
     k_norm_w: GpuTensor,
     k_norm_b: GpuTensor,
     proj: GpuTensor,
-    kpool_ape: GpuTensor,
-    kpool_gate: GpuTensor,
+    kpool_ape: Option<GpuTensor>,
+    kpool_gate: Option<GpuTensor>,
 }
 
 impl GlmIndexerWeights {
@@ -190,8 +193,8 @@ impl GlmIndexerWeights {
             + self.k_norm_w.buf.byte_len()
             + self.k_norm_b.buf.byte_len()
             + self.proj.buf.byte_len()
-            + self.kpool_ape.buf.byte_len()
-            + self.kpool_gate.buf.byte_len()
+            + self.kpool_ape.as_ref().map_or(0, |t| t.buf.byte_len())
+            + self.kpool_gate.as_ref().map_or(0, |t| t.buf.byte_len())
     }
 }
 
@@ -254,14 +257,29 @@ enum GlmFfnWeights {
     },
 }
 
-struct GlmLayerWeights {
+struct GlmMhcWeights {
     hc_attn_fn: GpuTensor,
     hc_attn_scale: GpuTensor,
     hc_attn_base: GpuTensor,
-    attn_norm: GpuTensor,
     hc_ffn_fn: GpuTensor,
     hc_ffn_scale: GpuTensor,
     hc_ffn_base: GpuTensor,
+}
+
+impl GlmMhcWeights {
+    fn byte_len(&self) -> usize {
+        self.hc_attn_fn.buf.byte_len()
+            + self.hc_attn_scale.buf.byte_len()
+            + self.hc_attn_base.buf.byte_len()
+            + self.hc_ffn_fn.buf.byte_len()
+            + self.hc_ffn_scale.buf.byte_len()
+            + self.hc_ffn_base.buf.byte_len()
+    }
+}
+
+struct GlmLayerWeights {
+    mhc: Option<GlmMhcWeights>,
+    attn_norm: GpuTensor,
     ffn_norm: GpuTensor,
     attn: GlmAttnWeights,
     ffn: GlmFfnWeights,
@@ -334,6 +352,7 @@ impl GlmColdMoeGpu {
         kda_snaps_bytes: usize,
         work1_bytes: usize,
         work1_alias_off: usize,
+        need_cold_slots: bool,
     ) -> Result<Self, HipError> {
         let mut max_sum_eb = 1usize;
         for &(_, _, _, sum_eb) in layer_exp_bytes {
@@ -347,8 +366,9 @@ impl GlmColdMoeGpu {
             / max_sum_eb)
             .max(1);
         let slot_bytes = (hdr_bytes + batch_exps * max_sum_eb).div_ceil(256) * 256;
-        let can_alias = kda_snaps_bytes >= 10 * slot_bytes
-            && work1_bytes.saturating_sub(work1_alias_off) >= 6 * slot_bytes;
+        let can_alias = !need_cold_slots
+            || (kda_snaps_bytes >= 10 * slot_bytes
+                && work1_bytes.saturating_sub(work1_alias_off) >= 6 * slot_bytes);
         let (buf0, extra_bufs) = if can_alias {
             (DeviceBuffer::alloc(16)?, None)
         } else {
@@ -447,6 +467,8 @@ struct GlmScratch {
     lo: DeviceBuffer<f32>,
     beta: DeviceBuffer<f32>,
     qr: DeviceBuffer<f32>,
+    q_pe: DeviceBuffer<f32>,
+    kv_mqa_raw: DeviceBuffer<f32>,
     kv_cmpr: DeviceBuffer<f32>,
     iq: DeviceBuffer<f32>,
     ik: DeviceBuffer<f32>,
@@ -487,12 +509,18 @@ struct GlmScratch {
 }
 
 impl GlmScratch {
-    fn alloc(hp: &Glm5NextHyperParams, max_t: usize, max_kv_pages: usize) -> Result<Self, ModelError> {
+    fn alloc(
+        hp: &Glm5NextHyperParams,
+        max_t: usize,
+        max_kv_pages: usize,
+        page_size: usize,
+    ) -> Result<Self, ModelError> {
         let hc_dim = hp.hc_count * hp.n_embd;
         let hc_mix_dim = ((2 + hp.hc_count) * hp.hc_count).max(hp.n_head);
         let kda_d = hp.n_head * hp.kda_head_dim;
         let q_abs_dim = hp.n_head * hp.kv_lora_rank;
         let work0_cols = q_abs_dim
+            .max(hp.n_head * hp.key_length_mla)
             .max(hp.expert_used_count * hp.n_ff_exp)
             .max(4 * kda_d);
         let work1_cols = q_abs_dim
@@ -513,11 +541,23 @@ impl GlmScratch {
             .take(hp.trunk_block_count)
             .any(|&f| !f);
         let sel_rows = if has_shared_idx { max_t } else { INDEXER_CHUNK_T };
-        let score_stride = (max_kv_pages * hp.indexer_kpool).max(top_k_pools * 2).max(64);
+        let items_per_page = (page_size / hp.indexer_kpool).max(1);
+        let score_stride = (max_kv_pages * items_per_page)
+            .max(top_k_pools * 2)
+            .max(hp.indexer_top_k * 2)
+            .max(64);
         let max_out_logits = 16usize;
         let meta_cap = 4 * max_t + 32 * max_kv_pages.max(64);
         let xfer_len = 1 + 2 * CPU_MOE_MAX_T * hp.expert_used_count;
         let sparse_cap = max_t.max(128);
+
+        let max_exp = hp
+            .layer_expert_counts
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(hp.expert_count)
+            .max(hp.expert_count);
 
         Ok(Self {
             res_hc: DeviceBuffer::alloc(max_t * hc_dim)?,
@@ -532,6 +572,14 @@ impl GlmScratch {
             lo: DeviceBuffer::alloc(max_t * 128)?,
             beta: DeviceBuffer::alloc(max_t * hp.n_head)?,
             qr: DeviceBuffer::alloc(max_t * hp.q_lora_rank)?,
+            q_pe: DeviceBuffer::alloc((max_t * hp.n_head * hp.rope_dim_count).max(16))?,
+            kv_mqa_raw: DeviceBuffer::alloc(
+                if hp.rope_dim_count > 0 {
+                    max_t * (hp.kv_lora_rank + hp.rope_dim_count)
+                } else {
+                    16
+                },
+            )?,
             kv_cmpr: DeviceBuffer::alloc(max_t * hp.kv_lora_rank)?,
             iq: DeviceBuffer::alloc(max_t * hp.indexer_n_head * hp.indexer_head_size)?,
             ik: DeviceBuffer::alloc(max_t * hp.indexer_head_size)?,
@@ -542,11 +590,11 @@ impl GlmScratch {
             max_sel,
             sel_indices: DeviceBuffer::alloc(sel_rows * max_sel)?,
             sel_counts: DeviceBuffer::alloc(sel_rows)?,
-            router_logits: DeviceBuffer::alloc(max_t * hp.expert_count)?,
+            router_logits: DeviceBuffer::alloc(max_t * max_exp)?,
             top_idx: DeviceBuffer::alloc(max_t * hp.expert_used_count)?,
             top_wts: DeviceBuffer::alloc(max_t * hp.expert_used_count)?,
-            act_slots: DeviceBuffer::alloc(hp.expert_count.max(512))?,
-            bkt_offs: DeviceBuffer::alloc(hp.expert_count.max(512) + 1)?,
+            act_slots: DeviceBuffer::alloc(max_exp.max(512))?,
+            bkt_offs: DeviceBuffer::alloc(max_exp.max(512) + 1)?,
             bkt_assigns: DeviceBuffer::alloc(max_t * hp.expert_used_count)?,
             d_n_act: DeviceBuffer::alloc(1)?,
             d_miss: DeviceBuffer::alloc(1)?,
@@ -594,6 +642,8 @@ impl GlmScratch {
             + self.lo.byte_len()
             + self.beta.byte_len()
             + self.qr.byte_len()
+            + self.q_pe.byte_len()
+            + self.kv_mqa_raw.byte_len()
             + self.kv_cmpr.byte_len()
             + self.iq.byte_len()
             + self.ik.byte_len()
@@ -672,7 +722,9 @@ impl GlmMtpEngine {
         let eh_ref = gguf.req_tensor(&format!("{p}.nextn.eh_proj.weight"))?;
         let (fc_embd, fc_hidden) = upload_split_eh_proj(&eh_ref, staging, stream)?;
         let attn_norm = GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.attn_norm.weight"))?, staging, stream)?;
-        let mla = load_mla_weights(gguf, il, tail_slot, tail_slot, true, staging, stream)?;
+        let mtp_has_idx = gguf.tensor(&format!("{p}.indexer.attn_q_b.weight")).is_some()
+            || gguf.tensor(&format!("{p}.indexer.wq_b.weight")).is_some();
+        let mla = load_mla_weights(gguf, hp, il, tail_slot, tail_slot, mtp_has_idx, staging, stream)?;
         let ffn_norm = GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_norm.weight"))?, staging, stream)?;
         let ffn_gate_inp = GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_gate_inp.weight"))?, staging, stream)?;
         let exp_probs_b = upload_any_staged(
@@ -691,7 +743,8 @@ impl GlmMtpEngine {
         let moe_gate_stride = hp.n_ff_exp * moe_gate.qt.row_bytes(hp.n_embd);
         let moe_up_stride = hp.n_ff_exp * moe_up.qt.row_bytes(hp.n_embd);
         let moe_down_stride = hp.n_embd * moe_down.qt.row_bytes(hp.n_ff_exp);
-        let e2s_vec: Vec<i32> = (0..hp.expert_count as i32).collect();
+        let mtp_n_exp = ffn_gate_inp.ne1;
+        let e2s_vec: Vec<i32> = (0..mtp_n_exp as i32).collect();
         let all_gpu_e2s = DeviceBuffer::from_slice(&e2s_vec, stream)?;
 
         let ffn_gate_shexp = GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_gate_shexp.weight"))?, staging, stream)?;
@@ -699,13 +752,14 @@ impl GlmMtpEngine {
         let ffn_down_shexp = GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_down_shexp.weight"))?, staging, stream)?;
         let shared_head_norm = gguf
             .tensor(&format!("{p}.nextn.shared_head_norm.weight"))
+            .or_else(|| gguf.tensor(&format!("{p}.shared_head.norm.weight")))
             .map(|tr| GpuTensor::upload_staged(&tr, staging, stream))
             .transpose()?;
 
-        let tail_len = hp.indexer_kpool.saturating_sub(1).max(1) * hp.indexer_head_size;
+        let tail_len = hp.indexer_kpool.saturating_sub(1) * hp.indexer_head_size;
         let meta_cap = 4 * MAX_BATCH_SEQS * 2048 + MAX_BATCH_SEQS * max_kv_pages.max(64);
-        let step0_tail_ik = DeviceBuffer::alloc(MAX_BATCH_SEQS * tail_len)?;
-        let step0_tail_ig = DeviceBuffer::alloc(MAX_BATCH_SEQS * tail_len)?;
+        let step0_tail_ik = DeviceBuffer::alloc((MAX_BATCH_SEQS * tail_len).max(16))?;
+        let step0_tail_ig = DeviceBuffer::alloc((MAX_BATCH_SEQS * tail_len).max(16))?;
         let d_tok_emb = DeviceBuffer::alloc(hp.n_embd)?;
         let d_e_norm = DeviceBuffer::alloc(hp.n_embd)?;
         let d_h_norm = DeviceBuffer::alloc(hp.n_embd)?;
@@ -939,16 +993,43 @@ impl GlmMtpEngine {
                 eps_rms,
             )?;
 
-            k.gemm_quant(
-                stream,
-                self.mla.kv_a_mqa.as_u8_ptr(),
-                scratch.cur_norm.as_ptr(),
-                scratch.kv_cmpr.as_mut_ptr(),
-                self.mla.kv_a_mqa.ne1 as i32,
-                self.mla.kv_a_mqa.ne0 as i32,
-                self.mla.kv_a_mqa.qt,
-                cnt_u,
-            )?;
+            if hp.rope_dim_count > 0 {
+                k.gemm_quant(
+                    stream,
+                    self.mla.kv_a_mqa.as_u8_ptr(),
+                    scratch.cur_norm.as_ptr(),
+                    scratch.kv_mqa_raw.as_mut_ptr(),
+                    self.mla.kv_a_mqa.ne1 as i32,
+                    self.mla.kv_a_mqa.ne0 as i32,
+                    self.mla.kv_a_mqa.qt,
+                    cnt_u,
+                )?;
+                k.mla_split_kv_rope_append(
+                    stream,
+                    scratch.kv_mqa_raw.as_ptr(),
+                    scratch.kv_cmpr.as_mut_ptr(),
+                    state_pool.mtp_mla_layer.k_pe_pages.as_mut_ptr(),
+                    d_pids,
+                    d_poffs,
+                    kv_rank,
+                    hp.rope_dim_count as i32,
+                    pg_sz,
+                    cur_pos as i32,
+                    hp.rope_freq_base,
+                    cnt_i,
+                )?;
+            } else {
+                k.gemm_quant(
+                    stream,
+                    self.mla.kv_a_mqa.as_u8_ptr(),
+                    scratch.cur_norm.as_ptr(),
+                    scratch.kv_cmpr.as_mut_ptr(),
+                    self.mla.kv_a_mqa.ne1 as i32,
+                    self.mla.kv_a_mqa.ne0 as i32,
+                    self.mla.kv_a_mqa.qt,
+                    cnt_u,
+                )?;
+            }
             k.rmsnorm_grouped(
                 stream,
                 scratch.kv_cmpr.as_ptr(),
@@ -992,32 +1073,51 @@ impl GlmMtpEngine {
                     cnt_i,
                     eps_ln,
                 )?;
-                k.gemm_quant(
-                    stream,
-                    idx_w.kpool_gate.as_u8_ptr(),
-                    scratch.cur_norm.as_ptr(),
-                    scratch.ig.as_mut_ptr(),
-                    idx_w.kpool_gate.ne1 as i32,
-                    idx_w.kpool_gate.ne0 as i32,
-                    idx_w.kpool_gate.qt,
-                    cnt_u,
-                )?;
-                let tail_off = self.mla.tail_slot * self.tail_len;
-                let rslot = &mut state_pool.recr_slots[recr_slot];
-                k.kpool_compress_append(
-                    stream,
-                    scratch.ik.as_ptr(),
-                    scratch.ig.as_ptr(),
-                    idx_w.kpool_ape.as_f32_ptr(),
-                    d_pids,
-                    cur_pos as i32,
-                    cnt_i,
-                    idx_k_dim,
-                    pg_sz,
-                    unsafe { rslot.kpool_tail_ik.as_mut_ptr().add(tail_off) },
-                    unsafe { rslot.kpool_tail_ig.as_mut_ptr().add(tail_off) },
-                    state_pool.mtp_mla_layer.kpool_pages.as_mut_ptr(),
-                )?;
+                if hp.indexer_kpool == 1 {
+                    // Rotate `ik` (`0..rope_dim`) and write directly to `mtp_mla_layer.kpool_pages` (`n_idx_head = 0` skips `iq` rotation)
+                    k.dsa_idx_rope_append(
+                        stream,
+                        scratch.iq.as_mut_ptr(),
+                        scratch.ik.as_ptr(),
+                        state_pool.mtp_mla_layer.kpool_pages.as_mut_ptr(),
+                        d_pids,
+                        d_poffs,
+                        0,
+                        idx_k_dim,
+                        hp.rope_dim_count as i32,
+                        pg_sz,
+                        cur_pos as i32,
+                        hp.rope_freq_base,
+                        cnt_i,
+                    )?;
+                } else if let (Some(kpool_gate), Some(kpool_ape)) = (&idx_w.kpool_gate, &idx_w.kpool_ape) {
+                    k.gemm_quant(
+                        stream,
+                        kpool_gate.as_u8_ptr(),
+                        scratch.cur_norm.as_ptr(),
+                        scratch.ig.as_mut_ptr(),
+                        kpool_gate.ne1 as i32,
+                        kpool_gate.ne0 as i32,
+                        kpool_gate.qt,
+                        cnt_u,
+                    )?;
+                    let tail_off = self.mla.tail_slot * self.tail_len;
+                    let rslot = &mut state_pool.recr_slots[recr_slot];
+                    k.kpool_compress_append(
+                        stream,
+                        scratch.ik.as_ptr(),
+                        scratch.ig.as_ptr(),
+                        kpool_ape.as_f32_ptr(),
+                        d_pids,
+                        cur_pos as i32,
+                        cnt_i,
+                        idx_k_dim,
+                        pg_sz,
+                        unsafe { rslot.kpool_tail_ik.as_mut_ptr().add(tail_off) },
+                        unsafe { rslot.kpool_tail_ig.as_mut_ptr().add(tail_off) },
+                        state_pool.mtp_mla_layer.kpool_pages.as_mut_ptr(),
+                    )?;
+                }
             }
             c0 += cnt;
         }
@@ -1068,7 +1168,7 @@ impl GlmMtpEngine {
         let max_sel = scratch.max_sel as i32;
         let kq_scale = 1.0f32 / (hp.key_length_mla as f32).sqrt();
         let w_scale = 1.0f32 / ((hp.indexer_n_head * hp.indexer_head_size) as f32).sqrt();
-        let n_exp = hp.expert_count as i32;
+        let n_exp = self.ffn_gate_inp.ne1 as i32;
         let top_k = hp.expert_used_count as i32;
         let n_ff = hp.n_ff_exp as i32;
 
@@ -1123,25 +1223,72 @@ impl GlmMtpEngine {
 
             k.rmsnorm_grouped(stream, self.d_inp_sa.as_ptr(), self.attn_norm.as_f32_ptr(), self.d_cur_norm.as_mut_ptr(), 1, n_embd_i, 1, eps_rms)?;
 
-            // Full NoPE MLA + KPool attention on `mtp_mla_layer`
+            // MLA + Indexer attention on `mtp_mla_layer`
             k.gemm_quant(stream, self.mla.q_a.as_u8_ptr(), self.d_cur_norm.as_ptr(), scratch.qr.as_mut_ptr(), q_lora, n_embd_i, self.mla.q_a.qt, 1)?;
             k.rmsnorm_grouped(stream, scratch.qr.as_ptr(), self.mla.q_a_norm.as_f32_ptr(), scratch.qr.as_mut_ptr(), 1, q_lora, 1, eps_rms)?;
-            k.gemm_quant(stream, self.mla.q_b.as_u8_ptr(), scratch.qr.as_ptr(), scratch.work1.as_mut_ptr(), n_head * d_qk, q_lora, self.mla.q_b.qt, 1)?;
-            let kb_rb = self.mla.k_b.qt.row_bytes(hp.key_length_mla);
-            k.batched_head_gemm_quant(
-                stream,
-                self.mla.k_b.as_u8_ptr(),
-                scratch.work1.as_ptr(),
-                scratch.work0.as_mut_ptr(),
-                1,
-                n_head,
-                kv_lora,
-                d_qk,
-                hp.kv_lora_rank * kb_rb,
-                kb_rb,
-                self.mla.k_b.qt,
-            )?;
-            k.gemm_quant(stream, self.mla.kv_a_mqa.as_u8_ptr(), self.d_cur_norm.as_ptr(), scratch.kv_cmpr.as_mut_ptr(), kv_lora, n_embd_i, self.mla.kv_a_mqa.qt, 1)?;
+            if hp.rope_dim_count > 0 {
+                let rope_dim_i = hp.rope_dim_count as i32;
+                let d_nope_i = d_qk - rope_dim_i;
+                k.gemm_quant(stream, self.mla.q_b.as_u8_ptr(), scratch.qr.as_ptr(), scratch.work0.as_mut_ptr(), n_head * d_qk, q_lora, self.mla.q_b.qt, 1)?;
+                k.mla_q_split_rope_interleave(
+                    stream,
+                    scratch.work0.as_ptr(),
+                    scratch.work1.as_mut_ptr(),
+                    scratch.q_pe.as_mut_ptr(),
+                    n_head,
+                    d_nope_i,
+                    rope_dim_i,
+                    s_pos as i32,
+                    hp.rope_freq_base,
+                    1,
+                )?;
+                let kb_rb = self.mla.k_b.qt.row_bytes(d_nope_i as usize);
+                k.batched_head_gemm_quant(
+                    stream,
+                    self.mla.k_b.as_u8_ptr(),
+                    scratch.work1.as_ptr(),
+                    scratch.work0.as_mut_ptr(),
+                    1,
+                    n_head,
+                    kv_lora,
+                    d_nope_i,
+                    hp.kv_lora_rank * kb_rb,
+                    kb_rb,
+                    self.mla.k_b.qt,
+                )?;
+                k.gemm_quant(stream, self.mla.kv_a_mqa.as_u8_ptr(), self.d_cur_norm.as_ptr(), scratch.kv_mqa_raw.as_mut_ptr(), kv_lora + rope_dim_i, n_embd_i, self.mla.kv_a_mqa.qt, 1)?;
+                k.mla_split_kv_rope_append(
+                    stream,
+                    scratch.kv_mqa_raw.as_ptr(),
+                    scratch.kv_cmpr.as_mut_ptr(),
+                    state_pool.mtp_mla_layer.k_pe_pages.as_mut_ptr(),
+                    d_pid_p,
+                    d_poff_p,
+                    kv_lora,
+                    rope_dim_i,
+                    pg_sz,
+                    s_pos as i32,
+                    hp.rope_freq_base,
+                    1,
+                )?;
+            } else {
+                k.gemm_quant(stream, self.mla.q_b.as_u8_ptr(), scratch.qr.as_ptr(), scratch.work1.as_mut_ptr(), n_head * d_qk, q_lora, self.mla.q_b.qt, 1)?;
+                let kb_rb = self.mla.k_b.qt.row_bytes(hp.key_length_mla);
+                k.batched_head_gemm_quant(
+                    stream,
+                    self.mla.k_b.as_u8_ptr(),
+                    scratch.work1.as_ptr(),
+                    scratch.work0.as_mut_ptr(),
+                    1,
+                    n_head,
+                    kv_lora,
+                    d_qk,
+                    hp.kv_lora_rank * kb_rb,
+                    kb_rb,
+                    self.mla.k_b.qt,
+                )?;
+                k.gemm_quant(stream, self.mla.kv_a_mqa.as_u8_ptr(), self.d_cur_norm.as_ptr(), scratch.kv_cmpr.as_mut_ptr(), kv_lora, n_embd_i, self.mla.kv_a_mqa.qt, 1)?;
+            }
             k.rmsnorm_grouped(stream, scratch.kv_cmpr.as_ptr(), self.mla.kv_a_norm.as_f32_ptr(), scratch.kv_cmpr.as_mut_ptr(), 1, kv_lora, 1, eps_rms)?;
             k.mla_kv_fp8_append(
                 stream,
@@ -1163,60 +1310,96 @@ impl GlmMtpEngine {
                 k.gemm_quant(stream, idx_w.attn_q_b.as_u8_ptr(), scratch.qr.as_ptr(), scratch.iq.as_mut_ptr(), n_idx_h * idx_dim, q_lora, idx_w.attn_q_b.qt, 1)?;
                 k.gemm_quant(stream, idx_w.attn_k.as_u8_ptr(), self.d_cur_norm.as_ptr(), scratch.ik.as_mut_ptr(), idx_dim, n_embd_i, idx_w.attn_k.qt, 1)?;
                 k.layernorm(stream, scratch.ik.as_ptr(), idx_w.k_norm_w.as_f32_ptr(), idx_w.k_norm_b.as_f32_ptr(), scratch.ik.as_mut_ptr(), idx_dim, 1, eps_ln)?;
-                k.gemm_quant(stream, idx_w.kpool_gate.as_u8_ptr(), self.d_cur_norm.as_ptr(), scratch.ig.as_mut_ptr(), idx_dim, n_embd_i, idx_w.kpool_gate.qt, 1)?;
                 k.gemm_quant(stream, idx_w.proj.as_u8_ptr(), self.d_cur_norm.as_ptr(), scratch.iw.as_mut_ptr(), n_idx_h, n_embd_i, idx_w.proj.qt, 1)?;
 
-                let tail_off = self.mla.tail_slot * self.tail_len;
-                let rslot = &mut state_pool.recr_slots[recr_slot];
-                k.kpool_compress_append(
-                    stream,
-                    scratch.ik.as_ptr(),
-                    scratch.ig.as_ptr(),
-                    idx_w.kpool_ape.as_f32_ptr(),
-                    d_pid_p,
-                    s_pos as i32,
-                    1,
-                    idx_dim,
-                    pg_sz,
-                    unsafe { rslot.kpool_tail_ik.as_mut_ptr().add(tail_off) },
-                    unsafe { rslot.kpool_tail_ig.as_mut_ptr().add(tail_off) },
-                    state_pool.mtp_mla_layer.kpool_pages.as_mut_ptr(),
-                )?;
-                if step == 0 {
-                    let save_off = batch_idx * self.tail_len;
-                    self.step0_tail_ik.copy_slice_from_device(
-                        save_off,
-                        &rslot.kpool_tail_ik,
-                        tail_off,
-                        self.tail_len,
+                if hp.indexer_kpool == 1 {
+                    k.dsa_idx_rope_append(
                         stream,
+                        scratch.iq.as_mut_ptr(),
+                        scratch.ik.as_ptr(),
+                        state_pool.mtp_mla_layer.kpool_pages.as_mut_ptr(),
+                        d_pid_p,
+                        d_poff_p,
+                        n_idx_h,
+                        idx_dim,
+                        hp.rope_dim_count as i32,
+                        pg_sz,
+                        s_pos as i32,
+                        hp.rope_freq_base,
+                        1,
                     )?;
-                    self.step0_tail_ig.copy_slice_from_device(
-                        save_off,
-                        &rslot.kpool_tail_ig,
-                        tail_off,
-                        self.tail_len,
+                    k.dsa_lightning_select(
                         stream,
+                        scratch.iq.as_ptr(),
+                        scratch.iw.as_ptr(),
+                        state_pool.mtp_mla_layer.kpool_pages.as_ptr(),
+                        d_tbl_p,
+                        scratch.scores.as_mut_ptr(),
+                        scratch.score_stride as i32,
+                        scratch.sel_indices.as_mut_ptr(),
+                        scratch.sel_counts.as_mut_ptr(),
+                        max_sel,
+                        n_idx_h,
+                        pg_sz,
+                        hp.indexer_top_k as i32,
+                        s_pos as i32,
+                        w_scale,
+                        1,
+                    )?;
+                } else if let (Some(kpool_gate), Some(kpool_ape)) = (&idx_w.kpool_gate, &idx_w.kpool_ape) {
+                    k.gemm_quant(stream, kpool_gate.as_u8_ptr(), self.d_cur_norm.as_ptr(), scratch.ig.as_mut_ptr(), idx_dim, n_embd_i, kpool_gate.qt, 1)?;
+                    let tail_off = self.mla.tail_slot * self.tail_len;
+                    let rslot = &mut state_pool.recr_slots[recr_slot];
+                    k.kpool_compress_append(
+                        stream,
+                        scratch.ik.as_ptr(),
+                        scratch.ig.as_ptr(),
+                        kpool_ape.as_f32_ptr(),
+                        d_pid_p,
+                        s_pos as i32,
+                        1,
+                        idx_dim,
+                        pg_sz,
+                        unsafe { rslot.kpool_tail_ik.as_mut_ptr().add(tail_off) },
+                        unsafe { rslot.kpool_tail_ig.as_mut_ptr().add(tail_off) },
+                        state_pool.mtp_mla_layer.kpool_pages.as_mut_ptr(),
+                    )?;
+                    if step == 0 {
+                        let save_off = batch_idx * self.tail_len;
+                        self.step0_tail_ik.copy_slice_from_device(
+                            save_off,
+                            &rslot.kpool_tail_ik,
+                            tail_off,
+                            self.tail_len,
+                            stream,
+                        )?;
+                        self.step0_tail_ig.copy_slice_from_device(
+                            save_off,
+                            &rslot.kpool_tail_ig,
+                            tail_off,
+                            self.tail_len,
+                            stream,
+                        )?;
+                    }
+                    k.kpool_lightning_select(
+                        stream,
+                        scratch.iq.as_ptr(),
+                        scratch.iw.as_ptr(),
+                        state_pool.mtp_mla_layer.kpool_pages.as_ptr(),
+                        d_tbl_p,
+                        scratch.scores.as_mut_ptr(),
+                        scratch.score_stride as i32,
+                        scratch.sel_indices.as_mut_ptr(),
+                        scratch.sel_counts.as_mut_ptr(),
+                        max_sel,
+                        n_idx_h,
+                        pools_per_page,
+                        top_k_pools,
+                        s_pos as i32,
+                        w_scale,
+                        1,
                     )?;
                 }
-                k.kpool_lightning_select(
-                    stream,
-                    scratch.iq.as_ptr(),
-                    scratch.iw.as_ptr(),
-                    state_pool.mtp_mla_layer.kpool_pages.as_ptr(),
-                    d_tbl_p,
-                    scratch.scores.as_mut_ptr(),
-                    scratch.score_stride as i32,
-                    scratch.sel_indices.as_mut_ptr(),
-                    scratch.sel_counts.as_mut_ptr(),
-                    max_sel,
-                    n_idx_h,
-                    pools_per_page,
-                    top_k_pools,
-                    s_pos as i32,
-                    w_scale,
-                    1,
-                )?;
             }
 
             let (sel_i_ptr, sel_c_ptr, msel) = if use_sparse {
@@ -1224,23 +1407,45 @@ impl GlmMtpEngine {
             } else {
                 (std::ptr::null(), std::ptr::null(), 0)
             };
-            k.mla_nope_flash_decode(
-                stream,
-                scratch.work0.as_ptr(),
-                state_pool.mtp_mla_layer.c_pages.as_ptr(),
-                state_pool.mtp_mla_layer.c_scales.as_ptr(),
-                d_tbl_p,
-                sel_i_ptr,
-                sel_c_ptr,
-                msel,
-                mtp_seq_len as i32,
-                pg_sz,
-                n_head,
-                kq_scale,
-                s_pos as i32,
-                1,
-                scratch.work1.as_mut_ptr(),
-            )?;
+            if hp.rope_dim_count > 0 {
+                k.mla_rope_flash_decode(
+                    stream,
+                    scratch.work0.as_ptr(),
+                    scratch.q_pe.as_ptr(),
+                    state_pool.mtp_mla_layer.c_pages.as_ptr(),
+                    state_pool.mtp_mla_layer.c_scales.as_ptr(),
+                    state_pool.mtp_mla_layer.k_pe_pages.as_ptr(),
+                    d_tbl_p,
+                    sel_i_ptr,
+                    sel_c_ptr,
+                    msel,
+                    mtp_seq_len as i32,
+                    pg_sz,
+                    n_head,
+                    kq_scale,
+                    s_pos as i32,
+                    1,
+                    scratch.work1.as_mut_ptr(),
+                )?;
+            } else {
+                k.mla_nope_flash_decode(
+                    stream,
+                    scratch.work0.as_ptr(),
+                    state_pool.mtp_mla_layer.c_pages.as_ptr(),
+                    state_pool.mtp_mla_layer.c_scales.as_ptr(),
+                    d_tbl_p,
+                    sel_i_ptr,
+                    sel_c_ptr,
+                    msel,
+                    mtp_seq_len as i32,
+                    pg_sz,
+                    n_head,
+                    kq_scale,
+                    s_pos as i32,
+                    1,
+                    scratch.work1.as_mut_ptr(),
+                )?;
+            }
             let vb_rb = self.mla.v_b.qt.row_bytes(hp.kv_lora_rank);
             k.batched_head_gemm_quant(
                 stream,
@@ -1357,6 +1562,7 @@ impl GlmMtpEngine {
                 n_embd_i,
                 1,
                 self.swiglu_clamp_shexp,
+                None,
             )?;
             k.add(stream, self.d_cur.as_ptr(), self.d_inp_sa.as_ptr(), self.d_cur.as_mut_ptr(), n_embd_i)?;
 
@@ -1435,6 +1641,9 @@ impl GlmMtpEngine {
         state_pool: &mut MlaSwarmStatePool,
         stream: &HipStream,
     ) -> Result<(), ModelError> {
+        if self.tail_len == 0 {
+            return Ok(());
+        }
         let tail_off = self.mla.tail_slot * self.tail_len;
         let save_off = batch_idx * self.tail_len;
         let rslot = &mut state_pool.recr_slots[recr_slot];
@@ -1482,7 +1691,53 @@ pub struct Glm5NextEngine {
     spec_min_p: f32,
     moe_total_layers: usize,
     stats: EngineStats,
+    pub lora: GpuLoraRegistry,
     calib_stats: Option<Box<GlmCalibStats>>,
+    heal_capture: Option<Box<GlmHealCaptureAcc>>,
+}
+
+#[inline]
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let u = v.to_bits();
+    if (u & 0x7fff_ffff) > 0x7f80_0000 {
+        0x7fc0
+    } else {
+        (u.wrapping_add(0x7fff + ((u >> 16) & 1)) >> 16) as u16
+    }
+}
+
+#[inline]
+fn bf16_bits_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+pub struct GlmLayerHealSample {
+    pub h_in_bf16: Vec<u16>,
+    pub y_out_bf16: Vec<u16>,
+}
+
+pub struct GlmTeacherHealCapture {
+    pub total_tokens: usize,
+    pub n_embd: usize,
+    pub n_ff_shexp: usize,
+    pub leading_dense: usize,
+    pub trunk_blocks: usize,
+    pub moe_layers: Vec<GlmLayerHealSample>,
+    pub h_final_bf16: Vec<u16>,
+}
+
+pub struct GlmStudentLayerEval {
+    pub moe_only_f32: Vec<f32>,
+    pub shexp_base_f32: Vec<f32>,
+    pub z_shexp_f32: Vec<f32>,
+}
+
+struct GlmHealCaptureAcc {
+    leading_dense: usize,
+    moe_layers: Vec<GlmLayerHealSample>,
+    h_final_bf16: Vec<u16>,
+    only_final: bool,
+    tmp_f32: Vec<f32>,
 }
 
 impl Glm5NextEngine {
@@ -1520,12 +1775,33 @@ impl Glm5NextEngine {
         s
     }
 
-    pub fn load(cfg: EngineConfig) -> Result<Self, ModelError> {
+    pub fn load(mut cfg: EngineConfig) -> Result<Self, ModelError> {
         let gguf = GgufModelSet::open(&cfg.model_shards)?;
         let hp = Glm5NextHyperParams::from_gguf(&gguf)?;
         let tokenizer = BpeTokenizer::from_gguf(&gguf)?;
         let vocab_bytes = VocabBytes::from_tokenizer(&tokenizer);
-        let cpu_pool = Arc::new(PinnedPool::default_ryzen7700());
+        let total_shard_bytes: usize = cfg
+            .model_shards
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len() as usize)
+            .sum();
+        let is_deep_ddr5_hybrid = hp.trunk_block_count >= 60 && total_shard_bytes > 48 * 1024 * 1024 * 1024;
+        let cpu_pool = if is_deep_ddr5_hybrid {
+            // Pin 14 Zen 4 workers (`1..=7` + SMT siblings `9..=15`), leaving Core 0 (`0, 8`) 100% dedicated to HIP dispatch!
+            Arc::new(PinnedPool::new(&[1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15]))
+        } else {
+            Arc::new(PinnedPool::default_ryzen7700())
+        };
+        if is_deep_ddr5_hybrid {
+            // Draft up to 3 high-confidence (`min_p = 0.50`) tokens on 100%-GPU `blk.78` MTP so unaccepted tail
+            // drafts never waste DDR5 bandwidth, while keeping `free_vram >= 512 MiB`.
+            if cfg.enable_mtp {
+                cfg.spec_k = cfg.spec_k.min(3);
+                cfg.spec_min_p = cfg.spec_min_p.max(0.50);
+            }
+            cfg.vram_safety_margin_mb = cfg.vram_safety_margin_mb.max(820);
+        }
 
         let hip = HipContext::init(cfg.device_id)?;
         let stream = HipStream::new_non_blocking()?;
@@ -1542,35 +1818,86 @@ impl Glm5NextEngine {
 
         let mut n_kda_layers = 0usize;
         let mut n_mla_layers = 0usize;
+        let mut mla_has_indexer = Vec::with_capacity(hp.trunk_block_count);
         for il in 0..hp.trunk_block_count {
             if hp.is_kda_layer(il) {
                 n_kda_layers += 1;
             } else {
                 n_mla_layers += 1;
+                mla_has_indexer.push(*hp.is_indexer_full.get(il).unwrap_or(&true));
             }
+        }
+        let mtp_il = hp.trunk_block_count;
+        let mtp_has_indexer = cfg.enable_mtp
+            && hp.nextn_predict_layers > 0
+            && (gguf.tensor(&format!("blk.{mtp_il}.indexer.attn_q_b.weight")).is_some()
+                || gguf.tensor(&format!("blk.{mtp_il}.indexer.wq_b.weight")).is_some());
+
+        // When a carved specialist GGUF fits 100% in VRAM, size `kv_pages` and `max_chunk_tokens`
+        // so deep MLA KV caches do not evict GPU MoE experts onto CPU.
+        let total_mla_with_mtp =
+            n_mla_layers + usize::from(cfg.enable_mtp && hp.nextn_predict_layers > 0);
+        let n_idx_caches =
+            mla_has_indexer.iter().filter(|&&b| b).count() + usize::from(mtp_has_indexer);
+        let pools_per_page = (cfg.page_size / hp.indexer_kpool.max(1)).max(1);
+        let bytes_per_kv_page = total_mla_with_mtp
+            * (cfg.page_size * hp.kv_lora_rank
+                + cfg.page_size * 4
+                + cfg.page_size * hp.rope_dim_count * 2)
+            + n_idx_caches * (pools_per_page * hp.indexer_head_size * 2);
+        let min_reserve_bytes = (cfg.vram_safety_margin_mb + 1216) * 1024 * 1024;
+        if total_shard_bytes > 0
+            && bytes_per_kv_page > 0
+            && total_shard_bytes + min_reserve_bytes + 1024 * bytes_per_kv_page
+                <= dev_info.free_vram_bytes
+            && total_shard_bytes + min_reserve_bytes + cfg.kv_pages * bytes_per_kv_page
+                > dev_info.free_vram_bytes
+        {
+            cfg.max_chunk_tokens = cfg.max_chunk_tokens.min(1024);
+            let avail_for_kv = dev_info
+                .free_vram_bytes
+                .saturating_sub(total_shard_bytes + min_reserve_bytes);
+            let fit_pages = (avail_for_kv / bytes_per_kv_page) & !63;
+            cfg.kv_pages = cfg.kv_pages.min(fit_pages.max(1024));
+        } else if total_mla_with_mtp >= 60
+            && total_shard_bytes > dev_info.free_vram_bytes
+            && cfg.kv_pages >= 8192
+        {
+            // Deep 78-layer hybrid VRAM+DDR5 `glm_moe_dsa`: reserve 32K context (`2,048` pages = ~1.76 GiB)
+            // instead of 12-layer Qwen4Exp's 8,192-page default (`~7.06 GiB`), keeping +5.7 GiB of hot experts in VRAM.
+            cfg.kv_pages = 2048;
+            cfg.max_chunk_tokens = cfg.max_chunk_tokens.min(1024);
         }
 
         let kda_d = hp.n_head * hp.kda_head_dim;
         let kda_elems = hp.n_head * hp.kda_head_dim * hp.kda_head_dim;
         let conv_elems = 3 * hp.ssm_conv_kernel.saturating_sub(1) * kda_d;
-        let tail_elems = hp.indexer_kpool.saturating_sub(1).max(1) * hp.indexer_head_size;
+        let tail_elems = if hp.indexer_kpool > 1 {
+            hp.indexer_kpool.saturating_sub(1) * hp.indexer_head_size
+        } else {
+            0
+        };
 
-        let state_pool = MlaSwarmStatePool::alloc(
+        let state_pool = MlaSwarmStatePool::alloc_ext(
             cfg.kv_pages,
             cfg.page_size,
             hp.indexer_kpool,
             n_mla_layers,
             hp.kv_lora_rank,
+            hp.rope_dim_count,
             hp.indexer_head_size,
+            &mla_has_indexer,
+            mtp_has_indexer,
             n_kda_layers,
             kda_elems,
             conv_elems,
             hp.n_embd,
             cfg.recr_slots,
         )?;
-        let scratch = GlmScratch::alloc(&hp, cfg.max_chunk_tokens, cfg.kv_pages)?;
+        let scratch = GlmScratch::alloc(&hp, cfg.max_chunk_tokens, cfg.kv_pages, cfg.page_size)?;
+        let max_spec_snaps = if n_kda_layers == 0 && tail_elems == 0 { 12 } else { 4 };
         let spec_snaps = GlmSpecSnapBuffers::alloc(
-            4,
+            max_spec_snaps,
             n_kda_layers,
             kda_elems,
             conv_elems,
@@ -1598,23 +1925,23 @@ impl Glm5NextEngine {
 
         for il in 0..hp.trunk_block_count {
             let p = format!("blk.{il}");
-            let hc_attn_fn = upload_any_staged(&gguf, &[&format!("{p}.hc_attn_fn.weight"), &format!("{p}.hc_attn_fn")], &mut staging, &stream)?;
-            let hc_attn_scale = upload_any_staged(&gguf, &[&format!("{p}.hc_attn_scale.weight"), &format!("{p}.hc_attn_scale")], &mut staging, &stream)?;
-            let hc_attn_base = upload_any_staged(&gguf, &[&format!("{p}.hc_attn_base.weight"), &format!("{p}.hc_attn_base")], &mut staging, &stream)?;
+            let mhc = if hp.hc_count > 1 {
+                let mw = GlmMhcWeights {
+                    hc_attn_fn: upload_any_staged(&gguf, &[&format!("{p}.hc_attn_fn.weight"), &format!("{p}.hc_attn_fn")], &mut staging, &stream)?,
+                    hc_attn_scale: upload_any_staged(&gguf, &[&format!("{p}.hc_attn_scale.weight"), &format!("{p}.hc_attn_scale")], &mut staging, &stream)?,
+                    hc_attn_base: upload_any_staged(&gguf, &[&format!("{p}.hc_attn_base.weight"), &format!("{p}.hc_attn_base")], &mut staging, &stream)?,
+                    hc_ffn_fn: upload_any_staged(&gguf, &[&format!("{p}.hc_ffn_fn.weight"), &format!("{p}.hc_ffn_fn")], &mut staging, &stream)?,
+                    hc_ffn_scale: upload_any_staged(&gguf, &[&format!("{p}.hc_ffn_scale.weight"), &format!("{p}.hc_ffn_scale")], &mut staging, &stream)?,
+                    hc_ffn_base: upload_any_staged(&gguf, &[&format!("{p}.hc_ffn_base.weight"), &format!("{p}.hc_ffn_base")], &mut staging, &stream)?,
+                };
+                dense_bytes += mw.byte_len();
+                Some(mw)
+            } else {
+                None
+            };
             let attn_norm = GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.attn_norm.weight"))?, &mut staging, &stream)?;
-            let hc_ffn_fn = upload_any_staged(&gguf, &[&format!("{p}.hc_ffn_fn.weight"), &format!("{p}.hc_ffn_fn")], &mut staging, &stream)?;
-            let hc_ffn_scale = upload_any_staged(&gguf, &[&format!("{p}.hc_ffn_scale.weight"), &format!("{p}.hc_ffn_scale")], &mut staging, &stream)?;
-            let hc_ffn_base = upload_any_staged(&gguf, &[&format!("{p}.hc_ffn_base.weight"), &format!("{p}.hc_ffn_base")], &mut staging, &stream)?;
             let ffn_norm = GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_norm.weight"))?, &mut staging, &stream)?;
-
-            dense_bytes += hc_attn_fn.buf.byte_len()
-                + hc_attn_scale.buf.byte_len()
-                + hc_attn_base.buf.byte_len()
-                + attn_norm.buf.byte_len()
-                + hc_ffn_fn.buf.byte_len()
-                + hc_ffn_scale.buf.byte_len()
-                + hc_ffn_base.buf.byte_len()
-                + ffn_norm.buf.byte_len();
+            dense_bytes += attn_norm.buf.byte_len() + ffn_norm.buf.byte_len();
 
             let attn = if hp.is_kda_layer(il) {
                 let kda_idx = cur_kda;
@@ -1642,7 +1969,7 @@ impl Glm5NextEngine {
                 let mla_idx = cur_mla;
                 cur_mla += 1;
                 let need_idx = *hp.is_indexer_full.get(il).unwrap_or(&true);
-                let w = load_mla_weights(&gguf, il, mla_idx, mla_idx, need_idx, &mut staging, &stream)?;
+                let w = load_mla_weights(&gguf, &hp, il, mla_idx, mla_idx, need_idx, &mut staging, &stream)?;
                 GlmAttnWeights::Mla(w)
             };
             dense_bytes += attn.byte_len();
@@ -1697,13 +2024,8 @@ impl Glm5NextEngine {
             let _ = &dummy_cpu_moe;
 
             layers.push(GlmLayerWeights {
-                hc_attn_fn,
-                hc_attn_scale,
-                hc_attn_base,
+                mhc,
                 attn_norm,
-                hc_ffn_fn,
-                hc_ffn_scale,
-                hc_ffn_base,
                 ffn_norm,
                 attn,
                 ffn,
@@ -1733,6 +2055,28 @@ impl Glm5NextEngine {
             .copied()
             .filter(|&(_, _, _, s)| s > 0)
             .collect();
+        let mut lora = GpuLoraRegistry::default();
+        if let Some(ref ap) = cfg.adapter_path {
+            let key = ap
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("default");
+            lora.load_and_activate(key, ap, hp.trunk_block_count, &stream)?;
+        }
+
+        let safety_bytes = cfg.vram_safety_margin_mb * 1024 * 1024;
+        let moe_total_layers = hp.trunk_block_count.saturating_sub(hp.leading_dense_block_count);
+        let max_moe_layers = cfg.max_gpu_moe_layers.unwrap_or(moe_layer_exp_bytes.len());
+        let pre_cold_budget = hip.info()?.free_vram_bytes.saturating_sub(safety_bytes);
+        let full_moe_bytes_needed: usize = (hp.leading_dense_block_count..hp.trunk_block_count)
+            .map(|il| {
+                let n_e = hp.layer_expert_count(il);
+                n_e * layer_exp_bytes[il].3 + n_e.max(hp.expert_count) * 4 + 8192
+            })
+            .sum();
+        let need_cold_slots = moe_total_layers > 0
+            && (max_moe_layers < moe_total_layers || full_moe_bytes_needed > pre_cold_budget);
+
         let shexp_work1_off = (cfg.max_chunk_tokens * (2 * hp.n_ff_shexp + hp.n_embd) * 4).div_ceil(256) * 256;
         let cold_moe = GlmColdMoeGpu::alloc(
             hp.expert_count,
@@ -1741,12 +2085,10 @@ impl Glm5NextEngine {
             spec_snaps.kda_snaps.byte_len(),
             scratch.work1.byte_len(),
             shexp_work1_off,
+            need_cold_slots,
         )?;
 
-        let safety_bytes = cfg.vram_safety_margin_mb * 1024 * 1024;
         let free_now = hip.info()?.free_vram_bytes;
-        let moe_total_layers = hp.trunk_block_count.saturating_sub(hp.leading_dense_block_count);
-        let max_moe_layers = cfg.max_gpu_moe_layers.unwrap_or(moe_layer_exp_bytes.len());
         let budget = free_now.saturating_sub(safety_bytes);
 
         let rank_table = load_glm5_rank_table(&cfg, &hp)?;
@@ -1765,14 +2107,17 @@ impl Glm5NextEngine {
             for entry in &rank_table {
                 let il = entry.layer as usize;
                 let ex = entry.expert as usize;
+                let layer_n_exp = hp.layer_expert_count(il);
                 if il < hp.leading_dense_block_count
                     || il >= hp.trunk_block_count
-                    || ex >= hp.expert_count
+                    || ex >= layer_n_exp
                     || selected_flags[il][ex]
                 {
                     continue;
                 }
-                if selected[il].len() >= min_per_layer || total_picked >= max_exp_limit {
+                if selected[il].len() >= min_per_layer.min(layer_n_exp)
+                    || total_picked >= max_exp_limit
+                {
                     continue;
                 }
                 let eb = layer_exp_bytes[il].3;
@@ -1786,9 +2131,10 @@ impl Glm5NextEngine {
             for entry in &rank_table {
                 let il = entry.layer as usize;
                 let ex = entry.expert as usize;
+                let layer_n_exp = hp.layer_expert_count(il);
                 if il < hp.leading_dense_block_count
                     || il >= hp.trunk_block_count
-                    || ex >= hp.expert_count
+                    || ex >= layer_n_exp
                     || selected_flags[il][ex]
                 {
                     continue;
@@ -1813,9 +2159,15 @@ impl Glm5NextEngine {
             if selected[il].is_empty() {
                 continue;
             }
-            // Pin top hottest slots (leaving `>= 12` slots Clock-swappable), preserving rank order for pin count
-            let perm_limit = if selected[il].len() >= 24 {
+            let layer_n_exp = hp.layer_expert_count(il);
+            // When 100% of layer experts reside in VRAM, pin all slots permanently so host page cache is 100% freed;
+            // otherwise keep 4 Clock-adaptable slots per layer so task-hot experts promote into VRAM after 4 hits.
+            let perm_limit = if selected[il].len() >= layer_n_exp {
+                selected[il].len()
+            } else if selected[il].len() >= 24 {
                 selected[il].len() - 12
+            } else if selected[il].len() >= 10 {
+                selected[il].len() - 4
             } else {
                 0
             };
@@ -1830,7 +2182,7 @@ impl Glm5NextEngine {
             let u_ref = gguf.req_tensor(&format!("blk.{il}.ffn_up_exps.weight"))?;
             let d_ref = gguf.req_tensor(&format!("blk.{il}.ffn_down_exps.weight"))?;
 
-            let mut e2s_host = vec![-1i32; hp.expert_count];
+            let mut e2s_host = vec![-1i32; layer_n_exp.max(hp.expert_count)];
             let mut slot_to_exp = vec![0u16; k_res];
             let mut slot_ref = vec![2u8; k_res];
             for (slot, &ex) in selected[il].iter().enumerate() {
@@ -1876,12 +2228,13 @@ impl Glm5NextEngine {
             let GlmFfnWeights::Moe { ref cpu_moe, .. } = layers[il].ffn else {
                 continue;
             };
+            let layer_n_exp = hp.layer_expert_count(il);
             let (g_eb, u_eb, d_eb, _) = layer_exp_bytes[il];
-            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(hp.expert_count * 3);
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(layer_n_exp * 3);
             let g_base = cpu_moe.gate_slice().as_ptr() as usize;
             let u_base = cpu_moe.up_slice().as_ptr() as usize;
             let d_base = cpu_moe.down_slice().as_ptr() as usize;
-            for ex in 0..hp.expert_count {
+            for ex in 0..layer_n_exp {
                 if !selected_flags[il][ex] {
                     ranges.push((g_base + ex * g_eb, g_eb));
                     ranges.push((u_base + ex * u_eb, u_eb));
@@ -1921,7 +2274,7 @@ impl Glm5NextEngine {
             moe_gpu_layers,
             moe_total_layers,
             moe_gpu_experts,
-            moe_total_experts: moe_total_layers * hp.expert_count,
+            moe_total_experts: hp.total_trunk_routed_experts(),
             moe_vram_mb: moe_vram_bytes / (1024 * 1024),
             kv_state_vram_mb: kv_state_bytes / (1024 * 1024),
             mtp_enabled,
@@ -1959,7 +2312,9 @@ impl Glm5NextEngine {
             spec_min_p: cfg.spec_min_p,
             moe_total_layers,
             stats,
+            lora,
             calib_stats: None,
+            heal_capture: None,
         })
     }
 
@@ -2069,7 +2424,7 @@ impl Glm5NextEngine {
         let conv_seg_elems = self.hp.ssm_conv_kernel.saturating_sub(1) * kda_d_inner;
         let conv_layer_elems = 3 * conv_seg_elems;
         let kda_layer_elems = self.hp.n_head * self.hp.kda_head_dim * self.hp.kda_head_dim;
-        let tail_layer_elems = self.hp.indexer_kpool.saturating_sub(1).max(1) * self.hp.indexer_head_size;
+        let tail_layer_elems = self.hp.indexer_kpool.saturating_sub(1) * self.hp.indexer_head_size;
         let pg_sz = self.state_pool.page_size as i32;
         let pools_per_page = (self.state_pool.page_size / self.hp.indexer_kpool) as i32;
         let top_k_pools = (self.hp.indexer_top_k / self.hp.indexer_kpool).max(1) as i32;
@@ -2093,14 +2448,16 @@ impl Glm5NextEngine {
             self.tok_embd.qt,
             nt_i,
         )?;
-        k.repeat_hc(
-            stream,
-            self.scratch.cur.as_ptr(),
-            self.scratch.res_hc.as_mut_ptr(),
-            n_embd,
-            hc,
-            nt_i,
-        )?;
+        if self.hp.hc_count > 1 {
+            k.repeat_hc(
+                stream,
+                self.scratch.cur.as_ptr(),
+                self.scratch.res_hc.as_mut_ptr(),
+                n_embd,
+                hc,
+                nt_i,
+            )?;
+        }
 
         let mut staging_cursor = 0usize;
         let any_shared_indexer = self
@@ -2114,39 +2471,41 @@ impl Glm5NextEngine {
             {
                 let layer = &self.layers[il];
 
-                // 1. Pre-Attn mHC Sinkhorn-20 + RMSNorm(4096)
-                k.rmsnorm_noweight(
-                    stream,
-                    self.scratch.res_hc.as_ptr(),
-                    self.scratch.work0.as_mut_ptr(),
-                    nt_i,
-                    hc_dim,
-                    eps_rms,
-                )?;
-                k.gemm_quant(
-                    stream,
-                    layer.hc_attn_fn.as_u8_ptr(),
-                    self.scratch.work0.as_ptr(),
-                    self.scratch.hc_mixes.as_mut_ptr(),
-                    layer.hc_attn_fn.ne1 as i32,
-                    layer.hc_attn_fn.ne0 as i32,
-                    layer.hc_attn_fn.qt,
-                    nt_u,
-                )?;
-                k.mhc_sinkhorn_pre(
-                    stream,
-                    self.scratch.res_hc.as_ptr(),
-                    self.scratch.hc_mixes.as_ptr(),
-                    layer.hc_attn_scale.as_f32_ptr(),
-                    layer.hc_attn_base.as_f32_ptr(),
-                    self.scratch.cur.as_mut_ptr(),
-                    self.scratch.hc_post.as_mut_ptr(),
-                    self.scratch.hc_comb.as_mut_ptr(),
-                    n_embd,
-                    hc_eps,
-                    sinkhorn_iters,
-                    nt_i,
-                )?;
+                // 1. Pre-Attn (mHC Sinkhorn-20 if hc_count > 1) + RMSNorm
+                if let Some(ref mhc) = layer.mhc {
+                    k.rmsnorm_noweight(
+                        stream,
+                        self.scratch.res_hc.as_ptr(),
+                        self.scratch.work0.as_mut_ptr(),
+                        nt_i,
+                        hc_dim,
+                        eps_rms,
+                    )?;
+                    k.gemm_quant(
+                        stream,
+                        mhc.hc_attn_fn.as_u8_ptr(),
+                        self.scratch.work0.as_ptr(),
+                        self.scratch.hc_mixes.as_mut_ptr(),
+                        mhc.hc_attn_fn.ne1 as i32,
+                        mhc.hc_attn_fn.ne0 as i32,
+                        mhc.hc_attn_fn.qt,
+                        nt_u,
+                    )?;
+                    k.mhc_sinkhorn_pre(
+                        stream,
+                        self.scratch.res_hc.as_ptr(),
+                        self.scratch.hc_mixes.as_ptr(),
+                        mhc.hc_attn_scale.as_f32_ptr(),
+                        mhc.hc_attn_base.as_f32_ptr(),
+                        self.scratch.cur.as_mut_ptr(),
+                        self.scratch.hc_post.as_mut_ptr(),
+                        self.scratch.hc_comb.as_mut_ptr(),
+                        n_embd,
+                        hc_eps,
+                        sinkhorn_iters,
+                        nt_i,
+                    )?;
+                }
                 k.rmsnorm_grouped(
                     stream,
                     self.scratch.cur.as_ptr(),
@@ -2303,41 +2662,113 @@ impl Glm5NextEngine {
                             kda.wo.qt,
                             nt_u,
                         )?;
+                        if let Some(lp) =
+                            self.lora.active().and_then(|a| a.layers[il].attn_out.as_ref())
+                        {
+                            lp.apply(
+                                k,
+                                stream,
+                                raw_f,
+                                self.scratch.sub_out.as_mut_ptr(),
+                                nt_i,
+                            )?;
+                        }
                     }
                     GlmAttnWeights::Mla(mla) => {
+                        let rope_dim_u = self.hp.rope_dim_count;
+                        let rope_dim_i = rope_dim_u as i32;
+                        let d_nope_i = d_qk - rope_dim_i;
+                        let d_nope_u = d_nope_i as usize;
+                        let mla_layer = &mut self.state_pool.mla_layers[mla.mla_idx];
+                        let d_meta_base = self.scratch.d_meta.as_ptr();
+
                         k.gemm_quant(stream, mla.q_a.as_u8_ptr(), self.scratch.cur_norm.as_ptr(), self.scratch.qr.as_mut_ptr(), q_lora, n_embd, mla.q_a.qt, nt_u)?;
                         k.rmsnorm_grouped(stream, self.scratch.qr.as_ptr(), mla.q_a_norm.as_f32_ptr(), self.scratch.qr.as_mut_ptr(), nt_u, q_lora, 1, eps_rms)?;
-                        k.gemm_quant(stream, mla.q_b.as_u8_ptr(), self.scratch.qr.as_ptr(), self.scratch.work1.as_mut_ptr(), n_head * d_qk, q_lora, mla.q_b.qt, nt_u)?;
-                        let kb_rb = mla.k_b.qt.row_bytes(self.hp.key_length_mla);
-                        k.batched_head_gemm_quant(
-                            stream,
-                            mla.k_b.as_u8_ptr(),
-                            self.scratch.work1.as_ptr(),
-                            self.scratch.work0.as_mut_ptr(),
-                            nt_i,
-                            n_head,
-                            kv_lora,
-                            d_qk,
-                            self.hp.kv_lora_rank * kb_rb,
-                            kb_rb,
-                            mla.k_b.qt,
-                        )?;
 
-                        k.gemm_quant(stream, mla.kv_a_mqa.as_u8_ptr(), self.scratch.cur_norm.as_ptr(), self.scratch.kv_cmpr.as_mut_ptr(), kv_lora, n_embd, mla.kv_a_mqa.qt, nt_u)?;
+                        if rope_dim_u > 0 {
+                            k.gemm_quant(stream, mla.q_b.as_u8_ptr(), self.scratch.qr.as_ptr(), self.scratch.work0.as_mut_ptr(), n_head * d_qk, q_lora, mla.q_b.qt, nt_u)?;
+                            for m in &metas {
+                                k.mla_q_split_rope_interleave(
+                                    stream,
+                                    unsafe { self.scratch.work0.as_ptr().add(m.off * self.hp.n_head * self.hp.key_length_mla) },
+                                    unsafe { self.scratch.work1.as_mut_ptr().add(m.off * self.hp.n_head * d_nope_u) },
+                                    unsafe { self.scratch.q_pe.as_mut_ptr().add(m.off * self.hp.n_head * rope_dim_u) },
+                                    n_head,
+                                    d_nope_i,
+                                    rope_dim_i,
+                                    m.start_pos as i32,
+                                    self.hp.rope_freq_base,
+                                    m.len as i32,
+                                )?;
+                            }
+                            let kb_rb = mla.k_b.qt.row_bytes(d_nope_u);
+                            k.batched_head_gemm_quant(
+                                stream,
+                                mla.k_b.as_u8_ptr(),
+                                self.scratch.work1.as_ptr(),
+                                self.scratch.work0.as_mut_ptr(),
+                                nt_i,
+                                n_head,
+                                kv_lora,
+                                d_nope_i,
+                                self.hp.kv_lora_rank * kb_rb,
+                                kb_rb,
+                                mla.k_b.qt,
+                            )?;
+
+                            let kv_mqa_stride = self.hp.kv_lora_rank + rope_dim_u;
+                            k.gemm_quant(stream, mla.kv_a_mqa.as_u8_ptr(), self.scratch.cur_norm.as_ptr(), self.scratch.kv_mqa_raw.as_mut_ptr(), kv_mqa_stride as i32, n_embd, mla.kv_a_mqa.qt, nt_u)?;
+                            for m in &metas {
+                                let d_pids = unsafe { d_meta_base.add(m.pids_off) };
+                                let d_poffs = unsafe { d_meta_base.add(m.poffs_off) };
+                                k.mla_split_kv_rope_append(
+                                    stream,
+                                    unsafe { self.scratch.kv_mqa_raw.as_ptr().add(m.off * kv_mqa_stride) },
+                                    unsafe { self.scratch.kv_cmpr.as_mut_ptr().add(m.off * self.hp.kv_lora_rank) },
+                                    mla_layer.k_pe_pages.as_mut_ptr(),
+                                    d_pids,
+                                    d_poffs,
+                                    kv_lora,
+                                    rope_dim_i,
+                                    pg_sz,
+                                    m.start_pos as i32,
+                                    self.hp.rope_freq_base,
+                                    m.len as i32,
+                                )?;
+                            }
+                        } else {
+                            k.gemm_quant(stream, mla.q_b.as_u8_ptr(), self.scratch.qr.as_ptr(), self.scratch.work1.as_mut_ptr(), n_head * d_qk, q_lora, mla.q_b.qt, nt_u)?;
+                            let kb_rb = mla.k_b.qt.row_bytes(self.hp.key_length_mla);
+                            k.batched_head_gemm_quant(
+                                stream,
+                                mla.k_b.as_u8_ptr(),
+                                self.scratch.work1.as_ptr(),
+                                self.scratch.work0.as_mut_ptr(),
+                                nt_i,
+                                n_head,
+                                kv_lora,
+                                d_qk,
+                                self.hp.kv_lora_rank * kb_rb,
+                                kb_rb,
+                                mla.k_b.qt,
+                            )?;
+                            k.gemm_quant(stream, mla.kv_a_mqa.as_u8_ptr(), self.scratch.cur_norm.as_ptr(), self.scratch.kv_cmpr.as_mut_ptr(), kv_lora, n_embd, mla.kv_a_mqa.qt, nt_u)?;
+                        }
                         k.rmsnorm_grouped(stream, self.scratch.kv_cmpr.as_ptr(), mla.kv_a_norm.as_f32_ptr(), self.scratch.kv_cmpr.as_mut_ptr(), nt_u, kv_lora, 1, eps_rms)?;
 
                         if let Some(ref idx_w) = mla.indexer {
                             k.gemm_quant(stream, idx_w.attn_q_b.as_u8_ptr(), self.scratch.qr.as_ptr(), self.scratch.iq.as_mut_ptr(), n_idx_h * idx_dim, q_lora, idx_w.attn_q_b.qt, nt_u)?;
                             k.gemm_quant(stream, idx_w.attn_k.as_u8_ptr(), self.scratch.cur_norm.as_ptr(), self.scratch.ik.as_mut_ptr(), idx_dim, n_embd, idx_w.attn_k.qt, nt_u)?;
                             k.layernorm(stream, self.scratch.ik.as_ptr(), idx_w.k_norm_w.as_f32_ptr(), idx_w.k_norm_b.as_f32_ptr(), self.scratch.ik.as_mut_ptr(), idx_dim, nt_i, eps_ln)?;
-                            k.gemm_quant(stream, idx_w.kpool_gate.as_u8_ptr(), self.scratch.cur_norm.as_ptr(), self.scratch.ig.as_mut_ptr(), idx_dim, n_embd, idx_w.kpool_gate.qt, nt_u)?;
+                            if let Some(ref kpool_gate) = idx_w.kpool_gate {
+                                k.gemm_quant(stream, kpool_gate.as_u8_ptr(), self.scratch.cur_norm.as_ptr(), self.scratch.ig.as_mut_ptr(), idx_dim, n_embd, kpool_gate.qt, nt_u)?;
+                            }
                             k.gemm_quant(stream, idx_w.proj.as_u8_ptr(), self.scratch.cur_norm.as_ptr(), self.scratch.iw.as_mut_ptr(), n_idx_h, n_embd, idx_w.proj.qt, nt_u)?;
                         }
 
                         let q_abs_width = self.hp.n_head * self.hp.kv_lora_rank;
+                        let q_pe_width = self.hp.n_head * rope_dim_u;
                         let idx_q_width = self.hp.indexer_n_head * self.hp.indexer_head_size;
-                        let mla_layer = &mut self.state_pool.mla_layers[mla.mla_idx];
-                        let d_meta_base = self.scratch.d_meta.as_ptr();
 
                         for m in &metas {
                             let d_pids = unsafe { d_meta_base.add(m.pids_off) };
@@ -2356,38 +2787,56 @@ impl Glm5NextEngine {
                             )?;
 
                             if let Some(ref idx_w) = mla.indexer {
-                                let snap_ik_base = m.snap_off.map_or(std::ptr::null_mut(), |so| unsafe {
-                                    self.spec_snaps
-                                        .tail_ik_snaps
-                                        .as_mut_ptr()
-                                        .add(so * self.spec_snaps.tail_slot_stride)
-                                });
-                                let snap_ig_base = m.snap_off.map_or(std::ptr::null_mut(), |so| unsafe {
-                                    self.spec_snaps
-                                        .tail_ig_snaps
-                                        .as_mut_ptr()
-                                        .add(so * self.spec_snaps.tail_slot_stride)
-                                });
-                                let tail_off = mla.tail_slot * tail_layer_elems;
-                                let rslot = &mut self.state_pool.recr_slots[m.recr_slot];
-                                k.kpool_compress_append_with_snap(
-                                    stream,
-                                    unsafe { self.scratch.ik.as_ptr().add(m.off * self.hp.indexer_head_size) },
-                                    unsafe { self.scratch.ig.as_ptr().add(m.off * self.hp.indexer_head_size) },
-                                    idx_w.kpool_ape.as_f32_ptr(),
-                                    d_pids,
-                                    m.start_pos as i32,
-                                    m.len as i32,
-                                    idx_dim,
-                                    pg_sz,
-                                    unsafe { rslot.kpool_tail_ik.as_mut_ptr().add(tail_off) },
-                                    unsafe { rslot.kpool_tail_ig.as_mut_ptr().add(tail_off) },
-                                    mla_layer.kpool_pages.as_mut_ptr(),
-                                    snap_ik_base,
-                                    snap_ig_base,
-                                    self.spec_snaps.tail_slot_stride,
-                                    tail_off,
-                                )?;
+                                if self.hp.indexer_kpool == 1 {
+                                    k.dsa_idx_rope_append(
+                                        stream,
+                                        unsafe { self.scratch.iq.as_mut_ptr().add(m.off * idx_q_width) },
+                                        unsafe { self.scratch.ik.as_ptr().add(m.off * self.hp.indexer_head_size) },
+                                        mla_layer.kpool_pages.as_mut_ptr(),
+                                        d_pids,
+                                        d_poffs,
+                                        n_idx_h,
+                                        idx_dim,
+                                        rope_dim_i,
+                                        pg_sz,
+                                        m.start_pos as i32,
+                                        self.hp.rope_freq_base,
+                                        m.len as i32,
+                                    )?;
+                                } else if let Some(ref kpool_ape) = idx_w.kpool_ape {
+                                    let snap_ik_base = m.snap_off.map_or(std::ptr::null_mut(), |so| unsafe {
+                                        self.spec_snaps
+                                            .tail_ik_snaps
+                                            .as_mut_ptr()
+                                            .add(so * self.spec_snaps.tail_slot_stride)
+                                    });
+                                    let snap_ig_base = m.snap_off.map_or(std::ptr::null_mut(), |so| unsafe {
+                                        self.spec_snaps
+                                            .tail_ig_snaps
+                                            .as_mut_ptr()
+                                            .add(so * self.spec_snaps.tail_slot_stride)
+                                    });
+                                    let tail_off = mla.tail_slot * tail_layer_elems;
+                                    let rslot = &mut self.state_pool.recr_slots[m.recr_slot];
+                                    k.kpool_compress_append_with_snap(
+                                        stream,
+                                        unsafe { self.scratch.ik.as_ptr().add(m.off * self.hp.indexer_head_size) },
+                                        unsafe { self.scratch.ig.as_ptr().add(m.off * self.hp.indexer_head_size) },
+                                        kpool_ape.as_f32_ptr(),
+                                        d_pids,
+                                        m.start_pos as i32,
+                                        m.len as i32,
+                                        idx_dim,
+                                        pg_sz,
+                                        unsafe { rslot.kpool_tail_ik.as_mut_ptr().add(tail_off) },
+                                        unsafe { rslot.kpool_tail_ig.as_mut_ptr().add(tail_off) },
+                                        mla_layer.kpool_pages.as_mut_ptr(),
+                                        snap_ik_base,
+                                        snap_ig_base,
+                                        self.spec_snaps.tail_slot_stride,
+                                        tail_off,
+                                    )?;
+                                }
                             }
 
                             let mut t0 = 0usize;
@@ -2399,42 +2848,85 @@ impl Glm5NextEngine {
                                 };
                                 let sel_c_mut = unsafe { self.scratch.sel_counts.as_mut_ptr().add(sel_row_off) };
                                 if mla.indexer.is_some() {
-                                    k.kpool_lightning_select(
+                                    if self.hp.indexer_kpool == 1 {
+                                        k.dsa_lightning_select(
+                                            stream,
+                                            unsafe { self.scratch.iq.as_ptr().add((m.off + t0) * idx_q_width) },
+                                            unsafe { self.scratch.iw.as_ptr().add((m.off + t0) * self.hp.indexer_n_head) },
+                                            mla_layer.kpool_pages.as_ptr(),
+                                            d_tbl,
+                                            self.scratch.scores.as_mut_ptr(),
+                                            self.scratch.score_stride as i32,
+                                            sel_i_mut,
+                                            sel_c_mut,
+                                            max_sel,
+                                            n_idx_h,
+                                            pg_sz,
+                                            self.hp.indexer_top_k as i32,
+                                            (m.start_pos + t0) as i32,
+                                            w_scale,
+                                            cnt as i32,
+                                        )?;
+                                    } else {
+                                        k.kpool_lightning_select(
+                                            stream,
+                                            unsafe { self.scratch.iq.as_ptr().add((m.off + t0) * idx_q_width) },
+                                            unsafe { self.scratch.iw.as_ptr().add((m.off + t0) * self.hp.indexer_n_head) },
+                                            mla_layer.kpool_pages.as_ptr(),
+                                            d_tbl,
+                                            self.scratch.scores.as_mut_ptr(),
+                                            self.scratch.score_stride as i32,
+                                            sel_i_mut,
+                                            sel_c_mut,
+                                            max_sel,
+                                            n_idx_h,
+                                            pools_per_page,
+                                            top_k_pools,
+                                            (m.start_pos + t0) as i32,
+                                            w_scale,
+                                            cnt as i32,
+                                        )?;
+                                    }
+                                }
+                                if rope_dim_u > 0 {
+                                    k.mla_rope_flash_decode(
                                         stream,
-                                        unsafe { self.scratch.iq.as_ptr().add((m.off + t0) * idx_q_width) },
-                                        unsafe { self.scratch.iw.as_ptr().add((m.off + t0) * self.hp.indexer_n_head) },
-                                        mla_layer.kpool_pages.as_ptr(),
+                                        unsafe { self.scratch.work0.as_ptr().add((m.off + t0) * q_abs_width) },
+                                        unsafe { self.scratch.q_pe.as_ptr().add((m.off + t0) * q_pe_width) },
+                                        mla_layer.c_pages.as_ptr(),
+                                        mla_layer.c_scales.as_ptr(),
+                                        mla_layer.k_pe_pages.as_ptr(),
                                         d_tbl,
-                                        self.scratch.scores.as_mut_ptr(),
-                                        self.scratch.score_stride as i32,
-                                        sel_i_mut,
-                                        sel_c_mut,
+                                        sel_i_mut as *const i32,
+                                        sel_c_mut as *const i32,
                                         max_sel,
-                                        n_idx_h,
-                                        pools_per_page,
-                                        top_k_pools,
+                                        m.total_seq_len as i32,
+                                        pg_sz,
+                                        n_head,
+                                        kq_scale,
                                         (m.start_pos + t0) as i32,
-                                        w_scale,
                                         cnt as i32,
+                                        unsafe { self.scratch.work1.as_mut_ptr().add((m.off + t0) * q_abs_width) },
+                                    )?;
+                                } else {
+                                    k.mla_nope_flash_decode(
+                                        stream,
+                                        unsafe { self.scratch.work0.as_ptr().add((m.off + t0) * q_abs_width) },
+                                        mla_layer.c_pages.as_ptr(),
+                                        mla_layer.c_scales.as_ptr(),
+                                        d_tbl,
+                                        sel_i_mut as *const i32,
+                                        sel_c_mut as *const i32,
+                                        max_sel,
+                                        m.total_seq_len as i32,
+                                        pg_sz,
+                                        n_head,
+                                        kq_scale,
+                                        (m.start_pos + t0) as i32,
+                                        cnt as i32,
+                                        unsafe { self.scratch.work1.as_mut_ptr().add((m.off + t0) * q_abs_width) },
                                     )?;
                                 }
-                                k.mla_nope_flash_decode(
-                                    stream,
-                                    unsafe { self.scratch.work0.as_ptr().add((m.off + t0) * q_abs_width) },
-                                    mla_layer.c_pages.as_ptr(),
-                                    mla_layer.c_scales.as_ptr(),
-                                    d_tbl,
-                                    sel_i_mut as *const i32,
-                                    sel_c_mut as *const i32,
-                                    max_sel,
-                                    m.total_seq_len as i32,
-                                    pg_sz,
-                                    n_head,
-                                    kq_scale,
-                                    (m.start_pos + t0) as i32,
-                                    cnt as i32,
-                                    unsafe { self.scratch.work1.as_mut_ptr().add((m.off + t0) * q_abs_width) },
-                                )?;
                                 t0 += cnt;
                             }
                         }
@@ -2463,52 +2955,73 @@ impl Glm5NextEngine {
                             mla.wo.qt,
                             nt_u,
                         )?;
+                        if let Some(lp) =
+                            self.lora.active().and_then(|a| a.layers[il].attn_out.as_ref())
+                        {
+                            lp.apply(
+                                k,
+                                stream,
+                                self.scratch.work0.as_ptr(),
+                                self.scratch.sub_out.as_mut_ptr(),
+                                nt_i,
+                            )?;
+                        }
                     }
                 }
 
-                // 3. Post-Attn mHC + Pre-FFN mHC Sinkhorn-20 + RMSNorm(4096)
-                k.mhc_post_combine(
-                    stream,
-                    self.scratch.sub_out.as_ptr(),
-                    self.scratch.res_hc.as_ptr(),
-                    self.scratch.hc_post.as_ptr(),
-                    self.scratch.hc_comb.as_ptr(),
-                    self.scratch.res_hc.as_mut_ptr(),
-                    n_embd,
-                    nt_i,
-                )?;
-                k.rmsnorm_noweight(
-                    stream,
-                    self.scratch.res_hc.as_ptr(),
-                    self.scratch.work0.as_mut_ptr(),
-                    nt_i,
-                    hc_dim,
-                    eps_rms,
-                )?;
-                k.gemm_quant(
-                    stream,
-                    layer.hc_ffn_fn.as_u8_ptr(),
-                    self.scratch.work0.as_ptr(),
-                    self.scratch.hc_mixes.as_mut_ptr(),
-                    layer.hc_ffn_fn.ne1 as i32,
-                    layer.hc_ffn_fn.ne0 as i32,
-                    layer.hc_ffn_fn.qt,
-                    nt_u,
-                )?;
-                k.mhc_sinkhorn_pre(
-                    stream,
-                    self.scratch.res_hc.as_ptr(),
-                    self.scratch.hc_mixes.as_ptr(),
-                    layer.hc_ffn_scale.as_f32_ptr(),
-                    layer.hc_ffn_base.as_f32_ptr(),
-                    self.scratch.cur.as_mut_ptr(),
-                    self.scratch.hc_post.as_mut_ptr(),
-                    self.scratch.hc_comb.as_mut_ptr(),
-                    n_embd,
-                    hc_eps,
-                    sinkhorn_iters,
-                    nt_i,
-                )?;
+                // 3. Post-Attn + Pre-FFN (mHC Sinkhorn-20 if hc_count > 1, else standard residual add) + RMSNorm
+                if let Some(ref mhc) = layer.mhc {
+                    k.mhc_post_combine(
+                        stream,
+                        self.scratch.sub_out.as_ptr(),
+                        self.scratch.res_hc.as_ptr(),
+                        self.scratch.hc_post.as_ptr(),
+                        self.scratch.hc_comb.as_ptr(),
+                        self.scratch.res_hc.as_mut_ptr(),
+                        n_embd,
+                        nt_i,
+                    )?;
+                    k.rmsnorm_noweight(
+                        stream,
+                        self.scratch.res_hc.as_ptr(),
+                        self.scratch.work0.as_mut_ptr(),
+                        nt_i,
+                        hc_dim,
+                        eps_rms,
+                    )?;
+                    k.gemm_quant(
+                        stream,
+                        mhc.hc_ffn_fn.as_u8_ptr(),
+                        self.scratch.work0.as_ptr(),
+                        self.scratch.hc_mixes.as_mut_ptr(),
+                        mhc.hc_ffn_fn.ne1 as i32,
+                        mhc.hc_ffn_fn.ne0 as i32,
+                        mhc.hc_ffn_fn.qt,
+                        nt_u,
+                    )?;
+                    k.mhc_sinkhorn_pre(
+                        stream,
+                        self.scratch.res_hc.as_ptr(),
+                        self.scratch.hc_mixes.as_ptr(),
+                        mhc.hc_ffn_scale.as_f32_ptr(),
+                        mhc.hc_ffn_base.as_f32_ptr(),
+                        self.scratch.cur.as_mut_ptr(),
+                        self.scratch.hc_post.as_mut_ptr(),
+                        self.scratch.hc_comb.as_mut_ptr(),
+                        n_embd,
+                        hc_eps,
+                        sinkhorn_iters,
+                        nt_i,
+                    )?;
+                } else {
+                    k.add(
+                        stream,
+                        self.scratch.cur.as_ptr(),
+                        self.scratch.sub_out.as_ptr(),
+                        self.scratch.cur.as_mut_ptr(),
+                        nt_i * n_embd,
+                    )?;
+                }
                 k.rmsnorm_grouped(
                     stream,
                     self.scratch.cur.as_ptr(),
@@ -2543,23 +3056,37 @@ impl Glm5NextEngine {
                     limit,
                 )?;
             } else {
-                if total_nt <= CPU_MOE_MAX_T {
-                    self.scratch.cur_norm.copy_slice_to_host(
-                        0,
-                        &mut self.scratch.h_cur.as_mut_slice()[..total_nt * n_embd_u],
-                        stream,
-                    )?;
-                } else if self.calib_stats.is_none() && total_nt > 256 {
-                    self.cold_moe.cur_ready_ev.record(stream)?;
-                    self.cold_moe.cur_d2h_stream.wait_event(&self.cold_moe.cur_ready_ev)?;
-                    self.scratch.cur_norm.copy_slice_to_host(
-                        0,
-                        &mut self.scratch.h_cur.as_mut_slice()[..total_nt * n_embd_u],
-                        &self.cold_moe.cur_d2h_stream,
-                    )?;
-                    self.cold_moe.cur_d2h_ev.record(&self.cold_moe.cur_d2h_stream)?;
+                let layer_all_gpu = self.calib_stats.is_none()
+                    && matches!(
+                        self.layers[il].ffn,
+                        GlmFfnWeights::Moe { ref gpu_moe, ref gate_inp, .. }
+                        if gpu_moe.as_ref().is_some_and(|gm| gm.slot_to_exp.len() >= gate_inp.ne1)
+                    );
+                if !layer_all_gpu {
+                    if total_nt <= CPU_MOE_MAX_T {
+                        self.scratch.cur_norm.copy_slice_to_host(
+                            0,
+                            &mut self.scratch.h_cur.as_mut_slice()[..total_nt * n_embd_u],
+                            stream,
+                        )?;
+                    } else if self.calib_stats.is_none() && total_nt > 256 {
+                        self.cold_moe.cur_ready_ev.record(stream)?;
+                        self.cold_moe.cur_d2h_stream.wait_event(&self.cold_moe.cur_ready_ev)?;
+                        self.scratch.cur_norm.copy_slice_to_host(
+                            0,
+                            &mut self.scratch.h_cur.as_mut_slice()[..total_nt * n_embd_u],
+                            &self.cold_moe.cur_d2h_stream,
+                        )?;
+                        self.cold_moe.cur_d2h_ev.record(&self.cold_moe.cur_d2h_stream)?;
+                    }
                 }
 
+                let layer_lora = self.lora.active().and_then(|a| a.layers.get(il));
+                let routed_scale_mult = self
+                    .lora
+                    .active()
+                    .and_then(|a| a.layer_routed_scales.get(il).copied())
+                    .unwrap_or(1.0);
                 Self::run_hybrid_moe_layer(
                     k,
                     stream,
@@ -2579,30 +3106,60 @@ impl Glm5NextEngine {
                     &mut self.stats.moe_lookups,
                     &mut self.stats.moe_hits,
                     self.calib_stats.as_deref_mut(),
+                    layer_lora,
+                    routed_scale_mult,
                 )?;
+                if let Some(ref mut hc_acc) = self.heal_capture
+                    && !hc_acc.only_final
+                    && il >= hc_acc.leading_dense
+                {
+                    let slot = il - hc_acc.leading_dense;
+                    if let Some(ls) = hc_acc.moe_layers.get_mut(slot) {
+                        let len = total_nt * n_embd_u;
+                        hc_acc.tmp_f32.resize(len, 0.0);
+                        self.scratch.cur_norm.copy_slice_to_host(0, &mut hc_acc.tmp_f32, stream)?;
+                        stream.synchronize()?;
+                        ls.h_in_bf16.extend(hc_acc.tmp_f32.iter().map(|&v| f32_to_bf16_bits(v)));
+                        self.scratch.sub_out.copy_slice_to_host(0, &mut hc_acc.tmp_f32, stream)?;
+                        stream.synchronize()?;
+                        ls.y_out_bf16.extend(hc_acc.tmp_f32.iter().map(|&v| f32_to_bf16_bits(v)));
+                    }
+                }
             }
 
-            // 5. Post-FFN mHC combine in-place
-            k.mhc_post_combine(
+            // 5. Post-FFN residual combine
+            if self.hp.hc_count > 1 {
+                k.mhc_post_combine(
+                    stream,
+                    self.scratch.sub_out.as_ptr(),
+                    self.scratch.res_hc.as_ptr(),
+                    self.scratch.hc_post.as_ptr(),
+                    self.scratch.hc_comb.as_ptr(),
+                    self.scratch.res_hc.as_mut_ptr(),
+                    n_embd,
+                    nt_i,
+                )?;
+            } else {
+                k.add(
+                    stream,
+                    self.scratch.cur.as_ptr(),
+                    self.scratch.sub_out.as_ptr(),
+                    self.scratch.cur.as_mut_ptr(),
+                    nt_i * n_embd,
+                )?;
+            }
+        }
+
+        // Collapse 4 mHC streams (when hc_count > 1) -> RMSNorm(output_norm) into `self.scratch.work0` (`h_nextn`)!
+        if self.hp.hc_count > 1 {
+            k.mhc_mean_4(
                 stream,
-                self.scratch.sub_out.as_ptr(),
                 self.scratch.res_hc.as_ptr(),
-                self.scratch.hc_post.as_ptr(),
-                self.scratch.hc_comb.as_ptr(),
-                self.scratch.res_hc.as_mut_ptr(),
+                self.scratch.cur.as_mut_ptr(),
                 n_embd,
                 nt_i,
             )?;
         }
-
-        // Collapse 4 mHC streams -> mean -> RMSNorm(output_norm) into `self.scratch.work0` (`h_nextn`)!
-        k.mhc_mean_4(
-            stream,
-            self.scratch.res_hc.as_ptr(),
-            self.scratch.cur.as_mut_ptr(),
-            n_embd,
-            nt_i,
-        )?;
         k.rmsnorm_grouped(
             stream,
             self.scratch.cur.as_ptr(),
@@ -2613,6 +3170,13 @@ impl Glm5NextEngine {
             1,
             eps_rms,
         )?;
+        if let Some(ref mut hc_acc) = self.heal_capture {
+            let len = total_nt * n_embd_u;
+            hc_acc.tmp_f32.resize(len, 0.0);
+            self.scratch.work0.copy_slice_to_host(0, &mut hc_acc.tmp_f32, stream)?;
+            stream.synchronize()?;
+            hc_acc.h_final_bf16.extend(hc_acc.tmp_f32.iter().map(|&v| f32_to_bf16_bits(v)));
+        }
 
         Ok((row_slices, start_positions, total_nt))
     }
@@ -2637,6 +3201,8 @@ impl Glm5NextEngine {
         stat_lookups: &mut u64,
         stat_hits: &mut u64,
         mut calib: Option<&mut GlmCalibStats>,
+        layer_lora: Option<&LayerLoraSlots>,
+        routed_scale_mult: f32,
     ) -> Result<(), ModelError> {
         let GlmFfnWeights::Moe {
             ref gate_inp,
@@ -2656,13 +3222,14 @@ impl Glm5NextEngine {
         let n_embd = hp.n_embd as i32;
         let n_ff = hp.n_ff_exp as i32;
         let top_k = hp.expert_used_count as i32;
-        let n_exp = hp.expert_count as i32;
+        let layer_n_exp = gate_inp.ne1;
+        let n_exp = layer_n_exp as i32;
         let clamp_exp = *hp.swiglu_clamp_exp.get(il).unwrap_or(&10.0);
         let clamp_sh = *hp.swiglu_clamp_shexp.get(il).unwrap_or(&10.0);
         let cur_len = nt * hp.n_embd;
         let topk_len = nt * hp.expert_used_count;
         let small_cpu_path = nt <= CPU_MOE_MAX_T;
-        let n_exp_u = hp.expert_count.min(512);
+        let n_exp_u = layer_n_exp.min(512);
 
         k.gemm_quant(
             stream,
@@ -2674,6 +3241,15 @@ impl Glm5NextEngine {
             gate_inp.qt,
             nt_u,
         )?;
+        if let Some(lp) = layer_lora.and_then(|l| l.router.as_ref()) {
+            lp.apply(
+                k,
+                stream,
+                scratch.cur_norm.as_ptr(),
+                scratch.router_logits.as_mut_ptr(),
+                nt_i,
+            )?;
+        }
         k.moe_topk_sigmoid_bias(
             stream,
             scratch.router_logits.as_ptr(),
@@ -2684,13 +3260,14 @@ impl Glm5NextEngine {
             n_exp,
             top_k,
             hp.expert_weights_norm,
-            hp.expert_weights_scale,
+            hp.expert_weights_scale * routed_scale_mult,
         )?;
 
         if let Some(gm) = gpu_moe.as_mut() {
             let max_buckets = gm.slot_to_exp.len().min(topk_len) as u32;
+            let all_gpu = gm.slot_to_exp.len() >= layer_n_exp && calib.is_none();
             if small_cpu_path {
-                if nt > 16 && calib.is_none() {
+                if nt > 16 && !all_gpu && calib.is_none() {
                     scratch.top_idx.copy_slice_to_host(
                         0,
                         &mut scratch.h_top_idx.as_mut_slice()[..topk_len],
@@ -2746,15 +3323,17 @@ impl Glm5NextEngine {
                     topk_len as i32,
                     n_exp,
                 )?;
-                k.moe_pack_meta_d2h(
-                    stream,
-                    scratch.d_miss.as_ptr(),
-                    scratch.top_idx.as_ptr(),
-                    scratch.top_wts.as_ptr(),
-                    scratch.h_moe_xfer.as_mut_ptr(),
-                    topk_len as i32,
-                )?;
-                d2h_ev.record(stream)?;
+                if !all_gpu {
+                    k.moe_pack_meta_d2h(
+                        stream,
+                        scratch.d_miss.as_ptr(),
+                        scratch.top_idx.as_ptr(),
+                        scratch.top_wts.as_ptr(),
+                        scratch.h_moe_xfer.as_mut_ptr(),
+                        topk_len as i32,
+                    )?;
+                    d2h_ev.record(stream)?;
+                }
 
                 k.moe_gate_up_bucketed_clamped(
                     stream,
@@ -2821,110 +3400,123 @@ impl Glm5NextEngine {
                     n_embd,
                     nt_i,
                     clamp_sh,
+                    layer_lora.and_then(|l| l.ffn_down.as_ref()),
                 )?;
 
-                d2h_ev.synchronize()?;
+                if all_gpu {
+                    *stat_lookups += topk_len as u64;
+                    *stat_hits += topk_len as u64;
+                } else {
+                    d2h_ev.synchronize()?;
 
-                let h_u32 = scratch.h_moe_xfer.as_slice();
-                let miss_count = (h_u32[0] as i32).max(0) as usize;
-                let h_top_idx = unsafe { std::slice::from_raw_parts(h_u32[1..].as_ptr() as *const i32, topk_len) };
-                let h_top_wts = unsafe { std::slice::from_raw_parts(h_u32[1 + topk_len..].as_ptr() as *const f32, topk_len) };
-                let h_cur = &scratch.h_cur.as_slice()[..cur_len];
+                    let h_u32 = scratch.h_moe_xfer.as_slice();
+                    let miss_count = (h_u32[0] as i32).max(0) as usize;
+                    let h_top_idx = unsafe { std::slice::from_raw_parts(h_u32[1..].as_ptr() as *const i32, topk_len) };
+                    let h_top_wts = unsafe { std::slice::from_raw_parts(h_u32[1 + topk_len..].as_ptr() as *const f32, topk_len) };
+                    let h_cur = &scratch.h_cur.as_slice()[..cur_len];
 
-                if let Some(cal) = calib.as_deref_mut()
-                    && il < cal.counts.len()
-                {
-                    for (i, &ex_i) in h_top_idx.iter().enumerate() {
-                        if ex_i >= 0 && (ex_i as usize) < n_exp_u {
-                            let ex = ex_i as usize;
-                            cal.counts[il][ex] += 1;
-                            cal.weights[il][ex] += h_top_wts[i] as f64;
-                        }
-                    }
-                }
-                if calib.is_none() {
-                    gm.cur_stamp += 1;
-                    let stamp = gm.cur_stamp;
-                    for &ex_i in h_top_idx {
-                        if ex_i >= 0 && (ex_i as usize) < n_exp_u {
-                            let slot = gm.exp_to_slot_host[ex_i as usize];
-                            if slot >= 0 {
-                                let s = slot as usize;
-                                if gm.slot_stamp[s] != stamp {
-                                    gm.slot_stamp[s] = stamp;
-                                    if gm.slot_ref[s] < 3 {
-                                        gm.slot_ref[s] += 1;
-                                    }
+                    if let Some(cal) = calib.as_deref_mut()
+                        && il < cal.counts.len()
+                    {
+                        let tk_u = hp.expert_used_count.max(1);
+                        for (i, &ex_i) in h_top_idx.iter().enumerate() {
+                            if ex_i >= 0 && (ex_i as usize) < n_exp_u {
+                                let ex = ex_i as usize;
+                                let tok_i = i / tk_u;
+                                let w = h_top_wts[i] as f64;
+                                cal.counts[il][ex] += 1;
+                                if cal.think_mask.get(tok_i).copied().unwrap_or(false) {
+                                    cal.think_weights[il][ex] += w;
+                                } else {
+                                    cal.weights[il][ex] += w;
                                 }
                             }
                         }
                     }
-                }
-                *stat_lookups += topk_len as u64;
-                *stat_hits += topk_len.saturating_sub(miss_count) as u64;
-
-                if miss_count > 0 {
-                    let n_eval = moe_ffn_cpu_missed_ext_clamped(
-                        h_cur,
-                        h_top_idx,
-                        h_top_wts,
-                        &gm.exp_to_slot_host,
-                        nt,
-                        hp.expert_used_count,
-                        cpu_moe.qt_gate,
-                        cpu_moe.gate_slice(),
-                        cpu_moe.qt_up,
-                        cpu_moe.up_slice(),
-                        cpu_moe.qt_down,
-                        cpu_moe.down_slice(),
-                        hp.n_embd,
-                        hp.n_ff_exp,
-                        cpu_pool,
-                        &mut scratch.h_cpu_moe[il & 1].as_mut_slice()[..cur_len],
-                        None,
-                        None,
-                        clamp_exp,
-                    );
-                    if n_eval > 0 {
-                        k.add(
-                            stream,
-                            scratch.sub_out.as_ptr(),
-                            scratch.h_cpu_moe[il & 1].as_ptr(),
-                            scratch.sub_out.as_mut_ptr(),
-                            cur_len as i32,
-                        )?;
-                    }
-
-                    if nt <= 16 && calib.is_none() && gm.slot_to_exp.len() >= 24 {
-                        gm.decode_steps += 1;
-                        if (gm.decode_steps & 255) == 0 {
-                            for c in &mut gm.miss_hits {
-                                *c >>= 1;
-                            }
-                        }
-                        let mut step_seen = [0u64; 8];
-                        let mut promo: Vec<usize> = Vec::new();
+                    if calib.is_none() {
+                        gm.cur_stamp += 1;
+                        let stamp = gm.cur_stamp;
                         for &ex_i in h_top_idx {
                             if ex_i >= 0 && (ex_i as usize) < n_exp_u {
-                                let ex = ex_i as usize;
-                                if gm.exp_to_slot_host[ex] < 0 {
-                                    let w = ex >> 6;
-                                    let bit = 1u64 << (ex & 63);
-                                    if (step_seen[w] & bit) == 0 {
-                                        step_seen[w] |= bit;
-                                        let hits = gm.miss_hits[ex].saturating_add(1);
-                                        gm.miss_hits[ex] = hits;
-                                        if hits >= 4 && promo.len() < 2 {
-                                            gm.miss_hits[ex] = 0;
-                                            promo.push(ex);
+                                let slot = gm.exp_to_slot_host[ex_i as usize];
+                                if slot >= 0 {
+                                    let s = slot as usize;
+                                    if gm.slot_stamp[s] != stamp {
+                                        gm.slot_stamp[s] = stamp;
+                                        if gm.slot_ref[s] < 3 {
+                                            gm.slot_ref[s] += 1;
                                         }
                                     }
                                 }
                             }
                         }
-                        if !promo.is_empty() {
-                            cold_moe.sync_h2d()?;
-                            page_missed_experts_cursor(stream, gm, &cpu_moe, staging, staging_cursor, &promo)?;
+                    }
+                    *stat_lookups += topk_len as u64;
+                    *stat_hits += topk_len.saturating_sub(miss_count) as u64;
+
+                    if miss_count > 0 {
+                        let n_eval = moe_ffn_cpu_missed_ext_clamped(
+                            h_cur,
+                            h_top_idx,
+                            h_top_wts,
+                            &gm.exp_to_slot_host,
+                            nt,
+                            hp.expert_used_count,
+                            cpu_moe.qt_gate,
+                            cpu_moe.gate_slice(),
+                            cpu_moe.qt_up,
+                            cpu_moe.up_slice(),
+                            cpu_moe.qt_down,
+                            cpu_moe.down_slice(),
+                            hp.n_embd,
+                            hp.n_ff_exp,
+                            cpu_pool,
+                            &mut scratch.h_cpu_moe[il & 1].as_mut_slice()[..cur_len],
+                            None,
+                            None,
+                            clamp_exp,
+                        );
+                        if n_eval > 0 {
+                            k.add(
+                                stream,
+                                scratch.sub_out.as_ptr(),
+                                scratch.h_cpu_moe[il & 1].as_ptr(),
+                                scratch.sub_out.as_mut_ptr(),
+                                cur_len as i32,
+                            )?;
+                        }
+
+                        if nt <= 16 && calib.is_none() && gm.slot_to_exp.len() >= 10 {
+                            gm.decode_steps += 1;
+                            if (gm.decode_steps & 255) == 0 {
+                                for c in &mut gm.miss_hits {
+                                    *c >>= 1;
+                                }
+                            }
+                            let mut step_seen = [0u64; 8];
+                            let mut promo: Vec<usize> = Vec::new();
+                            for &ex_i in h_top_idx {
+                                if ex_i >= 0 && (ex_i as usize) < n_exp_u {
+                                    let ex = ex_i as usize;
+                                    if gm.exp_to_slot_host[ex] < 0 {
+                                        let w = ex >> 6;
+                                        let bit = 1u64 << (ex & 63);
+                                        if (step_seen[w] & bit) == 0 {
+                                            step_seen[w] |= bit;
+                                            let hits = gm.miss_hits[ex].saturating_add(1);
+                                            gm.miss_hits[ex] = hits;
+                                            if hits >= 4 && promo.len() < 2 {
+                                                gm.miss_hits[ex] = 0;
+                                                promo.push(ex);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !promo.is_empty() {
+                                cold_moe.sync_h2d()?;
+                                page_missed_experts_cursor(stream, gm, &cpu_moe, staging, staging_cursor, &promo)?;
+                            }
                         }
                     }
                 }
@@ -3040,6 +3632,7 @@ impl Glm5NextEngine {
                     n_embd,
                     nt_i,
                     clamp_sh,
+                    layer_lora.and_then(|l| l.ffn_down.as_ref()),
                 )?;
 
                 let mut missed = if let Some(m) = missed_vec {
@@ -3049,12 +3642,19 @@ impl Glm5NextEngine {
                     if let Some(cal) = calib.as_deref_mut()
                         && il < cal.counts.len()
                     {
+                        let tk_u = hp.expert_used_count.max(1);
                         let wts = &scratch.h_top_wts.as_slice()[..topk_len];
                         for (i, &ex_i) in scratch.h_top_idx.as_slice()[..topk_len].iter().enumerate() {
                             if ex_i >= 0 && (ex_i as usize) < n_exp_u {
                                 let ex = ex_i as usize;
+                                let tok_i = i / tk_u;
+                                let w = wts[i] as f64;
                                 cal.counts[il][ex] += 1;
-                                cal.weights[il][ex] += wts[i] as f64;
+                                if cal.think_mask.get(tok_i).copied().unwrap_or(false) {
+                                    cal.think_weights[il][ex] += w;
+                                } else {
+                                    cal.weights[il][ex] += w;
+                                }
                             }
                         }
                     }
@@ -3327,6 +3927,7 @@ impl Glm5NextEngine {
                 n_embd,
                 nt_i,
                 clamp_sh,
+                layer_lora.and_then(|l| l.ffn_down.as_ref()),
             )?;
             d2h_ev.synchronize()?;
             *stat_lookups += topk_len as u64;
@@ -3376,6 +3977,15 @@ impl Glm5NextEngine {
                 }
             }
         }
+        if let Some(lp) = layer_lora.and_then(|l| l.ffn_res.as_ref()) {
+            lp.apply(
+                k,
+                stream,
+                scratch.cur_norm.as_ptr(),
+                scratch.sub_out.as_mut_ptr(),
+                nt_i,
+            )?;
+        }
         Ok(())
     }
 
@@ -3404,6 +4014,15 @@ impl Glm5NextEngine {
             self.output.qt,
             n_out_u,
         )?;
+        if let Some(lp) = self.lora.active().and_then(|a| a.output_head.as_ref()) {
+            lp.apply(
+                k,
+                stream,
+                tail_ptr,
+                self.scratch.logits.as_mut_ptr(),
+                n_out as i32,
+            )?;
+        }
         match head_mode {
             HeadOutMode::FullLogits => {
                 self.scratch.logits.copy_slice_to_host(
@@ -3687,6 +4306,15 @@ impl Glm5NextEngine {
             self.output.qt,
             b_cnt as u32,
         )?;
+        if let Some(lp) = self.lora.active().and_then(|a| a.output_head.as_ref()) {
+            lp.apply(
+                &self.kernels,
+                &self.stream,
+                self.scratch.cur.as_ptr(),
+                self.scratch.logits.as_mut_ptr(),
+                b_cnt as i32,
+            )?;
+        }
 
         let mut head_mode = HeadOutMode::Greedy;
         for r in reqs.iter() {
@@ -3911,7 +4539,7 @@ impl Glm5NextEngine {
 
         let mut outputs = Vec::with_capacity(b_cnt);
         let vocab_sz = self.hp.vocab_size;
-        let kpool_tail_elems = self.hp.indexer_kpool.saturating_sub(1).max(1) * self.hp.indexer_head_size;
+        let kpool_tail_elems = self.hp.indexer_kpool.saturating_sub(1) * self.hp.indexer_head_size;
         let num_tail_slots = (self.spec_snaps.tail_slot_stride / kpool_tail_elems.max(1)).max(1);
 
         for (bi, item) in items.iter_mut().enumerate() {
@@ -4003,20 +4631,22 @@ impl Glm5NextEngine {
                     let recr_slot = self.state_pool.get_session(&item.session_id).unwrap().recr_slot;
                     let slot = &mut self.state_pool.recr_slots[recr_slot];
                     let snap_idx = so + a;
-                    slot.kda_states.copy_slice_from_device(
-                        0,
-                        &self.spec_snaps.kda_snaps,
-                        snap_idx * self.spec_snaps.kda_slot_stride,
-                        self.spec_snaps.kda_slot_stride,
-                        &self.stream,
-                    )?;
-                    slot.conv_states.copy_slice_from_device(
-                        0,
-                        &self.spec_snaps.conv_snaps,
-                        snap_idx * self.spec_snaps.conv_slot_stride,
-                        self.spec_snaps.conv_slot_stride,
-                        &self.stream,
-                    )?;
+                    if self.state_pool.n_kda_layers > 0 {
+                        slot.kda_states.copy_slice_from_device(
+                            0,
+                            &self.spec_snaps.kda_snaps,
+                            snap_idx * self.spec_snaps.kda_slot_stride,
+                            self.spec_snaps.kda_slot_stride,
+                            &self.stream,
+                        )?;
+                        slot.conv_states.copy_slice_from_device(
+                            0,
+                            &self.spec_snaps.conv_snaps,
+                            snap_idx * self.spec_snaps.conv_slot_stride,
+                            self.spec_snaps.conv_slot_stride,
+                            &self.stream,
+                        )?;
+                    }
                     // Preserve MTP kpool tail (`tail_slot == n_mla_layers`): only copy trunk slots `0..n_mla_layers`!
                     let trunk_tail_elems = self.state_pool.n_mla_layers * kpool_tail_elems;
                     if trunk_tail_elems > 0 {
@@ -4199,44 +4829,15 @@ impl Glm5NextEngine {
     }
 
     pub fn calibrate_expert_ranks(&mut self, corpus: &[&str]) -> Result<Vec<ExpertRankEntry>, ModelError> {
-        self.hip.bind_thread()?;
-        self.calib_stats = Some(Box::new(GlmCalibStats {
-            counts: vec![[0u64; 512]; self.hp.trunk_block_count],
-            weights: vec![[0.0f64; 512]; self.hp.trunk_block_count],
-        }));
-
-        let sid = "__calib__";
-        let res: Result<(), ModelError> = (|| {
-            for &sample in corpus {
-                self.state_pool.create_session(sid, &self.stream)?;
-                let toks = self.tokenizer.encode(sample, true);
-                if toks.is_empty() {
-                    continue;
-                }
-                for chunk in toks.chunks(self.max_chunk_tokens) {
-                    self.forward_trunk_single(sid, chunk, 1, HeadOutMode::Greedy, None, false)?;
-                }
-            }
-            Ok(())
-        })();
-
-        let cal = self.calib_stats.take().unwrap();
-        self.state_pool.release_session(sid);
-        res?;
-
-        let n_exp = self.hp.expert_count;
-        let mut scored: Vec<(f64, u16, u16)> = Vec::with_capacity(self.moe_total_layers * n_exp);
-        for il in self.hp.leading_dense_block_count..self.hp.trunk_block_count {
-            let GlmFfnWeights::Moe { ref cpu_moe, .. } = self.layers[il].ffn else {
-                continue;
-            };
-            let eb = self.hp.n_ff_exp * cpu_moe.qt_gate.row_bytes(self.hp.n_embd)
-                + self.hp.n_ff_exp * cpu_moe.qt_up.row_bytes(self.hp.n_embd)
-                + self.hp.n_embd * cpu_moe.qt_down.row_bytes(self.hp.n_ff_exp);
-            let eb_f = eb.max(1) as f64;
-            for ex in 0..n_exp {
-                let score = (cal.counts[il][ex] as f64 + 0.25 * cal.weights[il][ex]) / eb_f;
-                scored.push((score, il as u16, ex as u16));
+        let profiles = self.profile_reap_saliency(corpus, &[])?;
+        let mut scored: Vec<(f64, u16, u16)> =
+            Vec::with_capacity(self.hp.total_trunk_routed_experts());
+        for lp in &profiles {
+            let eb_f = lp.expert_bytes.max(1) as f64;
+            for ex in 0..lp.n_experts {
+                let w = lp.domain_saliency[ex] + lp.think_saliency[ex];
+                let score = (lp.counts[ex] as f64 + 0.25 * w) / eb_f;
+                scored.push((score, lp.layer as u16, ex as u16));
             }
         }
         scored.sort_by(|a, b| {
@@ -4250,6 +4851,69 @@ impl Glm5NextEngine {
             .collect())
     }
 
+    pub fn profile_reap_saliency(
+        &mut self,
+        domain_corpus: &[&str],
+        think_corpus: &[&str],
+    ) -> Result<Vec<ReapLayerProfile>, ModelError> {
+        self.hip.bind_thread()?;
+        self.calib_stats = Some(Box::new(GlmCalibStats {
+            counts: vec![[0u64; 512]; self.hp.trunk_block_count],
+            weights: vec![[0.0f64; 512]; self.hp.trunk_block_count],
+            think_weights: vec![[0.0f64; 512]; self.hp.trunk_block_count],
+            think_mask: Vec::new(),
+        }));
+
+        let sid = "__calib__";
+        let res: Result<(), ModelError> = (|| {
+            for (force_think, corpus) in [(false, domain_corpus), (true, think_corpus)] {
+                for &sample in corpus {
+                    self.state_pool.create_session(sid, &self.stream)?;
+                    let toks = self.tokenizer.encode(sample, true);
+                    if toks.is_empty() {
+                        continue;
+                    }
+                    let full_mask = build_think_token_mask(&self.tokenizer, &toks, force_think);
+                    for (chunk, cmask) in toks
+                        .chunks(self.max_chunk_tokens)
+                        .zip(full_mask.chunks(self.max_chunk_tokens))
+                    {
+                        if let Some(ref mut cs) = self.calib_stats {
+                            cs.think_mask.clear();
+                            cs.think_mask.extend_from_slice(cmask);
+                        }
+                        self.forward_trunk_single(sid, chunk, 1, HeadOutMode::Greedy, None, false)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        let cal = self.calib_stats.take().unwrap();
+        self.state_pool.release_session(sid);
+        res?;
+
+        let mut out = Vec::with_capacity(self.moe_total_layers);
+        for il in self.hp.leading_dense_block_count..self.hp.trunk_block_count {
+            let GlmFfnWeights::Moe { ref cpu_moe, ref gate_inp, .. } = self.layers[il].ffn else {
+                continue;
+            };
+            let n_exp = gate_inp.ne1;
+            let eb = self.hp.n_ff_exp * cpu_moe.qt_gate.row_bytes(self.hp.n_embd)
+                + self.hp.n_ff_exp * cpu_moe.qt_up.row_bytes(self.hp.n_embd)
+                + self.hp.n_embd * cpu_moe.qt_down.row_bytes(self.hp.n_ff_exp);
+            out.push(ReapLayerProfile {
+                layer: il,
+                n_experts: n_exp,
+                expert_bytes: eb,
+                counts: cal.counts[il][..n_exp].to_vec(),
+                domain_saliency: cal.weights[il][..n_exp].to_vec(),
+                think_saliency: cal.think_weights[il][..n_exp].to_vec(),
+            });
+        }
+        Ok(out)
+    }
+
     pub fn save_calibrated_expert_ranks(
         &mut self,
         out_path: &Path,
@@ -4258,6 +4922,219 @@ impl Glm5NextEngine {
         let entries = self.calibrate_expert_ranks(corpus)?;
         save_expert_rank_table(out_path, self.moe_total_layers, self.hp.expert_count, &entries)?;
         Ok(entries)
+    }
+
+    pub fn compact_to_orig(&self) -> &[u32] {
+        &self.hp.compact_to_orig
+    }
+
+    /// Evaluate full-vocabulary logits (`[k * vocab_size]`, `k = n_out.clamp(1, 16).min(tokens.len())`)
+    /// for the trailing `k` positions of `tokens` using a temporary zero-leak session.
+    pub fn eval_tail_logits(&mut self, tokens: &[u32], n_out: usize) -> Result<Vec<f32>, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::EmptyPrompt);
+        }
+        self.hip.bind_thread()?;
+        let k = n_out.clamp(1, 16).min(tokens.len());
+        let sid = "__kl_probe__";
+        self.state_pool.create_session(sid, &self.stream)?;
+        let res = (|| -> Result<Vec<f32>, ModelError> {
+            let max_c = self.max_chunk_tokens;
+            if tokens.len() <= max_c {
+                self.forward_trunk_single(sid, tokens, k, HeadOutMode::FullLogits, None, false)?;
+            } else {
+                let tail_len = max_c.max(k).min(tokens.len());
+                let prefix_end = tokens.len() - tail_len;
+                for ch in tokens[..prefix_end].chunks(max_c) {
+                    self.forward_trunk_single(sid, ch, 1, HeadOutMode::Greedy, None, false)?;
+                }
+                self.forward_trunk_single(
+                    sid,
+                    &tokens[prefix_end..],
+                    k,
+                    HeadOutMode::FullLogits,
+                    None,
+                    false,
+                )?;
+            }
+            Ok(self.scratch.h_logits.as_slice()[..k * self.hp.vocab_size].to_vec())
+        })();
+        self.state_pool.release_session(sid);
+        res
+    }
+
+    /// Capture full Teacher FFN `(h_in, y_out)` across all MoE layers `3..trunk_block_count`
+    /// plus final post-`output_norm` hidden states `h_final` in BF16.
+    pub fn capture_teacher_heal(&mut self, seqs: &[Vec<u32>]) -> Result<GlmTeacherHealCapture, ModelError> {
+        self.hip.bind_thread()?;
+        let total_tokens: usize = seqs.iter().map(|s| s.len()).sum();
+        let n_embd = self.hp.n_embd;
+        let moe_cnt = self.hp.trunk_block_count.saturating_sub(self.hp.leading_dense_block_count);
+        let mut moe_layers = Vec::with_capacity(moe_cnt);
+        for _ in 0..moe_cnt {
+            moe_layers.push(GlmLayerHealSample {
+                h_in_bf16: Vec::with_capacity(total_tokens * n_embd),
+                y_out_bf16: Vec::with_capacity(total_tokens * n_embd),
+            });
+        }
+        self.heal_capture = Some(Box::new(GlmHealCaptureAcc {
+            leading_dense: self.hp.leading_dense_block_count,
+            moe_layers,
+            h_final_bf16: Vec::with_capacity(total_tokens * n_embd),
+            only_final: false,
+            tmp_f32: Vec::new(),
+        }));
+
+        let sid = "__heal_teacher__";
+        let res = (|| -> Result<(), ModelError> {
+            for seq in seqs {
+                if seq.is_empty() {
+                    continue;
+                }
+                self.state_pool.create_session(sid, &self.stream)?;
+                for ch in seq.chunks(self.max_chunk_tokens) {
+                    self.forward_trunk_single(sid, ch, 1, HeadOutMode::Greedy, None, false)?;
+                }
+            }
+            Ok(())
+        })();
+        let acc = self.heal_capture.take().unwrap();
+        self.state_pool.release_session(sid);
+        res?;
+
+        Ok(GlmTeacherHealCapture {
+            total_tokens,
+            n_embd,
+            n_ff_shexp: self.hp.n_ff_shexp,
+            leading_dense: self.hp.leading_dense_block_count,
+            trunk_blocks: self.hp.trunk_block_count,
+            moe_layers: acc.moe_layers,
+            h_final_bf16: acc.h_final_bf16,
+        })
+    }
+
+    /// Capture only end-to-end post-`output_norm` `h_final` (`[total_tokens * n_embd]` F32) across `seqs`.
+    pub fn capture_student_final_hidden(&mut self, seqs: &[Vec<u32>]) -> Result<Vec<f32>, ModelError> {
+        self.hip.bind_thread()?;
+        let total_tokens: usize = seqs.iter().map(|s| s.len()).sum();
+        let n_embd = self.hp.n_embd;
+        self.heal_capture = Some(Box::new(GlmHealCaptureAcc {
+            leading_dense: self.hp.leading_dense_block_count,
+            moe_layers: Vec::new(),
+            h_final_bf16: Vec::with_capacity(total_tokens * n_embd),
+            only_final: true,
+            tmp_f32: Vec::new(),
+        }));
+        let sid = "__heal_student__";
+        let res = (|| -> Result<(), ModelError> {
+            for seq in seqs {
+                if seq.is_empty() {
+                    continue;
+                }
+                self.state_pool.create_session(sid, &self.stream)?;
+                for ch in seq.chunks(self.max_chunk_tokens) {
+                    self.forward_trunk_single(sid, ch, 1, HeadOutMode::Greedy, None, false)?;
+                }
+            }
+            Ok(())
+        })();
+        let acc = self.heal_capture.take().unwrap();
+        self.state_pool.release_session(sid);
+        res?;
+        Ok(acc.h_final_bf16.into_iter().map(bf16_bits_to_f32).collect())
+    }
+
+    /// Evaluate unhealed MoE (`moe_only_f32`) + Shared-Expert (`shexp_base_f32`, `z_shexp_f32`)
+    /// at MoE block `il` over `h_in_bf16` (`[total_tokens * n_embd]`) in `<= 64`-token batches.
+    pub fn eval_moe_layer_on_inputs(
+        &mut self,
+        il: usize,
+        h_in_bf16: &[u16],
+    ) -> Result<GlmStudentLayerEval, ModelError> {
+        self.hip.bind_thread()?;
+        let n_embd = self.hp.n_embd;
+        let n_shexp = self.hp.n_ff_shexp;
+        assert_eq!(h_in_bf16.len() % n_embd, 0);
+        let total_tokens = h_in_bf16.len() / n_embd;
+
+        let mut moe_only_f32 = vec![0.0f32; total_tokens * n_embd];
+        let mut shexp_base_f32 = vec![0.0f32; total_tokens * n_embd];
+        let mut z_shexp_f32 = vec![0.0f32; total_tokens * n_shexp];
+        let mut staging_cursor = 0usize;
+        let mut y_tot_tmp = vec![0.0f32; CPU_MOE_MAX_T * n_embd];
+
+        let mut t0 = 0usize;
+        while t0 < total_tokens {
+            let nt = (total_tokens - t0).min(CPU_MOE_MAX_T);
+            let cur_len = nt * n_embd;
+            {
+                let h_dst = &mut self.scratch.h_cur.as_mut_slice()[..cur_len];
+                let h_src = &h_in_bf16[t0 * n_embd..(t0 + nt) * n_embd];
+                for (d, &b) in h_dst.iter_mut().zip(h_src.iter()) {
+                    *d = bf16_bits_to_f32(b);
+                }
+            }
+            self.scratch
+                .cur_norm
+                .copy_chunk_from_host(0, &self.scratch.h_cur.as_slice()[..cur_len], &self.stream)?;
+
+            Self::run_hybrid_moe_layer(
+                &self.kernels,
+                &self.stream,
+                &self.d2h_ev,
+                il,
+                &mut self.layers[il],
+                &mut self.cold_moe,
+                self.spec_snaps.kda_snaps.as_mut_ptr() as *mut u8,
+                &mut self.staging,
+                &mut self.scratch,
+                &self.cpu_pool,
+                &self.all_cpu_e2s,
+                &self.hp,
+                nt,
+                false,
+                &mut staging_cursor,
+                &mut self.stats.moe_lookups,
+                &mut self.stats.moe_hits,
+                None,
+                None,
+                1.0,
+            )?;
+
+            self.scratch
+                .sub_out
+                .copy_slice_to_host(0, &mut y_tot_tmp[..cur_len], &self.stream)?;
+            self.scratch.work1.copy_slice_to_host(
+                0,
+                &mut z_shexp_f32[t0 * n_shexp..(t0 + nt) * n_shexp],
+                &self.stream,
+            )?;
+            let shexp_o_off = 2 * nt * n_shexp;
+            let sh_dst = &mut shexp_base_f32[t0 * n_embd..(t0 + nt) * n_embd];
+            self.scratch
+                .work1
+                .copy_slice_to_host(shexp_o_off, sh_dst, &self.stream)?;
+            self.stream.synchronize()?;
+
+            let m_dst = &mut moe_only_f32[t0 * n_embd..(t0 + nt) * n_embd];
+            for i in 0..cur_len {
+                m_dst[i] = y_tot_tmp[i] - sh_dst[i];
+            }
+            t0 += nt;
+        }
+
+        Ok(GlmStudentLayerEval {
+            moe_only_f32,
+            shexp_base_f32,
+            z_shexp_f32,
+        })
+    }
+
+    pub fn reload_adapter(&mut self, key: &str, path: &Path) -> Result<(), ModelError> {
+        self.hip.bind_thread()?;
+        self.lora
+            .reload_and_activate(key, path, self.hp.trunk_block_count, &self.stream)?;
+        Ok(())
     }
 }
 
@@ -4761,9 +5638,14 @@ fn run_clamped_shexp_add(
     n_embd: i32,
     nt: i32,
     limit: f32,
-) -> Result<(), HipError> {
+    ffn_down_lora: Option<&GpuLoraPair>,
+) -> Result<(), ModelError> {
     run_clamped_ffn(k, stream, gate, up, down, cur_norm, shexp_g, shexp_u, shexp_o, n_embd, nt, limit)?;
-    k.add(stream, acc_out, shexp_o, acc_out, nt * n_embd)
+    k.add(stream, acc_out, shexp_o, acc_out, nt * n_embd)?;
+    if let Some(lp) = ffn_down_lora {
+        lp.apply(k, stream, shexp_g as *const f32, acc_out, nt)?;
+    }
+    Ok(())
 }
 
 fn upload_any_staged(
@@ -4780,8 +5662,10 @@ fn upload_any_staged(
     Err(ModelError::Format(format!("Missing required tensor among {:?}", names)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_mla_weights(
     gguf: &GgufModelSet,
+    hp: &Glm5NextHyperParams,
     il: usize,
     mla_idx: usize,
     tail_slot: usize,
@@ -4800,32 +5684,64 @@ fn load_mla_weights(
     let wo = GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.attn_output.weight"))?, staging, stream)?;
 
     let indexer = if need_indexer {
+        let (kpool_ape, kpool_gate) = if hp.indexer_kpool > 1 {
+            (
+                Some(upload_any_staged(
+                    gguf,
+                    &[
+                        &format!("{p}.indexer_compressor_ape.weight"),
+                        &format!("{p}.indexer.kpool_ape"),
+                        &format!("{p}.indexer.kpool_ape.weight"),
+                    ],
+                    staging,
+                    stream,
+                )?),
+                Some(upload_any_staged(
+                    gguf,
+                    &[
+                        &format!("{p}.indexer_compressor_gate.weight"),
+                        &format!("{p}.indexer.kpool_gate"),
+                        &format!("{p}.indexer.kpool_gate.weight"),
+                    ],
+                    staging,
+                    stream,
+                )?),
+            )
+        } else {
+            (None, None)
+        };
         Some(GlmIndexerWeights {
-            attn_q_b: GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.indexer.attn_q_b.weight"))?, staging, stream)?,
-            attn_k: GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.indexer.attn_k.weight"))?, staging, stream)?,
+            attn_q_b: upload_any_staged(
+                gguf,
+                &[
+                    &format!("{p}.indexer.attn_q_b.weight"),
+                    &format!("{p}.indexer.wq_b.weight"),
+                ],
+                staging,
+                stream,
+            )?,
+            attn_k: upload_any_staged(
+                gguf,
+                &[
+                    &format!("{p}.indexer.attn_k.weight"),
+                    &format!("{p}.indexer.wk.weight"),
+                ],
+                staging,
+                stream,
+            )?,
             k_norm_w: GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.indexer.k_norm.weight"))?, staging, stream)?,
             k_norm_b: GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.indexer.k_norm.bias"))?, staging, stream)?,
-            proj: GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.indexer.proj.weight"))?, staging, stream)?,
-            kpool_ape: upload_any_staged(
+            proj: upload_any_staged(
                 gguf,
                 &[
-                    &format!("{p}.indexer_compressor_ape.weight"),
-                    &format!("{p}.indexer.kpool_ape"),
-                    &format!("{p}.indexer.kpool_ape.weight"),
+                    &format!("{p}.indexer.proj.weight"),
+                    &format!("{p}.indexer.weights_proj.weight"),
                 ],
                 staging,
                 stream,
             )?,
-            kpool_gate: upload_any_staged(
-                gguf,
-                &[
-                    &format!("{p}.indexer_compressor_gate.weight"),
-                    &format!("{p}.indexer.kpool_gate"),
-                    &format!("{p}.indexer.kpool_gate.weight"),
-                ],
-                staging,
-                stream,
-            )?,
+            kpool_ape,
+            kpool_gate,
         })
     } else {
         None
@@ -4994,6 +5910,17 @@ fn load_glm5_rank_table(
     {
         return Ok(t);
     }
+    if let Some(s0) = cfg.model_shards.first()
+        && let Some(dir) = s0.parent()
+    {
+        let local_rank = dir.join("expert_rank.bin");
+        if local_rank.exists()
+            && let Ok(t) = load_expert_rank_table(&local_rank)
+        {
+            return Ok(t);
+        }
+    }
+    let total_trunk_exps = hp.total_trunk_routed_experts();
     let candidates = [
         PathBuf::from("config/expert_rank_glm5next.bin"),
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -5006,21 +5933,22 @@ fn load_glm5_rank_table(
     ];
     for p in candidates {
         if p.exists()
-            && let Ok(t) = load_expert_rank_table(&p)
+            && let Ok((_, _, _, t)) = load_expert_rank_table_header(&p)
+            && t.len() == total_trunk_exps
         {
             return Ok(t);
         }
     }
     // Fair layer-interleaved round-robin across MoE trunk layers `3..45`
-    let mut fallback = Vec::with_capacity(
-        hp.trunk_block_count.saturating_sub(hp.leading_dense_block_count) * hp.expert_count,
-    );
+    let mut fallback = Vec::with_capacity(total_trunk_exps);
     for ex in 0..hp.expert_count {
         for il in hp.leading_dense_block_count..hp.trunk_block_count {
-            fallback.push(ExpertRankEntry {
-                layer: il as u16,
-                expert: ex as u16,
-            });
+            if ex < hp.layer_expert_count(il) {
+                fallback.push(ExpertRankEntry {
+                    layer: il as u16,
+                    expert: ex as u16,
+                });
+            }
         }
     }
     Ok(fallback)

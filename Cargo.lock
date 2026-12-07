@@ -31,9 +31,27 @@ name = "airig-ctl"
 version = "0.1.0"
 dependencies = [
  "airig-cpu",
+ "airig-forge",
  "airig-gguf",
  "half",
  "serde_json",
+]
+
+[[package]]
+name = "airig-forge"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "airig-cpu",
+ "airig-gguf",
+ "airig-grammar",
+ "airig-models",
+ "airig-router",
+ "half",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -47,6 +65,7 @@ dependencies = [
  "memmap2",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
 ]
 

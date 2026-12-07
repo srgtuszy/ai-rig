@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 airig-cpu.workspace = true
+airig-forge.workspace = true
 airig-gguf.workspace = true
 half.workspace = true
 serde_json.workspace = true

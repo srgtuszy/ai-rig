@@ -66,6 +66,10 @@ async fn main() {
                 eng_cfg.expert_rank_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--adapter" if i + 1 < args.len() => {
+                eng_cfg.adapter_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--help" | "-h" => {
                 eprintln!(
                     "Usage: airig-serve [OPTIONS]\n\
@@ -76,6 +80,7 @@ async fn main() {
                        --shard <PATH>               GGUF shard path (repeatable; overrides AIRIG_MODEL_SHARDS)\n\
                        --mtp <PATH>                 MTP draft GGUF path (overrides AIRIG_MTP_PATH)\n\
                        --expert-ranks <PATH>        Calibrated AREX expert rank table path\n\
+                       --adapter <PATH>             Startup .airw weight pack adapter path\n\
                        --kv-pages <N>               Paged FP8 KV pool pages (16 tok/page; default: 8192 = 131K)\n\
                        --recr-slots <N>             Recurrent GDN/Conv/PLE slot count (default: 5)\n\
                        --max-gpu-moe-layers <N>     Cap resident GPU MoE layer count\n\

@@ -482,3 +482,57 @@ pub(crate) fn run_shared_expert(
         nt,
     )
 }
+
+#[derive(Debug, Clone)]
+pub struct ReapLayerProfile {
+    pub layer: usize,
+    pub n_experts: usize,
+    pub expert_bytes: usize,
+    pub counts: Vec<u64>,
+    pub domain_saliency: Vec<f64>,
+    pub think_saliency: Vec<f64>,
+}
+
+/// Build a boolean mask over `tokens` marking positions inside `<think>...</think>` reasoning spans.
+/// If `force_all_think == true` (for dedicated math/logic/proof reasoning anchor samples), returns `vec![true; tokens.len()]`.
+pub fn build_think_token_mask(
+    tokenizer: &airig_gguf::BpeTokenizer,
+    tokens: &[u32],
+    force_all_think: bool,
+) -> Vec<bool> {
+    let mut mask = vec![false; tokens.len()];
+    let mut in_think = false;
+    let mut saw_think = false;
+    let think_open_id = tokenizer.token_id("<think>");
+    let think_close_id = tokenizer.token_id("</think>");
+
+    for (i, &tid) in tokens.iter().enumerate() {
+        if Some(tid) == think_open_id {
+            in_think = true;
+            saw_think = true;
+            mask[i] = true;
+            continue;
+        }
+        if Some(tid) == think_close_id {
+            mask[i] = true;
+            in_think = false;
+            continue;
+        }
+        if let Some(s) = tokenizer.token_str(tid) {
+            if s.contains("<think>") {
+                in_think = true;
+                saw_think = true;
+            }
+            mask[i] = in_think;
+            if s.contains("</think>") {
+                in_think = false;
+            }
+        } else {
+            mask[i] = in_think;
+        }
+    }
+    if force_all_think && !saw_think {
+        return vec![true; tokens.len()];
+    }
+    mask
+}

@@ -10,6 +10,8 @@ const PLE_CACHE_SLOTS: usize = 1 << 20; // 1M slots (~96 MiB raw IQ4_NL rows)
 const ROW_BYTES_IQ4_NL_160: usize = 90; // 160 / 32 * 18
 
 /// Exact Qwen4Exp PLE 3-gram hash (matching llama-master qwen4exp.cpp).
+/// When `hp.compact_to_orig` is populated (vocabulary-carved models), maps compact token IDs back to
+/// original token IDs before multiplicative-XOR hashing so 2-gram and 3-gram row addresses stay bit-identical.
 /// Returns `[n_tokens * n_heads]` row indices into Shard 2 `per_layer_token_embd.weight`.
 pub fn compute_ple_indices(hp: &Qwen4ExpHyperParams, tokens: &[u32], history_prefix: &[u32]) -> Vec<u32> {
     let n_gram = hp.ple_ngram_size;
@@ -22,22 +24,32 @@ pub fn compute_ple_indices(hp: &Qwen4ExpHyperParams, tokens: &[u32], history_pre
     let mults = &hp.ple_layer_multipliers;
     let vocab_sizes = &hp.ple_head_vocab_sizes;
     let offsets = &hp.ple_head_offsets;
+    let remap = &hp.compact_to_orig;
+
+    #[inline]
+    fn to_orig(remap: &[u32], tok: u32) -> u32 {
+        if remap.is_empty() {
+            tok
+        } else {
+            remap.get(tok as usize).copied().unwrap_or(tok)
+        }
+    }
 
     let mut out = vec![0u32; tokens.len() * n_heads];
     let mut ctx = vec![0u64; n_gram];
 
     for i in 0..tokens.len() {
-        ctx[0] = tokens[i] as u64;
+        ctx[0] = to_orig(remap, tokens[i]) as u64;
         let mut cut = false;
         for s in 1..n_gram {
             let pred = if cut {
                 eos
             } else if i >= s {
-                tokens[i - s]
+                to_orig(remap, tokens[i - s])
             } else {
                 let hist_back = s - i;
                 if hist_back <= history_prefix.len() {
-                    history_prefix[history_prefix.len() - hist_back]
+                    to_orig(remap, history_prefix[history_prefix.len() - hist_back])
                 } else {
                     cut = true;
                     eos
@@ -66,7 +78,7 @@ pub fn compute_ple_indices(hp: &Qwen4ExpHyperParams, tokens: &[u32], history_pre
 }
 
 /// Fixed-size 1M-slot seqlock direct-mapped hot cache (~90 MiB THP-friendly working set)
-/// backed by `POSIX_FADV_RANDOM` `pread64` reads over Shard 2 on misses (zero 128KB readahead bloat, zero PTE faults).
+/// backed by `POSIX_FADV_RANDOM` `pread64` reads over Shard 2 on misses (or binary-searched Sparse PLE table).
 pub struct PleGatherer {
     shard_file: File,
     abs_base_offset: u64,
@@ -75,6 +87,8 @@ pub struct PleGatherer {
     embd_dim: usize,
     n_heads: usize,
     n_rows_total: usize,
+    sparse_keys: Option<Vec<u32>>,
+    fallback_u16: Vec<u16>,
     // Pack `(tag_u32 << 32) | seq_u32`: `tag = row_idx + 1` (0 = empty), `seq` odd = writer active, even = valid.
     tags: Vec<AtomicU64>,
     data: UnsafeCell<Vec<u16>>, // flattened [PLE_CACHE_SLOTS * row_u16s], seqlock-protected 2-byte aligned
@@ -86,7 +100,29 @@ unsafe impl Sync for PleGatherer {}
 
 impl PleGatherer {
     pub fn from_gguf(gguf: &GgufModelSet, hp: &Qwen4ExpHyperParams) -> Result<Self, GgufError> {
-        let tref = gguf.req_tensor("per_layer_token_embd.weight")?;
+        let n_heads = (hp.ple_ngram_size.saturating_sub(1)) * hp.ple_heads_per_ngram;
+        let (tref, sparse_keys, n_rows_logical) =
+            if let Some(sp_ref) = gguf.tensor("per_layer_token_embd.sparse.weight") {
+                let keys_ref = gguf.req_tensor("per_layer_token_embd.sparse_keys")?;
+                let kb = keys_ref.as_bytes();
+                let mut keys = Vec::with_capacity(kb.len() / 4);
+                for ch in kb.chunks_exact(4) {
+                    keys.push(u32::from_le_bytes(ch.try_into().unwrap()));
+                }
+                let max_logical = hp
+                    .ple_head_offsets
+                    .iter()
+                    .zip(hp.ple_head_vocab_sizes.iter())
+                    .map(|(&o, &v)| (o + v) as usize)
+                    .max()
+                    .unwrap_or(sp_ref.desc.ne1());
+                (sp_ref, Some(keys), max_logical.max(1))
+            } else {
+                let tr = gguf.req_tensor("per_layer_token_embd.weight")?;
+                let nr = tr.desc.ne1();
+                (tr, None, nr)
+            };
+
         let shard_file = tref.shard.file().try_clone().map_err(|source| GgufError::Io {
             path: tref.shard.path().to_path_buf(),
             source,
@@ -96,12 +132,23 @@ impl PleGatherer {
             let _ = libc::posix_fadvise(shard_file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
         }
         let embd_dim = tref.desc.ne0();
-        let n_rows_total = tref.desc.ne1();
         let row_bytes = tref.desc.quant.row_bytes(embd_dim);
         debug_assert_eq!(row_bytes, ROW_BYTES_IQ4_NL_160);
         assert_eq!(row_bytes % 2, 0, "PLE row_bytes must be even");
         let row_u16s = row_bytes / 2;
-        let n_heads = (hp.ple_ngram_size.saturating_sub(1)) * hp.ple_heads_per_ngram;
+
+        let fallback_u16 = if let Some(fb_ref) = gguf.tensor("per_layer_token_embd.fallback.weight")
+        {
+            let raw = fb_ref.as_bytes();
+            let mut u = vec![0u16; row_u16s];
+            let copy_b = raw.len().min(row_bytes);
+            for i in 0..(copy_b / 2) {
+                u[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+            }
+            u
+        } else {
+            vec![0u16; row_u16s]
+        };
 
         let mut tags = Vec::with_capacity(PLE_CACHE_SLOTS);
         for _ in 0..PLE_CACHE_SLOTS {
@@ -115,7 +162,9 @@ impl PleGatherer {
             row_u16s,
             embd_dim,
             n_heads,
-            n_rows_total,
+            n_rows_total: n_rows_logical,
+            sparse_keys,
+            fallback_u16,
             tags,
             data: UnsafeCell::new(vec![0u16; PLE_CACHE_SLOTS * row_u16s]),
             hits: AtomicU64::new(0),
@@ -264,13 +313,23 @@ impl PleGatherer {
             }
         }
 
-        // Cache miss: `POSIX_FADV_RANDOM` single-4KiB `pread64` from Shard 2 before claiming seqlock.
-        let file_off = self.abs_base_offset + (row_idx as u64) * (self.row_bytes as u64);
-        let dst_bytes =
-            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, self.row_bytes) };
-        self.shard_file
-            .read_exact_at(dst_bytes, file_off)
-            .expect("pread64 PLE row from Shard 2");
+        // Cache miss: resolve physical row (1:1 for dense Shard 2, binary search for Sparse PLE).
+        let phys_row_opt = if let Some(ref keys) = self.sparse_keys {
+            keys.binary_search(&(row_idx as u32)).ok()
+        } else {
+            Some(row_idx)
+        };
+        if let Some(phys_row) = phys_row_opt {
+            let file_off = self.abs_base_offset + (phys_row as u64) * (self.row_bytes as u64);
+            let dst_bytes = unsafe {
+                std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, self.row_bytes)
+            };
+            self.shard_file
+                .read_exact_at(dst_bytes, file_off)
+                .expect("pread64 PLE row from Shard 2");
+        } else {
+            dst.copy_from_slice(&self.fallback_u16);
+        }
 
         let cur = self.tags[slot].load(Ordering::Relaxed);
         if (cur & 1) == 0 {

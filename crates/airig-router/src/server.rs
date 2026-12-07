@@ -7,7 +7,7 @@ use crate::qwen_chat::{
     ParsedDelta, ParsedFullOutput, QwenPromptOptions, QwenStreamParser, extract_qwen_options,
     format_qwen38_prompt, is_rich_openai_request, render_message_text, tool_call_to_openai_json,
 };
-use airig_gguf::{ChatMessage, resolve_cache_home};
+use airig_gguf::{ChatMessage, resolve_cache_home, resolve_data_home};
 use airig_grammar::{CompiledGrammar, SchemaDfa};
 use airig_models::{
     BatchPrefillReq, EngineBackend, EngineStats, GenerationStats, SamplingParams, SwarmStepItem,
@@ -253,6 +253,7 @@ enum EngineCmd {
     Chat {
         session_id: String,
         parent_id: Option<String>,
+        adapter_spec: Option<String>,
         reset: bool,
         ephemeral: bool,
         is_stream: bool,
@@ -784,12 +785,34 @@ fn detect_syscache_prefix(eng: &EngineBackend, full_ids: &[u32]) -> Option<(Stri
     if sys_len < 256 || sys_len >= full_ids.len() {
         return None;
     }
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ eng.active_adapter_hash64();
     for &tok in &full_ids[..sys_len] {
         h ^= tok as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     Some((format!("{SYSCACHE_PREFIX}{h:016x}__"), sys_len))
+}
+
+fn resolve_adapter_path(spec: &str) -> Option<PathBuf> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("base") {
+        return None;
+    }
+    let direct = PathBuf::from(trimmed);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let clean = trimmed.strip_prefix("repo:").unwrap_or(trimmed);
+    let data_home = resolve_data_home();
+    let cand1 = data_home.join("adapters").join(format!("{clean}.airw"));
+    if cand1.is_file() {
+        return Some(cand1);
+    }
+    let cand2 = data_home.join("adapters").join(clean);
+    if cand2.is_file() {
+        return Some(cand2);
+    }
+    None
 }
 
 fn admit_chat_batch(
@@ -1119,7 +1142,8 @@ fn engine_worker_loop(
     telem: Arc<RwLock<TelemetrySnapshot>>,
 ) {
     let _ = eng.bind_hip_thread();
-    let disk_cache = DiskSessionCache::from_engine(&eng);
+    let mut disk_cache = DiskSessionCache::from_engine(&eng);
+    let mut cur_adapter_spec: Option<String> = eng.active_adapter_name().map(|s| s.to_owned());
     let mut last_used: HashMap<String, Instant> = HashMap::new();
     let mut forked_sessions: HashSet<String> = HashSet::new();
     let mut active_slots: Vec<ActiveDecodeSlot> = Vec::with_capacity(MAX_ACTIVE_SLOTS);
@@ -1220,6 +1244,7 @@ fn engine_worker_loop(
                 EngineCmd::Chat {
                     session_id,
                     parent_id,
+                    adapter_spec,
                     reset,
                     ephemeral,
                     is_stream,
@@ -1230,6 +1255,62 @@ fn engine_worker_loop(
                     grammar,
                     event_tx,
                 } => {
+                    let target_adp = adapter_spec.clone().or_else(|| cur_adapter_spec.clone());
+                    let adapter_mismatch = target_adp != cur_adapter_spec;
+                    if adapter_mismatch && (!active_slots.is_empty() || !chat_batch.is_empty()) {
+                        deferred.push_back(EngineCmd::Chat {
+                            session_id,
+                            parent_id,
+                            adapter_spec,
+                            reset,
+                            ephemeral,
+                            is_stream,
+                            prompt,
+                            thinking_budget,
+                            spec_k_override,
+                            sampling,
+                            grammar,
+                            event_tx,
+                        });
+                        continue;
+                    }
+                    if adapter_mismatch {
+                        // Spill outgoing adapter's resident sessions before switching weight packs.
+                        for sid in eng.session_ids() {
+                            disk_cache.spill_session(&eng, &sid);
+                            eng.release_session(&sid);
+                            last_used.remove(&sid);
+                            forked_sessions.remove(&sid);
+                        }
+                        if let Some(ref spec) = adapter_spec {
+                            if spec.is_empty()
+                                || spec.eq_ignore_ascii_case("none")
+                                || spec.eq_ignore_ascii_case("base")
+                            {
+                                eng.clear_active_adapter();
+                                cur_adapter_spec = None;
+                            } else if let Some(ap) = resolve_adapter_path(spec) {
+                                match eng.load_and_activate_adapter(spec, &ap) {
+                                    Ok(_) => {
+                                        cur_adapter_spec = Some(spec.clone());
+                                    }
+                                    Err(err) => {
+                                        let _ = event_tx.send(ChatStreamEvent::Error(format!(
+                                            "failed to load adapter '{spec}': {err}"
+                                        )));
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                let _ = event_tx.send(ChatStreamEvent::Error(format!(
+                                    "adapter '{spec}' not found"
+                                )));
+                                continue;
+                            }
+                        }
+                        disk_cache = DiskSessionCache::from_engine(&eng);
+                    }
+
                     let dup_in_batch = chat_batch.iter().any(|c| c.session_id == session_id);
                     if active_slots.len() + chat_batch.len() >= MAX_ACTIVE_SLOTS
                         || is_slot_active(&active_slots, &session_id)
@@ -1238,6 +1319,7 @@ fn engine_worker_loop(
                         deferred.push_back(EngineCmd::Chat {
                             session_id,
                             parent_id,
+                            adapter_spec,
                             reset,
                             ephemeral,
                             is_stream,
@@ -2148,12 +2230,25 @@ async fn handle_chat_completions(
         .and_then(|v| v.as_u64())
         .map(|n| (n as usize).min(8));
 
+    let adapter_spec = req
+        .get("airig_adapter")
+        .or_else(|| req.get("adapter"))
+        .or_else(|| req.pointer("/extra_body/airig_adapter"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_owned())
+        .or_else(|| {
+            req.get("model")
+                .and_then(|v| v.as_str())
+                .and_then(|m| m.split_once('+').map(|(_, a)| a.to_owned()))
+        });
+
     let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
     if state
         .cmd_tx
         .send(EngineCmd::Chat {
             session_id: session_id.clone(),
             parent_id,
+            adapter_spec,
             reset,
             ephemeral,
             is_stream,
@@ -2515,12 +2610,19 @@ async fn handle_anthropic_messages(
         "msg-{}",
         state.session_counter.fetch_add(1, Ordering::Relaxed)
     );
+    let adapter_spec = req
+        .get("airig_adapter")
+        .or_else(|| req.get("adapter"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_owned())
+        .or_else(|| model.split_once('+').map(|(_, a)| a.to_owned()));
     let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
     if state
         .cmd_tx
         .send(EngineCmd::Chat {
             session_id: sid,
             parent_id: None,
+            adapter_spec,
             reset: true,
             ephemeral: true,
             is_stream: false,

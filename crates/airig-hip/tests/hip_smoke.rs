@@ -3345,3 +3345,381 @@ fn test_glm5next_mhc_kda_mla_kpool_hip() {
 
     let _ = ctx;
 }
+
+#[test]
+fn test_lora_apply_bf16_decode_and_wmma_prefill_parity() {
+    use half::bf16;
+
+    let Ok(ctx) = HipContext::init(0) else {
+        println!("Skipping HIP LoRA test: no HIP GPU available");
+        return;
+    };
+    let Ok(info) = ctx.info() else {
+        return;
+    };
+    if info.free_vram_bytes < 64 * 1024 * 1024 {
+        println!(
+            "Skipping HIP LoRA test: insufficient free VRAM ({} MiB)",
+            info.free_vram_bytes / (1024 * 1024)
+        );
+        return;
+    }
+
+    let stream = HipStream::new_non_blocking().unwrap();
+    let kernels = HipKernels::load(ctx.clone()).unwrap();
+
+    for &(nt, in_dim, out_dim, rank, scale) in &[
+        (5usize, 256usize, 384usize, 32usize, 2.0f32),  // Wave32 lora_down + LDS lora_up
+        (32usize, 512usize, 512usize, 64usize, 1.5f32), // RDNA4 WMMA BF16 down + LDS lora_up
+    ] {
+        let x_h: Vec<f32> = (0..nt * in_dim)
+            .map(|i| ((i * 13 + 7) as f32 * 0.031).sin() * 0.4)
+            .collect();
+        let y0_h: Vec<f32> = (0..nt * out_dim)
+            .map(|i| ((i * 19 + 3) as f32 * 0.023).cos() * 0.3)
+            .collect();
+        let a_bf: Vec<bf16> = (0..rank * in_dim)
+            .map(|i| bf16::from_f32(((i * 11 + 5) as f32 * 0.017).sin() * 0.15))
+            .collect();
+        let b_bf: Vec<bf16> = (0..out_dim * rank)
+            .map(|i| bf16::from_f32(((i * 29 + 1) as f32 * 0.019).cos() * 0.15))
+            .collect();
+
+        let mut a_bytes = Vec::with_capacity(a_bf.len() * 2);
+        for &v in &a_bf {
+            a_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut b_bytes = Vec::with_capacity(b_bf.len() * 2);
+        for &v in &b_bf {
+            b_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let d_x = DeviceBuffer::from_slice(&x_h, &stream).unwrap();
+        let mut d_y = DeviceBuffer::from_slice(&y0_h, &stream).unwrap();
+        let d_a = DeviceBuffer::from_slice(&a_bytes, &stream).unwrap();
+        let d_b = DeviceBuffer::from_slice(&b_bytes, &stream).unwrap();
+
+        kernels
+            .lora_apply_bf16(
+                &stream,
+                d_x.as_ptr(),
+                d_a.as_ptr(),
+                d_b.as_ptr(),
+                d_y.as_mut_ptr(),
+                in_dim as i32,
+                out_dim as i32,
+                rank as i32,
+                nt as i32,
+                scale,
+            )
+            .unwrap();
+        let mut y_gpu = vec![0.0f32; nt * out_dim];
+        d_y.copy_to_host(&mut y_gpu, &stream).unwrap();
+        stream.synchronize().unwrap();
+
+        let mut y_ref = y0_h.clone();
+        for t in 0..nt {
+            let mut u = vec![0.0f32; rank];
+            for r in 0..rank {
+                let mut acc = 0.0f32;
+                for j in 0..in_dim {
+                    acc += x_h[t * in_dim + j] * a_bf[r * in_dim + j].to_f32();
+                }
+                u[r] = acc;
+            }
+            for o in 0..out_dim {
+                let mut acc = 0.0f32;
+                for r in 0..rank {
+                    acc += u[r] * b_bf[o * rank + r].to_f32();
+                }
+                y_ref[t * out_dim + o] += scale * acc;
+            }
+        }
+
+        let cos = cosine_sim(&y_gpu, &y_ref);
+        let rel = rel_l2(&y_gpu, &y_ref);
+        println!("  HIP LoRA (nt={nt}, in={in_dim}, out={out_dim}, r={rank}): cos={cos:.6}, rel={rel:.2e}");
+        assert!(cos > 0.9999 && rel < 2e-3);
+    }
+}
+
+#[test]
+fn test_glm_moe_dsa_rope_indexer_and_flash_decode_hip() {
+    let ctx = HipContext::init(0).unwrap();
+    let stream = HipStream::new_non_blocking().unwrap();
+    let k = HipKernels::load(ctx).unwrap();
+
+    let n_head = 16usize;
+    let d_nope = 192usize;
+    let rope_dim = 64usize;
+    let d_qk = d_nope + rope_dim;
+    let kv_lora = 512usize;
+    let idx_heads = 32usize;
+    let idx_dim = 128usize;
+    let page_size = 16usize;
+    let seq_len = 160usize;
+    let nt = 4usize;
+    let start_pos = seq_len - nt;
+    let top_k = 48usize;
+    let num_pages = seq_len / page_size;
+    let freq_base = 8_000_000.0f32;
+    let kq_scale = 1.0f32 / (d_qk as f32).sqrt();
+    let w_scale = 1.0f32 / ((idx_heads * idx_dim) as f32).sqrt();
+
+    let rot_interleave = |src: &[f32], pos: usize| -> Vec<f32> {
+        let half = rope_dim / 2;
+        let mut out = vec![0.0f32; rope_dim];
+        for p in 0..half {
+            let x1 = src[2 * p];
+            let x2 = src[2 * p + 1];
+            let theta = (pos as f32) * freq_base.powf(-2.0 * (p as f32) / (rope_dim as f32));
+            let (s, c) = theta.sin_cos();
+            out[p] = x1 * c - x2 * s;
+            out[half + p] = x2 * c + x1 * s;
+        }
+        out
+    };
+
+    // 1. Populate all `seq_len` historical tokens (`c_pages`, `k_pe_pages`, `idx_k_pages`)
+    let kv_mqa_all: Vec<f32> = (0..seq_len * (kv_lora + rope_dim))
+        .map(|i| 0.25 * ((i as f32) * 0.0173 + 0.1).sin())
+        .collect();
+    let ik_all: Vec<f32> = (0..seq_len * idx_dim)
+        .map(|i| 0.35 * ((i as f32) * 0.0231 - 0.2).cos())
+        .collect();
+    let pids_all: Vec<i32> = (0..seq_len).map(|p| (p / page_size) as i32).collect();
+    let poffs_all: Vec<i32> = (0..seq_len).map(|p| (p % page_size) as i32).collect();
+    let bt_h: Vec<i32> = (0..num_pages).map(|p| p as i32).collect();
+
+    let d_kv_mqa = DeviceBuffer::from_slice(&kv_mqa_all, &stream).unwrap();
+    let mut d_kv_cmpr = DeviceBuffer::<f32>::alloc(seq_len * kv_lora).unwrap();
+    let mut d_c_pages = DeviceBuffer::<u8>::alloc(num_pages * page_size * kv_lora).unwrap();
+    let mut d_c_scales = DeviceBuffer::<f32>::alloc(num_pages * page_size).unwrap();
+    let mut d_kpe_pages = DeviceBuffer::<u16>::alloc(num_pages * page_size * rope_dim).unwrap();
+    let mut d_idxk_pages = DeviceBuffer::<u16>::alloc(num_pages * page_size * idx_dim).unwrap();
+    let d_pids = DeviceBuffer::from_slice(&pids_all, &stream).unwrap();
+    let d_poffs = DeviceBuffer::from_slice(&poffs_all, &stream).unwrap();
+    let d_bt = DeviceBuffer::from_slice(&bt_h, &stream).unwrap();
+
+    k.mla_split_kv_rope_append(
+        &stream,
+        d_kv_mqa.as_ptr(),
+        d_kv_cmpr.as_mut_ptr(),
+        d_kpe_pages.as_mut_ptr(),
+        d_pids.as_ptr(),
+        d_poffs.as_ptr(),
+        kv_lora as i32,
+        rope_dim as i32,
+        page_size as i32,
+        0,
+        freq_base,
+        seq_len as i32,
+    )
+    .unwrap();
+    k.mla_kv_fp8_append(
+        &stream,
+        d_kv_cmpr.as_ptr(),
+        d_c_pages.as_mut_ptr(),
+        d_c_scales.as_mut_ptr(),
+        d_pids.as_ptr(),
+        d_poffs.as_ptr(),
+        kv_lora as i32,
+        page_size as i32,
+        seq_len as i32,
+    )
+    .unwrap();
+
+    // Populate `idx_k_pages` for `0..start_pos`, then test fused `iq`+`ik` on `start_pos..seq_len`
+    let d_ik_all = DeviceBuffer::from_slice(&ik_all, &stream).unwrap();
+    let mut d_dummy_iq = DeviceBuffer::<f32>::alloc(16).unwrap();
+    k.dsa_idx_rope_append(
+        &stream,
+        d_dummy_iq.as_mut_ptr(),
+        d_ik_all.as_ptr(),
+        d_idxk_pages.as_mut_ptr(),
+        d_pids.as_ptr(),
+        d_poffs.as_ptr(),
+        0,
+        idx_dim as i32,
+        rope_dim as i32,
+        page_size as i32,
+        0,
+        freq_base,
+        start_pos as i32,
+    )
+    .unwrap();
+
+    let iq_raw: Vec<f32> = (0..nt * idx_heads * idx_dim)
+        .map(|i| 0.3 * ((i as f32) * 0.0137).sin())
+        .collect();
+    let iw_h: Vec<f32> = (0..nt * idx_heads)
+        .map(|i| 0.4 * ((i as f32) * 0.071).cos())
+        .collect();
+    let mut d_iq = DeviceBuffer::from_slice(&iq_raw, &stream).unwrap();
+    let d_iw = DeviceBuffer::from_slice(&iw_h, &stream).unwrap();
+    k.dsa_idx_rope_append(
+        &stream,
+        d_iq.as_mut_ptr(),
+        unsafe { d_ik_all.as_ptr().add(start_pos * idx_dim) },
+        d_idxk_pages.as_mut_ptr(),
+        unsafe { d_pids.as_ptr().add(start_pos) },
+        unsafe { d_poffs.as_ptr().add(start_pos) },
+        idx_heads as i32,
+        idx_dim as i32,
+        rope_dim as i32,
+        page_size as i32,
+        start_pos as i32,
+        freq_base,
+        nt as i32,
+    )
+    .unwrap();
+
+    let score_stride = 256usize;
+    let mut d_scores = DeviceBuffer::<f32>::alloc(nt * score_stride).unwrap();
+    let mut d_sel_idx = DeviceBuffer::<i32>::alloc(nt * top_k).unwrap();
+    let mut d_sel_cnt = DeviceBuffer::<i32>::alloc(nt).unwrap();
+    k.dsa_lightning_select(
+        &stream,
+        d_iq.as_ptr(),
+        d_iw.as_ptr(),
+        d_idxk_pages.as_ptr(),
+        d_bt.as_ptr(),
+        d_scores.as_mut_ptr(),
+        score_stride as i32,
+        d_sel_idx.as_mut_ptr(),
+        d_sel_cnt.as_mut_ptr(),
+        top_k as i32,
+        idx_heads as i32,
+        page_size as i32,
+        top_k as i32,
+        start_pos as i32,
+        w_scale,
+        nt as i32,
+    )
+    .unwrap();
+
+    // 2. Test `mla_q_split_rope_interleave` + `mla_rope_flash_decode`
+    let q_raw: Vec<f32> = (0..nt * n_head * d_qk)
+        .map(|i| 0.28 * ((i as f32) * 0.0193).cos())
+        .collect();
+    let q_abs: Vec<f32> = (0..nt * n_head * kv_lora)
+        .map(|i| 0.22 * ((i as f32) * 0.0113).sin())
+        .collect();
+    let d_q_raw = DeviceBuffer::from_slice(&q_raw, &stream).unwrap();
+    let d_q_abs = DeviceBuffer::from_slice(&q_abs, &stream).unwrap();
+    let mut d_q_nope = DeviceBuffer::<f32>::alloc(nt * n_head * d_nope).unwrap();
+    let mut d_q_pe = DeviceBuffer::<f32>::alloc(nt * n_head * rope_dim).unwrap();
+    let mut d_out = DeviceBuffer::<f32>::alloc(nt * n_head * kv_lora).unwrap();
+
+    k.mla_q_split_rope_interleave(
+        &stream,
+        d_q_raw.as_ptr(),
+        d_q_nope.as_mut_ptr(),
+        d_q_pe.as_mut_ptr(),
+        n_head as i32,
+        d_nope as i32,
+        rope_dim as i32,
+        start_pos as i32,
+        freq_base,
+        nt as i32,
+    )
+    .unwrap();
+    k.mla_rope_flash_decode(
+        &stream,
+        d_q_abs.as_ptr(),
+        d_q_pe.as_ptr(),
+        d_c_pages.as_ptr(),
+        d_c_scales.as_ptr(),
+        d_kpe_pages.as_ptr(),
+        d_bt.as_ptr(),
+        d_sel_idx.as_ptr(),
+        d_sel_cnt.as_ptr(),
+        top_k as i32,
+        seq_len as i32,
+        page_size as i32,
+        n_head as i32,
+        kq_scale,
+        start_pos as i32,
+        nt as i32,
+        d_out.as_mut_ptr(),
+    )
+    .unwrap();
+
+    let mut q_nope_gpu = vec![0.0f32; nt * n_head * d_nope];
+    let mut q_pe_gpu = vec![0.0f32; nt * n_head * rope_dim];
+    let mut sel_idx_gpu = vec![0i32; nt * top_k];
+    let mut sel_cnt_gpu = vec![0i32; nt];
+    let mut out_gpu = vec![0.0f32; nt * n_head * kv_lora];
+    d_q_nope.copy_to_host(&mut q_nope_gpu, &stream).unwrap();
+    d_q_pe.copy_to_host(&mut q_pe_gpu, &stream).unwrap();
+    d_sel_idx.copy_to_host(&mut sel_idx_gpu, &stream).unwrap();
+    d_sel_cnt.copy_to_host(&mut sel_cnt_gpu, &stream).unwrap();
+    d_out.copy_to_host(&mut out_gpu, &stream).unwrap();
+    stream.synchronize().unwrap();
+
+    // Verify `q_nope` & `q_pe` against exact CPU `apply_rotary_pos_emb_interleave`
+    for t in 0..nt {
+        for h in 0..n_head {
+            let th = t * n_head + h;
+            let src = &q_raw[th * d_qk..(th + 1) * d_qk];
+            let got_nope = &q_nope_gpu[th * d_nope..(th + 1) * d_nope];
+            let got_pe = &q_pe_gpu[th * rope_dim..(th + 1) * rope_dim];
+            let exp_pe = rot_interleave(&src[d_nope..], start_pos + t);
+            assert!(rel_l2(got_nope, &src[..d_nope]) < 1e-7);
+            let pe_err = rel_l2(got_pe, &exp_pe);
+            assert!(pe_err < 1e-5, "q_pe rel_l2={pe_err}");
+        }
+    }
+
+    // Verify `sel_counts` == `top_k` and exact CPU Flash-Decode parity over selected indices
+    let mut kpe_ref = vec![0.0f32; seq_len * rope_dim];
+    for p in 0..seq_len {
+        let pe = rot_interleave(
+            &kv_mqa_all[p * (kv_lora + rope_dim) + kv_lora..(p + 1) * (kv_lora + rope_dim)],
+            p,
+        );
+        kpe_ref[p * rope_dim..(p + 1) * rope_dim].copy_from_slice(&pe);
+    }
+    let mut out_ref = vec![0.0f32; nt * n_head * kv_lora];
+    for t in 0..nt {
+        assert_eq!(sel_cnt_gpu[t] as usize, top_k);
+        let sel = &sel_idx_gpu[t * top_k..(t + 1) * top_k];
+        for &pos in sel {
+            assert!(pos >= 0 && (pos as usize) <= start_pos + t);
+        }
+        for h in 0..n_head {
+            let th = t * n_head + h;
+            let qa = &q_abs[th * kv_lora..(th + 1) * kv_lora];
+            let qp = &q_pe_gpu[th * rope_dim..(th + 1) * rope_dim];
+            let mut logits = Vec::with_capacity(top_k);
+            let mut mx = f32::NEG_INFINITY;
+            for &pos_i in sel {
+                let p = pos_i as usize;
+                let c_row = &kv_mqa_all[p * (kv_lora + rope_dim)..p * (kv_lora + rope_dim) + kv_lora];
+                let kpe_row = &kpe_ref[p * rope_dim..(p + 1) * rope_dim];
+                let dc: f32 = qa.iter().zip(c_row.iter()).map(|(a, b)| a * b).sum();
+                let dpe: f32 = qp.iter().zip(kpe_row.iter()).map(|(a, b)| a * b).sum();
+                let s = (dc + dpe) * kq_scale;
+                mx = mx.max(s);
+                logits.push((p, s));
+            }
+            let mut z = 0.0f32;
+            let dst = &mut out_ref[th * kv_lora..(th + 1) * kv_lora];
+            for (p, s) in logits {
+                let w = (s - mx).exp();
+                z += w;
+                let c_row = &kv_mqa_all[p * (kv_lora + rope_dim)..p * (kv_lora + rope_dim) + kv_lora];
+                for d in 0..kv_lora {
+                    dst[d] += w * c_row[d];
+                }
+            }
+            for v in dst.iter_mut() {
+                *v /= z;
+            }
+        }
+    }
+    let cos = cosine_sim(&out_gpu, &out_ref);
+    let rel = rel_l2(&out_gpu, &out_ref);
+    println!("  GLM-MoE-DSA RoPE MLA + unpooled DSA (seq={seq_len}, top_k={top_k}, nt={nt}): cos={cos:.6}, rel={rel:.3e}");
+    assert!(cos > 0.9998 && rel < 1.2e-2);
+}

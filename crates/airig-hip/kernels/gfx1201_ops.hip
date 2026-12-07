@@ -4617,6 +4617,7 @@ __device__ __forceinline__ void unpack_dense_shexp_8_f32(
     int n_cols,
     float* out8
 ) {
+    (void)n_cols;
     if (qt == QT_BF16) { unpack_quant_8_ct<QT_BF16>(w_row, col8, out8, nullptr); return; }
     if (qt == QT_Q4_K) { unpack_quant_8_ct<QT_Q4_K>(w_row, col8, out8, nullptr); return; }
     if (qt == QT_Q5_K) { unpack_quant_8_ct<QT_Q5_K>(w_row, col8, out8, nullptr); return; }
@@ -4624,8 +4625,10 @@ __device__ __forceinline__ void unpack_dense_shexp_8_f32(
     if (qt == QT_IQ4_XS) { unpack_quant_8_ct<QT_IQ4_XS>(w_row, col8, out8, nullptr); return; }
     if (qt == QT_Q8_0) { unpack_quant_8_ct<QT_Q8_0>(w_row, col8, out8, nullptr); return; }
     if (qt == QT_IQ2_XXS) { unpack_quant_8_ct<QT_IQ2_XXS>(w_row, col8, out8, nullptr); return; }
+    if (qt == QT_F16) { unpack_quant_8_ct<QT_F16>(w_row, col8, out8, nullptr); return; }
     if (qt == QT_F32) { memcpy(out8, w_row + (size_t)col8 * 4, 32); return; }
-    unpack_quant_8_f32(qt, w_row, col8, n_cols, out8);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) out8[j] = 0.0f;
 }
 
 // Fused shared expert `silu(w_gate * x) * (w_up * x)` (+ optional 1-row `w_ginp * x` gate scalar) for `1 <= nt <= MAX_T`.
@@ -4793,7 +4796,7 @@ extern "C" __global__ void shexp_gate_up_glu_mt2_f32(
     shexp_gate_up_glu_mt_impl<2>(w_gate, w_up, x, out_hid, n_ff, n_embd, rb_g, rb_u, qt_g, qt_u, nt, w_ginp, qt_ginp, shexp_gate_out, swiglu_limit);
 }
 
-extern "C" __global__ void shexp_gate_up_glu_mt4_f32(
+extern "C" __global__ __launch_bounds__(128, 8) void shexp_gate_up_glu_mt4_f32(
     const uint8_t* __restrict__ w_gate,
     const uint8_t* __restrict__ w_up,
     const float* __restrict__ x,
@@ -4813,7 +4816,7 @@ extern "C" __global__ void shexp_gate_up_glu_mt4_f32(
     shexp_gate_up_glu_mt_impl<5>(w_gate, w_up, x, out_hid, n_ff, n_embd, rb_g, rb_u, qt_g, qt_u, nt, w_ginp, qt_ginp, shexp_gate_out, swiglu_limit);
 }
 
-extern "C" __global__ void shexp_gate_up_glu_mt16_f32(
+extern "C" __global__ __launch_bounds__(128, 3) void shexp_gate_up_glu_mt16_f32(
     const uint8_t* __restrict__ w_gate,
     const uint8_t* __restrict__ w_up,
     const float* __restrict__ x,
@@ -5703,21 +5706,44 @@ __device__ __forceinline__ void moe_wmma_gate_up_q_impl(
         __syncthreads();
     }
 
-    #pragma unroll
-    for (int tile = 0; tile < 2; ++tile) {
-        int tc0 = c0 + tile * 64;
-        if (tc0 >= m) break;
+    if (swiglu_limit > 0.0f) {
         #pragma unroll
-        for (int ns = 0; ns < 2; ++ns) {
-            int m_in = tc0 + n_base + ns * 16 + (lane & 15);
-            if (m_in < m) {
-                int flat = bucket_assigns[start + m_in];
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    int r = row0 + i;
-                    if (r < n_ff) {
-                        hidden_buf[(size_t)flat * (size_t)n_ff + (size_t)r] =
-                            swiglu_eval_f32(acc_g[tile][ns][i], acc_u[tile][ns][i], swiglu_limit);
+        for (int tile = 0; tile < 2; ++tile) {
+            int tc0 = c0 + tile * 64;
+            if (tc0 >= m) break;
+            #pragma unroll
+            for (int ns = 0; ns < 2; ++ns) {
+                int m_in = tc0 + n_base + ns * 16 + (lane & 15);
+                if (m_in < m) {
+                    int flat = bucket_assigns[start + m_in];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        int r = row0 + i;
+                        if (r < n_ff) {
+                            hidden_buf[(size_t)flat * (size_t)n_ff + (size_t)r] =
+                                swiglu_eval_f32(acc_g[tile][ns][i], acc_u[tile][ns][i], swiglu_limit);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int tile = 0; tile < 2; ++tile) {
+            int tc0 = c0 + tile * 64;
+            if (tc0 >= m) break;
+            #pragma unroll
+            for (int ns = 0; ns < 2; ++ns) {
+                int m_in = tc0 + n_base + ns * 16 + (lane & 15);
+                if (m_in < m) {
+                    int flat = bucket_assigns[start + m_in];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        int r = row0 + i;
+                        if (r < n_ff) {
+                            hidden_buf[(size_t)flat * (size_t)n_ff + (size_t)r] =
+                                siluf_fast(acc_g[tile][ns][i]) * acc_u[tile][ns][i];
+                        }
                     }
                 }
             }
@@ -5726,7 +5752,7 @@ __device__ __forceinline__ void moe_wmma_gate_up_q_impl(
 }
 
 #define DEFINE_MOE_WMMA_GU(SUFFIX, QT) \
-extern "C" __global__ void moe_wmma_gu_##SUFFIX( \
+extern "C" __global__ __launch_bounds__(256, 5) void moe_wmma_gu_##SUFFIX( \
     const uint8_t* __restrict__ wg, size_t gs, const uint8_t* __restrict__ wu, size_t us, \
     const int32_t* __restrict__ as, const int32_t* __restrict__ bo, const int32_t* __restrict__ ba, \
     const int32_t* __restrict__ dna, const float* __restrict__ x, float* __restrict__ hb, \
@@ -8485,5 +8511,573 @@ extern "C" __global__ void mla_flash_decode_reduce_f32(
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
         out_ptr[i] = acc[i] * inv_l;
+    }
+}
+
+// Split `q_b` output `[nt, n_head, d_nope + rope_dim]` into contiguous `q_nope [nt, n_head, d_nope]`
+// and interleaved-RoPE `q_pe_out [nt, n_head, rope_dim]` (`GlmMoeDsaAttention`).
+// Grid = (n_head, nt, 1), Block = (256, 1, 1).
+extern "C" __global__ void mla_q_split_rope_interleave_f32(
+    const float* __restrict__ q_raw,
+    float* __restrict__ q_nope,
+    float* __restrict__ q_pe_out,
+    int n_head,
+    int d_nope,
+    int rope_dim,
+    int start_pos,
+    float freq_base,
+    int nt
+) {
+    int h = (int)blockIdx.x;
+    int t = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    if (h >= n_head || t >= nt) return;
+
+    int d_qk = d_nope + rope_dim;
+    size_t th = (size_t)t * (size_t)n_head + (size_t)h;
+    const float* src = q_raw + th * (size_t)d_qk;
+    float* dst_nope = q_nope + th * (size_t)d_nope;
+    float* dst_pe = q_pe_out + th * (size_t)rope_dim;
+
+    for (int d = tid; d < d_nope; d += 256) {
+        dst_nope[d] = src[d];
+    }
+    int half_r = rope_dim >> 1;
+    if (tid < half_r) {
+        const float* pe_src = src + d_nope;
+        float q1 = pe_src[2 * tid];
+        float q2 = pe_src[2 * tid + 1];
+        float theta = (float)(start_pos + t) * powf(freq_base, -2.0f * (float)tid / (float)rope_dim);
+        float s, c;
+        __sincosf(theta, &s, &c);
+        dst_pe[tid] = q1 * c - q2 * s;
+        dst_pe[half_r + tid] = q2 * c + q1 * s;
+    }
+}
+
+// Split `kv_a_proj_with_mqa` output `[nt, kv_lora_rank + rope_dim]` into contiguous `kv_cmpr [nt, kv_lora_rank]`
+// and append interleaved-RoPE `k_pe` directly into paged BF16 `k_pe_pages [num_pages, page_size, rope_dim]`.
+// Grid = (nt, 1, 1), Block = (256, 1, 1).
+extern "C" __global__ void mla_split_kv_rope_append_bf16(
+    const float* __restrict__ kv_mqa,
+    float* __restrict__ kv_cmpr_out,
+    uint16_t* __restrict__ k_pe_pages,
+    const int32_t* __restrict__ page_ids,
+    const int32_t* __restrict__ page_offs,
+    int kv_lora_rank,
+    int rope_dim,
+    int page_size,
+    int start_pos,
+    float freq_base,
+    int nt
+) {
+    int t = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    if (t >= nt) return;
+
+    int stride = kv_lora_rank + rope_dim;
+    const float* src = kv_mqa + (size_t)t * (size_t)stride;
+    float* dst_c = kv_cmpr_out + (size_t)t * (size_t)kv_lora_rank;
+    for (int d = tid; d < kv_lora_rank; d += 256) {
+        dst_c[d] = src[d];
+    }
+
+    int half_r = rope_dim >> 1;
+    if (tid < half_r) {
+        const float* pe_src = src + kv_lora_rank;
+        float k1 = pe_src[2 * tid];
+        float k2 = pe_src[2 * tid + 1];
+        float theta = (float)(start_pos + t) * powf(freq_base, -2.0f * (float)tid / (float)rope_dim);
+        float s, c;
+        __sincosf(theta, &s, &c);
+        size_t slot = (size_t)page_ids[t] * (size_t)page_size + (size_t)page_offs[t];
+        uint16_t* dst_kpe = k_pe_pages + slot * (size_t)rope_dim;
+        dst_kpe[tid] = f32_to_bf16_u16(k1 * c - k2 * s);
+        dst_kpe[half_r + tid] = f32_to_bf16_u16(k2 * c + k1 * s);
+    }
+}
+
+// Apply interleaved RoPE (`0..rope_dim`) to DSA indexer `iq [nt, n_idx_head, idx_dim]` in-place
+// and append rotated `ik [nt, idx_dim]` into unpooled BF16 `idx_k_pages [num_pages, page_size, idx_dim]`.
+// Grid = (nt, 1, 1), Block = (256, 1, 1).
+extern "C" __global__ void dsa_idx_rope_append_bf16(
+    float* __restrict__ iq,
+    const float* __restrict__ ik,
+    uint16_t* __restrict__ idx_k_pages,
+    const int32_t* __restrict__ page_ids,
+    const int32_t* __restrict__ page_offs,
+    int n_idx_head,
+    int idx_dim,
+    int rope_dim,
+    int page_size,
+    int start_pos,
+    float freq_base,
+    int nt
+) {
+    int t = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    if (t >= nt) return;
+
+    int half_r = rope_dim >> 1;
+    int total_q_pairs = n_idx_head * half_r;
+    float pos_f = (float)(start_pos + t);
+    float* iq_t = iq + (size_t)t * (size_t)n_idx_head * (size_t)idx_dim;
+
+    for (int idx = tid; idx < total_q_pairs; idx += 256) {
+        int h = idx / half_r;
+        int p = idx - h * half_r;
+        float* qh = iq_t + (size_t)h * (size_t)idx_dim;
+        float q1 = qh[2 * p];
+        float q2 = qh[2 * p + 1];
+        float theta = pos_f * powf(freq_base, -2.0f * (float)p / (float)rope_dim);
+        float s, c;
+        __sincosf(theta, &s, &c);
+        qh[p] = q1 * c - q2 * s;
+        qh[half_r + p] = q2 * c + q1 * s;
+    }
+
+    const float* ik_t = ik + (size_t)t * (size_t)idx_dim;
+    size_t slot = (size_t)page_ids[t] * (size_t)page_size + (size_t)page_offs[t];
+    uint16_t* dst_k = idx_k_pages + slot * (size_t)idx_dim;
+    if (tid < half_r) {
+        float k1 = ik_t[2 * tid];
+        float k2 = ik_t[2 * tid + 1];
+        float theta = pos_f * powf(freq_base, -2.0f * (float)tid / (float)rope_dim);
+        float s, c;
+        __sincosf(theta, &s, &c);
+        dst_k[tid] = f32_to_bf16_u16(k1 * c - k2 * s);
+        dst_k[half_r + tid] = f32_to_bf16_u16(k2 * c + k1 * s);
+    } else if (tid >= rope_dim && tid < idx_dim) {
+        dst_k[tid] = f32_to_bf16_u16(ik_t[tid]);
+    }
+}
+
+// Unpooled (`kpool == 1`) DSA Lightning Indexer Stage A: score causal tokens (`grid = (ceil(max_len/4), nt, 1)`, `block = 128`).
+extern "C" __global__ void dsa_lightning_score_f32(
+    const float* __restrict__ iq,
+    const float* __restrict__ weights,
+    const uint16_t* __restrict__ idx_k_pages,
+    const int32_t* __restrict__ block_table,
+    float* __restrict__ scores_out,
+    int score_stride,
+    int n_indexer_head,
+    int page_size,
+    int start_pos,
+    float w_scale,
+    int nt
+) {
+    int t = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int p = (int)blockIdx.x * 4 + wid;
+    if (t >= nt) return;
+
+    int causal_len = start_pos + t + 1;
+    if (p >= causal_len) return;
+
+    int pg_idx = p / page_size;
+    int off = p - pg_idx * page_size;
+    int phys_pg = block_table[pg_idx];
+    const uint2* kp_u2 = (const uint2*)(idx_k_pages + ((size_t)phys_pg * (size_t)page_size + (size_t)off) * 128u);
+    uint2 h4 = kp_u2[lane];
+    float k0 = rd_bf16_u16((uint16_t)(h4.x & 0xffffu));
+    float k1 = rd_bf16_u16((uint16_t)(h4.x >> 16));
+    float k2 = rd_bf16_u16((uint16_t)(h4.y & 0xffffu));
+    float k3 = rd_bf16_u16((uint16_t)(h4.y >> 16));
+
+    const float* iq_t = iq + (size_t)t * (size_t)n_indexer_head * 128u;
+    const float* w_t = weights + (size_t)t * (size_t)n_indexer_head;
+    float total_score = 0.0f;
+    for (int h = 0; h < n_indexer_head; ++h) {
+        float4 q4 = ((const float4*)(iq_t + (size_t)h * 128u))[lane];
+        float dot = warp_reduce_sum(k0 * q4.x + k1 * q4.y + k2 * q4.z + k3 * q4.w);
+        if (lane == 0 && dot > 0.0f) {
+            total_score += (w_t[h] * w_scale) * dot;
+        }
+    }
+    if (lane == 0) {
+        scores_out[(size_t)t * (size_t)score_stride + (size_t)p] = total_score;
+    }
+}
+
+// Unpooled (`kpool == 1`) DSA Lightning Indexer Stage B: exact 4-pass 8-bit radix top-k token select (`grid = (nt, 1, 1)`, `block = 1024`).
+extern "C" __global__ void dsa_topk_select_i32(
+    const float* __restrict__ scores,
+    int score_stride,
+    int32_t* __restrict__ sel_indices,
+    int32_t* __restrict__ sel_counts,
+    int max_sel,
+    int top_k,
+    int start_pos,
+    int nt
+) {
+    int t = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    if (t >= nt) return;
+
+    int causal_len = start_pos + t + 1;
+    int k_lim = min(top_k, max_sel);
+    int32_t* dst = sel_indices + (size_t)t * (size_t)max_sel;
+
+    if (causal_len <= k_lim) {
+        for (int pos = tid; pos < causal_len; pos += 1024) {
+            dst[pos] = pos;
+        }
+        if (tid == 0) sel_counts[t] = causal_len;
+        return;
+    }
+
+    const float* sc = scores + (size_t)t * (size_t)score_stride;
+    __shared__ uint32_t sh_hist[256];
+    __shared__ uint32_t sh_prefix;
+    __shared__ uint32_t sh_mask;
+    __shared__ int32_t sh_rem_k;
+    __shared__ int32_t sh_out_cnt;
+    __shared__ int32_t sh_warp_cnt[32];
+
+    if (tid == 0) {
+        sh_prefix = 0u;
+        sh_mask = 0u;
+        sh_rem_k = k_lim;
+        sh_out_cnt = 0;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        int shift = 24 - pass * 8;
+        uint32_t cur_pref = sh_prefix;
+        uint32_t cur_mask = sh_mask;
+        if (tid < 256) sh_hist[tid] = 0u;
+        __syncthreads();
+
+        for (int p = tid; p < causal_len; p += 1024) {
+            uint32_t key = float_to_sortable_u32(sc[p]);
+            if ((key & cur_mask) == cur_pref) {
+                atomicAdd(&sh_hist[(key >> shift) & 255u], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rem = sh_rem_k;
+            int acc = 0;
+            for (int b = 255; b >= 0; --b) {
+                int c = (int)sh_hist[b];
+                if (acc + c >= rem) {
+                    sh_prefix = cur_pref | ((uint32_t)b << shift);
+                    sh_mask = cur_mask | (0xffu << shift);
+                    sh_rem_k = rem - acc;
+                    break;
+                }
+                acc += c;
+            }
+        }
+        __syncthreads();
+    }
+
+    uint32_t thresh = sh_prefix;
+    for (int p = tid; p < causal_len; p += 1024) {
+        uint32_t key = float_to_sortable_u32(sc[p]);
+        if (key > thresh) {
+            int slot = atomicAdd(&sh_out_cnt, 1);
+            if (slot < k_lim) {
+                dst[slot] = p;
+            }
+        }
+    }
+    __syncthreads();
+
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    for (int base = 0; base < causal_len; base += 1024) {
+        int cur_cnt = sh_out_cnt;
+        if (cur_cnt >= k_lim) break;
+        int p = base + tid;
+        bool hit = (p < causal_len) && (float_to_sortable_u32(sc[p]) == thresh);
+        uint32_t mask = (uint32_t)__ballot(hit);
+        int w_cnt = __popc(mask);
+        int w_rank = __popc(mask & ((lane == 0) ? 0u : (0xffffffffu >> (32 - lane))));
+        if (lane == 0) sh_warp_cnt[wid] = w_cnt;
+        __syncthreads();
+
+        if (wid == 0) {
+            int x = sh_warp_cnt[lane];
+            int incl = x;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                int y = __shfl_up(incl, off, 32);
+                if (lane >= off) incl += y;
+            }
+            sh_warp_cnt[lane] = incl - x;
+        }
+        __syncthreads();
+
+        int global_rank = cur_cnt + sh_warp_cnt[wid] + w_rank;
+        if (hit && global_rank < k_lim) {
+            dst[global_rank] = p;
+        }
+        if (wid == 31 && lane == 0) {
+            sh_out_cnt = min(k_lim, cur_cnt + sh_warp_cnt[31] + w_cnt);
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        sel_counts[t] = min(sh_out_cnt, k_lim);
+    }
+}
+
+// Decoupled RoPE + FP8 MLA Flash-Decode (`kv_lora_rank == 512`, `rope_dim == 64`, static LDS = 10,304 B <= 16 KiB).
+// Launch: grid = (num_splits, nt, ceil(n_head / 8)), block = 256.
+extern "C" __global__ void __launch_bounds__(256, 2) mla_rope_flash_decode_fp8_gfx12(
+    const float* __restrict__ q_absorbed, // [nt, n_head, 512]
+    const float* __restrict__ q_pe,       // [nt, n_head, 64]
+    const uint8_t* __restrict__ c_pages,  // [num_pages, page_size, 512]
+    const float* __restrict__ c_scales,   // [num_pages, page_size]
+    const uint16_t* __restrict__ k_pe_pages, // [num_pages, page_size, 64]
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ sel_indices,
+    const int32_t* __restrict__ sel_counts,
+    int max_sel,
+    int seq_len,
+    int page_size,
+    int n_head,
+    float kq_scale,
+    int start_pos,
+    int nt,
+    int items_per_split,
+    int num_splits,
+    float* __restrict__ partial_acc,
+    float* __restrict__ partial_ml,
+    float* __restrict__ out
+) {
+    int split_idx = (int)blockIdx.x;
+    int t = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int qh = (int)blockIdx.z * 8 + wid;
+    if (t >= nt || qh >= n_head) return;
+
+    int causal_len = min(seq_len, start_pos + t + 1);
+    int total_items = (sel_indices && sel_counts) ? min(causal_len, sel_counts[t]) : causal_len;
+    int i_start = split_idx * items_per_split;
+    int i_end = min(total_items, i_start + items_per_split);
+    int d_base = lane * 16;
+    int pe_base = lane * 2;
+
+    if (i_start >= i_end) {
+        if (num_splits == 1) {
+            float* out_ptr = out + ((size_t)t * (size_t)n_head + (size_t)qh) * 512u + (size_t)d_base;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) out_ptr[i] = 0.0f;
+        } else if (lane == 0) {
+            size_t base_idx = ((size_t)split_idx * (size_t)nt + (size_t)t) * (size_t)n_head + (size_t)qh;
+            partial_ml[base_idx * 2u + 0u] = -1e30f;
+            partial_ml[base_idx * 2u + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    size_t qh_idx = (size_t)t * (size_t)n_head + (size_t)qh;
+    const float* q_ptr = q_absorbed + qh_idx * 512u + (size_t)d_base;
+    const float* qpe_ptr = q_pe + qh_idx * 64u + (size_t)pe_base;
+    float q_reg[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) q_reg[i] = q_ptr[i];
+    float qpe0 = qpe_ptr[0];
+    float qpe1 = qpe_ptr[1];
+
+    __shared__ __align__(16) uint8_t sh_c[16 * 512];
+    __shared__ __align__(16) uint16_t sh_kpe[16 * 64];
+    __shared__ float sh_csc[16];
+
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+    float acc_reg[16] = {
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
+    };
+
+    for (int tile_start = i_start; tile_start < i_end; tile_start += 16) {
+        int valid_items = min(16, i_end - tile_start);
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            int j = pass * 8 + wid;
+            if (j < valid_items) {
+                int idx = tile_start + j;
+                int pos = sel_indices ? sel_indices[(size_t)t * (size_t)max_sel + (size_t)idx] : idx;
+                int pg = pos / page_size;
+                int off = pos - pg * page_size;
+                int phys_pg = block_table[pg];
+                size_t s_idx = (size_t)phys_pg * (size_t)page_size + (size_t)off;
+                *(uint4*)(sh_c + j * 512 + lane * 16) =
+                    *(const uint4*)(c_pages + s_idx * 512u + (size_t)lane * 16u);
+                *(uint32_t*)(sh_kpe + j * 64 + pe_base) =
+                    *(const uint32_t*)(k_pe_pages + s_idx * 64u + (size_t)pe_base);
+                if (lane == 0) sh_csc[j] = c_scales[s_idx];
+            }
+        }
+        __syncthreads();
+
+        for (int j = 0; j < valid_items; ++j) {
+            float sc = sh_csc[j];
+            int j_off = j * 512 + d_base;
+            uint64_t k_lo = *(const uint64_t*)(sh_c + j_off);
+            uint64_t k_hi = *(const uint64_t*)(sh_c + j_off + 8);
+            float f[16];
+            fp8x8_e4m3_to_f32(k_lo, f);
+            fp8x8_e4m3_to_f32(k_hi, f + 8);
+
+            uint32_t kpe_pair = *(const uint32_t*)(sh_kpe + j * 64 + pe_base);
+            float kpe0 = rd_bf16_u16((uint16_t)(kpe_pair & 0xffffu));
+            float kpe1 = rd_bf16_u16((uint16_t)(kpe_pair >> 16));
+
+            float dot_part = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                dot_part += q_reg[i] * f[i];
+            }
+            float dot_pe = qpe0 * kpe0 + qpe1 * kpe1;
+            float score = warp_reduce_sum(dot_part * sc + dot_pe) * kq_scale;
+            float m_new = fmaxf(m_run, score);
+            float alpha = expf(m_run - m_new);
+            float prob = expf(score - m_new);
+            l_run = l_run * alpha + prob;
+            m_run = m_new;
+
+            float pv = prob * sc;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                acc_reg[i] = acc_reg[i] * alpha + pv * f[i];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (num_splits == 1) {
+        float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        float* out_ptr = out + qh_idx * 512u + (size_t)d_base;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            out_ptr[i] = acc_reg[i] * inv_l;
+        }
+    } else {
+        size_t base_idx = ((size_t)split_idx * (size_t)nt + (size_t)t) * (size_t)n_head + (size_t)qh;
+        float* p_acc = partial_acc + base_idx * 512u + (size_t)d_base;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            p_acc[i] = acc_reg[i];
+        }
+        if (lane == 0) {
+            partial_ml[base_idx * 2u + 0u] = m_run;
+            partial_ml[base_idx * 2u + 1u] = l_run;
+        }
+    }
+}
+
+// Wave32 BF16 low-rank down projection: `u[t, r] = dot(x[t, :], a_bf16[r, :])`.
+// Grid = (ceil(rank / 8), nt, 1), Block = (256, 1, 1) (8 Wave32 warps/block).
+extern "C" __global__ __launch_bounds__(256, 4) void lora_down_bf16_f32(
+    const float* __restrict__ x,          // [nt, in_dim]
+    const uint16_t* __restrict__ a_bf16,  // [rank, in_dim]
+    float* __restrict__ u_out,            // [nt, rank]
+    int in_dim,
+    int rank,
+    int nt
+) {
+    int warp_id = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int r = (int)blockIdx.x * 8 + warp_id;
+    int t = (int)blockIdx.y;
+    if (r >= rank || t >= nt) return;
+
+    const float* x_row = x + (size_t)t * (size_t)in_dim;
+    const uint16_t* a_row = a_bf16 + (size_t)r * (size_t)in_dim;
+
+    float sum = 0.0f;
+    int vec4_end = in_dim & ~3;
+    for (int j = lane * 4; j < vec4_end; j += 128) {
+        float4 xv = *reinterpret_cast<const float4*>(x_row + j);
+        uint2 av = *reinterpret_cast<const uint2*>(a_row + j);
+        float a0 = __uint_as_float((av.x & 0xffffu) << 16);
+        float a1 = __uint_as_float(av.x & 0xffff0000u);
+        float a2 = __uint_as_float((av.y & 0xffffu) << 16);
+        float a3 = __uint_as_float(av.y & 0xffff0000u);
+        sum = fmaf(xv.x, a0, sum);
+        sum = fmaf(xv.y, a1, sum);
+        sum = fmaf(xv.z, a2, sum);
+        sum = fmaf(xv.w, a3, sum);
+    }
+    for (int j = vec4_end + lane; j < in_dim; j += 32) {
+        float av = __uint_as_float(((uint32_t)a_row[j]) << 16);
+        sum = fmaf(x_row[j], av, sum);
+    }
+
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        sum += __shfl_xor(sum, mask, 32);
+    }
+    if (lane == 0) {
+        u_out[(size_t)t * (size_t)rank + (size_t)r] = sum;
+    }
+}
+
+// Fused 8-token LDS-tiled BF16 low-rank up projection + scaled accumulate:
+// `y[t, o] += scale * dot(u[t, 0..rank], b_bf16[o, 0..rank])`.
+// Static LDS = 8 * 132 * 4 = 4,224 B (<= 16,384 B RDNA4 full occupancy).
+// Grid = (ceil(out_dim / 256), ceil(nt / 8), 1), Block = (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256, 4) void lora_up_add_bf16_f32(
+    const float* __restrict__ u_in,       // [nt, rank]
+    const uint16_t* __restrict__ b_bf16,  // [out_dim, rank]
+    float* __restrict__ y_inout,          // [nt, out_dim]
+    int rank,
+    int out_dim,
+    int nt,
+    float scale
+) {
+    __shared__ float s_u[8][132];
+
+    int tid = (int)threadIdx.x;
+    int o = (int)blockIdx.x * 256 + tid;
+    int t0 = (int)blockIdx.y * 8;
+    int t_cnt = nt - t0;
+    if (t_cnt > 8) t_cnt = 8;
+    if (t_cnt <= 0) return;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const uint16_t* b_row = (o < out_dim) ? (b_bf16 + (size_t)o * (size_t)rank) : nullptr;
+
+    for (int k0 = 0; k0 < rank; k0 += 128) {
+        int chunk_r = rank - k0;
+        if (chunk_r > 128) chunk_r = 128;
+        int total_lds = t_cnt * chunk_r;
+        for (int idx = tid; idx < total_lds; idx += 256) {
+            int ti = idx / chunk_r;
+            int ki = idx - ti * chunk_r;
+            s_u[ti][ki] = u_in[(size_t)(t0 + ti) * (size_t)rank + (size_t)(k0 + ki)];
+        }
+        __syncthreads();
+
+        if (b_row != nullptr) {
+            for (int ki = 0; ki < chunk_r; ++ki) {
+                float bv = __uint_as_float(((uint32_t)b_row[k0 + ki]) << 16);
+                #pragma unroll
+                for (int ti = 0; ti < 8; ++ti) {
+                    if (ti < t_cnt) {
+                        acc[ti] = fmaf(s_u[ti][ki], bv, acc[ti]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (o < out_dim) {
+        for (int ti = 0; ti < t_cnt; ++ti) {
+            size_t y_idx = (size_t)(t0 + ti) * (size_t)out_dim + (size_t)o;
+            y_inout[y_idx] = fmaf(scale, acc[ti], y_inout[y_idx]);
+        }
     }
 }

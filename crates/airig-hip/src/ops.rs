@@ -202,8 +202,17 @@ pub struct HipKernels {
     pub kpool_lightning_score_f32: HipFunction,
     pub kpool_topk_expand_i32: HipFunction,
     pub mla_nope_flash_decode_fp8_gfx12: HipFunction,
+    pub mla_q_split_rope_interleave_f32: HipFunction,
+    pub mla_split_kv_rope_append_bf16: HipFunction,
+    pub dsa_idx_rope_append_bf16: HipFunction,
+    pub dsa_lightning_score_f32: HipFunction,
+    pub dsa_topk_select_i32: HipFunction,
+    pub mla_rope_flash_decode_fp8_gfx12: HipFunction,
     pub mla_flash_decode_reduce_f32: HipFunction,
     pub mla_flash_decode_ws: Arc<std::sync::OnceLock<MlaFlashDecodeWorkspace>>,
+    pub lora_down_bf16_f32: HipFunction,
+    pub lora_up_add_bf16_f32: HipFunction,
+    pub lora_u_ws: Arc<std::sync::OnceLock<DeviceBuffer<f32>>>,
 }
 
 impl HipKernels {
@@ -394,8 +403,17 @@ impl HipKernels {
             kpool_lightning_score_f32: ctx.function("kpool_lightning_score_f32")?,
             kpool_topk_expand_i32: ctx.function("kpool_topk_expand_i32")?,
             mla_nope_flash_decode_fp8_gfx12: ctx.function("mla_nope_flash_decode_fp8_gfx12")?,
+            mla_q_split_rope_interleave_f32: ctx.function("mla_q_split_rope_interleave_f32")?,
+            mla_split_kv_rope_append_bf16: ctx.function("mla_split_kv_rope_append_bf16")?,
+            dsa_idx_rope_append_bf16: ctx.function("dsa_idx_rope_append_bf16")?,
+            dsa_lightning_score_f32: ctx.function("dsa_lightning_score_f32")?,
+            dsa_topk_select_i32: ctx.function("dsa_topk_select_i32")?,
+            mla_rope_flash_decode_fp8_gfx12: ctx.function("mla_rope_flash_decode_fp8_gfx12")?,
             mla_flash_decode_reduce_f32: ctx.function("mla_flash_decode_reduce_f32")?,
             mla_flash_decode_ws: Arc::new(std::sync::OnceLock::new()),
+            lora_down_bf16_f32: ctx.function("lora_down_bf16_f32")?,
+            lora_up_add_bf16_f32: ctx.function("lora_up_add_bf16_f32")?,
+            lora_u_ws: Arc::new(std::sync::OnceLock::new()),
             ctx,
         })
     }
@@ -3805,5 +3823,383 @@ impl HipKernels {
             out,
             0,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_q_split_rope_interleave(
+        &self,
+        stream: &HipStream,
+        q_raw: *const f32,
+        q_nope: *mut f32,
+        q_pe_out: *mut f32,
+        n_head: i32,
+        d_nope: i32,
+        rope_dim: i32,
+        start_pos: i32,
+        freq_base: f32,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 || n_head <= 0 {
+            return Ok(());
+        }
+        let mut args: [*mut c_void; 9] = [
+            &q_raw as *const _ as *mut c_void,
+            &q_nope as *const _ as *mut c_void,
+            &q_pe_out as *const _ as *mut c_void,
+            &n_head as *const _ as *mut c_void,
+            &d_nope as *const _ as *mut c_void,
+            &rope_dim as *const _ as *mut c_void,
+            &start_pos as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.mla_q_split_rope_interleave_f32.launch(
+                (n_head as u32, nt as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_split_kv_rope_append(
+        &self,
+        stream: &HipStream,
+        kv_mqa: *const f32,
+        kv_cmpr_out: *mut f32,
+        k_pe_pages: *mut u16,
+        page_ids: *const i32,
+        page_offs: *const i32,
+        kv_lora_rank: i32,
+        rope_dim: i32,
+        page_size: i32,
+        start_pos: i32,
+        freq_base: f32,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 {
+            return Ok(());
+        }
+        let mut args: [*mut c_void; 11] = [
+            &kv_mqa as *const _ as *mut c_void,
+            &kv_cmpr_out as *const _ as *mut c_void,
+            &k_pe_pages as *const _ as *mut c_void,
+            &page_ids as *const _ as *mut c_void,
+            &page_offs as *const _ as *mut c_void,
+            &kv_lora_rank as *const _ as *mut c_void,
+            &rope_dim as *const _ as *mut c_void,
+            &page_size as *const _ as *mut c_void,
+            &start_pos as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.mla_split_kv_rope_append_bf16
+                .launch((nt as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_idx_rope_append(
+        &self,
+        stream: &HipStream,
+        iq: *mut f32,
+        ik: *const f32,
+        idx_k_pages: *mut u16,
+        page_ids: *const i32,
+        page_offs: *const i32,
+        n_idx_head: i32,
+        idx_dim: i32,
+        rope_dim: i32,
+        page_size: i32,
+        start_pos: i32,
+        freq_base: f32,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 {
+            return Ok(());
+        }
+        let mut args: [*mut c_void; 12] = [
+            &iq as *const _ as *mut c_void,
+            &ik as *const _ as *mut c_void,
+            &idx_k_pages as *const _ as *mut c_void,
+            &page_ids as *const _ as *mut c_void,
+            &page_offs as *const _ as *mut c_void,
+            &n_idx_head as *const _ as *mut c_void,
+            &idx_dim as *const _ as *mut c_void,
+            &rope_dim as *const _ as *mut c_void,
+            &page_size as *const _ as *mut c_void,
+            &start_pos as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.dsa_idx_rope_append_bf16
+                .launch((nt as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsa_lightning_select(
+        &self,
+        stream: &HipStream,
+        iq: *const f32,
+        weights: *const f32,
+        idx_k_pages: *const u16,
+        block_table: *const i32,
+        scores_scratch: *mut f32,
+        score_stride: i32,
+        sel_indices: *mut i32,
+        sel_counts: *mut i32,
+        max_sel: i32,
+        n_indexer_head: i32,
+        page_size: i32,
+        top_k: i32,
+        start_pos: i32,
+        w_scale: f32,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 {
+            return Ok(());
+        }
+        let max_vis = start_pos + nt;
+        let k_lim = top_k.min(max_sel);
+        if max_vis > k_lim {
+            assert!(
+                max_vis <= score_stride,
+                "dsa_lightning_select score_stride ({score_stride}) < max_vis ({max_vis})"
+            );
+            let blocks_x = (max_vis as u32).div_ceil(4).max(1);
+            let mut sargs: [*mut c_void; 11] = [
+                &iq as *const _ as *mut c_void,
+                &weights as *const _ as *mut c_void,
+                &idx_k_pages as *const _ as *mut c_void,
+                &block_table as *const _ as *mut c_void,
+                &scores_scratch as *const _ as *mut c_void,
+                &score_stride as *const _ as *mut c_void,
+                &n_indexer_head as *const _ as *mut c_void,
+                &page_size as *const _ as *mut c_void,
+                &start_pos as *const _ as *mut c_void,
+                &w_scale as *const _ as *mut c_void,
+                &nt as *const _ as *mut c_void,
+            ];
+            unsafe {
+                self.dsa_lightning_score_f32
+                    .launch((blocks_x, nt as u32, 1), (128, 1, 1), 0, stream, &mut sargs)?;
+            }
+        }
+        let mut targs: [*mut c_void; 8] = [
+            &scores_scratch as *const _ as *mut c_void,
+            &score_stride as *const _ as *mut c_void,
+            &sel_indices as *const _ as *mut c_void,
+            &sel_counts as *const _ as *mut c_void,
+            &max_sel as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+            &start_pos as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.dsa_topk_select_i32
+                .launch((nt as u32, 1, 1), (1024, 1, 1), 0, stream, &mut targs)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_rope_flash_decode(
+        &self,
+        stream: &HipStream,
+        q_absorbed: *const f32,
+        q_pe: *const f32,
+        c_pages: *const u8,
+        c_scales: *const f32,
+        k_pe_pages: *const u16,
+        block_table: *const i32,
+        sel_indices: *const i32,
+        sel_counts: *const i32,
+        max_sel: i32,
+        seq_len: i32,
+        page_size: i32,
+        n_head: i32,
+        kq_scale: f32,
+        start_pos: i32,
+        nt: i32,
+        out: *mut f32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 || n_head <= 0 {
+            return Ok(());
+        }
+        let causal_max = seq_len.min(start_pos + nt).max(1);
+        let max_items = if !sel_indices.is_null() && !sel_counts.is_null() && max_sel > 0 {
+            causal_max.min(max_sel)
+        } else {
+            causal_max
+        };
+        let num_splits = if n_head <= MLA_FLASH_DECODE_MAX_HEADS as i32
+            && nt <= MLA_FLASH_DECODE_MAX_SPLIT_TOK_PRODUCT as i32
+        {
+            let max_splits = (MLA_FLASH_DECODE_MAX_SPLIT_TOK_PRODUCT as i32 / nt).clamp(1, 32);
+            if max_items <= 128 {
+                1
+            } else {
+                ((max_items + 127) / 128).min(max_splits)
+            }
+        } else {
+            1
+        };
+        let items_per_split = ((max_items + num_splits - 1) / num_splits).max(16);
+        let (partial_acc, partial_ml) = if num_splits > 1 {
+            let ws = self.ensure_mla_ws()?;
+            (
+                ws.partial_acc.as_ptr() as *mut f32,
+                ws.partial_ml.as_ptr() as *mut f32,
+            )
+        } else {
+            (std::ptr::null_mut(), std::ptr::null_mut())
+        };
+
+        let blocks_z = (n_head as u32).div_ceil(8);
+        let mut args: [*mut c_void; 20] = [
+            &q_absorbed as *const _ as *mut c_void,
+            &q_pe as *const _ as *mut c_void,
+            &c_pages as *const _ as *mut c_void,
+            &c_scales as *const _ as *mut c_void,
+            &k_pe_pages as *const _ as *mut c_void,
+            &block_table as *const _ as *mut c_void,
+            &sel_indices as *const _ as *mut c_void,
+            &sel_counts as *const _ as *mut c_void,
+            &max_sel as *const _ as *mut c_void,
+            &seq_len as *const _ as *mut c_void,
+            &page_size as *const _ as *mut c_void,
+            &n_head as *const _ as *mut c_void,
+            &kq_scale as *const _ as *mut c_void,
+            &start_pos as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+            &items_per_split as *const _ as *mut c_void,
+            &num_splits as *const _ as *mut c_void,
+            &partial_acc as *const _ as *mut c_void,
+            &partial_ml as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.mla_rope_flash_decode_fp8_gfx12.launch(
+                (num_splits as u32, nt as u32, blocks_z),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )?;
+        }
+        if num_splits > 1 {
+            let p_acc_ro = partial_acc as *const f32;
+            let p_ml_ro = partial_ml as *const f32;
+            let mut rargs: [*mut c_void; 6] = [
+                &p_acc_ro as *const _ as *mut c_void,
+                &p_ml_ro as *const _ as *mut c_void,
+                &n_head as *const _ as *mut c_void,
+                &nt as *const _ as *mut c_void,
+                &num_splits as *const _ as *mut c_void,
+                &out as *const _ as *mut c_void,
+            ];
+            unsafe {
+                self.mla_flash_decode_reduce_f32.launch(
+                    (n_head as u32, nt as u32, 1),
+                    (32, 1, 1),
+                    0,
+                    stream,
+                    &mut rargs,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_lora_ws(&self) -> Result<&DeviceBuffer<f32>, HipError> {
+        if let Some(ws) = self.lora_u_ws.get() {
+            return Ok(ws);
+        }
+        // 2048 tokens * max rank 256 = 524,288 f32 (2 MiB), allocated lazily only on .airw activation.
+        let ws = DeviceBuffer::<f32>::alloc(2048 * 256)?;
+        let _ = self.lora_u_ws.set(ws);
+        Ok(self.lora_u_ws.get().unwrap())
+    }
+
+    /// Apply fused BF16 low-rank adapter overlay `y[0..nt, 0..out_dim] += scale * (x @ A^T) @ B^T`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_apply_bf16(
+        &self,
+        stream: &HipStream,
+        x: *const f32,
+        a_bf16: *const u8,
+        b_bf16: *const u8,
+        y_inout: *mut f32,
+        in_dim: i32,
+        out_dim: i32,
+        rank: i32,
+        nt: i32,
+        scale: f32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 || rank <= 0 || in_dim <= 0 || out_dim <= 0 || scale == 0.0 {
+            return Ok(());
+        }
+        let u_ws = self.ensure_lora_ws()?;
+        let max_batch_t = (u_ws.len() / (rank as usize)).max(1) as i32;
+        let mut t0 = 0i32;
+        while t0 < nt {
+            let cur_nt = (nt - t0).min(max_batch_t);
+            let x_ptr = unsafe { x.add((t0 as usize) * (in_dim as usize)) };
+            let y_ptr = unsafe { y_inout.add((t0 as usize) * (out_dim as usize)) };
+            let u_ptr = u_ws.as_ptr() as *mut f32;
+
+            if cur_nt >= 16 && (rank % 32 == 0) && (in_dim % 32 == 0) {
+                self.gemm_quant(
+                    stream,
+                    a_bf16,
+                    x_ptr,
+                    u_ptr,
+                    rank,
+                    in_dim,
+                    airig_gguf::QuantType::BF16,
+                    cur_nt as u32,
+                )?;
+            } else {
+                let gx = ((rank + 7) / 8) as u32;
+                let gy = cur_nt as u32;
+                let mut args_dn: [*mut c_void; 6] = [
+                    &x_ptr as *const _ as *mut c_void,
+                    &a_bf16 as *const _ as *mut c_void,
+                    &u_ptr as *const _ as *mut c_void,
+                    &in_dim as *const _ as *mut c_void,
+                    &rank as *const _ as *mut c_void,
+                    &cur_nt as *const _ as *mut c_void,
+                ];
+                unsafe {
+                    self.lora_down_bf16_f32
+                        .launch((gx, gy, 1), (256, 1, 1), 0, stream, &mut args_dn)?;
+                }
+            }
+
+            let ux = ((out_dim + 255) / 256) as u32;
+            let uy = ((cur_nt + 7) / 8) as u32;
+            let u_const = u_ptr as *const f32;
+            let mut args_up: [*mut c_void; 7] = [
+                &u_const as *const _ as *mut c_void,
+                &b_bf16 as *const _ as *mut c_void,
+                &y_ptr as *const _ as *mut c_void,
+                &rank as *const _ as *mut c_void,
+                &out_dim as *const _ as *mut c_void,
+                &cur_nt as *const _ as *mut c_void,
+                &scale as *const _ as *mut c_void,
+            ];
+            unsafe {
+                self.lora_up_add_bf16_f32
+                    .launch((ux, uy, 1), (256, 1, 1), 0, stream, &mut args_up)?;
+            }
+
+            t0 += cur_nt;
+        }
+        Ok(())
     }
 }

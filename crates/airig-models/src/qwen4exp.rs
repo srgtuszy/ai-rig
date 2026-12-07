@@ -1,10 +1,14 @@
 use crate::common::{
-    GpuTensor, ModelError, run_hc_mix_opt, run_hc_mix_opt_host_cur, run_shared_expert,
+    GpuTensor, ModelError, ReapLayerProfile, build_think_token_mask, run_hc_mix_opt,
+    run_hc_mix_opt_host_cur, run_shared_expert,
 };
+use crate::lora::GpuLoraRegistry;
 use crate::mtp::{MtpDraftEngine, MtpKvWorkBufs};
 use airig_cpu::{
     ExpertRankEntry, PinnedPool, PleGatherer, compute_ple_indices,
-    load_expert_rank_table, moe_ffn_cpu_missed_ext, save_expert_rank_table,
+    load_expert_rank_table, load_expert_rank_table_header, moe_ffn_cpu_missed_ext,
+    pin_host_dispatch_thread, prewarm_cpu_moe_scratch, save_expert_rank_table,
+    unpin_host_dispatch_thread,
 };
 use airig_gguf::{
     BpeTokenizer, GgufModelSet, QuantType, Qwen4ExpHyperParams, TensorRef, discover_model_shards,
@@ -25,6 +29,7 @@ pub struct EngineConfig {
     pub model_shards: Vec<PathBuf>,
     pub mtp_path: Option<PathBuf>,
     pub expert_rank_path: Option<PathBuf>,
+    pub adapter_path: Option<PathBuf>,
     pub device_id: i32,
     pub kv_pages: usize,
     pub page_size: usize,
@@ -47,6 +52,7 @@ impl Default for EngineConfig {
             model_shards,
             mtp_path,
             expert_rank_path: rank,
+            adapter_path: None,
             device_id: 0,
             kv_pages: 8192, // 131,072 paged FP8 tokens (131K context) across 12 attn + 1 MTP layer
             page_size: 16,
@@ -276,6 +282,8 @@ impl GpuMoeWeights {
 struct CalibStats {
     counts: Vec<[u64; 512]>,
     weights: Vec<[f64; 512]>,
+    think_weights: Vec<[f64; 512]>,
+    think_mask: Vec<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -700,6 +708,9 @@ pub struct Qwen4ExpEngine {
     enable_qsa: bool,
     all_cpu_e2s: Vec<i32>,
     calib_stats: Option<Box<CalibStats>>,
+    pub lora: GpuLoraRegistry,
+    host_pinned: bool,
+    scratch_prewarmed: bool,
     stats: EngineStats,
 }
 
@@ -969,17 +980,34 @@ impl Qwen4ExpEngine {
         let mut selected_flags: Vec<Vec<bool>> = vec![vec![false; hp.expert_count]; hp.block_count];
         let mut init_ref: Vec<Vec<u8>> = vec![vec![1u8; hp.expert_count]; hp.block_count];
         let mut used_moe_bytes = hp.block_count * (hp.expert_count * 4 + 4096);
-        let rank_table: Vec<ExpertRankEntry> = match cfg.expert_rank_path.as_deref() {
-            Some(p) if p.exists() => load_expert_rank_table(p)?,
-            _ => {
-                // Fallback row-major layer order if AREX binary not present
-                let mut fallback = Vec::with_capacity(hp.block_count * hp.expert_count);
-                for il in 0..hp.block_count {
-                    for ex in 0..hp.expert_count {
-                        fallback.push(ExpertRankEntry {
-                            layer: il as u16,
-                            expert: ex as u16,
-                        });
+        let total_routed_exps = hp.total_routed_experts();
+        let rank_table: Vec<ExpertRankEntry> = {
+            let local_cand = cfg
+                .model_shards
+                .first()
+                .and_then(|s| s.parent())
+                .map(|d| d.join("expert_rank.bin"));
+            if let Some(ref lp) = local_cand
+                && lp.exists()
+                && let Ok(t) = load_expert_rank_table(lp)
+            {
+                t
+            } else if let Some(p) = cfg.expert_rank_path.as_deref()
+                && p.exists()
+                && let Ok((_, _, _, t)) = load_expert_rank_table_header(p)
+                && t.len() == total_routed_exps
+            {
+                t
+            } else {
+                let mut fallback = Vec::with_capacity(total_routed_exps);
+                for ex in 0..hp.expert_count {
+                    for il in 0..hp.block_count {
+                        if ex < hp.layer_expert_count(il) {
+                            fallback.push(ExpertRankEntry {
+                                layer: il as u16,
+                                expert: ex as u16,
+                            });
+                        }
                     }
                 }
                 fallback
@@ -997,10 +1025,13 @@ impl Qwen4ExpEngine {
             for entry in &rank_table {
                 let il = entry.layer as usize;
                 let ex = entry.expert as usize;
-                if il >= hp.block_count || ex >= hp.expert_count || selected_flags[il][ex] {
+                let layer_n_exp = hp.layer_expert_count(il);
+                if il >= hp.block_count || ex >= layer_n_exp || selected_flags[il][ex] {
                     continue;
                 }
-                if selected[il].len() >= min_per_layer || total_picked >= max_exp_limit {
+                if selected[il].len() >= min_per_layer.min(layer_n_exp)
+                    || total_picked >= max_exp_limit
+                {
                     continue;
                 }
                 let eb = layer_exp_bytes[il].3;
@@ -1017,7 +1048,8 @@ impl Qwen4ExpEngine {
             for entry in &rank_table {
                 let il = entry.layer as usize;
                 let ex = entry.expert as usize;
-                if il >= hp.block_count || ex >= hp.expert_count || selected_flags[il][ex] {
+                let layer_n_exp = hp.layer_expert_count(il);
+                if il >= hp.block_count || ex >= layer_n_exp || selected_flags[il][ex] {
                     continue;
                 }
                 if total_picked >= max_exp_limit {
@@ -1090,12 +1122,13 @@ impl Qwen4ExpEngine {
         // 4. Sequentially pre-warm cold non-GPU CPU experts (`!selected_flags[il][ex]`) into the
         // Linux page cache without allocating duplicate anonymous RAM.
         for il in 0..hp.block_count {
+            let layer_n_exp = hp.layer_expert_count(il);
             let (g_eb, u_eb, d_eb, _) = layer_exp_bytes[il];
-            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(hp.expert_count * 3);
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(layer_n_exp * 3);
             let g_base = layers[il].cpu_moe.gate_slice().as_ptr() as usize;
             let u_base = layers[il].cpu_moe.up_slice().as_ptr() as usize;
             let d_base = layers[il].cpu_moe.down_slice().as_ptr() as usize;
-            for ex in 0..hp.expert_count {
+            for ex in 0..layer_n_exp {
                 if !selected_flags[il][ex] {
                     ranges.push((g_base + ex * g_eb, g_eb));
                     ranges.push((u_base + ex * u_eb, u_eb));
@@ -1136,7 +1169,7 @@ impl Qwen4ExpEngine {
             moe_gpu_layers,
             moe_total_layers: hp.block_count,
             moe_gpu_experts,
-            moe_total_experts: hp.block_count * hp.expert_count,
+            moe_total_experts: hp.total_routed_experts(),
             moe_vram_mb: moe_vram_bytes / (1024 * 1024),
             kv_state_vram_mb: kv_state_bytes / (1024 * 1024),
             mtp_enabled,
@@ -1147,6 +1180,15 @@ impl Qwen4ExpEngine {
             drafts_accepted: 0,
             draft_accept_rate: 0.0,
         };
+
+        let mut lora = GpuLoraRegistry::default();
+        if let Some(ref ap) = cfg.adapter_path {
+            let key = ap
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("default");
+            lora.load_and_activate(key, ap, hp.block_count, &stream)?;
+        }
 
         Ok(Self {
             _gguf: gguf,
@@ -1177,8 +1219,35 @@ impl Qwen4ExpEngine {
             spec_min_p: cfg.spec_min_p,
             enable_qsa: cfg.enable_qsa,
             calib_stats: None,
+            lora,
+            host_pinned: false,
+            scratch_prewarmed: false,
             stats,
         })
+    }
+
+    #[inline(always)]
+    fn bind_host_thread_for_nt(&mut self, nt: usize) -> Result<(), ModelError> {
+        self.hip.bind_thread()?;
+        if !self.scratch_prewarmed {
+            prewarm_cpu_moe_scratch(
+                self.max_chunk_tokens,
+                self.hp.expert_used_count,
+                self.hp.n_embd,
+                self.hp.n_ff_exp,
+                &self.cpu_pool,
+            );
+            self.scratch_prewarmed = true;
+        }
+        let want_pin = nt <= 256;
+        if want_pin && !self.host_pinned {
+            let _ = pin_host_dispatch_thread();
+            self.host_pinned = true;
+        } else if !want_pin && self.host_pinned {
+            let _ = unpin_host_dispatch_thread();
+            self.host_pinned = false;
+        }
+        Ok(())
     }
 
     pub fn default_spec_k(&self) -> usize {
@@ -1241,7 +1310,7 @@ impl Qwen4ExpEngine {
         let nt = tokens.len();
         assert!(nt > 0 && nt <= self.max_chunk_tokens);
         assert!(n_out > 0 && n_out <= nt && n_out <= self.scratch.max_out_logits);
-        self.hip.bind_thread()?;
+        self.bind_host_thread_for_nt(nt)?;
 
         let history_prefix: Vec<u32> = self
             .state_pool
@@ -1729,6 +1798,15 @@ impl Qwen4ExpEngine {
                             nt_u,
                         )?;
                     }
+                }
+                if let Some(lp) = self.lora.active().and_then(|a| a.layers[il].attn_out.as_ref()) {
+                    lp.apply(
+                        k,
+                        stream,
+                        self.scratch.attn_out.as_ptr(),
+                        self.scratch.moe_out.as_mut_ptr(),
+                        nt_i,
+                    )?;
                 }
 
                 k.hc_post_combine_rmsnorm(
@@ -2601,7 +2679,8 @@ impl Qwen4ExpEngine {
         let n_embd = hp.n_embd as i32;
         let n_ff = hp.n_ff_exp as i32;
         let top_k = hp.expert_used_count as i32;
-        let n_exp = hp.expert_count as i32;
+        let layer_n_exp = layer.ffn_gate_inp.ne1;
+        let n_exp = layer_n_exp as i32;
 
         k.gemm_quant(
             stream,
@@ -2619,7 +2698,7 @@ impl Qwen4ExpEngine {
         let fused_pack = layer.gpu_moe.is_some()
             && calib.is_none()
             && nt <= 16
-            && hp.expert_count <= 512
+            && layer_n_exp <= 512
             && hp.expert_used_count <= 16;
 
         if !fused_pack {
@@ -2636,7 +2715,7 @@ impl Qwen4ExpEngine {
 
         if let Some(gpu_moe) = &mut layer.gpu_moe {
             let max_buckets = gpu_moe.slot_to_exp.len().min(topk_len) as u32;
-            let n_exp_u = hp.expert_count.min(512);
+            let n_exp_u = layer_n_exp.min(512);
 
             if small_cpu_path {
                 if fused_pack {
@@ -2820,11 +2899,18 @@ impl Qwen4ExpEngine {
                 if let Some(cal) = calib.as_deref_mut()
                     && il < cal.counts.len()
                 {
+                    let tk_u = hp.expert_used_count.max(1);
                     for (i, &ex_i) in h_top_idx.iter().enumerate() {
                         if ex_i >= 0 && (ex_i as usize) < n_exp_u {
                             let ex = ex_i as usize;
+                            let tok_i = i / tk_u;
+                            let w = h_top_wts[i] as f64;
                             cal.counts[il][ex] += 1;
-                            cal.weights[il][ex] += h_top_wts[i] as f64;
+                            if cal.think_mask.get(tok_i).copied().unwrap_or(false) {
+                                cal.think_weights[il][ex] += w;
+                            } else {
+                                cal.weights[il][ex] += w;
+                            }
                         }
                     }
                 }
@@ -3073,13 +3159,20 @@ impl Qwen4ExpEngine {
                     if let Some(cal) = calib.as_deref_mut()
                         && il < cal.counts.len()
                     {
+                        let tk_u = hp.expert_used_count.max(1);
                         let wts = &scratch.h_top_wts.as_slice()[..topk_len];
                         for (i, &ex_i) in scratch.h_top_idx.as_slice()[..topk_len].iter().enumerate()
                         {
                             if ex_i >= 0 && (ex_i as usize) < n_exp_u {
                                 let ex = ex_i as usize;
+                                let tok_i = i / tk_u;
+                                let w = wts[i] as f64;
                                 cal.counts[il][ex] += 1;
-                                cal.weights[il][ex] += wts[i] as f64;
+                                if cal.think_mask.get(tok_i).copied().unwrap_or(false) {
+                                    cal.think_weights[il][ex] += w;
+                                } else {
+                                    cal.weights[il][ex] += w;
+                                }
                             }
                         }
                     }
@@ -3561,6 +3654,15 @@ impl Qwen4ExpEngine {
             self.output.qt,
             n_out_u,
         )?;
+        if let Some(lp) = self.lora.active().and_then(|a| a.output_head.as_ref()) {
+            lp.apply(
+                k,
+                stream,
+                self.scratch.cur.as_ptr(),
+                self.scratch.logits.as_mut_ptr(),
+                n_out_i,
+            )?;
+        }
 
         match head_mode {
             HeadOutMode::FullLogits => {
@@ -3637,49 +3739,14 @@ impl Qwen4ExpEngine {
 
     /// Empirically rank all `(layer, expert)` slots over a general multi-domain corpus and write/return AREX entries.
     pub fn calibrate_expert_ranks(&mut self, corpus: &[&str]) -> Result<Vec<ExpertRankEntry>, ModelError> {
-        self.hip.bind_thread()?;
-        self.calib_stats = Some(Box::new(CalibStats {
-            counts: vec![[0u64; 512]; self.hp.block_count],
-            weights: vec![[0.0f64; 512]; self.hp.block_count],
-        }));
-
-        let sid = "__calib__";
-        let res: Result<(), ModelError> = (|| {
-            for &sample in corpus {
-                self.state_pool.create_session(sid, &self.stream)?;
-                let toks = self.tokenizer.encode(sample, true);
-                if toks.is_empty() {
-                    continue;
-                }
-                for chunk in toks.chunks(self.max_chunk_tokens) {
-                    self.forward_trunk_single(sid, chunk, 1, HeadOutMode::Greedy, None, false)?;
-                }
-            }
-            Ok(())
-        })();
-
-        let cal = self.calib_stats.take().unwrap();
-        self.state_pool.release_session(sid);
-        res?;
-
-        let n_layers = self.hp.block_count;
-        let n_exp = self.hp.expert_count;
-        let mut layer_exp_bytes = Vec::with_capacity(n_layers);
-        for il in 0..n_layers {
-            let cm = &self.layers[il].cpu_moe;
-            let eb = self.hp.n_ff_exp * cm.qt_gate.row_bytes(self.hp.n_embd)
-                + self.hp.n_ff_exp * cm.qt_up.row_bytes(self.hp.n_embd)
-                + self.hp.n_embd * cm.qt_down.row_bytes(self.hp.n_ff_exp);
-            layer_exp_bytes.push(eb.max(1) as f64);
-        }
-
-        let mut scored: Vec<(f64, u16, u16)> = Vec::with_capacity(n_layers * n_exp);
-        for il in 0..n_layers {
-            for ex in 0..n_exp {
-                let c = cal.counts[il][ex] as f64;
-                let w = cal.weights[il][ex];
-                let score = (c + 0.25 * w) / layer_exp_bytes[il];
-                scored.push((score, il as u16, ex as u16));
+        let profiles = self.profile_reap_saliency(corpus, &[])?;
+        let mut scored: Vec<(f64, u16, u16)> = Vec::with_capacity(self.hp.total_routed_experts());
+        for lp in &profiles {
+            let eb_f = lp.expert_bytes.max(1) as f64;
+            for ex in 0..lp.n_experts {
+                let w = lp.domain_saliency[ex] + lp.think_saliency[ex];
+                let score = (lp.counts[ex] as f64 + 0.25 * w) / eb_f;
+                scored.push((score, lp.layer as u16, ex as u16));
             }
         }
         scored.sort_by(|a, b| {
@@ -3693,6 +3760,67 @@ impl Qwen4ExpEngine {
             .collect())
     }
 
+    pub fn profile_reap_saliency(
+        &mut self,
+        domain_corpus: &[&str],
+        think_corpus: &[&str],
+    ) -> Result<Vec<ReapLayerProfile>, ModelError> {
+        self.hip.bind_thread()?;
+        self.calib_stats = Some(Box::new(CalibStats {
+            counts: vec![[0u64; 512]; self.hp.block_count],
+            weights: vec![[0.0f64; 512]; self.hp.block_count],
+            think_weights: vec![[0.0f64; 512]; self.hp.block_count],
+            think_mask: Vec::new(),
+        }));
+
+        let sid = "__calib__";
+        let res: Result<(), ModelError> = (|| {
+            for (force_think, corpus) in [(false, domain_corpus), (true, think_corpus)] {
+                for &sample in corpus {
+                    self.state_pool.create_session(sid, &self.stream)?;
+                    let toks = self.tokenizer.encode(sample, true);
+                    if toks.is_empty() {
+                        continue;
+                    }
+                    let full_mask = build_think_token_mask(&self.tokenizer, &toks, force_think);
+                    for (chunk, cmask) in toks
+                        .chunks(self.max_chunk_tokens)
+                        .zip(full_mask.chunks(self.max_chunk_tokens))
+                    {
+                        if let Some(ref mut cs) = self.calib_stats {
+                            cs.think_mask.clear();
+                            cs.think_mask.extend_from_slice(cmask);
+                        }
+                        self.forward_trunk_single(sid, chunk, 1, HeadOutMode::Greedy, None, false)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        let cal = self.calib_stats.take().unwrap();
+        self.state_pool.release_session(sid);
+        res?;
+
+        let mut out = Vec::with_capacity(self.hp.block_count);
+        for il in 0..self.hp.block_count {
+            let cm = &self.layers[il].cpu_moe;
+            let n_exp = self.layers[il].ffn_gate_inp.ne1;
+            let eb = self.hp.n_ff_exp * cm.qt_gate.row_bytes(self.hp.n_embd)
+                + self.hp.n_ff_exp * cm.qt_up.row_bytes(self.hp.n_embd)
+                + self.hp.n_embd * cm.qt_down.row_bytes(self.hp.n_ff_exp);
+            out.push(ReapLayerProfile {
+                layer: il,
+                n_experts: n_exp,
+                expert_bytes: eb,
+                counts: cal.counts[il][..n_exp].to_vec(),
+                domain_saliency: cal.weights[il][..n_exp].to_vec(),
+                think_saliency: cal.think_weights[il][..n_exp].to_vec(),
+            });
+        }
+        Ok(out)
+    }
+
     pub fn save_calibrated_expert_ranks(
         &mut self,
         out_path: &Path,
@@ -3701,6 +3829,45 @@ impl Qwen4ExpEngine {
         let entries = self.calibrate_expert_ranks(corpus)?;
         save_expert_rank_table(out_path, self.hp.block_count, self.hp.expert_count, &entries)?;
         Ok(entries)
+    }
+
+    pub fn compact_to_orig(&self) -> &[u32] {
+        &self.hp.compact_to_orig
+    }
+
+    /// Evaluate full-vocabulary logits (`[k * vocab_size]`, `k = n_out.clamp(1, 16).min(tokens.len())`)
+    /// for the trailing `k` positions of `tokens` using a temporary zero-leak session.
+    pub fn eval_tail_logits(&mut self, tokens: &[u32], n_out: usize) -> Result<Vec<f32>, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::EmptyPrompt);
+        }
+        self.hip.bind_thread()?;
+        let k = n_out.clamp(1, 16).min(tokens.len());
+        let sid = "__kl_probe__";
+        self.state_pool.create_session(sid, &self.stream)?;
+        let res = (|| -> Result<Vec<f32>, ModelError> {
+            let max_c = self.max_chunk_tokens;
+            if tokens.len() <= max_c {
+                self.forward_trunk_single(sid, tokens, k, HeadOutMode::FullLogits, None, false)?;
+            } else {
+                let tail_len = max_c.max(k).min(tokens.len());
+                let prefix_end = tokens.len() - tail_len;
+                for ch in tokens[..prefix_end].chunks(max_c) {
+                    self.forward_trunk_single(sid, ch, 1, HeadOutMode::Greedy, None, false)?;
+                }
+                self.forward_trunk_single(
+                    sid,
+                    &tokens[prefix_end..],
+                    k,
+                    HeadOutMode::FullLogits,
+                    None,
+                    false,
+                )?;
+            }
+            Ok(self.scratch.h_logits.as_slice()[..k * self.hp.vocab_size].to_vec())
+        })();
+        self.state_pool.release_session(sid);
+        res
     }
 
     /// Prefill prompt into `session_id` (optionally resetting/creating the session), syncing MTP state
@@ -4494,6 +4661,15 @@ impl Qwen4ExpEngine {
                         )?;
                     }
                 }
+                if let Some(lp) = self.lora.active().and_then(|a| a.layers[il].attn_out.as_ref()) {
+                    lp.apply(
+                        k,
+                        stream,
+                        self.scratch.attn_out.as_ptr(),
+                        self.scratch.moe_out.as_mut_ptr(),
+                        nt_i,
+                    )?;
+                }
 
                 k.hc_post_combine_rmsnorm(
                     stream,
@@ -4599,7 +4775,7 @@ impl Qwen4ExpEngine {
         if b_cnt == 0 {
             return Ok(Vec::new());
         }
-        self.hip.bind_thread()?;
+        self.bind_host_thread_for_nt(b_cnt)?;
 
         let eos = self.tokenizer.eos_token_id;
         let max_total = self.scratch.max_out_logits; // 16

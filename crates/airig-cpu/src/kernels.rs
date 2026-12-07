@@ -1793,6 +1793,15 @@ fn eval_swiglu(gate: f32, up: f32, swiglu_limit: f32) -> f32 {
     (g / (1.0 + (-g).exp())) * u
 }
 
+#[inline(always)]
+fn eval_swiglu_ct<const CLAMPED: bool>(gate: f32, up: f32, swiglu_limit: f32) -> f32 {
+    if CLAMPED {
+        eval_swiglu(gate, up, swiglu_limit)
+    } else {
+        (gate / (1.0 + (-gate).exp())) * up
+    }
+}
+
 /// Parallel CPU top-k routed MoE FFN (`(silu(gate · x) * (up · x)) · down`, accumulated across `expert_ids`).
 /// Quantizes activations once (`BlockQ8F`), executes Zen 4 AVX-512 VNNI dots over balanced row tiles.
 #[allow(clippy::too_many_arguments)]
@@ -2115,8 +2124,10 @@ pub struct ExpertRankEntry {
     pub expert: u16,
 }
 
-/// Load ranked `(layer, expert)` residency order from AI-Rig's `AREX` table (`98,320` bytes for 48x512).
-pub fn load_expert_rank_table(path: &std::path::Path) -> std::io::Result<Vec<ExpertRankEntry>> {
+/// Load ranked `(layer, expert)` residency order from AI-Rig's `AREX` table (`v1` fixed `n_layers*n_experts`, `v2` variable `n_entries`).
+pub fn load_expert_rank_table_header(
+    path: &std::path::Path,
+) -> std::io::Result<(u32, usize, usize, Vec<ExpertRankEntry>)> {
     let bytes = std::fs::read(path)?;
     if bytes.len() < 16 || (&bytes[0..4] != b"AREX" && &bytes[0..4] != b"FGEX") {
         return Err(std::io::Error::new(
@@ -2126,43 +2137,55 @@ pub fn load_expert_rank_table(path: &std::path::Path) -> std::io::Result<Vec<Exp
     }
     let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     let n_layers = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    let n_experts = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-    if ver != 1 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("Unsupported AREX version {ver}"),
-        ));
-    }
-    let expected = 16 + n_layers * n_experts * 4;
+    let field3 = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let n_entries = match ver {
+        1 => n_layers * field3,
+        2 => field3,
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Unsupported AREX version {ver}"),
+            ));
+        }
+    };
+    let expected = 16 + n_entries * 4;
     if bytes.len() != expected {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("AREX length {} != expected {expected}", bytes.len()),
         ));
     }
-    let mut out = Vec::with_capacity(n_layers * n_experts);
+    let mut out = Vec::with_capacity(n_entries);
     for chunk in bytes[16..].chunks_exact(4) {
         out.push(ExpertRankEntry {
             layer: u16::from_le_bytes([chunk[0], chunk[1]]),
             expert: u16::from_le_bytes([chunk[2], chunk[3]]),
         });
     }
-    Ok(out)
+    Ok((ver, n_layers, field3, out))
 }
 
-/// Write ranked `(layer, expert)` residency order in `AREX` v1 format.
+pub fn load_expert_rank_table(path: &std::path::Path) -> std::io::Result<Vec<ExpertRankEntry>> {
+    load_expert_rank_table_header(path).map(|(_, _, _, v)| v)
+}
+
+/// Write ranked `(layer, expert)` residency order (`AREX` v1 when `entries.len() == n_layers * n_experts`, `v2` otherwise).
 pub fn save_expert_rank_table(
     path: &std::path::Path,
     n_layers: usize,
     n_experts: usize,
     entries: &[ExpertRankEntry],
 ) -> std::io::Result<()> {
-    assert_eq!(entries.len(), n_layers * n_experts);
+    let (ver, field3) = if entries.len() == n_layers * n_experts {
+        (1u32, n_experts as u32)
+    } else {
+        (2u32, entries.len() as u32)
+    };
     let mut out = Vec::with_capacity(16 + entries.len() * 4);
     out.extend_from_slice(b"AREX");
-    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&ver.to_le_bytes());
     out.extend_from_slice(&(n_layers as u32).to_le_bytes());
-    out.extend_from_slice(&(n_experts as u32).to_le_bytes());
+    out.extend_from_slice(&field3.to_le_bytes());
     for e in entries {
         out.extend_from_slice(&e.layer.to_le_bytes());
         out.extend_from_slice(&e.expert.to_le_bytes());
@@ -2193,6 +2216,93 @@ struct MissScratch {
 thread_local! {
     static MISS_SCRATCH: RefCell<MissScratch> = RefCell::new(MissScratch::default());
     static WORKER_LOCAL_ACC: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn advise_hugepage_slice<T>(slice: &mut [T]) {
+    let byte_len = std::mem::size_of_val(slice);
+    if byte_len >= (2 << 20) {
+        let ptr = slice.as_mut_ptr() as usize;
+        let page_align = 2 << 20;
+        let aligned_start = (ptr + page_align - 1) & !(page_align - 1);
+        let end = ptr + byte_len;
+        if end > aligned_start {
+            unsafe {
+                let _ = libc::madvise(
+                    aligned_start as *mut libc::c_void,
+                    end - aligned_start,
+                    libc::MADV_HUGEPAGE,
+                );
+            }
+        }
+    }
+}
+
+/// Pre-fault and THP-advise CPU MoE thread-local scratch buffers on the host dispatch thread
+/// and worker pool so the first large prefill avoids `mmap` page-fault storms and 4 KiB DTLB thrashing.
+pub fn prewarm_cpu_moe_scratch(
+    max_tokens: usize,
+    top_k: usize,
+    n_embd: usize,
+    n_ff: usize,
+    pool: &PinnedPool,
+) {
+    let max_pairs = max_tokens.saturating_mul(top_k).min(512);
+    let x_blocks = n_embd / 32;
+    let h_blocks = n_ff / 32;
+    MISS_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let need_x = max_tokens.min(256) * x_blocks;
+        let cur_x = sc.x_q8.len();
+        if cur_x < need_x {
+            sc.x_q8.resize(need_x, ZERO_Q8F);
+        }
+        let need_h = max_pairs * n_ff;
+        let cur_h = sc.hiddens.len();
+        if cur_h < need_h {
+            sc.hiddens.reserve_exact(need_h - cur_h);
+            unsafe {
+                let cap = sc.hiddens.capacity();
+                let sl = std::slice::from_raw_parts_mut(sc.hiddens.as_mut_ptr(), cap);
+                advise_hugepage_slice(sl);
+            }
+            sc.hiddens.resize(need_h, 0.0);
+        }
+        let need_hq = max_pairs * h_blocks;
+        let cur_hq = sc.h_q8_all.len();
+        if cur_hq < need_hq {
+            sc.h_q8_all.resize(need_hq, ZERO_Q8F);
+        }
+        let need_po = max_pairs * n_embd;
+        let cur_po = sc.pair_outs.len();
+        if cur_po < need_po {
+            sc.pair_outs.reserve_exact(need_po - cur_po);
+            unsafe {
+                let cap = sc.pair_outs.capacity();
+                let sl = std::slice::from_raw_parts_mut(sc.pair_outs.as_mut_ptr(), cap);
+                advise_hugepage_slice(sl);
+            }
+            sc.pair_outs.resize(need_po, 0.0);
+        }
+        let cur_fp = sc.flat_pairs.len();
+        if sc.flat_pairs.capacity() < max_pairs {
+            sc.flat_pairs.reserve(max_pairs - cur_fp);
+        }
+    });
+    let down_tiles = if pool.num_workers() >= 12 { 64usize } else { 32usize };
+    let tile_rows = n_embd.div_ceil(down_tiles);
+    let worker_need = tile_rows * max_tokens.min(256);
+    let nw = pool.num_workers();
+    if nw > 0 && worker_need > 0 {
+        pool.dispatch(nw * 4, |_| {
+            WORKER_LOCAL_ACC.with(|acc_cell| {
+                let mut acc = acc_cell.borrow_mut();
+                if acc.len() < worker_need {
+                    acc.resize(worker_need, 0.0);
+                }
+            });
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2291,7 +2401,7 @@ pub fn moe_ffn_cpu_missed_ext(
     pre_x_q8: Option<&[BlockQ8F]>,
     cold_pack: Option<ColdExpertPackRef<'_>>,
 ) -> usize {
-    moe_ffn_cpu_missed_ext_clamped(
+    moe_ffn_cpu_missed_ext_impl::<false>(
         x_all,
         expert_ids_all,
         expert_weights_all,
@@ -2317,6 +2427,43 @@ pub fn moe_ffn_cpu_missed_ext(
 /// Extended variant supporting pre-quantized `x` rows, compacted cold storage, and clamped SwiGLU (`swiglu_limit > 0.0`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_ffn_cpu_missed_ext_clamped(
+    x_all: &[f32],
+    expert_ids_all: &[i32],
+    expert_weights_all: &[f32],
+    exp_to_gpu_slot: &[i32],
+    nt: usize,
+    top_k: usize,
+    qt_gate: QuantType,
+    w_gate: &[u8],
+    qt_up: QuantType,
+    w_up: &[u8],
+    qt_down: QuantType,
+    w_down: &[u8],
+    n_embd: usize,
+    n_ff: usize,
+    pool: &PinnedPool,
+    out_all: &mut [f32],
+    pre_x_q8: Option<&[BlockQ8F]>,
+    cold_pack: Option<ColdExpertPackRef<'_>>,
+    swiglu_limit: f32,
+) -> usize {
+    if swiglu_limit > 0.0 {
+        moe_ffn_cpu_missed_ext_impl::<true>(
+            x_all, expert_ids_all, expert_weights_all, exp_to_gpu_slot, nt, top_k,
+            qt_gate, w_gate, qt_up, w_up, qt_down, w_down, n_embd, n_ff, pool, out_all,
+            pre_x_q8, cold_pack, swiglu_limit,
+        )
+    } else {
+        moe_ffn_cpu_missed_ext_impl::<false>(
+            x_all, expert_ids_all, expert_weights_all, exp_to_gpu_slot, nt, top_k,
+            qt_gate, w_gate, qt_up, w_up, qt_down, w_down, n_embd, n_ff, pool, out_all,
+            pre_x_q8, cold_pack, 0.0,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
     x_all: &[f32],
     expert_ids_all: &[i32],
     expert_weights_all: &[f32],
@@ -2425,7 +2572,10 @@ pub fn moe_ffn_cpu_missed_ext_clamped(
         let (xq_addr, xq_toks_len, sparse_pre) = if let Some(pq) = use_pre {
             (pq.as_ptr() as usize, nt, nt_active != nt)
         } else {
-            sc.x_q8.resize(nt_active * x_blocks, ZERO_Q8F);
+            let need_xq = nt_active * x_blocks;
+            if sc.x_q8.len() < need_xq {
+                sc.x_q8.resize(need_xq, ZERO_Q8F);
+            }
             if nt_active >= 8 {
                 let xq_addr = sc.x_q8.as_mut_ptr() as usize;
                 let x_addr = x_all.as_ptr() as usize;
@@ -2464,7 +2614,10 @@ pub fn moe_ffn_cpu_missed_ext_clamped(
             e2c_len: cp.exp_to_cold.len(),
         });
 
-        sc.hiddens.resize(missed_count * n_ff, 0.0);
+        let need_h = missed_count * n_ff;
+        if sc.hiddens.len() < need_h {
+            sc.hiddens.resize(need_h, 0.0);
+        }
         let h_addr = sc.hiddens.as_mut_ptr() as usize;
         let g_addr = w_gate.as_ptr() as usize;
         let u_addr = w_up.as_ptr() as usize;
@@ -2474,9 +2627,10 @@ pub fn moe_ffn_cpu_missed_ext_clamped(
         let pair_addr = sc.flat_pairs.as_ptr() as usize;
         let atok_addr = sc.active_toks.as_ptr() as usize;
 
-        // Phase 1: Gate + Up + SiLU (balanced 8-core row tiles using dual-row VNNI when qt_gate == qt_up)
-        if n_groups <= 32 {
-            let gu_tiles = (32usize / n_groups.max(1)).clamp(2, 16);
+        // Phase 1: Gate + Up + SiLU (balanced row tiles using dual-row VNNI when qt_gate == qt_up)
+        let target_tiles = if pool.num_workers() >= 12 { 64usize } else { 32usize };
+        if n_groups <= target_tiles {
+            let gu_tiles = (target_tiles / n_groups.max(1)).clamp(2, 16);
             let gu_chunk = n_ff.div_ceil(gu_tiles);
             pool.dispatch(n_groups * gu_tiles, |task| {
                 let gi = task / gu_tiles;
@@ -2526,7 +2680,7 @@ pub fn moe_ffn_cpu_missed_ext_clamped(
                         };
                         unsafe {
                             *((h_addr as *mut f32).add(p * n_ff + r)) =
-                                eval_swiglu(g, u, swiglu_limit)
+                                eval_swiglu_ct::<CLAMPED>(g, u, swiglu_limit)
                         };
                     }
                 }
@@ -2572,7 +2726,7 @@ pub fn moe_ffn_cpu_missed_ext_clamped(
                         };
                         unsafe {
                             *((h_addr as *mut f32).add(p * n_ff + r)) =
-                                eval_swiglu(g, u, swiglu_limit)
+                                eval_swiglu_ct::<CLAMPED>(g, u, swiglu_limit)
                         };
                     }
                 }
@@ -2581,7 +2735,10 @@ pub fn moe_ffn_cpu_missed_ext_clamped(
 
         // Quantize missed hidden vectors
         let h_blocks = n_ff / 32;
-        sc.h_q8_all.resize(missed_count * h_blocks, ZERO_Q8F);
+        let need_hq = missed_count * h_blocks;
+        if sc.h_q8_all.len() < need_hq {
+            sc.h_q8_all.resize(need_hq, ZERO_Q8F);
+        }
         if missed_count >= 16 {
             let hq_addr = sc.h_q8_all.as_mut_ptr() as usize;
             pool.dispatch(missed_count, |p| {
@@ -2603,9 +2760,9 @@ pub fn moe_ffn_cpu_missed_ext_clamped(
         let hq_addr = sc.h_q8_all.as_ptr() as usize;
         let out_addr = out_all.as_mut_ptr() as usize;
 
-        // Phase 2: Down projection (`32` disjoint row tiles of 80 rows for balanced work-stealing across 8 Zen 4 cores, dual-row VNNI)
+        // Phase 2: Down projection (`32` or `64` disjoint row tiles for balanced work-stealing across Zen 4 cores, dual-row VNNI)
         if nt_active <= 1024 && missed_count <= 10240 {
-            let down_tiles = 32usize;
+            let down_tiles = if pool.num_workers() >= 12 { 64usize } else { 32usize };
             let down_chunk = n_embd.div_ceil(down_tiles);
             pool.dispatch(down_tiles, |tile| {
                 let r_start = tile * down_chunk;
@@ -2799,7 +2956,7 @@ pub fn moe_ffn_cpu_sparse_compact_with_host<H, R>(
 where
     H: FnOnce() -> R,
 {
-    moe_ffn_cpu_sparse_compact_with_host_clamped(
+    moe_ffn_cpu_sparse_compact_with_host_impl::<false, H, R>(
         x_all,
         expert_ids_all,
         expert_weights_all,
@@ -2824,6 +2981,46 @@ where
 
 #[allow(clippy::too_many_arguments)]
 pub fn moe_ffn_cpu_sparse_compact_with_host_clamped<H, R>(
+    x_all: &[f32],
+    expert_ids_all: &[i32],
+    expert_weights_all: &[f32],
+    is_cpu_exp: &[bool; 512],
+    nt: usize,
+    top_k: usize,
+    qt_gate: QuantType,
+    w_gate: &[u8],
+    qt_up: QuantType,
+    w_up: &[u8],
+    qt_down: QuantType,
+    w_down: &[u8],
+    n_embd: usize,
+    n_ff: usize,
+    pool: &PinnedPool,
+    out_tok_ids: &mut [i32],
+    out_rows: &mut [f32],
+    swiglu_limit: f32,
+    host_fn: H,
+) -> (usize, R)
+where
+    H: FnOnce() -> R,
+{
+    if swiglu_limit > 0.0 {
+        moe_ffn_cpu_sparse_compact_with_host_impl::<true, H, R>(
+            x_all, expert_ids_all, expert_weights_all, is_cpu_exp, nt, top_k,
+            qt_gate, w_gate, qt_up, w_up, qt_down, w_down, n_embd, n_ff, pool,
+            out_tok_ids, out_rows, swiglu_limit, host_fn,
+        )
+    } else {
+        moe_ffn_cpu_sparse_compact_with_host_impl::<false, H, R>(
+            x_all, expert_ids_all, expert_weights_all, is_cpu_exp, nt, top_k,
+            qt_gate, w_gate, qt_up, w_up, qt_down, w_down, n_embd, n_ff, pool,
+            out_tok_ids, out_rows, 0.0, host_fn,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_ffn_cpu_sparse_compact_with_host_impl<const CLAMPED: bool, H, R>(
     x_all: &[f32],
     expert_ids_all: &[i32],
     expert_weights_all: &[f32],
@@ -2961,9 +3158,18 @@ where
         let down_exp_bytes = n_embd * drb;
         let h_blocks = n_ff / 32;
 
-        sc.hiddens.resize(missed_count * n_ff, 0.0);
-        sc.h_q8_all.resize(missed_count * h_blocks, ZERO_Q8F);
-        sc.pair_outs.resize(missed_count * n_embd, 0.0);
+        let need_h = missed_count * n_ff;
+        if sc.hiddens.len() < need_h {
+            sc.hiddens.resize(need_h, 0.0);
+        }
+        let need_hq = missed_count * h_blocks;
+        if sc.h_q8_all.len() < need_hq {
+            sc.h_q8_all.resize(need_hq, ZERO_Q8F);
+        }
+        let need_po = missed_count * n_embd;
+        if sc.pair_outs.len() < need_po {
+            sc.pair_outs.resize(need_po, 0.0);
+        }
 
         let xq_addr = sc.x_q8.as_ptr() as usize;
         let g_addr = w_gate.as_ptr() as usize;
@@ -3020,7 +3226,7 @@ where
                                 vec_dot_q8_fast(qt_up, ur, xq),
                             )
                         };
-                        hid[pi * n_ff + r] = eval_swiglu(g, u, swiglu_limit);
+                        hid[pi * n_ff + r] = eval_swiglu_ct::<CLAMPED>(g, u, swiglu_limit);
                     }
                 }
 

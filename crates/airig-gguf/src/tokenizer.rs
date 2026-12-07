@@ -134,6 +134,14 @@ impl BpeTokenizer {
         self.token_to_id.get(s).copied()
     }
 
+    pub fn byte_to_char_map(&self) -> &[char; 256] {
+        &self.byte_to_char
+    }
+
+    pub fn special_token_ids(&self) -> Vec<u32> {
+        self.special_tokens.iter().map(|&(_, id)| id).collect()
+    }
+
     /// Encode text with greedy special-token matching (`allow_special = true`) and Qwen35 pre-tokenization.
     pub fn encode(&self, text: &str, allow_special: bool) -> Vec<u32> {
         let mut out = Vec::with_capacity(text.len() / 3 + 4);
@@ -230,7 +238,7 @@ impl BpeTokenizer {
         bytes
     }
 
-    pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
+    pub fn decode_bytes(&self, ids: &[u32], skip_special: bool) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
             let Some(tok) = self.vocab.get(id as usize) else {
@@ -251,7 +259,11 @@ impl BpeTokenizer {
                 }
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        bytes
+    }
+
+    pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
+        String::from_utf8_lossy(&self.decode_bytes(ids, skip_special)).into_owned()
     }
 
     pub fn format_chat_prompt(&self, messages: &[ChatMessage], add_generation_prompt: bool) -> String {
