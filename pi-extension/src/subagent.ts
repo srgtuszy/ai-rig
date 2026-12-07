@@ -708,11 +708,28 @@ export function registerAiRigSubagentTool(pi: ExtensionAPI, builtinAgentsDir: st
 					params.concurrency ??
 					(Number.parseInt(process.env.PI_SUBAGENT_CONCURRENCY ?? "", 10) || DEFAULT_PARALLEL_CONCURRENCY);
 				const telemetry = await pollAiRigTelemetry({ baseUrl: ctx.model?.baseUrl });
-				const budget = computeSubagentBudget({
+				let budget = computeSubagentBudget({
 					requestedConcurrency: requestedConc,
 					taskCount: params.tasks.length,
 					telemetry,
 				});
+
+				// Prevent parallel single-GPU VRAM thrashing if custom agents specify distinct local AI-Rig models.
+				const distinctLocalModels = new Set<string>();
+				for (const r of resolvedTasks) {
+					const m = r.agent?.model ?? dispatchDefaults.model;
+					if (m && (m.startsWith("ai-rig/") || !m.includes("/"))) {
+						distinctLocalModels.add(m.replace(/^ai-rig\//, "").split("+")[0]);
+					}
+				}
+				if (distinctLocalModels.size > 1 && budget.effectiveConcurrency > 1) {
+					budget = {
+						...budget,
+						effectiveConcurrency: 1,
+						throttled: true,
+						reason: `Clamped parallel subagents ${budget.requestedConcurrency} -> 1 (distinct local AI-Rig models [${Array.from(distinctLocalModels).join(", ")}] serialized to avoid single-GPU VRAM hot-swap thrashing)`,
+					};
+				}
 
 				if (budget.throttled && ctx.hasUI && budget.reason) {
 					ctx.ui.notify(`pi-ai-rig: ${budget.reason}`, "warning");

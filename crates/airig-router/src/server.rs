@@ -1,16 +1,18 @@
-use crate::config::{ColabCircuitBreaker, SwarmConfig};
+use crate::config::{ColabCircuitBreaker, LocalModelConfig, SwarmConfig};
 use crate::glm_chat::{
     GlmPromptOptions, GlmStreamParser, append_glm5_generation_prompt, extract_glm_options,
     format_glm5_fork_delta, format_glm5_prompt,
 };
 use crate::qwen_chat::{
-    ParsedDelta, ParsedFullOutput, QwenPromptOptions, QwenStreamParser, extract_qwen_options,
+    ParsedDelta, ParsedFullOutput, QwenPromptOptions, QwenStreamParser,
+    extract_qwen_options_for_model, format_qwen4_fork_delta, format_qwen4_prompt,
     format_qwen38_prompt, is_rich_openai_request, render_message_text, tool_call_to_openai_json,
 };
 use airig_gguf::{ChatMessage, resolve_cache_home, resolve_data_home};
 use airig_grammar::{CompiledGrammar, SchemaDfa};
 use airig_models::{
-    BatchPrefillReq, EngineBackend, EngineStats, GenerationStats, SamplingParams, SwarmStepItem,
+    BatchPrefillReq, EngineBackend, EngineConfig, EngineStats, GenerationStats, SamplingParams,
+    SwarmStepItem,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -196,6 +198,11 @@ impl Default for RouterMetrics {
 
 #[derive(Clone)]
 pub struct TelemetrySnapshot {
+    pub loaded_model: String,
+    pub arch_name: String,
+    pub is_glm5: bool,
+    pub is_qwen4: bool,
+    pub swapping_to: Option<String>,
     pub estats: EngineStats,
     pub kv_pages_used: usize,
     pub kv_pages_total: usize,
@@ -206,8 +213,19 @@ pub struct TelemetrySnapshot {
 }
 
 impl TelemetrySnapshot {
-    fn from_engine(eng: &EngineBackend, estats: EngineStats, active_decode_slots: usize) -> Self {
+    fn from_engine(
+        eng: &EngineBackend,
+        loaded_model: &str,
+        swapping_to: Option<String>,
+        estats: EngineStats,
+        active_decode_slots: usize,
+    ) -> Self {
         Self {
+            loaded_model: loaded_model.to_owned(),
+            arch_name: eng.arch_name().to_owned(),
+            is_glm5: eng.is_glm5(),
+            is_qwen4: eng.is_qwen4(),
+            swapping_to,
             estats,
             kv_pages_used: eng.used_pages(),
             kv_pages_total: eng.total_pages(),
@@ -217,6 +235,28 @@ impl TelemetrySnapshot {
             default_spec_k: eng.default_spec_k(),
         }
     }
+}
+
+pub fn build_engine_config_for_model(base: &EngineConfig, m: &LocalModelConfig) -> EngineConfig {
+    let mut cfg = base.clone();
+    if !m.shards.is_empty() {
+        cfg.model_shards = m.shards.iter().map(PathBuf::from).collect();
+    }
+    cfg.mtp_path = m.mtp_path.as_ref().map(PathBuf::from);
+    cfg.expert_rank_path = m.expert_rank_path.as_ref().map(PathBuf::from);
+    if let Some(kv) = m.kv_pages {
+        cfg.kv_pages = kv;
+    }
+    if let Some(rs) = m.recr_slots {
+        cfg.recr_slots = rs;
+    }
+    if let Some(sk) = m.spec_k
+        && base.enable_mtp
+    {
+        cfg.spec_k = sk;
+        cfg.enable_mtp = sk > 0;
+    }
+    cfg
 }
 
 enum ChatStreamEvent {
@@ -273,11 +313,17 @@ enum EngineCmd {
         session_id: Option<String>,
         reply: oneshot::Sender<ReleaseResult>,
     },
+    SwapModel {
+        model_id: String,
+        engine_cfg: EngineConfig,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
 }
 
 pub struct RouterState {
-    pub is_glm5: bool,
     pub config: SwarmConfig,
+    pub base_engine_cfg: EngineConfig,
+    pub swap_lock: Mutex<()>,
     pub colab_breaker: Mutex<ColabCircuitBreaker>,
     pub metrics: RouterMetrics,
     pub session_counter: AtomicU64,
@@ -290,16 +336,22 @@ pub struct RouterHandle {
     pub state: Arc<RouterState>,
 }
 
-fn spawn_engine_worker(engine: EngineBackend) -> (mpsc::Sender<EngineCmd>, Arc<RwLock<TelemetrySnapshot>>) {
+fn spawn_engine_worker(
+    engine: EngineBackend,
+    init_model_id: String,
+    init_engine_cfg: EngineConfig,
+) -> (mpsc::Sender<EngineCmd>, Arc<RwLock<TelemetrySnapshot>>) {
     let init_stats = engine.stats();
-    let init_snap = TelemetrySnapshot::from_engine(&engine, init_stats, 0);
+    let init_snap = TelemetrySnapshot::from_engine(&engine, &init_model_id, None, init_stats, 0);
     let telemetry = Arc::new(RwLock::new(init_snap));
     let telem_worker = Arc::clone(&telemetry);
     let (tx, rx) = mpsc::channel::<EngineCmd>();
 
     std::thread::Builder::new()
         .name("airig-engine-worker".into())
-        .spawn(move || engine_worker_loop(engine, rx, telem_worker))
+        .spawn(move || {
+            engine_worker_loop(engine, init_model_id, init_engine_cfg, rx, telem_worker)
+        })
         .expect("failed to spawn airig-engine-worker");
 
     (tx, telemetry)
@@ -333,6 +385,8 @@ struct ActiveDecodeSlot {
 
 fn refresh_telemetry(
     eng: &EngineBackend,
+    loaded_model: &str,
+    swapping_to: Option<String>,
     telem: &RwLock<TelemetrySnapshot>,
     active_decode_slots: usize,
     query_hip: bool,
@@ -342,7 +396,8 @@ fn refresh_telemetry(
     } else {
         eng.stats_cached()
     };
-    let snap = TelemetrySnapshot::from_engine(eng, estats, active_decode_slots);
+    let snap =
+        TelemetrySnapshot::from_engine(eng, loaded_model, swapping_to, estats, active_decode_slots);
     if let Ok(mut w) = telem.write() {
         *w = snap;
     }
@@ -448,6 +503,34 @@ fn build_prompt_ids_and_cache(
                 let total = ids.len();
                 return (ids, total, 0, true);
             }
+            if eng.is_qwen4() {
+                let msgs_val: Vec<Value> = messages
+                    .iter()
+                    .map(|m| json!({"role": m.role, "content": m.content}))
+                    .collect();
+                let opts = QwenPromptOptions {
+                    reasoning_effort: "high".to_owned(),
+                    ..QwenPromptOptions::default()
+                };
+                if let Some(sess_tokens) = (!reset || did_fork)
+                    .then(|| eng.session_tokens(session_id))
+                    .flatten()
+                {
+                    let tail: Vec<Value> = msgs_val.last().cloned().into_iter().collect();
+                    let mut formatted = format_qwen4_fork_delta(&tail, &opts, add_gen);
+                    if session_open_turn(sess_tokens) {
+                        formatted = format!("<|im_end|>\n{formatted}");
+                    }
+                    let ids = tok.encode(&formatted, true);
+                    let id_len = ids.len();
+                    let cached = sess_tokens.len();
+                    return (ids, cached + id_len, cached, false);
+                }
+                let formatted = format_qwen4_prompt(&msgs_val, &opts, add_gen);
+                let ids = tok.encode(&formatted, true);
+                let total = ids.len();
+                return (ids, total, 0, true);
+            }
             if did_fork || (!reset && eng.session_tokens(session_id).is_some()) {
                 let tail: Vec<ChatMessage> = messages.last().cloned().into_iter().collect();
                 let mut formatted = tok.format_chat_prompt(&tail, add_gen);
@@ -470,7 +553,12 @@ fn build_prompt_ids_and_cache(
             }
         }
         PromptInput::RichQwen { messages, opts } => {
-            let full_formatted = format_qwen38_prompt(messages, opts, add_gen);
+            let is_qwen4 = eng.is_qwen4();
+            let full_formatted = if is_qwen4 {
+                format_qwen4_prompt(messages, opts, add_gen)
+            } else {
+                format_qwen38_prompt(messages, opts, add_gen)
+            };
             let full_ids = tok.encode(&full_formatted, true);
 
             if !reset
@@ -483,26 +571,25 @@ fn build_prompt_ids_and_cache(
                     return (delta, full_ids.len(), cached, false);
                 }
                 // Preserve 100% KV+GDN prefix reuse when the user toggles `/thinking` effort
-                // (`low` <-> `medium` <-> `high`/`xhigh`) mid-conversation in Pi!
-                for alt_effort in ["low", "medium", "xhigh"] {
-                    for alt_sys_think in [true, false] {
-                        if alt_sys_think == opts.enable_thinking
-                            && (!alt_sys_think || alt_effort == opts.reasoning_effort)
+                // (`off` <-> `low` <-> `medium`/`high` <-> `xhigh`) mid-conversation in Pi!
+                if is_qwen4 {
+                    for alt_effort in ["off", "low", "high", "xhigh"] {
+                        let alt_think = alt_effort != "off";
+                        if alt_think == opts.enable_thinking
+                            && (!alt_think || alt_effort == opts.reasoning_effort)
                         {
                             continue;
                         }
                         let sys_opts = QwenPromptOptions {
-                            enable_thinking: alt_sys_think,
+                            enable_thinking: alt_think,
                             reasoning_effort: alt_effort.to_owned(),
                             ..opts.clone()
                         };
-                        let mut alt_formatted = format_qwen38_prompt(messages, &sys_opts, false);
+                        let mut alt_formatted = format_qwen4_prompt(messages, &sys_opts, false);
                         if add_gen {
-                            alt_formatted.push_str("<|im_start|>assistant\n");
-                            if opts.enable_thinking {
-                                alt_formatted.push_str("<think>\n");
-                            } else {
-                                alt_formatted.push_str("<think>\n\n</think>\n\n");
+                            alt_formatted.push_str("<|im_start|>assistant\n<think>");
+                            if !opts.enable_thinking || opts.reasoning_effort == "off" {
+                                alt_formatted.push_str("</think>");
                             }
                         }
                         let alt_ids = tok.encode(&alt_formatted, true);
@@ -512,13 +599,49 @@ fn build_prompt_ids_and_cache(
                             return (delta, alt_ids.len(), cached, false);
                         }
                     }
+                } else {
+                    for alt_effort in ["low", "medium", "xhigh"] {
+                        for alt_sys_think in [true, false] {
+                            if alt_sys_think == opts.enable_thinking
+                                && (!alt_sys_think || alt_effort == opts.reasoning_effort)
+                            {
+                                continue;
+                            }
+                            let sys_opts = QwenPromptOptions {
+                                enable_thinking: alt_sys_think,
+                                reasoning_effort: alt_effort.to_owned(),
+                                ..opts.clone()
+                            };
+                            let mut alt_formatted =
+                                format_qwen38_prompt(messages, &sys_opts, false);
+                            if add_gen {
+                                alt_formatted.push_str("<|im_start|>assistant\n");
+                                if opts.enable_thinking {
+                                    alt_formatted.push_str("<think>\n");
+                                } else {
+                                    alt_formatted.push_str("<think>\n\n</think>\n\n");
+                                }
+                            }
+                            let alt_ids = tok.encode(&alt_formatted, true);
+                            if alt_ids.len() > sess_tokens.len() && alt_ids.starts_with(sess_tokens)
+                            {
+                                let cached = sess_tokens.len();
+                                let delta = alt_ids[cached..].to_vec();
+                                return (delta, alt_ids.len(), cached, false);
+                            }
+                        }
+                    }
                 }
                 if did_fork && messages.len() == 1 {
-                    let tail_opts = QwenPromptOptions {
-                        tools: Vec::new(),
-                        ..opts.clone()
+                    let mut formatted = if is_qwen4 {
+                        format_qwen4_fork_delta(messages, opts, add_gen)
+                    } else {
+                        let tail_opts = QwenPromptOptions {
+                            tools: Vec::new(),
+                            ..opts.clone()
+                        };
+                        format_qwen38_prompt(messages, &tail_opts, add_gen)
                     };
-                    let mut formatted = format_qwen38_prompt(messages, &tail_opts, add_gen);
                     if session_open_turn(sess_tokens) {
                         formatted = format!("<|im_end|>\n{formatted}");
                     }
@@ -780,7 +903,16 @@ fn detect_syscache_prefix(eng: &EngineBackend, full_ids: &[u32]) -> Option<(Stri
             return None;
         }
         let im_end = tok.token_id("<|im_end|>")?;
-        full_ids.iter().position(|&t| t == im_end)? + 1
+        let nl_ids = tok.encode("\n", false);
+        let mut cursor = 0usize;
+        while cursor < full_ids.len() && full_ids[cursor..].starts_with(&sys_hdr) {
+            let rel_end = full_ids[cursor..].iter().position(|&t| t == im_end)?;
+            cursor += rel_end + 1;
+            if nl_ids.len() == 1 && full_ids.get(cursor) == Some(&nl_ids[0]) {
+                cursor += 1;
+            }
+        }
+        cursor
     };
     if sys_len < 256 || sys_len >= full_ids.len() {
         return None;
@@ -996,7 +1128,10 @@ fn admit_chat_batch(
         let (keep_special_tokens, prompt_opens_think) = match &c.prompt {
             PromptInput::RichQwen { opts, .. } => (true, opts.enable_thinking),
             PromptInput::RichGlm { opts, .. } => (true, opts.enable_thinking),
-            PromptInput::Legacy(_) => (eng.is_glm5(), eng.is_glm5()),
+            PromptInput::Legacy(_) => {
+                let structured = eng.is_glm5() || eng.is_qwen4();
+                (structured, structured)
+            }
         };
         prepared.push(PreparedChat {
             session_id: c.session_id,
@@ -1137,19 +1272,26 @@ fn admit_chat_batch(
 }
 
 fn engine_worker_loop(
-    mut eng: EngineBackend,
+    init_eng: EngineBackend,
+    init_model_id: String,
+    init_engine_cfg: EngineConfig,
     rx: mpsc::Receiver<EngineCmd>,
     telem: Arc<RwLock<TelemetrySnapshot>>,
 ) {
-    let _ = eng.bind_hip_thread();
-    let mut disk_cache = DiskSessionCache::from_engine(&eng);
-    let mut cur_adapter_spec: Option<String> = eng.active_adapter_name().map(|s| s.to_owned());
+    let _ = init_eng.bind_hip_thread();
+    let mut disk_cache = DiskSessionCache::from_engine(&init_eng);
+    let mut cur_adapter_spec: Option<String> = init_eng.active_adapter_name().map(|s| s.to_owned());
+    let mut cur_loaded_model = init_model_id;
+    let mut cur_engine_cfg = init_engine_cfg;
+    let mut eng_opt: Option<EngineBackend> = Some(init_eng);
     let mut last_used: HashMap<String, Instant> = HashMap::new();
     let mut forked_sessions: HashSet<String> = HashSet::new();
     let mut active_slots: Vec<ActiveDecodeSlot> = Vec::with_capacity(MAX_ACTIVE_SLOTS);
     let mut pending: VecDeque<EngineCmd> = VecDeque::new();
     let mut step_counter: u64 = 0;
-    refresh_telemetry(&eng, &telem, 0, true);
+    if let Some(ref eng) = eng_opt {
+        refresh_telemetry(eng, &cur_loaded_model, None, &telem, 0, true);
+    }
 
     loop {
         while let Ok(cmd) = rx.try_recv() {
@@ -1175,8 +1317,17 @@ fn engine_worker_loop(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    sweep_idle_and_lru(&mut eng, &disk_cache, &mut last_used, &active_slots, &[], false);
-                    refresh_telemetry(&eng, &telem, 0, true);
+                    if let Some(ref mut eng) = eng_opt {
+                        sweep_idle_and_lru(
+                            eng,
+                            &disk_cache,
+                            &mut last_used,
+                            &active_slots,
+                            &[],
+                            false,
+                        );
+                        refresh_telemetry(eng, &cur_loaded_model, None, &telem, 0, true);
+                    }
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1187,17 +1338,148 @@ fn engine_worker_loop(
         let mut newly_admitted: Vec<usize> = Vec::new();
         let mut deferred = VecDeque::new();
         let mut chat_batch: Vec<PendingChat> = Vec::new();
+        let mut swap_barrier = false;
 
         while let Some(cmd) = pending.pop_front() {
             match cmd {
+                EngineCmd::SwapModel {
+                    model_id,
+                    engine_cfg,
+                    reply,
+                } => {
+                    if !chat_batch.is_empty() {
+                        if let Some(ref mut eng) = eng_opt {
+                            admit_chat_batch(
+                                eng,
+                                &disk_cache,
+                                &mut last_used,
+                                &mut forked_sessions,
+                                &mut active_slots,
+                                &mut newly_admitted,
+                                std::mem::take(&mut chat_batch),
+                            );
+                            state_mutated = true;
+                        } else {
+                            for c in chat_batch.drain(..) {
+                                let _ = c.event_tx.send(ChatStreamEvent::Error(
+                                    "no model loaded on GPU".into(),
+                                ));
+                            }
+                        }
+                    }
+                    if !active_slots.is_empty() {
+                        swap_barrier = true;
+                        deferred.push_back(EngineCmd::SwapModel {
+                            model_id,
+                            engine_cfg,
+                            reply,
+                        });
+                        continue;
+                    }
+                    if cur_loaded_model == model_id && eng_opt.is_some() {
+                        let _ = reply.send(Ok(cur_loaded_model.clone()));
+                        continue;
+                    }
+
+                    if let Ok(mut w) = telem.write() {
+                        w.swapping_to = Some(model_id.clone());
+                    }
+                    if let Some(ref mut old_eng) = eng_opt {
+                        for sid in old_eng.session_ids() {
+                            disk_cache.spill_session(old_eng, &sid);
+                            old_eng.release_session(&sid);
+                        }
+                    }
+                    last_used.clear();
+                    forked_sessions.clear();
+                    cur_adapter_spec = None;
+
+                    eprintln!(
+                        "[airig-router] Hot-swapping GPU model: '{}' -> '{}'...",
+                        cur_loaded_model, model_id
+                    );
+                    let t_swap = Instant::now();
+                    // Strictly drop the old engine FIRST so all GPU VRAM is freed (< 200 MiB)
+                    // before allocating weights and KV/GDN pools for the incoming model.
+                    drop(eng_opt.take());
+
+                    match EngineBackend::load(engine_cfg.clone()) {
+                        Ok(new_eng) => {
+                            let _ = new_eng.bind_hip_thread();
+                            disk_cache = DiskSessionCache::from_engine(&new_eng);
+                            cur_adapter_spec =
+                                new_eng.active_adapter_name().map(|s| s.to_owned());
+                            cur_loaded_model = model_id.clone();
+                            cur_engine_cfg = engine_cfg;
+                            let st = new_eng.stats();
+                            eprintln!(
+                                "[airig-router] Hot-swapped to '{}' [{}] in {:.2} s | VRAM free={}/{} MiB | MoE={}/{} layers ({}/{} experts) | MTP={}",
+                                cur_loaded_model,
+                                new_eng.arch_name(),
+                                t_swap.elapsed().as_secs_f64(),
+                                st.free_vram_mb,
+                                st.total_vram_mb,
+                                st.moe_gpu_layers,
+                                st.moe_total_layers,
+                                st.moe_gpu_experts,
+                                st.moe_total_experts,
+                                st.mtp_enabled,
+                            );
+                            refresh_telemetry(&new_eng, &cur_loaded_model, None, &telem, 0, false);
+                            eng_opt = Some(new_eng);
+                            state_mutated = false;
+                            let _ = reply.send(Ok(cur_loaded_model.clone()));
+                        }
+                        Err(err) => {
+                            let err_msg =
+                                format!("failed to load model '{model_id}': {err}");
+                            eprintln!(
+                                "[airig-router] {err_msg}; restoring '{}'...",
+                                cur_loaded_model
+                            );
+                            if !cur_engine_cfg.model_shards.is_empty()
+                                && let Ok(restored) = EngineBackend::load(cur_engine_cfg.clone())
+                            {
+                                let _ = restored.bind_hip_thread();
+                                disk_cache = DiskSessionCache::from_engine(&restored);
+                                cur_adapter_spec =
+                                    restored.active_adapter_name().map(|s| s.to_owned());
+                                refresh_telemetry(
+                                    &restored,
+                                    &cur_loaded_model,
+                                    None,
+                                    &telem,
+                                    0,
+                                    true,
+                                );
+                                eng_opt = Some(restored);
+                            } else if let Ok(mut w) = telem.write() {
+                                w.swapping_to = None;
+                            }
+                            let _ = reply.send(Err(err_msg));
+                        }
+                    }
+                }
                 EngineCmd::Fork {
                     parent_id,
                     child_id,
                     reply,
                 } => {
+                    if swap_barrier {
+                        deferred.push_back(EngineCmd::Fork {
+                            parent_id,
+                            child_id,
+                            reply,
+                        });
+                        continue;
+                    }
+                    let Some(ref mut eng) = eng_opt else {
+                        let _ = reply.send(Err("no model loaded on GPU".into()));
+                        continue;
+                    };
                     if !chat_batch.is_empty() {
                         admit_chat_batch(
-                            &mut eng,
+                            eng,
                             &disk_cache,
                             &mut last_used,
                             &mut forked_sessions,
@@ -1207,7 +1489,7 @@ fn engine_worker_loop(
                         );
                     }
                     let res = handle_fork_cmd(
-                        &mut eng,
+                        eng,
                         &disk_cache,
                         &mut last_used,
                         &mut forked_sessions,
@@ -1219,9 +1501,21 @@ fn engine_worker_loop(
                     let _ = reply.send(res);
                 }
                 EngineCmd::Release { session_id, reply } => {
+                    if swap_barrier {
+                        deferred.push_back(EngineCmd::Release { session_id, reply });
+                        continue;
+                    }
+                    let Some(ref mut eng) = eng_opt else {
+                        let _ = reply.send(ReleaseResult {
+                            released: Vec::new(),
+                            active_sessions: 0,
+                            kv_pages_used: 0,
+                        });
+                        continue;
+                    };
                     if !chat_batch.is_empty() {
                         admit_chat_batch(
-                            &mut eng,
+                            eng,
                             &disk_cache,
                             &mut last_used,
                             &mut forked_sessions,
@@ -1231,7 +1525,7 @@ fn engine_worker_loop(
                         );
                     }
                     let res = handle_release_cmd(
-                        &mut eng,
+                        eng,
                         &disk_cache,
                         &mut last_used,
                         &mut forked_sessions,
@@ -1255,6 +1549,28 @@ fn engine_worker_loop(
                     grammar,
                     event_tx,
                 } => {
+                    if swap_barrier {
+                        deferred.push_back(EngineCmd::Chat {
+                            session_id,
+                            parent_id,
+                            adapter_spec,
+                            reset,
+                            ephemeral,
+                            is_stream,
+                            prompt,
+                            thinking_budget,
+                            spec_k_override,
+                            sampling,
+                            grammar,
+                            event_tx,
+                        });
+                        continue;
+                    }
+                    let Some(ref mut eng) = eng_opt else {
+                        let _ =
+                            event_tx.send(ChatStreamEvent::Error("no model loaded on GPU".into()));
+                        continue;
+                    };
                     let target_adp = adapter_spec.clone().or_else(|| cur_adapter_spec.clone());
                     let adapter_mismatch = target_adp != cur_adapter_spec;
                     if adapter_mismatch && (!active_slots.is_empty() || !chat_batch.is_empty()) {
@@ -1277,7 +1593,7 @@ fn engine_worker_loop(
                     if adapter_mismatch {
                         // Spill outgoing adapter's resident sessions before switching weight packs.
                         for sid in eng.session_ids() {
-                            disk_cache.spill_session(&eng, &sid);
+                            disk_cache.spill_session(eng, &sid);
                             eng.release_session(&sid);
                             last_used.remove(&sid);
                             forked_sessions.remove(&sid);
@@ -1308,7 +1624,7 @@ fn engine_worker_loop(
                                 continue;
                             }
                         }
-                        disk_cache = DiskSessionCache::from_engine(&eng);
+                        disk_cache = DiskSessionCache::from_engine(eng);
                     }
 
                     let dup_in_batch = chat_batch.iter().any(|c| c.session_id == session_id);
@@ -1348,9 +1664,15 @@ fn engine_worker_loop(
                 }
             }
         }
+        let Some(ref mut eng) = eng_opt else {
+            while let Some(c) = deferred.pop_front() {
+                pending.push_back(c);
+            }
+            continue;
+        };
         if !chat_batch.is_empty() {
             admit_chat_batch(
-                &mut eng,
+                eng,
                 &disk_cache,
                 &mut last_used,
                 &mut forked_sessions,
@@ -1375,9 +1697,9 @@ fn engine_worker_loop(
         }
 
         if state_mutated && active_slots.is_empty() {
-            refresh_telemetry(&eng, &telem, 0, true);
+            refresh_telemetry(eng, &cur_loaded_model, None, &telem, 0, true);
         } else if state_mutated {
-            refresh_telemetry(&eng, &telem, active_slots.len(), false);
+            refresh_telemetry(eng, &cur_loaded_model, None, &telem, active_slots.len(), false);
         }
 
         // Drop any slots whose HTTP client disconnected (e.g. interactive Ctrl+C / Escape abort).
@@ -1393,7 +1715,14 @@ fn engine_worker_loop(
             }
         }
         if dropped_any {
-            refresh_telemetry(&eng, &telem, active_slots.len(), active_slots.is_empty());
+            refresh_telemetry(
+                eng,
+                &cur_loaded_model,
+                None,
+                &telem,
+                active_slots.len(),
+                active_slots.is_empty(),
+            );
         }
 
         if active_slots.is_empty() {
@@ -1427,7 +1756,7 @@ fn engine_worker_loop(
         match step_res {
             Ok(outputs) => {
                 let end_think_tok = eng.tokenizer().token_id("</think>");
-                let close_think_ids = if eng.is_glm5() {
+                let close_think_ids = if eng.is_glm5() || eng.is_qwen4() {
                     eng.tokenizer().encode("\n</think>", true)
                 } else {
                     eng.tokenizer().encode("\n</think>\n\n", true)
@@ -1486,7 +1815,7 @@ fn engine_worker_loop(
                     }
 
                     let decoded = if slot.is_stream {
-                        emit_utf8_delta(&eng, slot, done)
+                        emit_utf8_delta(eng, slot, done)
                     } else if done {
                         eng.tokenizer().decode(&slot.generated, !slot.keep_special_tokens)
                     } else {
@@ -1500,7 +1829,7 @@ fn engine_worker_loop(
 
                 for (idx, full_text, stopped_by_eos) in completed_indices.iter().rev() {
                     let slot = active_slots.remove(*idx);
-                    let stats = finish_slot_stats(&eng, &slot);
+                    let stats = finish_slot_stats(eng, &slot);
                     let _ = slot.event_tx.send(ChatStreamEvent::Finished {
                         full_text: full_text.clone(),
                         stats,
@@ -1515,7 +1844,14 @@ fn engine_worker_loop(
                 }
                 step_counter += 1;
                 if !completed_indices.is_empty() || (step_counter & 15) == 0 {
-                    refresh_telemetry(&eng, &telem, active_slots.len(), active_slots.is_empty());
+                    refresh_telemetry(
+                        eng,
+                        &cur_loaded_model,
+                        None,
+                        &telem,
+                        active_slots.len(),
+                        active_slots.is_empty(),
+                    );
                 }
             }
             Err(e) => {
@@ -1527,21 +1863,51 @@ fn engine_worker_loop(
                         last_used.remove(&slot.session_id);
                     }
                 }
-                refresh_telemetry(&eng, &telem, 0, true);
+                refresh_telemetry(eng, &cur_loaded_model, None, &telem, 0, true);
             }
         }
     }
 }
 
+fn resolve_initial_model_id(config: &SwarmConfig, base_cfg: &EngineConfig) -> (String, EngineConfig) {
+    if let Some(first_shard) = base_cfg.model_shards.first()
+        && let Some(m) = config.models.iter().find(|m| {
+            m.shards
+                .first()
+                .is_some_and(|s| PathBuf::from(s) == *first_shard)
+        })
+    {
+        return (m.id.clone(), build_engine_config_for_model(base_cfg, m));
+    }
+    if let Some(m) = config.find_local_model(&config.gateway.default_model) {
+        let init_cfg = if base_cfg.model_shards.is_empty() {
+            build_engine_config_for_model(base_cfg, m)
+        } else {
+            base_cfg.clone()
+        };
+        return (m.id.clone(), init_cfg);
+    }
+    (config.gateway.default_model.clone(), base_cfg.clone())
+}
+
 pub async fn serve(engine: impl Into<EngineBackend>, config: SwarmConfig) -> std::io::Result<()> {
+    serve_with_base_config(engine, config, EngineConfig::default()).await
+}
+
+pub async fn serve_with_base_config(
+    engine: impl Into<EngineBackend>,
+    config: SwarmConfig,
+    base_engine_cfg: EngineConfig,
+) -> std::io::Result<()> {
     let engine = engine.into();
-    let is_glm5 = engine.is_glm5();
     let listener = TcpListener::bind(&config.gateway.listen).await?;
     let colab = ColabCircuitBreaker::from_config(&config);
-    let (cmd_tx, telemetry) = spawn_engine_worker(engine);
+    let (init_model_id, init_engine_cfg) = resolve_initial_model_id(&config, &base_engine_cfg);
+    let (cmd_tx, telemetry) = spawn_engine_worker(engine, init_model_id, init_engine_cfg);
     let state = Arc::new(RouterState {
-        is_glm5,
         config,
+        base_engine_cfg,
+        swap_lock: Mutex::new(()),
         colab_breaker: Mutex::new(colab),
         metrics: RouterMetrics::default(),
         session_counter: AtomicU64::new(1),
@@ -1564,14 +1930,16 @@ pub async fn start_background(
     config: SwarmConfig,
 ) -> std::io::Result<(RouterHandle, tokio::task::JoinHandle<()>)> {
     let engine = engine.into();
-    let is_glm5 = engine.is_glm5();
+    let base_engine_cfg = EngineConfig::default();
     let listener = TcpListener::bind(&config.gateway.listen).await?;
     let local_addr = listener.local_addr()?;
     let colab = ColabCircuitBreaker::from_config(&config);
-    let (cmd_tx, telemetry) = spawn_engine_worker(engine);
+    let (init_model_id, init_engine_cfg) = resolve_initial_model_id(&config, &base_engine_cfg);
+    let (cmd_tx, telemetry) = spawn_engine_worker(engine, init_model_id, init_engine_cfg);
     let state = Arc::new(RouterState {
-        is_glm5,
         config,
+        base_engine_cfg,
+        swap_lock: Mutex::new(()),
         colab_breaker: Mutex::new(colab),
         metrics: RouterMetrics::default(),
         session_counter: AtomicU64::new(1),
@@ -1682,10 +2050,34 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
         ("GET", "/v1/status") | ("GET", "/health") => {
             let snap = state.telemetry.read().unwrap().clone();
             let est = &snap.estats;
+            let available_models: Vec<Value> = if state.config.models.is_empty() {
+                vec![json!({
+                    "id": snap.loaded_model,
+                    "aliases": [],
+                    "loaded": true,
+                })]
+            } else {
+                state
+                    .config
+                    .models
+                    .iter()
+                    .map(|m| {
+                        json!({
+                            "id": m.id,
+                            "aliases": m.aliases,
+                            "loaded": m.id == snap.loaded_model,
+                        })
+                    })
+                    .collect()
+            };
             let mut val = json!({
                 "status": "ok",
                 "engine": "ai-rig",
-                "model": state.config.gateway.default_model,
+                "model": snap.loaded_model,
+                "default_model": state.config.gateway.default_model,
+                "arch": snap.arch_name,
+                "swapping_to": snap.swapping_to,
+                "available_models": available_models,
                 "gpu": {
                     "device": est.device_name,
                     "total_vram_mb": est.total_vram_mb,
@@ -1734,16 +2126,49 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
             .await?;
         }
         ("GET", "/v1/models") => {
-            let model_id = state.config.gateway.default_model.clone();
+            let snap = state.telemetry.read().unwrap().clone();
             let now = unix_ts();
+            let mut data = Vec::new();
+            if state.config.models.is_empty() {
+                data.push(json!({
+                    "id": snap.loaded_model,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "ai-rig",
+                    "loaded": true,
+                }));
+            } else {
+                for m in &state.config.models {
+                    data.push(json!({
+                        "id": m.id,
+                        "object": "model",
+                        "created": now,
+                        "owned_by": "ai-rig",
+                        "aliases": m.aliases,
+                        "loaded": m.id == snap.loaded_model,
+                    }));
+                }
+                if !state.config.models.iter().any(|m| m.id == snap.loaded_model) {
+                    data.push(json!({
+                        "id": snap.loaded_model,
+                        "object": "model",
+                        "created": now,
+                        "owned_by": "ai-rig",
+                        "loaded": true,
+                    }));
+                }
+            }
+            for alias in ["default", "architect", "worker"] {
+                data.push(json!({
+                    "id": alias,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "ai-rig",
+                }));
+            }
             let resp = json!({
                 "object": "list",
-                "data": [
-                    { "id": model_id, "object": "model", "created": now, "owned_by": "ai-rig" },
-                    { "id": "default", "object": "model", "created": now, "owned_by": "ai-rig" },
-                    { "id": "architect", "object": "model", "created": now, "owned_by": "ai-rig" },
-                    { "id": "worker", "object": "model", "created": now, "owned_by": "ai-rig" }
-                ]
+                "data": data,
             });
             write_http_response(
                 &mut stream,
@@ -1945,6 +2370,57 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
                 }
             }
         }
+        ("POST", "/v1/models/load") => {
+            let req: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": e.to_string()}).to_string().as_bytes(),
+                    )
+                    .await;
+                }
+            };
+            let Some(requested) = req.get("model").and_then(|v| v.as_str()) else {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"missing 'model' field"}"#,
+                )
+                .await;
+            };
+            let t0 = Instant::now();
+            match ensure_local_model_loaded(&state, Some(requested)).await {
+                Ok(snap) => {
+                    let resp = json!({
+                        "status": "ok",
+                        "loaded_model": snap.loaded_model,
+                        "arch": snap.arch_name,
+                        "swap_ms": t0.elapsed().as_secs_f64() * 1000.0,
+                        "free_vram_mb": snap.estats.free_vram_mb,
+                    });
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        resp.to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": err}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(&mut stream, state, &headers, &body).await?
         }
@@ -2075,9 +2551,8 @@ async fn handle_chat_completions(
     };
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
-    let model = req
-        .get("model")
-        .and_then(|v| v.as_str())
+    let raw_model_opt = req.get("model").and_then(|v| v.as_str());
+    let requested_model = raw_model_opt
         .unwrap_or(&state.config.gateway.default_model)
         .to_owned();
     let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -2093,12 +2568,31 @@ async fn handle_chat_completions(
         .config
         .nodes
         .iter()
-        .find(|n| n.enabled && n.kind == "colab_tailscale_openai" && (n.model == model || n.route_roles.contains(&role_hint)))
+        .find(|n| n.enabled && n.kind == "colab_tailscale_openai" && (n.model == requested_model || n.route_roles.contains(&role_hint)))
         && state.colab_breaker.lock().await.allow_burst(10.0)
         && let Ok(remote_resp) = forward_http_post(&node.endpoint, "/chat/completions", body).await
     {
         return write_http_response(stream, "200 OK", "application/json", &remote_resp).await;
     }
+
+    let snap = match ensure_local_model_loaded(&state, raw_model_opt).await {
+        Ok(s) => s,
+        Err(err) => {
+            return write_http_response(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                json!({"error": err}).to_string().as_bytes(),
+            )
+            .await;
+        }
+    };
+    let is_glm5 = snap.is_glm5;
+    let is_qwen4 = snap.is_qwen4;
+    let model = match raw_model_opt {
+        Some(m) if !is_generic_model_alias(m) => m.to_owned(),
+        _ => snap.loaded_model.clone(),
+    };
 
     let grammar = match build_grammar_from_openai(&req) {
         Ok(g) => g,
@@ -2119,7 +2613,7 @@ async fn handle_chat_completions(
         .cloned()
         .unwrap_or_default();
 
-    let (prompt, prompt_opens_think, tools_for_parser, rich_mode) = if state.is_glm5 {
+    let (prompt, prompt_opens_think, tools_for_parser, rich_mode) = if is_glm5 {
         let opts = extract_glm_options(&req, grammar.is_some());
         let opens_think = opts.enable_thinking;
         let tools = opts.tools.clone();
@@ -2132,8 +2626,8 @@ async fn handle_chat_completions(
             tools,
             true,
         )
-    } else if is_rich_openai_request(&req) {
-        let opts = extract_qwen_options(&req);
+    } else if is_qwen4 || is_rich_openai_request(&req) {
+        let opts = extract_qwen_options_for_model(&req, grammar.is_some(), is_qwen4);
         let opens_think = opts.enable_thinking;
         let tools = opts.tools.clone();
         (
@@ -2277,7 +2771,7 @@ async fn handle_chat_completions(
         let mut headers_sent = false;
         let mut role_sent = false;
         let mut parser = rich_mode.then(|| {
-            ActiveStreamParser::new(state.is_glm5, prompt_opens_think, &tools_for_parser, req_seq)
+            ActiveStreamParser::new(is_glm5, prompt_opens_think, &tools_for_parser, req_seq)
         });
 
         let write_sse_delta = |delta_obj: Value| -> String {
@@ -2461,7 +2955,7 @@ async fn handle_chat_completions(
 
                     let (message_val, finish_reason) = if rich_mode {
                         let parsed = ActiveStreamParser::parse_full(
-                            state.is_glm5,
+                            is_glm5,
                             &full_text,
                             prompt_opens_think,
                             &tools_for_parser,
@@ -2601,11 +3095,25 @@ async fn handle_anthropic_messages(
         top_k: 20,
         top_p: 0.95,
     };
-    let model = req
-        .get("model")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&state.config.gateway.default_model)
-        .to_owned();
+    let raw_model_opt = req.get("model").and_then(|v| v.as_str());
+    let snap = match ensure_local_model_loaded(&state, raw_model_opt).await {
+        Ok(s) => s,
+        Err(err) => {
+            return write_http_response(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                json!({"error": {"type": "invalid_request_error", "message": err}})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await;
+        }
+    };
+    let model = match raw_model_opt {
+        Some(m) if !is_generic_model_alias(m) => m.to_owned(),
+        _ => snap.loaded_model.clone(),
+    };
     let sid = format!(
         "msg-{}",
         state.session_counter.fetch_add(1, Ordering::Relaxed)
@@ -2654,8 +3162,10 @@ async fn handle_anthropic_messages(
                     .metrics
                     .tokens_generated_total
                     .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
-                let visible_text = if state.is_glm5 {
+                let visible_text = if snap.is_glm5 {
                     GlmStreamParser::parse_full(&full_text, true, &[], 0).content
+                } else if snap.is_qwen4 {
+                    QwenStreamParser::parse_full(&full_text, true, &[], 0).content
                 } else {
                     full_text
                 };
@@ -2724,6 +3234,65 @@ async fn forward_http_post(base_endpoint: &str, suffix: &str, body: &[u8]) -> Re
     } else {
         Ok(resp)
     }
+}
+
+fn is_generic_model_alias(name: &str) -> bool {
+    let base = name.split_once('+').map_or(name, |(b, _)| b).trim();
+    base.is_empty()
+        || matches!(
+            base,
+            "default" | "architect" | "worker" | "scout" | "leader" | "analyst" | "reviewer"
+        )
+}
+
+async fn ensure_local_model_loaded(
+    state: &RouterState,
+    requested: Option<&str>,
+) -> Result<TelemetrySnapshot, String> {
+    let cur_snap = state.telemetry.read().unwrap().clone();
+    let Some(raw_req) = requested else {
+        return Ok(cur_snap);
+    };
+    if is_generic_model_alias(raw_req) {
+        return Ok(cur_snap);
+    }
+    let base_req = raw_req.split_once('+').map_or(raw_req, |(b, _)| b).trim();
+    if base_req == cur_snap.loaded_model && cur_snap.swapping_to.is_none() {
+        return Ok(cur_snap);
+    }
+    let Some(target_cfg) = state.config.find_local_model(raw_req).cloned() else {
+        if state.config.models.is_empty() || base_req == state.config.gateway.default_model {
+            return Ok(cur_snap);
+        }
+        let avail: Vec<&str> = state.config.models.iter().map(|m| m.id.as_str()).collect();
+        return Err(format!(
+            "unknown local model '{base_req}'; registered models: {}",
+            avail.join(", ")
+        ));
+    };
+    if target_cfg.id == cur_snap.loaded_model && cur_snap.swapping_to.is_none() {
+        return Ok(cur_snap);
+    }
+
+    let _guard = state.swap_lock.lock().await;
+    let snap_locked = state.telemetry.read().unwrap().clone();
+    if target_cfg.id == snap_locked.loaded_model && snap_locked.swapping_to.is_none() {
+        return Ok(snap_locked);
+    }
+    let engine_cfg = build_engine_config_for_model(&state.base_engine_cfg, &target_cfg);
+    let (reply_tx, reply_rx) = oneshot::channel();
+    state
+        .cmd_tx
+        .send(EngineCmd::SwapModel {
+            model_id: target_cfg.id.clone(),
+            engine_cfg,
+            reply: reply_tx,
+        })
+        .map_err(|_| "engine worker stopped".to_owned())?;
+    let _loaded = reply_rx
+        .await
+        .map_err(|_| "engine worker dropped model swap".to_owned())??;
+    Ok(state.telemetry.read().unwrap().clone())
 }
 
 fn unix_ts() -> u64 {

@@ -21,6 +21,7 @@ import {
 	completeOneShotSummary,
 	AIRIG_TOKENS_PER_KV_PAGE,
 	isPrivateOrLoopbackUrl,
+	loadAiRigModel,
 	pollAiRigTelemetry,
 	releaseAiRigSession,
 	stripReasoningScratchpads,
@@ -184,6 +185,36 @@ export default function (pi: ExtensionAPI) {
 		stats.lastCacheReadTokens = u.cacheRead;
 		stats.lastTotalPromptTokens = u.input + u.cacheRead;
 	});
+
+	// 4b. Background GPU Model Hot-Swap Pre-Warming on `/model` Selection
+	if (!isSubagent) {
+		pi.on("model_select", async (event, ctx) => {
+			if (event.source === "restore") return;
+			const target = event.model;
+			if (!target || (target.provider !== "ai-rig" && !isPrivateOrLoopbackUrl(target.baseUrl))) return;
+
+			const tel = await pollAiRigTelemetry({ baseUrl: target.baseUrl, timeoutMs: 900, headers: target.headers });
+			if (!tel.reachable || !tel.isAiRig) return;
+			if (tel.model === target.id && !tel.swappingTo) return;
+
+			if (ctx.hasUI) {
+				ctx.ui.notify(`pi-ai-rig: Hot-swapping GPU VRAM to ${target.id}...`, "info");
+			}
+			const res = await loadAiRigModel({
+				baseUrl: target.baseUrl,
+				modelId: target.id,
+				headers: target.headers,
+			});
+			if (!ctx.hasUI) return;
+			if (res.ok) {
+				const secs = res.swapMs !== undefined ? `${(res.swapMs / 1000).toFixed(1)} s` : "ready";
+				const vram = res.freeVramMb !== undefined ? `, ${res.freeVramMb} MiB VRAM free` : "";
+				ctx.ui.notify(`pi-ai-rig: GPU loaded ${res.loadedModel ?? target.id} (${secs}${vram}).`, "info");
+			} else if (res.error) {
+				ctx.ui.notify(`pi-ai-rig: GPU hot-swap to ${target.id} failed (${res.error}).`, "warning");
+			}
+		});
+	}
 
 	// 5. Artifact-Anchored Ephemeral One-Shot Compaction + `.pi/continuity.md` Ledger
 	pi.on("session_before_compact", async (event, ctx) => {
@@ -413,12 +444,18 @@ export default function (pi: ExtensionAPI) {
 		const kvUsedTok = tel.kvPagesUsed * AIRIG_TOKENS_PER_KV_PAGE;
 		const moePct = tel.moeHitRate !== undefined ? `${(tel.moeHitRate * 100).toFixed(1)}%` : "n/a";
 		const mtpPct = tel.mtpAcceptRate !== undefined ? `${(tel.mtpAcceptRate * 100).toFixed(1)}%` : "n/a";
+		const swapNote = tel.swappingTo ? ` [swapping -> ${tel.swappingTo}]` : "";
+		const availModelsLine =
+			tel.availableModels && tel.availableModels.length > 0
+				? tel.availableModels.map((m) => (m.loaded ? `*${m.id}` : m.id)).join(", ")
+				: tel.model ?? "n/a";
 
 		const lines = [
 			`[pi-ai-rig]`,
 			`Pi projected context : ${ctxUsage?.tokens?.toLocaleString() ?? "0"} / ${ctxUsage?.contextWindow?.toLocaleString() ?? "?"} tokens (${ctxUsage?.percent?.toFixed(1) ?? "0"}%)`,
 			`Prefix KV reuse      : ${reusePct}`,
-			`AI-Rig server    : ${tel.reachable ? `${tel.baseUrl} (${tel.model ?? "loaded"}, slots=${tel.activeDecodeSlots}/${tel.maxActiveSlots}, sessions=${tel.activeSessions})` : `unreachable (${tel.baseUrl})`}`,
+			`AI-Rig server        : ${tel.reachable ? `${tel.baseUrl} (${tel.model ?? "loaded"}${tel.arch ? ` [${tel.arch}]` : ""}${swapNote}, slots=${tel.activeDecodeSlots}/${tel.maxActiveSlots}, sessions=${tel.activeSessions})` : `unreachable (${tel.baseUrl})`}`,
+			`Registered models    : ${availModelsLine}`,
 			`Paged FP8 KV pool    : ${tel.kvPagesUsed}/${tel.kvPagesTotal} pages (${kvUsedTok.toLocaleString()}/${kvCapTok.toLocaleString()} tok)`,
 			`GPU / MoE / MTP      : ${tel.freeVramMb !== undefined && tel.totalVramMb !== undefined ? `${(tel.totalVramMb - tel.freeVramMb).toFixed(0)}/${tel.totalVramMb.toFixed(0)} MiB VRAM` : "n/a"} | MoE ${tel.moeGpuExperts ?? "?"}/${tel.moeTotalExperts ?? "?"} (${moePct} hit) | MTP ${tel.mtpEnabled ? `on (${mtpPct} accept)` : "off"}`,
 			`Host RAM             : ${(tel.hostFreeRamMib / 1024).toFixed(1)} GiB available / ${(tel.hostTotalRamMib / 1024).toFixed(1)} GiB RAM`,
@@ -434,6 +471,72 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("airig-status", {
 		description: "Alias for /context-status",
 		handler: statusHandler,
+	});
+	pi.registerCommand("airig-model", {
+		description: "List or hot-swap active GPU model on AI-Rig (/airig-model [model-id-or-alias])",
+		handler: async (args, ctx) => {
+			const requested = args.trim();
+			const baseUrl = ctx.model?.baseUrl;
+			if (!requested) {
+				const tel = await pollAiRigTelemetry({ baseUrl });
+				if (!tel.reachable) {
+					ctx.ui.notify(`pi-ai-rig: AI-Rig unreachable at ${tel.baseUrl}.`, "warning");
+					return;
+				}
+				const rows =
+					tel.availableModels && tel.availableModels.length > 0
+						? tel.availableModels.map(
+								(m) =>
+									`  ${m.loaded ? "* " : "  "}${m.id}${m.aliases.length > 0 ? ` (aliases: ${m.aliases.join(", ")})` : ""}`,
+							)
+						: [`  * ${tel.model ?? "unknown"}`];
+				ctx.ui.notify(
+					[`[pi-ai-rig] Active GPU model: ${tel.model ?? "unknown"}${tel.swappingTo ? ` (swapping -> ${tel.swappingTo})` : ""}`, ...rows, `Use /model or /airig-model <id> to hot-swap.`].join("\n"),
+					"info",
+				);
+				return;
+			}
+
+			const runSwap = async (signal?: AbortSignal) =>
+				loadAiRigModel({
+					baseUrl,
+					modelId: requested,
+					headers: ctx.model?.headers,
+					signal,
+				});
+
+			const res =
+				ctx.mode === "tui"
+					? await ctx.ui.custom<Awaited<ReturnType<typeof runSwap>> | null>((tui, theme, _kb, done) => {
+							const loader = new BorderedLoader(tui, theme, `Hot-swapping AI-Rig GPU to ${requested}...`);
+							loader.onAbort = () => done(null);
+							runSwap(loader.signal)
+								.then(done)
+								.catch((err) => done({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+							return loader;
+						})
+					: await runSwap();
+
+			if (!res) {
+				ctx.ui.notify("pi-ai-rig: Model hot-swap cancelled.", "info");
+				return;
+			}
+			if (!res.ok) {
+				ctx.ui.notify(`pi-ai-rig: Hot-swap failed: ${res.error ?? "unknown error"}`, "error");
+				return;
+			}
+
+			const canonicalId = res.loadedModel ?? requested;
+			const regModel =
+				ctx.modelRegistry.find("ai-rig", canonicalId) ??
+				ctx.modelRegistry.getAll().find((m) => m.id === canonicalId && isPrivateOrLoopbackUrl(m.baseUrl));
+			if (regModel && ctx.model?.id !== regModel.id) {
+				await pi.setModel(regModel).catch(() => false);
+			}
+			const secs = res.swapMs !== undefined ? `${(res.swapMs / 1000).toFixed(1)} s` : "ready";
+			const vram = res.freeVramMb !== undefined ? `, ${res.freeVramMb} MiB VRAM free` : "";
+			ctx.ui.notify(`pi-ai-rig: Active GPU model -> ${canonicalId} (${secs}${vram}).`, "info");
+		},
 	});
 	pi.registerCommand("airig-release", {
 		description: "Release all idle KV/GDN sessions on AI-Rig (/v1/swarm/release all=true)",

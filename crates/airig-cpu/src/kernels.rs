@@ -425,14 +425,26 @@ pub fn vec_dot_q8_ref(qt: QuantType, w_row: &[u8], act: &[BlockQ8F]) -> f32 {
             sum
         }
         _ => {
-            // Reconstruct continuous f32 activation slice from Q8F blocks and evaluate exact ref.
-            let mut x_rec = vec![0.0f32; cols];
-            for (bi, a) in act.iter().enumerate() {
-                for i in 0..32 {
-                    x_rec[bi * 32 + i] = a.d * (a.qs[i] as f32);
+            // Stack-allocated block-by-block evaluation without heap allocation.
+            let bs = qt.block_size();
+            let ts = qt.type_size();
+            let mut x_blk = [0.0f32; 256];
+            let mut w_blk = [0.0f32; 256];
+            let blocks_per = bs / 32;
+            let mut sum = 0.0f32;
+            for (bidx, blk) in w_row.chunks_exact(ts).enumerate() {
+                for sub in 0..blocks_per {
+                    let a = &act[bidx * blocks_per + sub];
+                    for i in 0..32 {
+                        x_blk[sub * 32 + i] = a.d * (a.qs[i] as f32);
+                    }
+                }
+                quant::dequantize_row(qt, blk, &mut w_blk[..bs]);
+                for i in 0..bs {
+                    sum += w_blk[i] * x_blk[i];
                 }
             }
-            vec_dot_f32_ref(qt, w_row, &x_rec)
+            sum
         }
     }
 }
@@ -1097,6 +1109,35 @@ unsafe fn vec_dot_q8_avx512_vnni(qt: QuantType, w_row: &[u8], act: &[BlockQ8F]) 
                 }
             }
             unsafe { hsum_ps_256(_mm256_add_ps(facc0, facc1)) }
+        }
+        QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K => {
+            let bs = 256usize;
+            let ts = qt.type_size();
+            let mut x_blk = [0.0f32; 256];
+            let mut w_blk = [0.0f32; 256];
+            let mut sum = 0.0f32;
+            for (bidx, blk) in w_row.chunks_exact(ts).enumerate() {
+                for sub in 0..8 {
+                    let a = &act[bidx * 8 + sub];
+                    let vd = _mm512_set1_ps(a.d);
+                    let q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(unsafe {
+                        _mm_loadu_si128(a.qs.as_ptr() as *const __m128i)
+                    }));
+                    let q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(unsafe {
+                        _mm_loadu_si128(a.qs.as_ptr().add(16) as *const __m128i)
+                    }));
+                    unsafe {
+                        _mm512_storeu_ps(x_blk.as_mut_ptr().add(sub * 32), _mm512_mul_ps(q0, vd));
+                        _mm512_storeu_ps(
+                            x_blk.as_mut_ptr().add(sub * 32 + 16),
+                            _mm512_mul_ps(q1, vd),
+                        );
+                    }
+                }
+                quant::dequantize_row(qt, blk, &mut w_blk[..bs]);
+                sum += unsafe { dot_f32_slices_avx512(&w_blk, &x_blk) };
+            }
+            sum
         }
         _ => vec_dot_q8_ref(qt, w_row, act),
     }

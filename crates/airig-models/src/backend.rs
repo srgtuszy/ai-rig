@@ -29,6 +29,7 @@ impl From<Glm5NextEngine> for EngineBackend {
 impl EngineBackend {
     /// Auto-detect `general.architecture` from `cfg.model_shards[0]` and load the corresponding backend.
     pub fn load(cfg: EngineConfig) -> Result<Self, ModelError> {
+        airig_cpu::unpin_host_dispatch_thread();
         let Some(first_shard) = cfg.model_shards.first() else {
             return Err(ModelError::Format("no model shards specified".into()));
         };
@@ -48,6 +49,14 @@ impl EngineBackend {
     #[inline]
     pub fn is_glm5(&self) -> bool {
         matches!(self, Self::Glm5Next(_))
+    }
+
+    #[inline]
+    pub fn is_qwen4(&self) -> bool {
+        matches!(
+            self,
+            Self::Qwen4Exp(e) if e.hp.nextn_predict_layers > 0 || e.hp.block_count == 40
+        )
     }
 
     pub fn arch_name(&self) -> &str {

@@ -6,9 +6,20 @@ use std::path::PathBuf;
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut listen: Option<String> = None;
+    let mut model_override: Option<String> = None;
     let mut config_path = PathBuf::from("config/nodes.toml");
     let mut calibrate_out: Option<PathBuf> = None;
     let mut eng_cfg = EngineConfig::default();
+    let mut explicit_shards = std::env::var("AIRIG_MODEL_SHARDS")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let mut explicit_mtp = std::env::var("AIRIG_MTP_PATH").is_ok();
+    let mut explicit_ranks = std::env::var("AIRIG_EXPERT_RANK_PATH")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let mut explicit_kv_pages = false;
+    let mut explicit_recr_slots = false;
+    let mut explicit_spec_k = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -17,16 +28,22 @@ async fn main() {
                 listen = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--model" if i + 1 < args.len() => {
+                model_override = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--config" if i + 1 < args.len() => {
                 config_path = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
             "--kv-pages" if i + 1 < args.len() => {
                 eng_cfg.kv_pages = args[i + 1].parse().expect("invalid --kv-pages");
+                explicit_kv_pages = true;
                 i += 2;
             }
             "--recr-slots" if i + 1 < args.len() => {
                 eng_cfg.recr_slots = args[i + 1].parse().expect("invalid --recr-slots");
+                explicit_recr_slots = true;
                 i += 2;
             }
             "--max-gpu-moe-layers" if i + 1 < args.len() => {
@@ -37,6 +54,7 @@ async fn main() {
             "--no-mtp" => {
                 eng_cfg.enable_mtp = false;
                 eng_cfg.spec_k = 0;
+                explicit_spec_k = true;
                 i += 1;
             }
             "--spec-k" if i + 1 < args.len() => {
@@ -45,6 +63,7 @@ async fn main() {
                 if k == 0 {
                     eng_cfg.enable_mtp = false;
                 }
+                explicit_spec_k = true;
                 i += 2;
             }
             "--calibrate-experts" if i + 1 < args.len() => {
@@ -52,18 +71,26 @@ async fn main() {
                 i += 2;
             }
             "--shard" if i + 1 < args.len() => {
-                if i == 1 || args.iter().take(i).all(|a| a != "--shard") {
+                if !explicit_shards || args.iter().take(i).all(|a| a != "--shard") {
                     eng_cfg.model_shards.clear();
                 }
                 eng_cfg.model_shards.push(PathBuf::from(&args[i + 1]));
+                explicit_shards = true;
                 i += 2;
             }
             "--mtp" if i + 1 < args.len() => {
-                eng_cfg.mtp_path = Some(PathBuf::from(&args[i + 1]));
+                let s = args[i + 1].trim();
+                eng_cfg.mtp_path = if s.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(s))
+                };
+                explicit_mtp = true;
                 i += 2;
             }
             "--expert-ranks" if i + 1 < args.len() => {
                 eng_cfg.expert_rank_path = Some(PathBuf::from(&args[i + 1]));
+                explicit_ranks = true;
                 i += 2;
             }
             "--adapter" if i + 1 < args.len() => {
@@ -77,6 +104,7 @@ async fn main() {
                      Options:\n\
                        --listen <HOST:PORT>         Bind address (default: config/nodes.toml or 127.0.0.1:8091)\n\
                        --config <PATH>              Swarm TOML config path (default: config/nodes.toml)\n\
+                       --model <ID>                 Initial local model ID/alias from [[models]] in config\n\
                        --shard <PATH>               GGUF shard path (repeatable; overrides AIRIG_MODEL_SHARDS)\n\
                        --mtp <PATH>                 MTP draft GGUF path (overrides AIRIG_MTP_PATH)\n\
                        --expert-ranks <PATH>        Calibrated AREX expert rank table path\n\
@@ -107,22 +135,85 @@ async fn main() {
     } else {
         SwarmConfig::default()
     };
+    if let Some(repo_root) = config_path
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.parent().and_then(|c| c.parent()).map(|r| r.to_path_buf()))
+    {
+        let resolve_rel = |raw: &str| -> String {
+            let p = PathBuf::from(raw);
+            if p.is_relative() && !p.exists() {
+                repo_root.join(p).to_string_lossy().into_owned()
+            } else {
+                raw.to_owned()
+            }
+        };
+        for m in &mut swarm_cfg.models {
+            for s in &mut m.shards {
+                *s = resolve_rel(s);
+            }
+            if let Some(ref mut mp) = m.mtp_path {
+                *mp = resolve_rel(mp);
+            }
+            if let Some(ref mut rp) = m.expert_rank_path {
+                *rp = resolve_rel(rp);
+            }
+        }
+    }
     if let Some(l) = listen {
         swarm_cfg.gateway.listen = l;
+    }
+    if let Some(ref m_id) = model_override {
+        if let Some(reg) = swarm_cfg.find_local_model(m_id) {
+            swarm_cfg.gateway.default_model = reg.id.clone();
+        } else {
+            swarm_cfg.gateway.default_model = m_id.clone();
+        }
+    }
+
+    let mut base_eng_cfg = eng_cfg.clone();
+    if !explicit_shards
+        && let Some(reg) = swarm_cfg
+            .find_local_model(&swarm_cfg.gateway.default_model)
+            .cloned()
+    {
+        let cli_mtp = eng_cfg.mtp_path.clone();
+        let cli_ranks = eng_cfg.expert_rank_path.clone();
+        let cli_kv = eng_cfg.kv_pages;
+        let cli_recr = eng_cfg.recr_slots;
+        let cli_spec_k = eng_cfg.spec_k;
+        eng_cfg = airig_router::build_engine_config_for_model(&base_eng_cfg, &reg);
+        if explicit_mtp {
+            eng_cfg.mtp_path = cli_mtp;
+        }
+        if explicit_ranks {
+            eng_cfg.expert_rank_path = cli_ranks;
+        }
+        if explicit_kv_pages {
+            eng_cfg.kv_pages = cli_kv;
+        }
+        if explicit_recr_slots {
+            eng_cfg.recr_slots = cli_recr;
+        }
+        if explicit_spec_k {
+            eng_cfg.spec_k = cli_spec_k;
+        }
+        base_eng_cfg.model_shards = eng_cfg.model_shards.clone();
     }
 
     if eng_cfg.model_shards.is_empty() {
         eprintln!(
             "No GGUF model shards found.\n\
-             Pass --shard <PATH> (repeatable), set AIRIG_MODEL_SHARDS=<p1>:<p2>,\n\
-             or place/symlink your .gguf shards under ${{AIRIG_DATA_DIR:-~/.local/share/ai-rig}}/models/."
+             Pass --shard <PATH> (repeatable), configure [[models]] in config/nodes.toml,\n\
+             set AIRIG_MODEL_SHARDS=<p1>:<p2>, or place/symlink your .gguf shards under ${{AIRIG_DATA_DIR:-~/.local/share/ai-rig}}/models/."
         );
         std::process::exit(2);
     }
 
     eprintln!(
-        "AI-Rig starting on {} (loading {} shards)...",
+        "AI-Rig starting on {} (model='{}', loading {} shards)...",
         swarm_cfg.gateway.listen,
+        swarm_cfg.gateway.default_model,
         eng_cfg.model_shards.len()
     );
     let t0 = std::time::Instant::now();
@@ -158,6 +249,8 @@ async fn main() {
         let t_cal = std::time::Instant::now();
         let corpus = if engine.is_glm5() {
             GLM5_CALIBRATION_CORPUS
+        } else if engine.is_qwen4() {
+            QWEN4_CALIBRATION_CORPUS
         } else {
             CALIBRATION_CORPUS
         };
@@ -173,7 +266,7 @@ async fn main() {
         return;
     }
 
-    airig_router::serve(engine, swarm_cfg)
+    airig_router::serve_with_base_config(engine, swarm_cfg, base_eng_cfg)
         .await
         .expect("airig-serve failed");
 }
@@ -204,4 +297,11 @@ const GLM5_CALIBRATION_CORPUS: &[&str] = &[
     "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Summarize best practices for optimizing AMD RDNA4 wave32 compute shaders: occupancy vs VGPR pressure, LDS bank conflict avoidance, and coalesced 128-bit vector loads.<|assistant|><think>Cover wave32 reductions, LDS XOR swizzling, and global_load_b128 coalescing.</think>Prefer wave32 subgroup reductions (`__shfl_xor`) over shared-memory barriers, use XOR-swizzled LDS tiles to avoid 32-bank conflicts, and vectorize loads via `float4`/`uint4`.",
     "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Write SQL window-function queries to compute 7-day rolling retention cohorts and p95 latency per endpoint, plus an async Rust TCP frame codec.<|assistant|><think>Combine SQL CTEs with Rust Buf decoding.</think>```sql\nWITH cohorts AS (SELECT user_id, date(min(created_at)) AS d FROM events GROUP BY user_id) SELECT d, count(*) FROM cohorts GROUP BY d;\n```\n```rust\npub fn decode_len(buf: &[u8]) -> Option<usize> { if buf.len() < 4 { None } else { Some(u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize) } }\n```",
     "[gMASK]<sop><|system|>Reasoning Effort: Low<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"read\", \"description\": \"Read file contents\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"offset\": {\"type\": \"integer\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"path\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Execute shell command\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}}, \"required\": [\"command\"]}}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value></tool_call><|user|>Inspect Cargo.toml lines 1-20.<|assistant|><think>Call read on Cargo.toml.</think><tool_call>read<arg_key>path</arg_key><arg_value>Cargo.toml</arg_value><arg_key>offset</arg_key><arg_value>1</arg_value><arg_key>limit</arg_key><arg_value>20</arg_value></tool_call><|observation|><tool_response>[workspace]\nresolver = \"2\"\n</tool_response><|assistant|><think>Got workspace header, respond concisely.</think>The root `Cargo.toml` uses Cargo workspace resolver v2.",
+];
+
+const QWEN4_CALIBRATION_CORPUS: &[&str] = &[
+    "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nYou are a software systems engineer.<|im_end|>\n<|im_start|>user\nExplain the design of a lock-free multi-producer ring buffer in C++20 with cache-line padding to prevent false sharing, memory_order_acquire/release semantics, and a short benchmark harness.<|im_end|>\n<|im_start|>assistant\n<think>We need an MPMC bounded ring buffer using std::atomic sequence numbers per slot, alignas(64) head/tail indices, and explicit acquire/release barriers.</think>```cpp\n#include <atomic>\n#include <cstddef>\n#include <vector>\ntemplate <typename T>\nclass MpmcQueue {\n  struct Slot { std::atomic<size_t> seq; T val; };\n  alignas(64) std::atomic<size_t> head_{0};\n  alignas(64) std::atomic<size_t> tail_{0};\n  std::vector<Slot> buf_;\n};\n```<|im_end|>\n",
+    "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWrite an async Tokio TCP frame codec in Rust returning `Result<Option<Frame>, io::Error>` and an iterative expression parser with `#[test]` cases.<|im_end|>\n<|im_start|>assistant\n<think>Implement length-prefixed framing plus a byte-scanning lexer.</think>```rust\nuse std::io;\n#[derive(Debug, PartialEq, Eq)]\npub enum Frame { Ping, Data(Vec<u8>) }\npub fn decode_frame(buf: &mut Vec<u8>) -> Result<Option<Frame>, io::Error> {\n    if buf.len() < 4 { return Ok(None); }\n    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;\n    if buf.len() < 4 + len { return Ok(None); }\n    let payload = buf[4..4 + len].to_vec();\n    buf.drain(..4 + len);\n    Ok(Some(Frame::Data(payload)))\n}\n```<|im_end|>\n",
+    "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nDerive the closed-form solution for ridge regression `(X^T X + lambda I)^{-1} X^T y`, prove strict positive definiteness for `lambda > 0`, and summarize AMD RDNA4 wave32 compute shader optimization.<|im_end|>\n<|im_start|>assistant\n<think>Show v^T (X^T X + lambda I) v = ||Xv||_2^2 + lambda ||v||_2^2 > 0 for v != 0, then cover wave32 subgroup reductions and XOR-swizzled LDS tiles.</think>For any nonzero vector `v`, `v^T (X^T X + lambda I) v = ||Xv||_2^2 + lambda ||v||_2^2 >= lambda ||v||_2^2 > 0`, proving strict positive definiteness. On RDNA4 wave32, prefer `__shfl_xor` subgroup reductions, XOR-swizzled LDS tiles (`col ^ (row & 31)`) to avoid 32-bank conflicts, and 128-bit `float4` coalesced loads.<|im_end|>\n",
+    "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read file contents\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}}\n{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute shell command\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}\n{\"type\":\"function\",\"function\":{\"name\":\"subagent\",\"description\":\"Delegate tasks to scout, analyst, reviewer, or worker subagents\",\"parameters\":{\"type\":\"object\",\"properties\":{\"agent\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"tasks\":{\"type\":\"array\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nYou are Pi running on AI-Rig (http://127.0.0.1:8091, 131K context).<|im_end|>\n<|im_start|>user\nInspect Cargo.toml and dispatch 2 parallel scout subagents to map the router and HIP kernels.<|im_end|>\n<|im_start|>assistant\n<think>Read Cargo.toml and fan out two parallel scout subagents.</think><tool_call>\n<function=read>\n<parameter=path>\nCargo.toml\n</parameter>\n<parameter=offset>\n1\n</parameter>\n<parameter=limit>\n40\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=subagent>\n<parameter=tasks>\n[{\"agent\":\"scout\",\"task\":\"Inspect crates/airig-router/src/server.rs\"},{\"agent\":\"scout\",\"task\":\"Inspect crates/airig-hip/kernels/gfx1201_ops.hip\"}]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n[workspace]\nresolver = \"2\"\n<|im_end|>\n<|im_start|>tool\nParallel: 2/2 succeeded (slots=4)\n<|im_end|>\n<|im_start|>assistant\n<think>Synthesize a concise technical summary from both tool results.</think>Here is the architecture summary across `airig-router` and `airig-hip`.<|im_end|>\n",
 ];

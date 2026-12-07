@@ -4,6 +4,8 @@ use crate::gguf::{GgufError, GgufModelSet};
 pub struct Qwen4ExpHyperParams {
     pub architecture: String,
     pub block_count: usize,
+    pub nextn_predict_layers: usize,
+    pub total_block_count: usize,
     pub context_length: usize,
     pub n_embd: usize,
     pub vocab_size: usize,
@@ -68,7 +70,12 @@ impl Qwen4ExpHyperParams {
                 .ok_or(GgufError::MissingMeta(key))
         };
 
-        let block_count = u32_k("block_count")?;
+        let total_block_count = u32_k("block_count")?;
+        let nextn_predict_layers = gguf
+            .meta(&format!("{p}.nextn_predict_layers"))
+            .and_then(|m| m.as_u32())
+            .unwrap_or(0) as usize;
+        let block_count = total_block_count.saturating_sub(nextn_predict_layers);
         let context_length = u32_k("context_length")?;
         let n_embd = u32_k("embedding_length")?;
         let vocab_size = gguf
@@ -151,6 +158,8 @@ impl Qwen4ExpHyperParams {
         Ok(Self {
             architecture: arch.clone(),
             block_count,
+            nextn_predict_layers,
+            total_block_count,
             context_length,
             n_embd,
             vocab_size,
@@ -237,7 +246,9 @@ impl Qwen4ExpHyperParams {
 
     #[inline]
     pub fn is_recurrent(&self, layer: usize) -> bool {
-        self.full_attention_interval > 0 && ((layer + 1) % self.full_attention_interval != 0)
+        layer < self.block_count
+            && self.full_attention_interval > 0
+            && ((layer + 1) % self.full_attention_interval != 0)
     }
 
     #[inline]

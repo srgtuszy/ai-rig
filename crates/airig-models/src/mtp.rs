@@ -113,6 +113,20 @@ impl MtpScratch {
     }
 }
 
+enum MtpKvProj {
+    Concat(GpuTensor),
+    Separate { k: GpuTensor, v: GpuTensor },
+}
+
+impl MtpKvProj {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Concat(t) => t.buf.byte_len(),
+            Self::Separate { k, v } => k.buf.byte_len() + v.buf.byte_len(),
+        }
+    }
+}
+
 struct MtpKvWeights {
     hp_eps: f32,
     n_embd: usize,
@@ -122,6 +136,7 @@ struct MtpKvWeights {
     hd: usize,
     rope_dim: usize,
     rope_freq_base: f32,
+    hnorm_full_width: bool,
     pre_fc_norm_embd: GpuTensor,
     pre_fc_norm_hidden: GpuTensor,
     fc_embedding: GpuTensor,
@@ -131,7 +146,7 @@ struct MtpKvWeights {
     hc_attn_up: GpuTensor,
     hc_attn_inject: GpuTensor,
     q_proj: GpuTensor,
-    kv_proj: GpuTensor,
+    kv_proj: MtpKvProj,
     q_norm: GpuTensor,
     k_norm: GpuTensor,
 }
@@ -249,16 +264,29 @@ impl MtpKvWeights {
             nt_u,
         )?;
 
-        k.rmsnorm_grouped(
-            stream,
-            work.h_in_and_res_hc.as_ptr(),
-            self.pre_fc_norm_hidden.as_f32_ptr(),
-            work.xn_and_hnorm.as_mut_ptr(),
-            (nt * self.hc) as u32,
-            n_embd_i,
-            hc_i,
-            self.hp_eps,
-        )?;
+        if self.hnorm_full_width {
+            k.rmsnorm_grouped(
+                stream,
+                work.h_in_and_res_hc.as_ptr(),
+                self.pre_fc_norm_hidden.as_f32_ptr(),
+                work.xn_and_hnorm.as_mut_ptr(),
+                nt_u,
+                n_embd_i * hc_i,
+                1,
+                self.hp_eps,
+            )?;
+        } else {
+            k.rmsnorm_grouped(
+                stream,
+                work.h_in_and_res_hc.as_ptr(),
+                self.pre_fc_norm_hidden.as_f32_ptr(),
+                work.xn_and_hnorm.as_mut_ptr(),
+                (nt * self.hc) as u32,
+                n_embd_i,
+                hc_i,
+                self.hp_eps,
+            )?;
+        }
         k.gemm_quant(
             stream,
             self.fc_hidden.as_u8_ptr(),
@@ -311,20 +339,49 @@ impl MtpKvWeights {
                 nt_u,
             )?;
         }
-        k.gemm_quant(
-            stream,
-            self.kv_proj.as_u8_ptr(),
-            work.cur_and_enorm.as_ptr(),
-            work.fc_e_and_kv.as_mut_ptr(),
-            self.kv_proj.ne1 as i32,
-            self.kv_proj.ne0 as i32,
-            self.kv_proj.qt,
-            nt_u,
-        )?;
-
-        let kv_dim_i = (self.nh_kv * self.hd) as i32;
-        let k_ptr = work.fc_e_and_kv.as_ptr();
-        let v_ptr = unsafe { k_ptr.add(kv_dim_i as usize) };
+        let kv_s = self.nh_kv * self.hd;
+        let kv_dim_i = kv_s as i32;
+        let (k_ptr, v_ptr, kv_stride) = match &self.kv_proj {
+            MtpKvProj::Concat(kv_w) => {
+                k.gemm_quant(
+                    stream,
+                    kv_w.as_u8_ptr(),
+                    work.cur_and_enorm.as_ptr(),
+                    work.fc_e_and_kv.as_mut_ptr(),
+                    kv_w.ne1 as i32,
+                    kv_w.ne0 as i32,
+                    kv_w.qt,
+                    nt_u,
+                )?;
+                let kp = work.fc_e_and_kv.as_ptr();
+                (kp, unsafe { kp.add(kv_s) }, kv_dim_i * 2)
+            }
+            MtpKvProj::Separate { k: k_w, v: v_w } => {
+                let kp = work.fc_e_and_kv.as_mut_ptr();
+                let vp = unsafe { kp.add(nt * kv_s) };
+                k.gemm_quant(
+                    stream,
+                    k_w.as_u8_ptr(),
+                    work.cur_and_enorm.as_ptr(),
+                    kp,
+                    k_w.ne1 as i32,
+                    k_w.ne0 as i32,
+                    k_w.qt,
+                    nt_u,
+                )?;
+                k.gemm_quant(
+                    stream,
+                    v_w.as_u8_ptr(),
+                    work.cur_and_enorm.as_ptr(),
+                    vp,
+                    v_w.ne1 as i32,
+                    v_w.ne0 as i32,
+                    v_w.qt,
+                    nt_u,
+                )?;
+                (kp as *const f32, vp as *const f32, kv_dim_i)
+            }
+        };
         let mtp_kv = &mut state_pool.mtp_kv_layer;
         let (nh_launch, qf_ptr, qt_ptr, zg_ptr) = match q_full_ctx {
             Some((q_full, q_tmp, z_gate)) => (
@@ -359,7 +416,7 @@ impl MtpKvWeights {
             self.rope_freq_base,
             self.hp_eps,
             nt_i,
-            kv_dim_i * 2,
+            kv_stride,
         )?;
         Ok(())
     }
@@ -386,8 +443,10 @@ pub(crate) struct MtpDraftEngine {
     hc_ffn_inject: GpuTensor,
 
     ffn_gate: GpuTensor,
-    ffn_gate_up_exps: GpuTensor,
-    gate_up_exp_stride: usize,
+    ffn_gate_exps: GpuTensor,
+    ffn_up_exps: Option<GpuTensor>,
+    gate_exp_stride: usize,
+    up_exp_stride: usize,
     up_half_byte_off: usize,
     ffn_down_exps: GpuTensor,
     down_exp_stride: usize,
@@ -421,6 +480,23 @@ impl MtpDraftEngine {
         max_kv_pages: usize,
     ) -> Result<Self, ModelError> {
         let mtp = GgufModelSet::open(&[mtp_path])?;
+        let mtp_il = hp.block_count;
+        if mtp.tensor(&format!("blk.{mtp_il}.nextn.eh_proj.weight")).is_some() {
+            let eng = Self::load_embedded(
+                &mtp,
+                mtp_il,
+                hp,
+                output_tref,
+                vocab,
+                staging,
+                stream,
+                max_kv_pages,
+            )?;
+            for shard in &mtp.shards {
+                shard.advise_dontneed_all();
+            }
+            return Ok(eng);
+        }
 
         // All 7 active F32 norms in `mtp-q2_0.gguf` carry raw HF zero-centered gammas `w` -> shift by `+1.0f32`!
         let pre_fc_norm_embd =
@@ -453,12 +529,16 @@ impl MtpDraftEngine {
         )?;
 
         let q_proj = GpuTensor::upload_staged(&mtp.req_tensor("mtp.layers.0.self_attn.q_proj.weight")?, staging, stream)?;
-        let kv_proj = GpuTensor::upload_concat_staged(
-            &mtp.req_tensor("mtp.layers.0.self_attn.k_proj.weight")?,
-            &mtp.req_tensor("mtp.layers.0.self_attn.v_proj.weight")?,
-            staging,
-            stream,
-        )?;
+        let k_ref = mtp.req_tensor("mtp.layers.0.self_attn.k_proj.weight")?;
+        let v_ref = mtp.req_tensor("mtp.layers.0.self_attn.v_proj.weight")?;
+        let kv_proj = if k_ref.desc.quant == v_ref.desc.quant && k_ref.desc.ne0() == v_ref.desc.ne0() {
+            MtpKvProj::Concat(GpuTensor::upload_concat_staged(&k_ref, &v_ref, staging, stream)?)
+        } else {
+            MtpKvProj::Separate {
+                k: GpuTensor::upload_staged(&k_ref, staging, stream)?,
+                v: GpuTensor::upload_staged(&v_ref, staging, stream)?,
+            }
+        };
         let q_norm = GpuTensor::upload_f32_plus_one(&mtp.req_tensor("mtp.layers.0.self_attn.q_norm.weight")?, stream)?;
         let k_norm = GpuTensor::upload_f32_plus_one(&mtp.req_tensor("mtp.layers.0.self_attn.k_norm.weight")?, stream)?;
         let o_proj = GpuTensor::upload_staged(&mtp.req_tensor("mtp.layers.0.self_attn.o_proj.weight")?, staging, stream)?;
@@ -484,13 +564,14 @@ impl MtpDraftEngine {
         )?;
 
         let ffn_gate = GpuTensor::upload_staged(&mtp.req_tensor("mtp.layers.0.mlp.gate.weight")?, staging, stream)?;
-        let ffn_gate_up_exps =
+        let ffn_gate_exps =
             GpuTensor::upload_staged(&mtp.req_tensor("mtp.layers.0.mlp.experts.gate_up_proj")?, staging, stream)?;
         let ffn_down_exps =
             GpuTensor::upload_staged(&mtp.req_tensor("mtp.layers.0.mlp.experts.down_proj")?, staging, stream)?;
 
-        let rb_gu = ffn_gate_up_exps.qt.row_bytes(hp.n_embd);
-        let gate_up_exp_stride = 2 * hp.n_ff_exp * rb_gu;
+        let rb_gu = ffn_gate_exps.qt.row_bytes(hp.n_embd);
+        let gate_exp_stride = 2 * hp.n_ff_exp * rb_gu;
+        let up_exp_stride = gate_exp_stride;
         let up_half_byte_off = hp.n_ff_exp * rb_gu;
         let rb_d = ffn_down_exps.qt.row_bytes(hp.n_ff_exp);
         let down_exp_stride = hp.n_embd * rb_d;
@@ -535,6 +616,239 @@ impl MtpDraftEngine {
             stream,
         )?;
 
+        let (draft_output, draft_map_ids, draft_logits) =
+            Self::build_compact_draft_head(hp, output_tref, vocab, staging, stream)?;
+        for shard in &mtp.shards {
+            shard.advise_dontneed_all();
+        }
+
+        Self::assemble(
+            hp,
+            mtp_expert_count,
+            max_kv_pages,
+            false,
+            pre_fc_norm_embd,
+            pre_fc_norm_hidden,
+            fc_embedding,
+            fc_hidden,
+            hc_attn_norm,
+            hc_attn_down,
+            hc_attn_up,
+            hc_attn_inject,
+            q_proj,
+            kv_proj,
+            q_norm,
+            k_norm,
+            o_proj,
+            hc_ffn_norm,
+            hc_ffn_down,
+            hc_ffn_up,
+            hc_ffn_inject,
+            ffn_gate,
+            ffn_gate_exps,
+            None,
+            gate_exp_stride,
+            up_exp_stride,
+            up_half_byte_off,
+            ffn_down_exps,
+            down_exp_stride,
+            exp_to_slot,
+            shexp_gate_inp,
+            shexp_gate,
+            shexp_up,
+            shexp_down,
+            hc_head_norm,
+            hc_head_down,
+            hc_head_up,
+            draft_output,
+            draft_map_ids,
+            draft_logits,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_embedded(
+        gguf: &GgufModelSet,
+        il: usize,
+        hp: &Qwen4ExpHyperParams,
+        output_tref: &TensorRef<'_>,
+        vocab: &VocabBytes,
+        staging: &mut PinnedHostBuffer<u8>,
+        stream: &HipStream,
+        max_kv_pages: usize,
+    ) -> Result<Self, ModelError> {
+        let p = format!("blk.{il}");
+        // Converter-folded GGUF norms (`1 + w` already applied in GGUF): upload directly without `+1.0`.
+        let pre_fc_norm_embd =
+            GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.nextn.enorm.weight"))?, staging, stream)?;
+        let pre_fc_norm_hidden =
+            GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.nextn.hnorm.weight"))?, staging, stream)?;
+        let eh_ref = gguf.req_tensor(&format!("{p}.nextn.eh_proj.weight"))?;
+        let (fc_embedding, fc_hidden) =
+            GpuTensor::upload_split_cols_staged(&eh_ref, hp.n_embd, hp.n_embd, staging, stream)?;
+
+        let hc_attn_norm =
+            GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.hc_attn_norm.weight"))?, staging, stream)?;
+        let (hc_attn_down, hc_attn_inject) =
+            if let Some(di_ref) = gguf.tensor(&format!("{p}.hc_attn_down_inject.weight")) {
+                GpuTensor::upload_split_rows_staged(&di_ref, hp.hc_low_rank, hp.hc_count, staging, stream)?
+            } else {
+                (
+                    GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.hc_attn_down.weight"))?, staging, stream)?,
+                    GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.hc_attn_inject.weight"))?, staging, stream)?,
+                )
+            };
+        let hc_attn_up =
+            GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.hc_attn_up.weight"))?, staging, stream)?;
+
+        let q_proj = GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.attn_q.weight"))?, staging, stream)?;
+        let k_ref = gguf.req_tensor(&format!("{p}.attn_k.weight"))?;
+        let v_ref = gguf.req_tensor(&format!("{p}.attn_v.weight"))?;
+        let kv_proj = if k_ref.desc.quant == v_ref.desc.quant && k_ref.desc.ne0() == v_ref.desc.ne0() {
+            MtpKvProj::Concat(GpuTensor::upload_concat_staged(&k_ref, &v_ref, staging, stream)?)
+        } else {
+            MtpKvProj::Separate {
+                k: GpuTensor::upload_staged(&k_ref, staging, stream)?,
+                v: GpuTensor::upload_staged(&v_ref, staging, stream)?,
+            }
+        };
+        let q_norm =
+            GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.attn_q_norm.weight"))?, staging, stream)?;
+        let k_norm =
+            GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.attn_k_norm.weight"))?, staging, stream)?;
+        let o_proj =
+            GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.attn_output.weight"))?, staging, stream)?;
+
+        for idx_suf in ["q_proj", "k_proj", "q_norm", "k_norm"] {
+            if let Some(t) = gguf.tensor(&format!("{p}.indexer.{idx_suf}.weight")) {
+                t.advise_dontneed();
+            }
+        }
+
+        let hc_ffn_norm =
+            GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.hc_ffn_norm.weight"))?, staging, stream)?;
+        let (hc_ffn_down, hc_ffn_inject) =
+            if let Some(di_ref) = gguf.tensor(&format!("{p}.hc_ffn_down_inject.weight")) {
+                GpuTensor::upload_split_rows_staged(&di_ref, hp.hc_low_rank, hp.hc_count, staging, stream)?
+            } else {
+                (
+                    GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.hc_ffn_down.weight"))?, staging, stream)?,
+                    GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.hc_ffn_inject.weight"))?, staging, stream)?,
+                )
+            };
+        let hc_ffn_up =
+            GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.hc_ffn_up.weight"))?, staging, stream)?;
+
+        let ffn_gate =
+            GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_gate_inp.weight"))?, staging, stream)?;
+        let ffn_gate_exps =
+            GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_gate_exps.weight"))?, staging, stream)?;
+        let ffn_up_tensor =
+            GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_up_exps.weight"))?, staging, stream)?;
+        let ffn_down_exps =
+            GpuTensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_down_exps.weight"))?, staging, stream)?;
+
+        let gate_exp_stride = hp.n_ff_exp * ffn_gate_exps.qt.row_bytes(hp.n_embd);
+        let up_exp_stride = hp.n_ff_exp * ffn_up_tensor.qt.row_bytes(hp.n_embd);
+        let down_exp_stride = hp.n_embd * ffn_down_exps.qt.row_bytes(hp.n_ff_exp);
+
+        let mtp_expert_count = ffn_gate.ne1;
+        let e2s_host: Vec<i32> = (0..mtp_expert_count as i32).collect();
+        let exp_to_slot = DeviceBuffer::from_slice(&e2s_host, stream)?;
+
+        let shexp_gate_inp = GpuTensor::upload_staged(
+            &gguf.req_tensor(&format!("{p}.ffn_gate_inp_shexp.weight"))?,
+            staging,
+            stream,
+        )?;
+        let shexp_gate = GpuTensor::upload_staged(
+            &gguf.req_tensor(&format!("{p}.ffn_gate_shexp.weight"))?,
+            staging,
+            stream,
+        )?;
+        let shexp_up = GpuTensor::upload_staged(
+            &gguf.req_tensor(&format!("{p}.ffn_up_shexp.weight"))?,
+            staging,
+            stream,
+        )?;
+        let shexp_down = GpuTensor::upload_staged(
+            &gguf.req_tensor(&format!("{p}.ffn_down_shexp.weight"))?,
+            staging,
+            stream,
+        )?;
+
+        let hc_head_norm = GpuTensor::upload_staged(
+            &gguf.req_tensor(&format!("{p}.nextn.hc_head_norm.weight"))?,
+            staging,
+            stream,
+        )?;
+        let hc_head_down = GpuTensor::upload_staged(
+            &gguf.req_tensor(&format!("{p}.nextn.hc_head_down.weight"))?,
+            staging,
+            stream,
+        )?;
+        let hc_head_up = GpuTensor::upload_staged(
+            &gguf.req_tensor(&format!("{p}.nextn.hc_head_up.weight"))?,
+            staging,
+            stream,
+        )?;
+
+        let (draft_output, draft_map_ids, draft_logits) =
+            Self::build_compact_draft_head(hp, output_tref, vocab, staging, stream)?;
+
+        Self::assemble(
+            hp,
+            mtp_expert_count,
+            max_kv_pages,
+            true,
+            pre_fc_norm_embd,
+            pre_fc_norm_hidden,
+            fc_embedding,
+            fc_hidden,
+            hc_attn_norm,
+            hc_attn_down,
+            hc_attn_up,
+            hc_attn_inject,
+            q_proj,
+            kv_proj,
+            q_norm,
+            k_norm,
+            o_proj,
+            hc_ffn_norm,
+            hc_ffn_down,
+            hc_ffn_up,
+            hc_ffn_inject,
+            ffn_gate,
+            ffn_gate_exps,
+            Some(ffn_up_tensor),
+            gate_exp_stride,
+            up_exp_stride,
+            0,
+            ffn_down_exps,
+            down_exp_stride,
+            exp_to_slot,
+            shexp_gate_inp,
+            shexp_gate,
+            shexp_up,
+            shexp_down,
+            hc_head_norm,
+            hc_head_down,
+            hc_head_up,
+            draft_output,
+            draft_map_ids,
+            draft_logits,
+            stream,
+        )
+    }
+
+    fn build_compact_draft_head(
+        hp: &Qwen4ExpHyperParams,
+        output_tref: &TensorRef<'_>,
+        vocab: &VocabBytes,
+        staging: &mut PinnedHostBuffer<u8>,
+        stream: &HipStream,
+    ) -> Result<(GpuTensor, DeviceBuffer<i32>, DeviceBuffer<f32>), ModelError> {
         const DRAFT_VOCAB_CAP: usize = 49_152;
         let cap = DRAFT_VOCAB_CAP.min(hp.vocab_size);
         let mut selected = vec![false; hp.vocab_size];
@@ -626,12 +940,55 @@ impl MtpDraftEngine {
             ne1: n_draft,
         };
         output_tref.advise_dontneed();
-        for shard in &mtp.shards {
-            shard.advise_dontneed_all();
-        }
         let draft_map_ids = DeviceBuffer::from_slice(&compact_ids, stream)?;
         let draft_logits = DeviceBuffer::<f32>::alloc(n_draft)?;
+        Ok((draft_output, draft_map_ids, draft_logits))
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        hp: &Qwen4ExpHyperParams,
+        mtp_expert_count: usize,
+        max_kv_pages: usize,
+        hnorm_full_width: bool,
+        pre_fc_norm_embd: GpuTensor,
+        pre_fc_norm_hidden: GpuTensor,
+        fc_embedding: GpuTensor,
+        fc_hidden: GpuTensor,
+        hc_attn_norm: GpuTensor,
+        hc_attn_down: GpuTensor,
+        hc_attn_up: GpuTensor,
+        hc_attn_inject: GpuTensor,
+        q_proj: GpuTensor,
+        kv_proj: MtpKvProj,
+        q_norm: GpuTensor,
+        k_norm: GpuTensor,
+        o_proj: GpuTensor,
+        hc_ffn_norm: GpuTensor,
+        hc_ffn_down: GpuTensor,
+        hc_ffn_up: GpuTensor,
+        hc_ffn_inject: GpuTensor,
+        ffn_gate: GpuTensor,
+        ffn_gate_exps: GpuTensor,
+        ffn_up_exps: Option<GpuTensor>,
+        gate_exp_stride: usize,
+        up_exp_stride: usize,
+        up_half_byte_off: usize,
+        ffn_down_exps: GpuTensor,
+        down_exp_stride: usize,
+        exp_to_slot: DeviceBuffer<i32>,
+        shexp_gate_inp: GpuTensor,
+        shexp_gate: GpuTensor,
+        shexp_up: GpuTensor,
+        shexp_down: GpuTensor,
+        hc_head_norm: GpuTensor,
+        hc_head_down: GpuTensor,
+        hc_head_up: GpuTensor,
+        draft_output: GpuTensor,
+        draft_map_ids: DeviceBuffer<i32>,
+        draft_logits: DeviceBuffer<f32>,
+        stream: &HipStream,
+    ) -> Result<Self, ModelError> {
         let max_t = 16usize;
         let (mut scratch, scratch_bytes) = MtpScratch::alloc(hp, mtp_expert_count, max_t, max_kv_pages)?;
         scratch.q_full.zero_async(stream)?;
@@ -645,7 +1002,7 @@ impl MtpDraftEngine {
             + hc_attn_up.buf.byte_len()
             + hc_attn_inject.buf.byte_len()
             + q_proj.buf.byte_len()
-            + kv_proj.buf.byte_len()
+            + kv_proj.byte_len()
             + q_norm.buf.byte_len()
             + k_norm.buf.byte_len()
             + o_proj.buf.byte_len()
@@ -654,7 +1011,8 @@ impl MtpDraftEngine {
             + hc_ffn_up.buf.byte_len()
             + hc_ffn_inject.buf.byte_len()
             + ffn_gate.buf.byte_len()
-            + ffn_gate_up_exps.buf.byte_len()
+            + ffn_gate_exps.buf.byte_len()
+            + ffn_up_exps.as_ref().map_or(0, |u| u.buf.byte_len())
             + ffn_down_exps.buf.byte_len()
             + shexp_gate_inp.buf.byte_len()
             + shexp_gate.buf.byte_len()
@@ -687,6 +1045,7 @@ impl MtpDraftEngine {
                 hd: hp.key_length,
                 rope_dim: hp.rope_dim_count,
                 rope_freq_base: hp.rope_freq_base,
+                hnorm_full_width,
                 pre_fc_norm_embd,
                 pre_fc_norm_hidden,
                 fc_embedding,
@@ -706,8 +1065,10 @@ impl MtpDraftEngine {
             hc_ffn_up,
             hc_ffn_inject,
             ffn_gate,
-            ffn_gate_up_exps,
-            gate_up_exp_stride,
+            ffn_gate_exps,
+            ffn_up_exps,
+            gate_exp_stride,
+            up_exp_stride,
             up_half_byte_off,
             ffn_down_exps,
             down_exp_stride,
@@ -945,14 +1306,20 @@ impl MtpDraftEngine {
 
         let max_buckets = self.expert_count.min(nt * self.top_k) as u32;
 
-        let w_up_ptr = unsafe { self.ffn_gate_up_exps.as_u8_ptr().add(self.up_half_byte_off) };
+        let (w_up_ptr, qt_up) = match &self.ffn_up_exps {
+            Some(up) => (up.as_u8_ptr(), up.qt),
+            None => (
+                unsafe { self.ffn_gate_exps.as_u8_ptr().add(self.up_half_byte_off) },
+                self.ffn_gate_exps.qt,
+            ),
+        };
         if nt >= 16 {
             k.moe_gate_up_bucketed(
                 stream,
-                self.ffn_gate_up_exps.as_u8_ptr(),
-                self.gate_up_exp_stride,
+                self.ffn_gate_exps.as_u8_ptr(),
+                self.gate_exp_stride,
                 w_up_ptr,
-                self.gate_up_exp_stride,
+                self.up_exp_stride,
                 self.scratch.act_slots.as_ptr(),
                 self.scratch.bkt_offs.as_ptr(),
                 self.scratch.bkt_assigns.as_ptr(),
@@ -962,17 +1329,17 @@ impl MtpDraftEngine {
                 n_embd_i,
                 self.n_ff_exp as i32,
                 self.top_k as i32,
-                self.ffn_gate_up_exps.qt,
-                self.ffn_gate_up_exps.qt,
+                self.ffn_gate_exps.qt,
+                qt_up,
                 max_buckets,
                 8,
             )?;
             k.moe_wmma_gate_up_bucketed(
                 stream,
-                self.ffn_gate_up_exps.as_u8_ptr(),
-                self.gate_up_exp_stride,
+                self.ffn_gate_exps.as_u8_ptr(),
+                self.gate_exp_stride,
                 w_up_ptr,
-                self.gate_up_exp_stride,
+                self.up_exp_stride,
                 self.scratch.act_slots.as_ptr(),
                 self.scratch.bkt_offs.as_ptr(),
                 self.scratch.bkt_assigns.as_ptr(),
@@ -982,8 +1349,8 @@ impl MtpDraftEngine {
                 n_embd_i,
                 self.n_ff_exp as i32,
                 self.top_k as i32,
-                self.ffn_gate_up_exps.qt,
-                self.ffn_gate_up_exps.qt,
+                self.ffn_gate_exps.qt,
+                qt_up,
                 max_buckets,
                 9,
                 nt_u,
@@ -1029,10 +1396,10 @@ impl MtpDraftEngine {
         } else {
             k.moe_gate_up_bucketed(
                 stream,
-                self.ffn_gate_up_exps.as_u8_ptr(),
-                self.gate_up_exp_stride,
+                self.ffn_gate_exps.as_u8_ptr(),
+                self.gate_exp_stride,
                 w_up_ptr,
-                self.gate_up_exp_stride,
+                self.up_exp_stride,
                 self.scratch.act_slots.as_ptr(),
                 self.scratch.bkt_offs.as_ptr(),
                 self.scratch.bkt_assigns.as_ptr(),
@@ -1042,8 +1409,8 @@ impl MtpDraftEngine {
                 n_embd_i,
                 self.n_ff_exp as i32,
                 self.top_k as i32,
-                self.ffn_gate_up_exps.qt,
-                self.ffn_gate_up_exps.qt,
+                self.ffn_gate_exps.qt,
+                qt_up,
                 max_buckets,
                 i32::MAX,
             )?;

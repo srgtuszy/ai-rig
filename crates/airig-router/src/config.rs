@@ -54,9 +54,22 @@ impl Default for NodeConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
+pub struct LocalModelConfig {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub shards: Vec<String>,
+    pub mtp_path: Option<String>,
+    pub expert_rank_path: Option<String>,
+    pub kv_pages: Option<usize>,
+    pub recr_slots: Option<usize>,
+    pub spec_k: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SwarmConfig {
     pub gateway: GatewayConfig,
     pub nodes: Vec<NodeConfig>,
+    pub models: Vec<LocalModelConfig>,
 }
 
 impl SwarmConfig {
@@ -66,15 +79,116 @@ impl SwarmConfig {
         Ok(Self::parse_toml_str(&raw))
     }
 
-    /// Clean, dependency-free TOML parser tailored to `[gateway]` and `[[nodes]]`.
+    /// Look up a configured local model by ID or alias (stripping optional `+adapter` suffix).
+    pub fn find_local_model(&self, requested: &str) -> Option<&LocalModelConfig> {
+        let base = requested
+            .split_once('+')
+            .map_or(requested, |(b, _)| b)
+            .trim();
+        if base.is_empty() {
+            return None;
+        }
+        self.models
+            .iter()
+            .find(|m| m.id == base || m.aliases.iter().any(|a| a == base))
+    }
+
+    /// Clean, dependency-free TOML parser tailored to `[gateway]`, `[[nodes]]`, and `[[models]]`.
     pub fn parse_toml_str(raw: &str) -> Self {
         let mut cfg = Self::default();
         enum Section {
             None,
             Gateway,
             Node(usize),
+            Model(usize),
         }
         let mut sec = Section::None;
+        let mut array_acc: Option<(String, String)> = None;
+
+        let apply_kv = |cfg: &mut Self, sec: &Section, key: &str, val: &str| match sec {
+            Section::Gateway => match key {
+                "listen" => cfg.gateway.listen = unquote(val),
+                "max_concurrent_prefill" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.gateway.max_concurrent_prefill = n;
+                    }
+                }
+                "default_model" => cfg.gateway.default_model = unquote(val),
+                _ => {}
+            },
+            Section::Node(idx) => {
+                let node = &mut cfg.nodes[*idx];
+                match key {
+                    "id" => node.id = unquote(val),
+                    "enabled" => node.enabled = val == "true",
+                    "kind" => node.kind = unquote(val),
+                    "device_id" => {
+                        if let Ok(n) = val.parse() {
+                            node.device_id = n;
+                        }
+                    }
+                    "endpoint" => node.endpoint = unquote(val),
+                    "model" => node.model = unquote(val),
+                    "vram_gb" => {
+                        if let Ok(n) = val.parse() {
+                            node.vram_gb = n;
+                        }
+                    }
+                    "idle_shutdown_min" => {
+                        if let Ok(n) = val.parse() {
+                            node.idle_shutdown_min = n;
+                        }
+                    }
+                    "max_units_per_day" => {
+                        if let Ok(n) = val.parse() {
+                            node.max_units_per_day = n;
+                        }
+                    }
+                    "estimated_units_per_hour" => {
+                        if let Ok(n) = val.parse() {
+                            node.estimated_units_per_hour = n;
+                        }
+                    }
+                    "route_roles" => {
+                        node.route_roles = parse_str_array(val);
+                    }
+                    _ => {}
+                }
+            }
+            Section::Model(idx) => {
+                let m = &mut cfg.models[*idx];
+                match key {
+                    "id" => m.id = unquote(val),
+                    "aliases" => m.aliases = parse_str_array(val),
+                    "shards" => m.shards = parse_str_array(val),
+                    "mtp_path" => {
+                        let s = unquote(val);
+                        m.mtp_path = if s.is_empty() { None } else { Some(s) };
+                    }
+                    "expert_rank_path" => {
+                        let s = unquote(val);
+                        m.expert_rank_path = if s.is_empty() { None } else { Some(s) };
+                    }
+                    "kv_pages" => {
+                        if let Ok(n) = val.parse() {
+                            m.kv_pages = Some(n);
+                        }
+                    }
+                    "recr_slots" => {
+                        if let Ok(n) = val.parse() {
+                            m.recr_slots = Some(n);
+                        }
+                    }
+                    "spec_k" => {
+                        if let Ok(n) = val.parse() {
+                            m.spec_k = Some(n);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Section::None => {}
+        };
 
         for line_raw in raw.lines() {
             let line = match line_raw.split('#').next() {
@@ -82,6 +196,17 @@ impl SwarmConfig {
                 None => continue,
             };
             if line.is_empty() {
+                continue;
+            }
+            if let Some((ref k, ref mut buf)) = array_acc {
+                buf.push(' ');
+                buf.push_str(line);
+                if line.ends_with(']') {
+                    let key_done = k.clone();
+                    let val_done = buf.clone();
+                    array_acc = None;
+                    apply_kv(&mut cfg, &sec, &key_done, &val_done);
+                }
                 continue;
             }
             if line == "[gateway]" {
@@ -93,61 +218,19 @@ impl SwarmConfig {
                 sec = Section::Node(cfg.nodes.len() - 1);
                 continue;
             }
+            if line == "[[models]]" {
+                cfg.models.push(LocalModelConfig::default());
+                sec = Section::Model(cfg.models.len() - 1);
+                continue;
+            }
             if let Some((k, v)) = line.split_once('=') {
                 let key = k.trim();
                 let val = v.trim();
-                match sec {
-                    Section::Gateway => match key {
-                        "listen" => cfg.gateway.listen = unquote(val),
-                        "max_concurrent_prefill" => {
-                            if let Ok(n) = val.parse() {
-                                cfg.gateway.max_concurrent_prefill = n;
-                            }
-                        }
-                        "default_model" => cfg.gateway.default_model = unquote(val),
-                        _ => {}
-                    },
-                    Section::Node(idx) => {
-                        let node = &mut cfg.nodes[idx];
-                        match key {
-                            "id" => node.id = unquote(val),
-                            "enabled" => node.enabled = val == "true",
-                            "kind" => node.kind = unquote(val),
-                            "device_id" => {
-                                if let Ok(n) = val.parse() {
-                                    node.device_id = n;
-                                }
-                            }
-                            "endpoint" => node.endpoint = unquote(val),
-                            "model" => node.model = unquote(val),
-                            "vram_gb" => {
-                                if let Ok(n) = val.parse() {
-                                    node.vram_gb = n;
-                                }
-                            }
-                            "idle_shutdown_min" => {
-                                if let Ok(n) = val.parse() {
-                                    node.idle_shutdown_min = n;
-                                }
-                            }
-                            "max_units_per_day" => {
-                                if let Ok(n) = val.parse() {
-                                    node.max_units_per_day = n;
-                                }
-                            }
-                            "estimated_units_per_hour" => {
-                                if let Ok(n) = val.parse() {
-                                    node.estimated_units_per_hour = n;
-                                }
-                            }
-                            "route_roles" => {
-                                node.route_roles = parse_str_array(val);
-                            }
-                            _ => {}
-                        }
-                    }
-                    Section::None => {}
+                if val.starts_with('[') && !val.ends_with(']') {
+                    array_acc = Some((key.to_owned(), val.to_owned()));
+                    continue;
                 }
+                apply_kv(&mut cfg, &sec, key, val);
             }
         }
         cfg

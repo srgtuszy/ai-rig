@@ -780,13 +780,27 @@ impl Qwen4ExpEngine {
 
         for il in 0..hp.block_count {
             let hc_attn_norm = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.hc_attn_norm.weight"))?, &mut staging, &stream)?;
-            let hc_attn_down = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.hc_attn_down.weight"))?, &mut staging, &stream)?;
+            let (hc_attn_down, hc_attn_inject) =
+                if let Some(di_ref) = gguf.tensor(&format!("blk.{il}.hc_attn_down_inject.weight")) {
+                    GpuTensor::upload_split_rows_staged(&di_ref, hp.hc_low_rank, hp.hc_count, &mut staging, &stream)?
+                } else {
+                    (
+                        GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.hc_attn_down.weight"))?, &mut staging, &stream)?,
+                        GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.hc_attn_inject.weight"))?, &mut staging, &stream)?,
+                    )
+                };
             let hc_attn_up = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.hc_attn_up.weight"))?, &mut staging, &stream)?;
-            let hc_attn_inject = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.hc_attn_inject.weight"))?, &mut staging, &stream)?;
             let hc_ffn_norm = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.hc_ffn_norm.weight"))?, &mut staging, &stream)?;
-            let hc_ffn_down = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.hc_ffn_down.weight"))?, &mut staging, &stream)?;
+            let (hc_ffn_down, hc_ffn_inject) =
+                if let Some(di_ref) = gguf.tensor(&format!("blk.{il}.hc_ffn_down_inject.weight")) {
+                    GpuTensor::upload_split_rows_staged(&di_ref, hp.hc_low_rank, hp.hc_count, &mut staging, &stream)?
+                } else {
+                    (
+                        GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.hc_ffn_down.weight"))?, &mut staging, &stream)?,
+                        GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.hc_ffn_inject.weight"))?, &mut staging, &stream)?,
+                    )
+                };
             let hc_ffn_up = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.hc_ffn_up.weight"))?, &mut staging, &stream)?;
-            let hc_ffn_inject = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.hc_ffn_inject.weight"))?, &mut staging, &stream)?;
 
             dense_bytes += hc_attn_norm.buf.byte_len()
                 + hc_attn_down.buf.byte_len()
@@ -820,20 +834,37 @@ impl Qwen4ExpEngine {
             let attn = if hp.is_recurrent(il) {
                 let recr_idx = cur_recr;
                 cur_recr += 1;
-                let a_ref = gguf.req_tensor(&format!("blk.{il}.ssm_alpha.weight"))?;
-                let b_ref = gguf.req_tensor(&format!("blk.{il}.ssm_beta.weight"))?;
-                let ssm_ab = if a_ref.desc.quant == b_ref.desc.quant && a_ref.desc.ne0() == b_ref.desc.ne0() {
-                    SsmAlphaBeta::Concat(GpuTensor::upload_concat_staged(&a_ref, &b_ref, &mut staging, &stream)?)
+                let ssm_ab = if let Some(ba_ref) = gguf.tensor(&format!("blk.{il}.ssm_beta_alpha.weight")) {
+                    SsmAlphaBeta::Concat(GpuTensor::upload_swapped_halves_staged(
+                        &ba_ref,
+                        hp.ssm_dt_rank,
+                        &mut staging,
+                        &stream,
+                    )?)
                 } else {
-                    SsmAlphaBeta::Separate {
-                        alpha: GpuTensor::upload_staged(&a_ref, &mut staging, &stream)?,
-                        beta: GpuTensor::upload_staged(&b_ref, &mut staging, &stream)?,
+                    let a_ref = gguf.req_tensor(&format!("blk.{il}.ssm_alpha.weight"))?;
+                    let b_ref = gguf.req_tensor(&format!("blk.{il}.ssm_beta.weight"))?;
+                    if a_ref.desc.quant == b_ref.desc.quant && a_ref.desc.ne0() == b_ref.desc.ne0() {
+                        SsmAlphaBeta::Concat(GpuTensor::upload_concat_staged(&a_ref, &b_ref, &mut staging, &stream)?)
+                    } else {
+                        SsmAlphaBeta::Separate {
+                            alpha: GpuTensor::upload_staged(&a_ref, &mut staging, &stream)?,
+                            beta: GpuTensor::upload_staged(&b_ref, &mut staging, &stream)?,
+                        }
                     }
+                };
+                let (qkv, gate) = if let Some(qg_ref) = gguf.tensor(&format!("blk.{il}.attn_qkv_gate.weight")) {
+                    GpuTensor::upload_split_rows_staged(&qg_ref, conv_ch, hp.ssm_d_inner, &mut staging, &stream)?
+                } else {
+                    (
+                        GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.attn_qkv.weight"))?, &mut staging, &stream)?,
+                        GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.attn_gate.weight"))?, &mut staging, &stream)?,
+                    )
                 };
                 let a = LayerAttnWeights::Recurrent {
                     recr_idx,
-                    qkv: GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.attn_qkv.weight"))?, &mut staging, &stream)?,
-                    gate: GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.attn_gate.weight"))?, &mut staging, &stream)?,
+                    qkv,
+                    gate,
                     ssm_conv1d: GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.ssm_conv1d.weight"))?, &mut staging, &stream)?,
                     ssm_dt: GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.ssm_dt.bias"))?, &mut staging, &stream)?,
                     ssm_a: GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.ssm_a"))?, &mut staging, &stream)?,
@@ -872,6 +903,11 @@ impl Qwen4ExpEngine {
                 let q_norm = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.attn_q_norm.weight"))?, &mut staging, &stream)?;
                 let k_norm = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.attn_k_norm.weight"))?, &mut staging, &stream)?;
                 let output_w = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.attn_output.weight"))?, &mut staging, &stream)?;
+                for idx_suf in ["q_proj", "k_proj", "q_norm", "k_norm"] {
+                    if let Some(t) = gguf.tensor(&format!("blk.{il}.indexer.{idx_suf}.weight")) {
+                        t.advise_dontneed();
+                    }
+                }
                 dense_bytes += q.buf.byte_len() + kv_bytes
                     + q_norm.buf.byte_len() + k_norm.buf.byte_len() + output_w.buf.byte_len();
                 LayerAttnWeights::FullAttn {
@@ -922,10 +958,37 @@ impl Qwen4ExpEngine {
         }
         stream.synchronize()?;
 
-        // 2. Load 100%-GPU `mtp-q2_0.gguf` BEFORE MoE hot-cache packing!
+        // 2. Load 100%-GPU embedded `blk.{block_count}` MTP (or external `mtp-*.gguf`) BEFORE MoE hot-cache packing!
         let mtp = if cfg.enable_mtp {
-            if let Some(ref mtp_p) = cfg.mtp_path {
-                if mtp_p.exists() {
+            let mtp_il = hp.block_count;
+            if hp.nextn_predict_layers > 0
+                && gguf
+                    .tensor(&format!("blk.{mtp_il}.nextn.eh_proj.weight"))
+                    .is_some()
+            {
+                let out_tref = gguf.req_tensor("output.weight")?;
+                Some(MtpDraftEngine::load_embedded(
+                    &gguf,
+                    mtp_il,
+                    &hp,
+                    &out_tref,
+                    &vocab_bytes,
+                    &mut staging,
+                    &stream,
+                    cfg.kv_pages,
+                )?)
+            } else if let Some(ref mtp_p) = cfg.mtp_path
+                && mtp_p.exists()
+            {
+                let mtp_probe = GgufModelSet::open(&[mtp_p.as_path()])?;
+                let compat = mtp_probe
+                    .tensor(&format!("blk.{mtp_il}.nextn.eh_proj.weight"))
+                    .is_some_and(|t| t.desc.ne1() == hp.n_embd)
+                    || mtp_probe
+                        .tensor("mtp.pre_fc_norm_embedding.weight")
+                        .is_some_and(|t| t.desc.ne0() == hp.n_embd);
+                drop(mtp_probe);
+                if compat {
                     let out_tref = gguf.req_tensor("output.weight")?;
                     Some(MtpDraftEngine::load(
                         mtp_p,

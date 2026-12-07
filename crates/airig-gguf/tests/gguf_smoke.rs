@@ -23,6 +23,26 @@ fn test_q2_0_exact_dequant() {
 }
 
 #[test]
+fn test_q5_1_exact_dequant() {
+    // d = 0.5, m = -2.0, qh = 0xffff_0000 (first 16 have 5th bit 0, next 16 have 5th bit 1), qs = 0x31
+    let mut blk = [0u8; 24];
+    blk[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+    blk[2..4].copy_from_slice(&f16::from_f32(-2.0).to_le_bytes());
+    blk[4..8].copy_from_slice(&0xffff_0000u32.to_le_bytes());
+    for b in &mut blk[8..24] {
+        *b = 0x31; // low nibble = 1, high nibble = 3
+    }
+    let mut out = [0.0f32; 32];
+    quant::dequantize_row(QuantType::Q5_1, &blk, &mut out);
+    for j in 0..16 {
+        // x0 = 1 | 0 = 1 => 1 * 0.5 - 2.0 = -1.5
+        assert_eq!(out[j], -1.5);
+        // x1 = 3 | 16 = 19 => 19 * 0.5 - 2.0 = 7.5
+        assert_eq!(out[j + 16], 7.5);
+    }
+}
+
+#[test]
 fn test_iq4_nl_exact_dequant() {
     let mut blk = [0u8; 18];
     blk[0..2].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
@@ -42,6 +62,7 @@ fn test_iq4_nl_exact_dequant() {
 fn test_unit_iq_and_k_blocks_finite() {
     for (qt, cols) in [
         (QuantType::Q4_0, 32),
+        (QuantType::Q5_1, 32),
         (QuantType::Q8_0, 32),
         (QuantType::Q2_0, 64),
         (QuantType::Q2_K, 256),
@@ -74,34 +95,63 @@ fn test_live_qwen4exp_and_mtp_gguf() {
         return;
     }
     let model = GgufModelSet::open(&shards).expect("open model shards");
-    assert_eq!(model.total_tensors(), 1224);
-
     let hp = Qwen4ExpHyperParams::from_gguf(&model).expect("parse hparams");
-    assert_eq!(hp.block_count, 48);
-    assert_eq!(hp.expert_count, 512);
-    assert_eq!(hp.expert_used_count, 10);
-    assert_eq!(hp.n_embd, 2560);
-    assert_eq!(hp.n_head, 24);
-    assert_eq!(hp.n_head_kv, 2);
-    assert_eq!(hp.key_length, 256);
-    assert_eq!(hp.ple_layers, vec![1]);
-    assert_eq!(hp.ple_embd_dim, 160);
-    assert_eq!(hp.ple_head_vocab_sizes.len(), 16);
+    if hp.block_count == 40 {
+        // Qwen4-35B-A3B (40 trunk + 1 embedded nextn MTP + 1 Shard-2 PLE = 912 tensors)
+        assert_eq!(model.total_tensors(), 912);
+        assert_eq!(hp.nextn_predict_layers, 1);
+        assert_eq!(hp.total_block_count, 41);
+        assert_eq!(hp.expert_count, 256);
+        assert_eq!(hp.expert_used_count, 8);
+        assert_eq!(hp.n_embd, 2048);
+        assert_eq!(hp.n_head, 16);
+        assert_eq!(hp.n_head_kv, 2);
+        assert_eq!(hp.key_length, 256);
+        assert_eq!(hp.ple_layers, vec![1]);
+        assert_eq!(hp.ple_embd_dim, 128);
+        assert_eq!(hp.ple_head_vocab_sizes.len(), 16);
+    } else {
+        // Qwen3.8-Flash-Next (48 trunk + 1 Shard-2 PLE = 1224 tensors)
+        assert_eq!(model.total_tensors(), 1224);
+        assert_eq!(hp.block_count, 48);
+        assert_eq!(hp.expert_count, 512);
+        assert_eq!(hp.expert_used_count, 10);
+        assert_eq!(hp.n_embd, 2560);
+        assert_eq!(hp.n_head, 24);
+        assert_eq!(hp.n_head_kv, 2);
+        assert_eq!(hp.key_length, 256);
+        assert_eq!(hp.ple_layers, vec![1]);
+        assert_eq!(hp.ple_embd_dim, 160);
+        assert_eq!(hp.ple_head_vocab_sizes.len(), 16);
+    }
 
     // Spot-check dequantization across real shard tensors of every major quant family.
-    let sample_tensors = [
-        "blk.0.ffn_gate_exps.weight", // IQ3_XXS
-        "blk.0.ffn_down_exps.weight", // IQ4_NL
-        "blk.1.ffn_gate_exps.weight", // IQ2_S
-        "blk.1.ffn_down_exps.weight", // Q2_0
-        "blk.17.ffn_gate_exps.weight", // IQ3_S
-        "blk.3.attn_q.weight",        // IQ4_XS
-        "blk.0.attn_gate.weight",     // Q4_K
-        "blk.1.attn_qkv.weight",      // Q5_K
-        "output.weight",              // Q6_K
-        "blk.0.ssm_out.weight",       // Q8_0
-        "per_layer_token_embd.weight", // Shard 2 IQ4_NL
-    ];
+    let sample_tensors: &[&str] = if hp.block_count == 40 {
+        &[
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+            "blk.1.attn_qkv_gate.weight",
+            "blk.3.attn_q.weight",
+            "blk.40.nextn.eh_proj.weight",
+            "output.weight",
+            "token_embd.weight",
+            "per_layer_token_embd.weight",
+        ]
+    } else {
+        &[
+            "blk.0.ffn_gate_exps.weight", // IQ3_XXS
+            "blk.0.ffn_down_exps.weight", // IQ4_NL
+            "blk.1.ffn_gate_exps.weight", // IQ2_S
+            "blk.1.ffn_down_exps.weight", // Q2_0
+            "blk.17.ffn_gate_exps.weight", // IQ3_S
+            "blk.3.attn_q.weight",        // IQ4_XS
+            "blk.0.attn_gate.weight",     // Q4_K
+            "blk.1.attn_qkv.weight",      // Q5_K
+            "output.weight",              // Q6_K
+            "blk.0.ssm_out.weight",       // Q8_0
+            "per_layer_token_embd.weight", // Shard 2 IQ4_NL
+        ]
+    };
     for tname in sample_tensors {
         let tref = model.req_tensor(tname).expect(tname);
         let cols = tref.desc.ne0();

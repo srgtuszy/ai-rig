@@ -130,6 +130,7 @@ fn run_bench(addr: &str) -> Result<(), String> {
     let st = http_json(addr, "GET", "/v1/status", None)?;
     let device = st["gpu"]["device"].as_str().unwrap_or("unknown").to_owned();
     let moe_gpu_layers = st["gpu"]["moe_gpu_layers"].as_u64().unwrap_or(0);
+    let moe_total_layers = st["gpu"]["moe_total_layers"].as_u64().unwrap_or(48);
     let moe_gpu_experts = st["gpu"]["moe_gpu_experts"].as_u64().unwrap_or(0);
     let mtp_enabled = st["gpu"]["mtp_enabled"].as_bool().unwrap_or(false);
     let free_vram_mb = st["gpu"]["free_vram_mb"].as_u64().unwrap_or(0);
@@ -138,7 +139,7 @@ fn run_bench(addr: &str) -> Result<(), String> {
 
     println!(
         "[Phase 0] GPU={device} VRAM={total_vram_mb} MiB (free={free_vram_mb} MiB), \
-         moe={moe_gpu_layers}/48 layers ({moe_gpu_experts} experts), mtp={mtp_enabled}, cpu_workers={cpu_workers}"
+         moe={moe_gpu_layers}/{moe_total_layers} layers ({moe_gpu_experts} experts), mtp={mtp_enabled}, cpu_workers={cpu_workers}"
     );
     if moe_gpu_layers < 40 {
         return Err(format!("status gate failed: moe_gpu_layers={moe_gpu_layers} < 40"));
@@ -470,6 +471,12 @@ fn main() {
         Some("models") => {
             println!("{}", http_req(&addr, "GET", "/v1/models", None));
         }
+        Some("load") if rest.len() >= 2 => {
+            let body = json!({ "model": rest[1] }).to_string();
+            let t0 = Instant::now();
+            let out = http_req(&addr, "POST", "/v1/models/load", Some(&body));
+            println!("HTTP {:.1} ms -> {out}", t0.elapsed().as_secs_f64() * 1000.0);
+        }
         Some("fork") if rest.len() >= 3 => {
             let body = json!({
                 "parent_session_id": rest[1],
@@ -519,7 +526,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("Usage: airig-ctl [--addr 127.0.0.1:8091] <status|models|fork PARENT CHILD|release <--all|SESSION_ID>|chat PROMPT|bench|repack-glm5 ...|forge <build|prune|merge|ingest|verify-rust|re-factory|learn> ...>");
+            eprintln!("Usage: airig-ctl [--addr 127.0.0.1:8091] <status|models|load MODEL_ID|fork PARENT CHILD|release <--all|SESSION_ID>|chat PROMPT|bench|repack-glm5 ...|forge <build|prune|merge|ingest|verify-rust|re-factory|learn> ...>");
             std::process::exit(2);
         }
     }

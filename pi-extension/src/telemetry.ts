@@ -5,11 +5,20 @@ import type { Usage } from "@earendil-works/pi-ai";
 export const AIRIG_MAX_ACTIVE_SLOTS = 4;
 export const AIRIG_TOKENS_PER_KV_PAGE = 16;
 
+export interface AiRigRegisteredModel {
+	id: string;
+	aliases: string[];
+	loaded: boolean;
+}
+
 export interface AiRigTelemetry {
 	reachable: boolean;
 	isAiRig: boolean;
 	baseUrl: string;
 	model?: string;
+	arch?: string;
+	swappingTo?: string;
+	availableModels?: AiRigRegisteredModel[];
 	device?: string;
 	totalVramMb?: number;
 	freeVramMb?: number;
@@ -179,12 +188,24 @@ export async function pollAiRigTelemetry(options?: {
 	const gpu = status?.gpu ?? {};
 	const moe = status?.moe ?? {};
 	const spec = status?.speculative ?? {};
+	const availableModels: AiRigRegisteredModel[] | undefined = Array.isArray(status?.available_models)
+		? status.available_models
+				.filter((m: any) => m && typeof m.id === "string")
+				.map((m: any) => ({
+					id: m.id as string,
+					aliases: Array.isArray(m.aliases) ? m.aliases.filter((a: unknown): a is string => typeof a === "string") : [],
+					loaded: Boolean(m.loaded),
+				}))
+		: undefined;
 
 	return {
 		reachable: true,
 		isAiRig,
 		baseUrl: origin,
 		model: typeof status?.model === "string" ? status.model : undefined,
+		arch: typeof status?.arch === "string" ? status.arch : undefined,
+		swappingTo: typeof status?.swapping_to === "string" ? status.swapping_to : undefined,
+		availableModels,
 		device: typeof gpu?.device === "string" ? gpu.device : undefined,
 		totalVramMb: typeof gpu?.total_vram_mb === "number" ? gpu.total_vram_mb : undefined,
 		freeVramMb: typeof gpu?.free_vram_mb === "number" ? gpu.free_vram_mb : undefined,
@@ -202,6 +223,64 @@ export async function pollAiRigTelemetry(options?: {
 		hostFreeRamMib: mem.availableMib,
 		hostTotalRamMib: mem.totalMib,
 	};
+}
+
+export interface AiRigModelLoadResult {
+	ok: boolean;
+	loadedModel?: string;
+	arch?: string;
+	swapMs?: number;
+	freeVramMb?: number;
+	error?: string;
+}
+
+export async function loadAiRigModel(params: {
+	baseUrl?: string;
+	modelId: string;
+	timeoutMs?: number;
+	headers?: Record<string, string>;
+	signal?: AbortSignal;
+}): Promise<AiRigModelLoadResult> {
+	const origin = resolveAiRigOrigin(params.baseUrl);
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 120_000);
+	const onExternalAbort = () => controller.abort();
+	if (params.signal) {
+		if (params.signal.aborted) controller.abort();
+		else params.signal.addEventListener("abort", onExternalAbort, { once: true });
+	}
+	try {
+		const res = await fetch(`${origin}/v1/models/load`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", ...(params.headers ?? {}) },
+			body: JSON.stringify({ model: params.modelId }),
+			signal: controller.signal,
+		});
+		const data = (await res.json().catch(() => ({}))) as any;
+		if (!res.ok) {
+			return {
+				ok: false,
+				error: typeof data?.error === "string" ? data.error : `HTTP ${res.status}`,
+			};
+		}
+		return {
+			ok: true,
+			loadedModel: typeof data?.loaded_model === "string" ? data.loaded_model : params.modelId,
+			arch: typeof data?.arch === "string" ? data.arch : undefined,
+			swapMs: typeof data?.swap_ms === "number" ? data.swap_ms : undefined,
+			freeVramMb: typeof data?.free_vram_mb === "number" ? data.free_vram_mb : undefined,
+		};
+	} catch (err) {
+		return {
+			ok: false,
+			error: err instanceof Error ? err.message : String(err),
+		};
+	} finally {
+		clearTimeout(timer);
+		if (params.signal) {
+			params.signal.removeEventListener("abort", onExternalAbort);
+		}
+	}
 }
 
 export async function releaseAiRigSession(params: {
@@ -253,10 +332,11 @@ export function computeSubagentBudget(params: {
 }): SubagentBudgetDecision {
 	const requested = Math.max(1, Math.min(params.requestedConcurrency, params.taskCount));
 	const maxSlots = Math.max(1, params.telemetry.maxActiveSlots);
+	const swappingCap = params.telemetry.swappingTo ? 1 : maxSlots;
 	const freeDecodeSlots = params.telemetry.reachable
 		? Math.max(1, maxSlots - params.telemetry.activeDecodeSlots)
 		: maxSlots;
-	const slotCapped = Math.min(requested, freeDecodeSlots);
+	const slotCapped = Math.min(requested, freeDecodeSlots, swappingCap);
 
 	const kvPagesFree = Math.max(0, params.telemetry.kvPagesTotal - params.telemetry.kvPagesUsed);
 	const pagesPerChild = 320; // ~5,120 tokens per concurrent subagent
@@ -278,6 +358,9 @@ export function computeSubagentBudget(params: {
 
 	if (effective < requested) {
 		const reasons: string[] = [];
+		if (params.telemetry.swappingTo) {
+			reasons.push(`GPU hot-swapping to ${params.telemetry.swappingTo}`);
+		}
 		if (params.telemetry.reachable && freeDecodeSlots < requested) {
 			reasons.push(`free batch slots=${freeDecodeSlots}/${maxSlots}`);
 		}

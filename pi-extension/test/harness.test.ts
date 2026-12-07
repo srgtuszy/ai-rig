@@ -50,6 +50,12 @@ describe("pi-ai-rig telemetry & budgeting", () => {
 		const b3 = computeSubagentBudget({ requestedConcurrency: 4, taskCount: 4, telemetry: busySlots });
 		assert.equal(b3.effectiveConcurrency, 2);
 		assert.equal(b3.throttled, true);
+
+		const swapping: AiRigTelemetry = { ...healthy, swappingTo: "qwen4-35b-a3b-abliterated-q5_k_xl" };
+		const b4 = computeSubagentBudget({ requestedConcurrency: 4, taskCount: 4, telemetry: swapping });
+		assert.equal(b4.effectiveConcurrency, 1);
+		assert.equal(b4.throttled, true);
+		assert.match(b4.reason ?? "", /hot-swapping/);
 	});
 
 	it("strips reasoning scratchpad tags cleanly", () => {

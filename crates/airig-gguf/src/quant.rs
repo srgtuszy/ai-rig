@@ -12,6 +12,7 @@ pub enum QuantType {
     F32 = 0,
     F16 = 1,
     Q4_0 = 2,
+    Q5_1 = 7,
     Q8_0 = 8,
     Q2_K = 10,
     Q3_K = 11,
@@ -36,6 +37,7 @@ impl QuantType {
             0 => Some(Self::F32),
             1 => Some(Self::F16),
             2 => Some(Self::Q4_0),
+            7 => Some(Self::Q5_1),
             8 => Some(Self::Q8_0),
             10 => Some(Self::Q2_K),
             11 => Some(Self::Q3_K),
@@ -59,7 +61,7 @@ impl QuantType {
     pub const fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q4_0 | Self::Q8_0 | Self::IQ4_NL => 32,
+            Self::Q4_0 | Self::Q5_1 | Self::Q8_0 | Self::IQ4_NL => 32,
             Self::Q2_0 => 64,
             Self::Q2_K
             | Self::Q3_K
@@ -81,6 +83,7 @@ impl QuantType {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
             Self::Q4_0 | Self::IQ4_NL | Self::Q2_0 => 18,
+            Self::Q5_1 => 24,
             Self::Q8_0 => 34,
             Self::Q2_K => 84,
             Self::Q3_K | Self::IQ3_S => 110,
@@ -155,6 +158,7 @@ pub fn dequantize_row(qt: QuantType, src: &[u8], out: &mut [f32]) {
             }
         }
         QuantType::Q4_0 => dequant_q4_0(src, out),
+        QuantType::Q5_1 => dequant_q5_1(src, out),
         QuantType::Q8_0 => dequant_q8_0(src, out),
         QuantType::Q2_0 => dequant_q2_0(src, out),
         QuantType::Q2_K => dequant_q2_k(src, out),
@@ -182,6 +186,23 @@ fn dequant_q4_0(src: &[u8], out: &mut [f32]) {
             let x1 = (qs[j] >> 4) as i32 - 8;
             y[j] = (x0 as f32) * d;
             y[j + 16] = (x1 as f32) * d;
+        }
+    }
+}
+
+fn dequant_q5_1(src: &[u8], out: &mut [f32]) {
+    for (blk, y) in src.chunks_exact(24).zip(out.chunks_exact_mut(32)) {
+        let d = f16_bits_to_f32(blk[0], blk[1]);
+        let m = f16_bits_to_f32(blk[2], blk[3]);
+        let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let qs = &blk[8..24];
+        for j in 0..16 {
+            let xh_0 = (((qh >> j) << 4) & 0x10) as u8;
+            let xh_1 = ((qh >> (j + 12)) & 0x10) as u8;
+            let x0 = (qs[j] & 0x0f) | xh_0;
+            let x1 = (qs[j] >> 4) | xh_1;
+            y[j] = (x0 as f32) * d + m;
+            y[j + 16] = (x1 as f32) * d + m;
         }
     }
 }

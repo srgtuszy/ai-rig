@@ -99,6 +99,191 @@ impl GpuTensor {
         })
     }
 
+    /// Split a `[ne0, rows0 + rows1]` tensor along `ne1` into two GPU tensors `[ne0, rows0]` and `[ne0, rows1]`.
+    pub fn upload_split_rows_staged(
+        tref: &TensorRef<'_>,
+        rows0: usize,
+        rows1: usize,
+        staging: &mut PinnedHostBuffer<u8>,
+        stream: &HipStream,
+    ) -> Result<(Self, Self), ModelError> {
+        let ne0 = tref.desc.ne0();
+        let ne1 = tref.desc.ne1();
+        if ne1 != rows0 + rows1 {
+            return Err(ModelError::Format(format!(
+                "Cannot split {} rows ({ne1}) into {rows0} + {rows1}",
+                tref.desc.name
+            )));
+        }
+        let rb = tref.desc.quant.row_bytes(ne0);
+        let len0 = rows0 * rb;
+        let len1 = rows1 * rb;
+        if len0 + len1 != tref.desc.byte_len {
+            return Err(ModelError::Format(format!(
+                "Unexpected byte_len {} on {} (expected {})",
+                tref.desc.byte_len,
+                tref.desc.name,
+                len0 + len1
+            )));
+        }
+        let mut buf0 = DeviceBuffer::<u8>::alloc(len0)?;
+        let mut buf1 = DeviceBuffer::<u8>::alloc(len1)?;
+        let cap = staging.as_slice().len();
+        let file = tref.shard.file();
+        let base_off = tref.desc.abs_offset;
+        for (src_base, total, dst_buf) in [(0usize, len0, &mut buf0), (len0, len1, &mut buf1)] {
+            let mut off = 0usize;
+            while off < total {
+                let chunk = (total - off).min(cap);
+                file.read_exact_at(
+                    &mut staging.as_mut_slice()[..chunk],
+                    (base_off + src_base + off) as u64,
+                )?;
+                dst_buf.copy_chunk_from_host(off, &staging.as_slice()[..chunk], stream)?;
+                stream.synchronize()?;
+                off += chunk;
+            }
+        }
+        tref.advise_dontneed();
+        Ok((
+            Self {
+                buf: buf0,
+                qt: tref.desc.quant,
+                ne0,
+                ne1: rows0,
+            },
+            Self {
+                buf: buf1,
+                qt: tref.desc.quant,
+                ne0,
+                ne1: rows1,
+            },
+        ))
+    }
+
+    /// Upload a `[ne0, 2 * half_rows]` tensor with its two row halves swapped (`[rows1 | rows0]`).
+    /// Used to normalize `ssm_beta_alpha.weight` (`[beta | alpha]`) into `[alpha | beta]` layout.
+    pub fn upload_swapped_halves_staged(
+        tref: &TensorRef<'_>,
+        half_rows: usize,
+        staging: &mut PinnedHostBuffer<u8>,
+        stream: &HipStream,
+    ) -> Result<Self, ModelError> {
+        let ne0 = tref.desc.ne0();
+        let ne1 = tref.desc.ne1();
+        if ne1 != 2 * half_rows {
+            return Err(ModelError::Format(format!(
+                "Cannot swap halves on {} with ne1={ne1} (expected {})",
+                tref.desc.name,
+                2 * half_rows
+            )));
+        }
+        let half_len = half_rows * tref.desc.quant.row_bytes(ne0);
+        if 2 * half_len != tref.desc.byte_len {
+            return Err(ModelError::Format(format!(
+                "Unexpected byte_len {} on {}",
+                tref.desc.byte_len, tref.desc.name
+            )));
+        }
+        let mut buf = DeviceBuffer::<u8>::alloc(2 * half_len)?;
+        let cap = staging.as_slice().len();
+        let file = tref.shard.file();
+        let base_off = tref.desc.abs_offset;
+        for (src_off, dst_off) in [(half_len, 0usize), (0usize, half_len)] {
+            let mut off = 0usize;
+            while off < half_len {
+                let chunk = (half_len - off).min(cap);
+                file.read_exact_at(
+                    &mut staging.as_mut_slice()[..chunk],
+                    (base_off + src_off + off) as u64,
+                )?;
+                buf.copy_chunk_from_host(dst_off + off, &staging.as_slice()[..chunk], stream)?;
+                stream.synchronize()?;
+                off += chunk;
+            }
+        }
+        tref.advise_dontneed();
+        Ok(Self {
+            buf,
+            qt: tref.desc.quant,
+            ne0,
+            ne1,
+        })
+    }
+
+    /// Split a `[cols0 + cols1, n_rows]` tensor along `ne0` (block-aligned) into `[cols0, n_rows]` and `[cols1, n_rows]`.
+    pub fn upload_split_cols_staged(
+        tref: &TensorRef<'_>,
+        cols0: usize,
+        cols1: usize,
+        staging: &mut PinnedHostBuffer<u8>,
+        stream: &HipStream,
+    ) -> Result<(Self, Self), ModelError> {
+        let ne0 = tref.desc.ne0();
+        let ne1 = tref.desc.ne1();
+        let qt = tref.desc.quant;
+        let bs = qt.block_size();
+        if ne0 != cols0 + cols1 || cols0 % bs != 0 || cols1 % bs != 0 {
+            return Err(ModelError::Format(format!(
+                "Cannot split cols on {} ({ne0}) into {cols0} + {cols1} (block_size={bs})",
+                tref.desc.name
+            )));
+        }
+        let rb0 = qt.row_bytes(cols0);
+        let rb1 = qt.row_bytes(cols1);
+        let rb_tot = rb0 + rb1;
+        if ne1 * rb_tot != tref.desc.byte_len {
+            return Err(ModelError::Format(format!(
+                "Unexpected byte_len {} on {}",
+                tref.desc.byte_len, tref.desc.name
+            )));
+        }
+        let mut buf0 = DeviceBuffer::<u8>::alloc(ne1 * rb0)?;
+        let mut buf1 = DeviceBuffer::<u8>::alloc(ne1 * rb1)?;
+        let half_cap = staging.as_slice().len() / 2;
+        let batch_rows = (half_cap / rb_tot.max(1)).max(1);
+        let mut raw_buf = vec![0u8; batch_rows * rb_tot];
+        let file = tref.shard.file();
+        let base_off = tref.desc.abs_offset;
+        let mut r_done = 0usize;
+        while r_done < ne1 {
+            let cnt = (ne1 - r_done).min(batch_rows);
+            file.read_exact_at(
+                &mut raw_buf[..cnt * rb_tot],
+                (base_off + r_done * rb_tot) as u64,
+            )?;
+            {
+                let stg = staging.as_mut_slice();
+                let (dst0, dst1) = stg.split_at_mut(half_cap);
+                for r in 0..cnt {
+                    let src_r = &raw_buf[r * rb_tot..(r + 1) * rb_tot];
+                    dst0[r * rb0..(r + 1) * rb0].copy_from_slice(&src_r[..rb0]);
+                    dst1[r * rb1..(r + 1) * rb1].copy_from_slice(&src_r[rb0..]);
+                }
+            }
+            let stg = staging.as_slice();
+            buf0.copy_chunk_from_host(r_done * rb0, &stg[..cnt * rb0], stream)?;
+            buf1.copy_chunk_from_host(r_done * rb1, &stg[half_cap..half_cap + cnt * rb1], stream)?;
+            stream.synchronize()?;
+            r_done += cnt;
+        }
+        tref.advise_dontneed();
+        Ok((
+            Self {
+                buf: buf0,
+                qt,
+                ne0: cols0,
+                ne1,
+            },
+            Self {
+                buf: buf1,
+                qt,
+                ne0: cols1,
+                ne1,
+            },
+        ))
+    }
+
     /// Upload an F32 tensor after adding `+1.0f32` to every element (for raw unshifted HuggingFace norms in `mtp-q2_0.gguf`).
     pub fn upload_f32_plus_one(
         tref: &TensorRef<'_>,

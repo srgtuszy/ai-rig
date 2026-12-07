@@ -6,8 +6,8 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
-const PLE_CACHE_SLOTS: usize = 1 << 20; // 1M slots (~96 MiB raw IQ4_NL rows)
-const ROW_BYTES_IQ4_NL_160: usize = 90; // 160 / 32 * 18
+const PLE_CACHE_SLOTS: usize = 1 << 20; // 1M slots (~72–136 MiB raw quantized rows)
+const MAX_PLE_ROW_BYTES: usize = 512;
 
 /// Exact Qwen4Exp PLE 3-gram hash (matching llama-master qwen4exp.cpp).
 /// When `hp.compact_to_orig` is populated (vocabulary-carved models), maps compact token IDs back to
@@ -82,6 +82,7 @@ pub fn compute_ple_indices(hp: &Qwen4ExpHyperParams, tokens: &[u32], history_pre
 pub struct PleGatherer {
     shard_file: File,
     abs_base_offset: u64,
+    quant_type: QuantType,
     row_bytes: usize,
     row_u16s: usize,
     embd_dim: usize,
@@ -132,8 +133,12 @@ impl PleGatherer {
             let _ = libc::posix_fadvise(shard_file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
         }
         let embd_dim = tref.desc.ne0();
-        let row_bytes = tref.desc.quant.row_bytes(embd_dim);
-        debug_assert_eq!(row_bytes, ROW_BYTES_IQ4_NL_160);
+        let quant_type = tref.desc.quant;
+        let row_bytes = quant_type.row_bytes(embd_dim);
+        assert!(
+            row_bytes <= MAX_PLE_ROW_BYTES,
+            "PLE row_bytes {row_bytes} exceeds MAX_PLE_ROW_BYTES {MAX_PLE_ROW_BYTES}"
+        );
         assert_eq!(row_bytes % 2, 0, "PLE row_bytes must be even");
         let row_u16s = row_bytes / 2;
 
@@ -158,6 +163,7 @@ impl PleGatherer {
         Ok(Self {
             shard_file,
             abs_base_offset: tref.desc.abs_offset as u64,
+            quant_type,
             row_bytes,
             row_u16s,
             embd_dim,
@@ -204,7 +210,7 @@ impl PleGatherer {
             if (c0 & 1) == 0 && ((c0 >> 32) as u32) == tag0 {
                 let mut local_hits = 0u64;
                 let mut local_misses = 0u64;
-                let mut raw_u16 = [0u16; ROW_BYTES_IQ4_NL_160 / 2];
+                let mut raw_u16 = [0u16; MAX_PLE_ROW_BYTES / 2];
                 for (i, &ri) in row_indices.iter().enumerate() {
                     let row_idx = ri as usize;
                     assert!(row_idx < self.n_rows_total, "PLE row {row_idx} out of range");
@@ -218,7 +224,7 @@ impl PleGatherer {
                         std::slice::from_raw_parts(raw_u16_slice.as_ptr() as *const u8, row_bytes)
                     };
                     quant::dequantize_row(
-                        QuantType::IQ4_NL,
+                        self.quant_type,
                         raw_bytes,
                         &mut out[i * embd_dim..(i + 1) * embd_dim],
                     );
@@ -236,12 +242,13 @@ impl PleGatherer {
         let n_chunks = (pool.num_workers() + 1).min(n_rows);
         let chunk_size = n_rows.div_ceil(n_chunks);
 
+        let quant_type = self.quant_type;
         pool.dispatch(n_chunks, |chunk_idx| {
             let start = chunk_idx * chunk_size;
             let end = (start + chunk_size).min(n_rows);
             let mut local_hits = 0u64;
             let mut local_misses = 0u64;
-            let mut raw_u16 = [0u16; ROW_BYTES_IQ4_NL_160 / 2];
+            let mut raw_u16 = [0u16; MAX_PLE_ROW_BYTES / 2];
             for i in start..end {
                 let row_idx = row_indices[i] as usize;
                 assert!(row_idx < self.n_rows_total, "PLE row {row_idx} out of range");
@@ -260,7 +267,7 @@ impl PleGatherer {
                         embd_dim,
                     )
                 };
-                quant::dequantize_row(QuantType::IQ4_NL, raw_bytes, dst);
+                quant::dequantize_row(quant_type, raw_bytes, dst);
             }
             if local_hits > 0 {
                 self.hits.fetch_add(local_hits, Ordering::Relaxed);

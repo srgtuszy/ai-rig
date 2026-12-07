@@ -45,20 +45,34 @@ fn test_avx512_dots_and_ple_live_shard() {
     let pool = PinnedPool::default_ryzen7700();
 
     // Verify vec_dot (AVX-512 FMA) vs vec_dot_f32_ref across every real tensor quant type!
-    let checks = [
-        "blk.0.ffn_gate_exps.weight",  // IQ3_XXS
-        "blk.0.ffn_down_exps.weight",  // IQ4_NL
-        "blk.1.ffn_gate_exps.weight",  // IQ2_S
-        "blk.1.ffn_down_exps.weight",  // Q2_0
-        "blk.17.ffn_gate_exps.weight", // IQ3_S
-        "blk.3.attn_q.weight",         // IQ4_XS
-        "blk.0.attn_gate.weight",      // Q4_K
-        "blk.1.attn_qkv.weight",       // Q5_K
-        "output.weight",               // Q6_K
-        "blk.0.ssm_out.weight",        // Q8_0
-        "blk.0.hc_attn_down.weight",   // BF16
-        "blk.0.hc_attn_norm.weight",   // F32
-    ];
+    let checks: &[&str] = if hp.block_count == 40 {
+        &[
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+            "blk.1.attn_qkv_gate.weight",
+            "blk.3.attn_q.weight",
+            "output.weight",
+            "token_embd.weight",
+            "blk.0.ssm_out.weight",
+            "blk.0.hc_attn_down_inject.weight",
+            "blk.0.hc_attn_norm.weight",
+        ]
+    } else {
+        &[
+            "blk.0.ffn_gate_exps.weight",  // IQ3_XXS
+            "blk.0.ffn_down_exps.weight",  // IQ4_NL
+            "blk.1.ffn_gate_exps.weight",  // IQ2_S
+            "blk.1.ffn_down_exps.weight",  // Q2_0
+            "blk.17.ffn_gate_exps.weight", // IQ3_S
+            "blk.3.attn_q.weight",         // IQ4_XS
+            "blk.0.attn_gate.weight",      // Q4_K
+            "blk.1.attn_qkv.weight",       // Q5_K
+            "output.weight",               // Q6_K
+            "blk.0.ssm_out.weight",        // Q8_0
+            "blk.0.hc_attn_down.weight",   // BF16
+            "blk.0.hc_attn_norm.weight",   // F32
+        ]
+    };
 
     for tname in checks {
         let tref = model.req_tensor(tname).expect(tname);
@@ -108,8 +122,10 @@ fn test_avx512_dots_and_ple_live_shard() {
     }
 
     // Parallel GEMV test on blk.0.ffn_shexp (shared expert gate)
+    let n_embd = hp.n_embd;
+    let n_ff_exp = hp.n_ff_exp;
     let shexp_g = model.req_tensor("blk.0.ffn_gate_shexp.weight").unwrap();
-    let x_embd: Vec<f32> = (0..2560).map(|i| ((i as f32) * 0.01).sin()).collect();
+    let x_embd: Vec<f32> = (0..n_embd).map(|i| ((i as f32) * 0.01).sin()).collect();
     let mut gemv_out = vec![0.0f32; shexp_g.desc.ne1()];
     gemv_quant_row_major(
         shexp_g.desc.quant,
@@ -122,12 +138,13 @@ fn test_avx512_dots_and_ple_live_shard() {
     );
     assert!(gemv_out.iter().all(|v| v.is_finite()));
 
-    // Benchmark 10 routed experts of layer 0 on 7 pinned CPU cores (`moe_ffn_cpu`)
+    // Benchmark routed experts of layer 0 on 7 pinned CPU cores (`moe_ffn_cpu`)
     let g_exp = model.req_tensor("blk.0.ffn_gate_exps.weight").unwrap();
     let u_exp = model.req_tensor("blk.0.ffn_up_exps.weight").unwrap();
     let d_exp = model.req_tensor("blk.0.ffn_down_exps.weight").unwrap();
-    let mut moe_out = vec![0.0f32; 2560];
-    let exp_ids = [0, 3, 17, 42, 99, 128, 255, 311, 404, 511];
+    let mut moe_out = vec![0.0f32; n_embd];
+    let max_e = hp.expert_count - 1;
+    let exp_ids = [0, 3, 17, 42, 99, 128, 160.min(max_e), 192.min(max_e), 224.min(max_e), max_e];
     let exp_wts = [0.1f32; 10];
     let t0 = Instant::now();
     moe_ffn_cpu(
@@ -140,8 +157,8 @@ fn test_avx512_dots_and_ple_live_shard() {
         u_exp.as_bytes(),
         d_exp.desc.quant,
         d_exp.as_bytes(),
-        2560,
-        640,
+        n_embd,
+        n_ff_exp,
         &pool,
         &mut moe_out,
     );
@@ -162,8 +179,8 @@ fn test_avx512_dots_and_ple_live_shard() {
         u_exp.as_bytes(),
         d_exp.desc.quant,
         d_exp.as_bytes(),
-        2560,
-        640,
+        n_embd,
+        n_ff_exp,
         &pool,
         &mut moe_out,
     );
@@ -176,7 +193,7 @@ fn test_avx512_dots_and_ple_live_shard() {
     let x_batch = vec![x_embd.clone(); 4].concat();
     let ids_batch: Vec<i32> = (0..4).flat_map(|_| exp_ids.iter().map(|&i| i as i32)).collect();
     let wts_batch = vec![0.1f32; 40];
-    let mut batch_out = vec![0.0f32; 4 * 2560];
+    let mut batch_out = vec![0.0f32; 4 * n_embd];
     moe_ffn_cpu_batch(
         &x_batch,
         &ids_batch,
@@ -189,12 +206,12 @@ fn test_avx512_dots_and_ple_live_shard() {
         u_exp.as_bytes(),
         d_exp.desc.quant,
         d_exp.as_bytes(),
-        2560,
-        640,
+        n_embd,
+        n_ff_exp,
         &pool,
         &mut batch_out,
     );
-    let diff: f32 = batch_out[..2560]
+    let diff: f32 = batch_out[..n_embd]
         .iter()
         .zip(moe_out.iter())
         .map(|(a, b)| (a - b).abs())
@@ -210,7 +227,7 @@ fn test_avx512_dots_and_ple_live_shard() {
     let t2 = Instant::now();
     let vecs = ple.gather_token_ple_f32(&hp, &prompt_ids, &[], &pool);
     let cold_us = t2.elapsed().as_secs_f64() * 1e6;
-    assert_eq!(vecs.len(), prompt_ids.len() * 2560);
+    assert_eq!(vecs.len(), prompt_ids.len() * n_embd);
     assert!(vecs.iter().all(|v| v.is_finite()));
     let l2: f32 = vecs.iter().map(|v| v * v).sum::<f32>().sqrt();
     assert!(l2 > 0.0);
@@ -272,21 +289,24 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
     let g_exp = model.req_tensor("blk.0.ffn_gate_exps.weight").unwrap();
     let u_exp = model.req_tensor("blk.0.ffn_up_exps.weight").unwrap();
     let d_exp = model.req_tensor("blk.0.ffn_down_exps.weight").unwrap();
+    let n_embd = g_exp.desc.ne0();
+    let n_ff = g_exp.desc.ne1();
+    let n_exp = g_exp.desc.dims.get(2).copied().unwrap_or(512) as usize;
 
     // Even experts are mapped to GPU (>= 0), odd experts run on CPU (-1)
-    let exp_to_slot: Vec<i32> = (0..512).map(|e| if e % 2 == 0 { e / 2 } else { -1 }).collect();
-    let all_cpu = vec![-1i32; 512];
+    let exp_to_slot: Vec<i32> = (0..n_exp as i32).map(|e| if e % 2 == 0 { e / 2 } else { -1 }).collect();
+    let all_cpu = vec![-1i32; n_exp];
 
     for nt in [1usize, 5, 64] {
-        let mut x = vec![0.0f32; nt * 2560];
+        let mut x = vec![0.0f32; nt * n_embd];
         let mut ids = vec![0i32; nt * 10];
         let mut wts = vec![0.0f32; nt * 10];
         let mut odd_only_ids = Vec::with_capacity(nt * 10);
         let mut odd_only_wts = Vec::with_capacity(nt * 10);
 
         for t in 0..nt {
-            for d in 0..2560 {
-                x[t * 2560 + d] = (((t * 17 + d) as f32) * 0.011).sin();
+            for d in 0..n_embd {
+                x[t * n_embd + d] = (((t * 17 + d) as f32) * 0.011).sin();
             }
             for k in 0..10 {
                 // Mix even (GPU-resident) and odd (CPU-missed) experts; keep some shared misses across tokens
@@ -304,7 +324,7 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
             }
         }
 
-        let mut ref_out = vec![0.0f32; nt * 2560];
+        let mut ref_out = vec![0.0f32; nt * n_embd];
         moe_ffn_cpu_batch(
             &x,
             &odd_only_ids,
@@ -317,13 +337,13 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
             u_exp.as_bytes(),
             d_exp.desc.quant,
             d_exp.as_bytes(),
-            2560,
-            640,
+            n_embd,
+            n_ff,
             &pool,
             &mut ref_out,
         );
 
-        let mut missed_out = vec![999.0f32; nt * 2560];
+        let mut missed_out = vec![999.0f32; nt * n_embd];
         let count = moe_ffn_cpu_missed(
             &x,
             &ids,
@@ -337,8 +357,8 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
             u_exp.as_bytes(),
             d_exp.desc.quant,
             d_exp.as_bytes(),
-            2560,
-            640,
+            n_embd,
+            n_ff,
             &pool,
             &mut missed_out,
         );
@@ -357,7 +377,7 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
                 sparse_ids[k] = 0; // force token 0 to have 0 misses so sparse_pre branch executes too!
             }
         }
-        let mut baseline_out = vec![0.0f32; nt * 2560];
+        let mut baseline_out = vec![0.0f32; nt * n_embd];
         let b_cnt = moe_ffn_cpu_missed(
             &x,
             &sparse_ids,
@@ -371,20 +391,20 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
             u_exp.as_bytes(),
             d_exp.desc.quant,
             d_exp.as_bytes(),
-            2560,
-            640,
+            n_embd,
+            n_ff,
             &pool,
             &mut baseline_out,
         );
-        let g_eb = 640 * g_exp.desc.quant.row_bytes(2560);
-        let u_eb = 640 * u_exp.desc.quant.row_bytes(2560);
-        let d_eb = 2560 * d_exp.desc.quant.row_bytes(640);
+        let g_eb = n_ff * g_exp.desc.quant.row_bytes(n_embd);
+        let u_eb = n_ff * u_exp.desc.quant.row_bytes(n_embd);
+        let d_eb = n_embd * d_exp.desc.quant.row_bytes(n_ff);
         let mut cp_g = Vec::new();
         let mut cp_u = Vec::new();
         let mut cp_d = Vec::new();
-        let mut e2c = vec![-1i32; 512];
+        let mut e2c = vec![-1i32; n_exp];
         let mut ci = 0i32;
-        for ex in 0..512 {
+        for ex in 0..n_exp {
             if exp_to_slot[ex] < 0 {
                 cp_g.extend_from_slice(&g_exp.as_bytes()[ex * g_eb..(ex + 1) * g_eb]);
                 cp_u.extend_from_slice(&u_exp.as_bytes()[ex * u_eb..(ex + 1) * u_eb]);
@@ -394,8 +414,8 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
             }
         }
         let mut pre_q8: Vec<BlockQ8F> = Vec::new();
-        quantize_rows_q8(&x, nt, 2560, &mut pre_q8);
-        let mut ext_out = vec![0.0f32; nt * 2560];
+        quantize_rows_q8(&x, nt, n_embd, &mut pre_q8);
+        let mut ext_out = vec![0.0f32; nt * n_embd];
         let e_cnt = moe_ffn_cpu_missed_ext(
             &x,
             &sparse_ids,
@@ -409,8 +429,8 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
             u_exp.as_bytes(),
             d_exp.desc.quant,
             d_exp.as_bytes(),
-            2560,
-            640,
+            n_embd,
+            n_ff,
             &pool,
             &mut ext_out,
             Some(&pre_q8),
@@ -425,8 +445,8 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
         assert_eq!(ext_out, baseline_out, "ext bitwise mismatch at nt={nt}");
 
         // Check zero misses path
-        let all_gpu = vec![1i32; 512];
-        let mut zero_out = vec![123.0f32; nt * 2560];
+        let all_gpu = vec![1i32; n_exp];
+        let mut zero_out = vec![123.0f32; nt * n_embd];
         let zcount = moe_ffn_cpu_missed(
             &x,
             &ids,
@@ -440,8 +460,8 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
             u_exp.as_bytes(),
             d_exp.desc.quant,
             d_exp.as_bytes(),
-            2560,
-            640,
+            n_embd,
+            n_ff,
             &pool,
             &mut zero_out,
         );
@@ -451,10 +471,10 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
     }
 
     // Benchmark 1 cold miss with all 7 cores vs warm 1-token full CPU MoE
-    let x1: Vec<f32> = (0..2560).map(|i| ((i as f32) * 0.01).sin()).collect();
+    let x1: Vec<f32> = (0..n_embd).map(|i| ((i as f32) * 0.01).sin()).collect();
     let ids1 = [1i32, 2, 4, 6, 8, 10, 12, 14, 16, 18]; // only 1 missed expert!
     let wts1 = [0.1f32; 10];
-    let mut o1 = vec![0.0f32; 2560];
+    let mut o1 = vec![0.0f32; n_embd];
     let t0 = Instant::now();
     for _ in 0..10 {
         let c = moe_ffn_cpu_missed(
@@ -470,8 +490,8 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
             u_exp.as_bytes(),
             d_exp.desc.quant,
             d_exp.as_bytes(),
-            2560,
-            640,
+            n_embd,
+            n_ff,
             &pool,
             &mut o1,
         );
@@ -484,15 +504,15 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
 
     // Verify moe_ffn_cpu_sparse_compact exact parity vs moe_ffn_cpu_missed_ext
     let mut is_cpu_exp = [false; 512];
-    let mut e2s_sub = [0i32; 512];
-    for e in 0..512 {
+    let mut e2s_sub = vec![0i32; n_exp];
+    for e in 0..n_exp {
         if e % 2 != 0 {
             is_cpu_exp[e] = true;
             e2s_sub[e] = -1;
         }
     }
     let nt_sp = 64usize;
-    let x_sp: Vec<f32> = (0..nt_sp * 2560).map(|i| ((i as f32) * 0.013).sin()).collect();
+    let x_sp: Vec<f32> = (0..nt_sp * n_embd).map(|i| ((i as f32) * 0.013).sin()).collect();
     let mut ids_sp = vec![0i32; nt_sp * 10];
     let mut wts_sp = vec![0.0f32; nt_sp * 10];
     for t in 0..nt_sp {
@@ -502,7 +522,7 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
             wts_sp[t * 10 + k] = 0.04 + 0.01 * (k as f32);
         }
     }
-    let mut ref_sp = vec![0.0f32; nt_sp * 2560];
+    let mut ref_sp = vec![0.0f32; nt_sp * n_embd];
     moe_ffn_cpu_missed_ext(
         &x_sp,
         &ids_sp,
@@ -516,15 +536,15 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
         u_exp.as_bytes(),
         d_exp.desc.quant,
         d_exp.as_bytes(),
-        2560,
-        640,
+        n_embd,
+        n_ff,
         &pool,
         &mut ref_sp,
         None,
         None,
     );
     let mut out_tok_ids = vec![-1i32; nt_sp];
-    let mut out_rows = vec![0.0f32; nt_sp * 2560];
+    let mut out_rows = vec![0.0f32; nt_sp * n_embd];
     let n_act_rows = moe_ffn_cpu_sparse_compact(
         &x_sp,
         &ids_sp,
@@ -538,18 +558,18 @@ fn test_expert_rank_table_and_moe_ffn_cpu_missed() {
         u_exp.as_bytes(),
         d_exp.desc.quant,
         d_exp.as_bytes(),
-        2560,
-        640,
+        n_embd,
+        n_ff,
         &pool,
         &mut out_tok_ids,
         &mut out_rows,
     );
     assert!(n_act_rows > 0 && n_act_rows < nt_sp);
-    let mut expanded = vec![0.0f32; nt_sp * 2560];
+    let mut expanded = vec![0.0f32; nt_sp * n_embd];
     for r in 0..n_act_rows {
         let tok = out_tok_ids[r] as usize;
-        expanded[tok * 2560..(tok + 1) * 2560]
-            .copy_from_slice(&out_rows[r * 2560..(r + 1) * 2560]);
+        expanded[tok * n_embd..(tok + 1) * n_embd]
+            .copy_from_slice(&out_rows[r * n_embd..(r + 1) * n_embd]);
     }
     let sp_diff = ref_sp
         .iter()

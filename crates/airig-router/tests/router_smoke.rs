@@ -3,8 +3,8 @@ use airig_router::glm_chat::{
     format_glm5_prompt,
 };
 use airig_router::qwen_chat::{
-    ParsedDelta, QwenStreamParser, extract_qwen_options, format_qwen38_prompt,
-    is_rich_openai_request,
+    ParsedDelta, QwenStreamParser, extract_qwen_options, extract_qwen_options_for_model,
+    format_qwen4_fork_delta, format_qwen4_prompt, format_qwen38_prompt, is_rich_openai_request,
 };
 use airig_router::{ColabCircuitBreaker, SwarmConfig};
 use serde_json::json;
@@ -15,6 +15,28 @@ fn test_nodes_toml_and_colab_circuit_breaker() {
         .expect("parse config/nodes.toml");
     assert_eq!(cfg.gateway.listen, "127.0.0.1:8091");
     assert_eq!(cfg.gateway.max_concurrent_prefill, 1);
+    assert_eq!(
+        cfg.gateway.default_model,
+        "qwen4-35b-a3b-abliterated-q5_k_xl"
+    );
+    assert_eq!(cfg.models.len(), 3);
+    let q4 = cfg
+        .find_local_model("qwen4-35b-a3b")
+        .expect("resolve qwen4 alias");
+    assert_eq!(q4.id, "qwen4-35b-a3b-abliterated-q5_k_xl");
+    assert_eq!(q4.shards.len(), 2);
+    assert!(q4.mtp_path.is_none());
+    let q38 = cfg
+        .find_local_model("qwen3.8-flash-next+repo:rust")
+        .expect("resolve qwen3.8 alias with adapter suffix");
+    assert_eq!(q38.id, "qwen3.8-flash-next-abliterated-iq3_s");
+    assert_eq!(q38.shards.len(), 2);
+    assert!(q38.mtp_path.is_some());
+    let glm = cfg
+        .find_local_model("glm-5.3-flash")
+        .expect("resolve glm5 alias");
+    assert_eq!(glm.id, "huihui-glm-5.3-flash-abliterated-iq2");
+    assert_eq!(glm.shards.len(), 2);
     assert_eq!(cfg.nodes.len(), 5);
     assert!(cfg.nodes[0].enabled);
     assert_eq!(cfg.nodes[0].id, "local-r9700-0");
@@ -320,4 +342,121 @@ fn test_glm5_effort_and_nothink_formatting() {
 
     let grammar_opts = extract_glm_options(&json!({"messages": msgs}), true);
     assert!(!grammar_opts.enable_thinking);
+}
+
+#[test]
+fn test_qwen4_prompt_and_stream_parser_roundtrip() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "Read a file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["path"]
+            }
+        }
+    })];
+
+    let turn1_req = json!({
+        "messages": [
+            {"role": "system", "content": "You are Pi."},
+            {"role": "user", "content": [{"type": "text", "text": "Inspect Cargo.toml lines 1-15."}]}
+        ],
+        "tools": tools
+    });
+    let opts = extract_qwen_options_for_model(&turn1_req, false, true);
+    assert!(opts.enable_thinking);
+    assert_eq!(opts.reasoning_effort, "high");
+
+    let turn1_prompt =
+        format_qwen4_prompt(turn1_req["messages"].as_array().unwrap(), &opts, true);
+    assert!(turn1_prompt.starts_with("<|im_start|>system\nReasoning effort is set to high.\n\n# Tools"));
+    assert!(turn1_prompt.contains("<|im_start|>system\nYou are Pi.<|im_end|>\n"));
+    assert!(turn1_prompt.contains("<|im_start|>user\nInspect Cargo.toml lines 1-15.<|im_end|>\n"));
+    assert!(turn1_prompt.ends_with("<|im_start|>assistant\n<think>"));
+
+    let raw_turn1_output = "Need to read Cargo.toml.</think><tool_call>\n<function=read>\n<parameter=path>\nCargo.toml\n</parameter>\n<parameter=offset>\n1\n</parameter>\n<parameter=limit>\n15\n</parameter>\n</function>\n</tool_call>";
+
+    let mut parser = QwenStreamParser::new(true, &opts.tools, 77);
+    let mut deltas = Vec::new();
+    for chunk in raw_turn1_output.as_bytes().chunks(3) {
+        deltas.extend(parser.push(std::str::from_utf8(chunk).unwrap()));
+    }
+    deltas.extend(parser.finish());
+
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut tcs = Vec::new();
+    for d in deltas {
+        match d {
+            ParsedDelta::Reasoning(r) => reasoning.push_str(&r),
+            ParsedDelta::Content(c) => content.push_str(&c),
+            ParsedDelta::ToolCall(tc) => tcs.push(tc),
+        }
+    }
+    assert_eq!(reasoning, "Need to read Cargo.toml.");
+    assert_eq!(content, "");
+    assert_eq!(tcs.len(), 1);
+    assert_eq!(tcs[0].name, "read");
+    assert_eq!(
+        tcs[0].arguments,
+        r#"{"path":"Cargo.toml","offset":1,"limit":15}"#
+    );
+
+    let turn2_messages = vec![
+        json!({"role": "system", "content": "You are Pi."}),
+        json!({"role": "user", "content": [{"type": "text", "text": "Inspect Cargo.toml lines 1-15."}]}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": reasoning,
+            "tool_calls": [{
+                "id": tcs[0].id,
+                "type": "function",
+                "function": {
+                    "name": tcs[0].name,
+                    "arguments": tcs[0].arguments
+                }
+            }]
+        }),
+        json!({"role": "tool", "tool_call_id": tcs[0].id, "content": "[workspace]\nedition = \"2024\""}),
+    ];
+    let turn2_prompt = format_qwen4_prompt(&turn2_messages, &opts, true);
+    let expected_prefix = format!("{turn1_prompt}{raw_turn1_output}");
+    assert!(
+        turn2_prompt.starts_with(&expected_prefix),
+        "Qwen 4 Turn 2 prompt must be a strict byte-for-byte prefix extension of Turn 1"
+    );
+    assert!(turn2_prompt.contains("<|im_start|>tool\n[workspace]\nedition = \"2024\"\n<|im_end|>\n"));
+
+    let gram_opts = extract_qwen_options_for_model(
+        &json!({"messages": [{"role": "user", "content": "Return JSON."}]}),
+        true,
+        true,
+    );
+    assert!(!gram_opts.enable_thinking);
+    assert_eq!(gram_opts.reasoning_effort, "off");
+    let gram_prompt = format_qwen4_prompt(
+        &[json!({"role": "user", "content": "Return JSON."})],
+        &gram_opts,
+        true,
+    );
+    assert!(gram_prompt.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"));
+    assert!(gram_prompt.ends_with("<|im_start|>assistant\n<think></think>"));
+
+    let fork_delta = format_qwen4_fork_delta(
+        &[json!({"role": "user", "content": "Worker task."})],
+        &gram_opts,
+        true,
+    );
+    assert_eq!(
+        fork_delta,
+        "<|im_start|>user\nWorker task.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    );
 }

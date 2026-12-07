@@ -3,5 +3,5 @@ pub mod glm_chat;
 pub mod qwen_chat;
 pub mod server;
 
-pub use config::{ColabCircuitBreaker, GatewayConfig, NodeConfig, SwarmConfig};
-pub use server::{RouterHandle, serve};
+pub use config::{ColabCircuitBreaker, GatewayConfig, LocalModelConfig, NodeConfig, SwarmConfig};
+pub use server::{RouterHandle, build_engine_config_for_model, serve, serve_with_base_config};

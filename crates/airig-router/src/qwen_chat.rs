@@ -68,25 +68,49 @@ pub fn is_rich_openai_request(req: &Value) -> bool {
 }
 
 pub fn extract_qwen_options(req: &Value) -> QwenPromptOptions {
+    extract_qwen_options_for_model(req, false, false)
+}
+
+pub fn extract_qwen_options_for_model(
+    req: &Value,
+    has_grammar: bool,
+    is_qwen4: bool,
+) -> QwenPromptOptions {
     let kwargs = req.get("chat_template_kwargs");
-    let enable_thinking = req
+    let explicit_enable = req
         .get("enable_thinking")
         .or_else(|| kwargs.and_then(|k| k.get("enable_thinking")))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+        .or_else(|| req.pointer("/extra_body/enable_thinking"))
+        .or_else(|| req.pointer("/extra_body/chat_template_kwargs/enable_thinking"))
+        .and_then(|v| v.as_bool());
 
-    let raw_effort = req
+    let default_effort = if is_qwen4 { "high" } else { "xhigh" };
+    let raw_effort_opt = req
         .get("reasoning_effort")
+        .or_else(|| req.pointer("/reasoning/effort"))
+        .or_else(|| req.pointer("/extra_body/reasoning_effort"))
         .or_else(|| kwargs.and_then(|k| k.get("reasoning_effort")))
-        .and_then(|v| v.as_str())
-        .unwrap_or("xhigh")
+        .or_else(|| req.pointer("/extra_body/chat_template_kwargs/reasoning_effort"))
+        .and_then(|v| v.as_str());
+    let raw_effort = raw_effort_opt
+        .unwrap_or(default_effort)
         .trim()
         .to_ascii_lowercase();
-    let reasoning_effort = match raw_effort.as_str() {
-        "low" | "minimal" => "low".to_owned(),
-        "medium" => "medium".to_owned(),
-        "high" | "xhigh" | "" => "xhigh".to_owned(),
-        _ => "xhigh".to_owned(),
+    let enable_thinking = match explicit_enable {
+        Some(b) => b,
+        None => raw_effort != "off" && raw_effort != "none" && !has_grammar,
+    };
+    let reasoning_effort = if !enable_thinking {
+        "off".to_owned()
+    } else {
+        match raw_effort.as_str() {
+            "low" | "minimal" => "low".to_owned(),
+            "medium" => if is_qwen4 { "high" } else { "medium" }.to_owned(),
+            "high" => "high".to_owned(),
+            "xhigh" => "xhigh".to_owned(),
+            "" => default_effort.to_owned(),
+            _ => default_effort.to_owned(),
+        }
     };
 
     let preserve_thinking = req
@@ -95,11 +119,18 @@ pub fn extract_qwen_options(req: &Value) -> QwenPromptOptions {
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let tools = req
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let tool_choice_none = req
+        .get("tool_choice")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("none"));
+    let tools = if tool_choice_none {
+        Vec::new()
+    } else {
+        req.get("tools")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
 
     QwenPromptOptions {
         enable_thinking,
@@ -125,9 +156,21 @@ pub fn render_message_text(content: &Value) -> String {
                 {
                     out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
                 } else if item.get("video").is_some()
-                    || item.get("type").and_then(|v| v.as_str()) == Some("video")
+                    || item.get("video_url").is_some()
+                    || matches!(
+                        item.get("type").and_then(|v| v.as_str()),
+                        Some("video" | "video_url")
+                    )
                 {
                     out.push_str("<|vision_start|><|video_pad|><|vision_end|>");
+                } else if item.get("audio").is_some()
+                    || item.get("audio_url").is_some()
+                    || matches!(
+                        item.get("type").and_then(|v| v.as_str()),
+                        Some("audio" | "audio_url")
+                    )
+                {
+                    out.push_str("<|audio_start|><|audio_pad|><|audio_end|>");
                 }
             }
             out
@@ -384,6 +427,179 @@ pub fn format_qwen38_prompt(
         }
     }
 
+    out
+}
+
+const QWEN4_TOOL_CALL_FOOTER: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+
+/// Exact Rust implementation of the `Qwen4-35B-A3B` GGUF `tokenizer.chat_template`.
+pub fn format_qwen4_prompt(
+    messages: &[Value],
+    opts: &QwenPromptOptions,
+    add_generation_prompt: bool,
+) -> String {
+    let effort = if !opts.enable_thinking || opts.reasoning_effort == "off" {
+        "off"
+    } else {
+        match opts.reasoning_effort.as_str() {
+            "low" | "minimal" => "low",
+            "high" | "medium" => "high",
+            "xhigh" => "xhigh",
+            _ => "high",
+        }
+    };
+
+    let mut out = String::with_capacity(4096);
+    out.push_str("<|im_start|>system\nReasoning effort is set to ");
+    out.push_str(effort);
+    out.push('.');
+    if !opts.tools.is_empty() {
+        out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for tool in &opts.tools {
+            if tool.get("type").and_then(|v| v.as_str()) == Some("function")
+                && tool.get("function").is_some()
+            {
+                out.push_str(&tool.to_string());
+            } else if let Some(f) = tool.get("function") {
+                out.push_str(&json!({"type": "function", "function": f}).to_string());
+            } else {
+                out.push_str(&json!({"type": "function", "function": tool}).to_string());
+            }
+            out.push('\n');
+        }
+        out.push_str(QWEN4_TOOL_CALL_FOOTER);
+    }
+    out.push_str("<|im_end|>\n");
+
+    let mut last_user: isize = -1;
+    if !opts.preserve_thinking {
+        for (idx, msg) in messages.iter().enumerate() {
+            if msg.get("role").and_then(|v| v.as_str()) == Some("user") {
+                last_user = idx as isize;
+            }
+        }
+    }
+
+    for (idx, msg) in messages.iter().enumerate() {
+        let raw_role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+        let role = if raw_role == "developer" {
+            "system"
+        } else {
+            raw_role
+        };
+        let content_raw = render_message_text(msg.get("content").unwrap_or(&Value::Null));
+
+        match role {
+            "system" | "user" => {
+                out.push_str("<|im_start|>");
+                out.push_str(role);
+                out.push('\n');
+                out.push_str(&content_raw);
+                out.push_str("<|im_end|>\n");
+            }
+            "assistant" => {
+                let reasoning = if !opts.preserve_thinking && (idx as isize) < last_user {
+                    ""
+                } else {
+                    msg.get("reasoning_content")
+                        .or_else(|| msg.get("reasoning"))
+                        .or_else(|| msg.get("reasoning_text"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                };
+                let content = content_raw.trim();
+                out.push_str("<|im_start|>assistant\n<think>");
+                out.push_str(reasoning);
+                out.push_str("</think>");
+                out.push_str(content);
+
+                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let func = tc.get("function").unwrap_or(tc);
+                        let Some(name) = func.get("name").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        out.push_str("<tool_call>\n<function=");
+                        out.push_str(name);
+                        out.push_str(">\n");
+                        let arg_pairs: Vec<(String, Value)> = match func.get("arguments") {
+                            Some(Value::String(s)) => {
+                                parse_ordered_json_object_str(s).unwrap_or_default()
+                            }
+                            Some(Value::Object(map)) => {
+                                map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        for (arg_name, arg_val) in arg_pairs {
+                            out.push_str("<parameter=");
+                            out.push_str(&arg_name);
+                            out.push_str(">\n");
+                            match arg_val {
+                                Value::String(s) => out.push_str(&s),
+                                other => out.push_str(&other.to_string()),
+                            }
+                            out.push_str("\n</parameter>\n");
+                        }
+                        out.push_str("</function>\n</tool_call>");
+                    }
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            "tool" => {
+                out.push_str("<|im_start|>tool\n");
+                out.push_str(&content_raw);
+                out.push_str("\n<|im_end|>\n");
+            }
+            _ => {
+                out.push_str("<|im_start|>user\n");
+                out.push_str(&content_raw);
+                out.push_str("<|im_end|>\n");
+            }
+        }
+    }
+
+    if add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n<think>");
+        if effort == "off" {
+            out.push_str("</think>");
+        }
+    }
+
+    out
+}
+
+/// Format only the single-message fork delta for Qwen 4 (without duplicating the leading system header).
+pub fn format_qwen4_fork_delta(
+    messages: &[Value],
+    opts: &QwenPromptOptions,
+    add_generation_prompt: bool,
+) -> String {
+    let mut out = String::with_capacity(512);
+    for msg in messages {
+        let raw_role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+        let role = if raw_role == "developer" {
+            "system"
+        } else {
+            raw_role
+        };
+        let content_raw = render_message_text(msg.get("content").unwrap_or(&Value::Null));
+        out.push_str("<|im_start|>");
+        out.push_str(role);
+        out.push('\n');
+        out.push_str(&content_raw);
+        if role == "tool" {
+            out.push('\n');
+        }
+        out.push_str("<|im_end|>\n");
+    }
+    if add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n<think>");
+        if !opts.enable_thinking || opts.reasoning_effort == "off" {
+            out.push_str("</think>");
+        }
+    }
     out
 }
 

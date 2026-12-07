@@ -42,7 +42,7 @@ fn target_merge_quant(src_qt: QuantType) -> QuantType {
         }
         QuantType::IQ3_XXS | QuantType::Q3_K => QuantType::IQ3_S,
         QuantType::IQ4_XS => QuantType::Q4_K,
-        QuantType::Q5_K | QuantType::Q6_K => QuantType::Q8_0,
+        QuantType::Q5_1 | QuantType::Q5_K | QuantType::Q6_K => QuantType::Q8_0,
     }
 }
 
