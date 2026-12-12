@@ -20,6 +20,7 @@ import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
 import { ensurePiGitignore } from "./offload.ts";
+import { readWorkingState } from "./state_ledger.ts";
 import {
 	computeSubagentBudget,
 	AIRIG_MAX_ACTIVE_SLOTS,
@@ -289,6 +290,23 @@ function resolveAgent(defaultCwd: string, scope: AgentScope, name: string, built
 	};
 }
 
+export function buildSubagentTaskPrompt(cwd: string, task: string): string {
+	const state = readWorkingState(cwd);
+	if (!state) return `Task: ${task}`;
+	return `<parent_working_state>\n${state}\n</parent_working_state>\n\nTask: ${task}`;
+}
+
+export function defaultChildMaxBurstTurns(agentName: string): string {
+	switch (agentName) {
+		case "analyst":
+		case "mcp-analyst":
+		case "worker":
+			return "30";
+		default:
+			return "20";
+	}
+}
+
 async function runSingleAgent(
 	dispatchDefaults: DispatchDefaults,
 	resolvedAgent: ResolvedAgent,
@@ -380,7 +398,7 @@ async function runSingleAgent(
 			args.push("--append-system-prompt", tmpPromptPath);
 		}
 
-		args.push(`Task: ${task}`);
+		args.push(buildSubagentTaskPrompt(resolvedAgent.cwd, task));
 		emitUpdate();
 
 		let wasAborted = false;
@@ -388,6 +406,8 @@ async function runSingleAgent(
 			...process.env,
 			PI_AIRIG_SUBAGENT: "1",
 			PI_AIRIG_SESSION_ID: childSessionId,
+			PI_AIRIG_MAX_BURST_TURNS:
+				process.env.PI_AIRIG_CHILD_MAX_BURST_TURNS ?? defaultChildMaxBurstTurns(agent.name),
 			...(agent.ephemeral ? { PI_AIRIG_EPHEMERAL: "1" } : {}),
 		};
 
@@ -532,7 +552,7 @@ async function runSingleAgent(
 }
 
 const TaskItem = Type.Object({
-	agent: Type.String({ description: "Name of the agent (scout, analyst, reviewer, worker)" }),
+	agent: Type.String({ description: "Agent role (scout, researcher, runner, analyst, mcp-analyst, reviewer, worker)" }),
 	task: Type.String({ description: "Self-contained task instructions for this subagent" }),
 	cwd: Type.Optional(Type.String({ description: "Working directory for this subagent" })),
 });
@@ -555,7 +575,7 @@ const SubagentParams = Type.Object({
 	task: Type.Optional(Type.String({ description: "Task description (single mode)" })),
 	tasks: Type.Optional(
 		Type.Array(TaskItem, {
-			description: "Parallel tasks (best for 2-4 disjoint read-only scout/analyst tasks on AI-Rig's 4-slot GPU batcher)",
+			description: "Parallel tasks (best for 2-4 disjoint read-only scout/analyst/researcher tasks on AI-Rig's 4-slot GPU batcher)",
 		}),
 	),
 	chain: Type.Optional(
@@ -575,17 +595,364 @@ const SubagentParams = Type.Object({
 	cwd: Type.Optional(Type.String({ description: "Working directory (single mode)" })),
 });
 
+const DelegateResearchParams = Type.Object({
+	query: Type.String({ description: "Research query or documentation question to investigate" }),
+	focus: Type.Optional(Type.String({ description: "Optional constraints, target versions, or sub-questions" })),
+});
+
+const DelegateReconParams = Type.Object({
+	tasks: Type.Array(
+		Type.Object({
+			focus: Type.String({ description: "Specific slice or hypothesis to inspect" }),
+			paths: Type.Optional(Type.String({ description: "Optional paths or globs to check" })),
+			deep: Type.Optional(Type.Boolean({ description: "Set true to use analyst (medium thinking) instead of scout" })),
+		}),
+		{
+			minItems: 1,
+			maxItems: 4,
+			description: "1-4 disjoint codebase recon tasks executed in parallel across AI-Rig GPU slots",
+		},
+	),
+});
+
+const RunIsolatedParams = Type.Object({
+	goal: Type.String({ description: "Noisy CLI, log, runtime, or external-tool task to run in isolation" }),
+	hints: Type.Optional(Type.String({ description: "Optional command clues, file paths, or constraints" })),
+	allow_mcp: Type.Optional(Type.Boolean({ description: "Set true to enable configured MCP servers via mcp-analyst" })),
+});
+
 type TaskItemInput = Static<typeof TaskItem>;
 type ChainItemInput = Static<typeof ChainItem>;
 
+function makeSubagentDetails(
+	mode: "single" | "parallel" | "chain",
+	forceError = false,
+	budgetDecision?: SubagentBudgetDecision,
+) {
+	return (results: SingleResult[]): SubagentDetails => ({
+		mode,
+		results,
+		isError: forceError || results.some(isFailedResult),
+		budgetDecision,
+	});
+}
+
+async function executeSingleSubagent(params: {
+	dispatchDefaults: DispatchDefaults;
+	resolved: ResolvedAgent;
+	agentName: string;
+	task: string;
+	cwd: string;
+	signal: AbortSignal | undefined;
+	onUpdate: ((partial: AgentToolResult<SubagentDetails>) => void) | undefined;
+}): Promise<AgentToolResult<SubagentDetails>> {
+	const makeSingle = makeSubagentDetails("single");
+	const res = await runSingleAgent(
+		params.dispatchDefaults,
+		params.resolved,
+		params.agentName,
+		params.task,
+		undefined,
+		params.signal,
+		params.onUpdate,
+		makeSingle,
+	);
+	if (isFailedResult(res)) {
+		return {
+			content: [{ type: "text", text: truncateModelOutput(`Agent ${res.stopReason || res.status}: ${getResultOutput(res)}`) }],
+			details: makeSingle([res]),
+		};
+	}
+	return {
+		content: [
+			{
+				type: "text",
+				text: truncateModelOutput(capSubagentOutput(getFinalOutput(res.messages) || "(no output)", params.cwd, params.agentName)),
+			},
+		],
+		details: makeSingle([res]),
+	};
+}
+
+async function executeParallelSubagents(params: {
+	dispatchDefaults: DispatchDefaults;
+	tasks: TaskItemInput[];
+	resolvedTasks: ResolvedAgent[];
+	requestedConcurrency?: number;
+	cwd: string;
+	baseUrl?: string;
+	signal: AbortSignal | undefined;
+	onUpdate: ((partial: AgentToolResult<SubagentDetails>) => void) | undefined;
+	uiNotify?: (msg: string, level: "info" | "warning" | "error") => void;
+}): Promise<AgentToolResult<SubagentDetails>> {
+	if (params.tasks.length > MAX_PARALLEL_TASKS) {
+		return {
+			content: [{ type: "text", text: `Too many parallel tasks (${params.tasks.length}). Max is ${MAX_PARALLEL_TASKS}.` }],
+			details: makeSubagentDetails("parallel", true)([]),
+		};
+	}
+
+	const requestedConc =
+		params.requestedConcurrency ??
+		(Number.parseInt(process.env.PI_SUBAGENT_CONCURRENCY ?? "", 10) || DEFAULT_PARALLEL_CONCURRENCY);
+	const telemetry = await pollAiRigTelemetry({ baseUrl: params.baseUrl });
+	let budget = computeSubagentBudget({
+		requestedConcurrency: requestedConc,
+		taskCount: params.tasks.length,
+		telemetry,
+	});
+
+	const distinctLocalModels = new Set<string>();
+	for (const r of params.resolvedTasks) {
+		const m = r.agent?.model ?? params.dispatchDefaults.model;
+		if (m && (m.startsWith("ai-rig/") || !m.includes("/"))) {
+			distinctLocalModels.add(m.replace(/^ai-rig\//, "").split("+")[0]);
+		}
+	}
+	if (distinctLocalModels.size > 1 && budget.effectiveConcurrency > 1) {
+		budget = {
+			...budget,
+			effectiveConcurrency: 1,
+			throttled: true,
+			reason: `Clamped parallel subagents ${budget.requestedConcurrency} -> 1 (distinct local AI-Rig models [${Array.from(distinctLocalModels).join(", ")}] serialized to avoid single-GPU VRAM hot-swap thrashing)`,
+		};
+	}
+
+	if (budget.throttled && params.uiNotify && budget.reason) {
+		params.uiNotify(`pi-ai-rig: ${budget.reason}`, "warning");
+	}
+
+	const allResults: SingleResult[] = params.tasks.map((t) => ({
+		agent: t.agent,
+		agentSource: "unknown",
+		task: t.task,
+		status: "pending",
+		exitCode: null,
+		messages: [],
+		stderr: "",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
+	}));
+
+	const emitParallelUpdate = () => {
+		if (!params.onUpdate) return;
+		const running = allResults.filter((r) => r.status === "running").length;
+		const pending = allResults.filter((r) => r.status === "pending").length;
+		const done = allResults.length - running - pending;
+		params.onUpdate({
+			content: [
+				{
+					type: "text",
+					text: `Parallel (slots=${budget.effectiveConcurrency}): ${done}/${allResults.length} done, ${running} running, ${pending} pending...`,
+				},
+			],
+			details: makeSubagentDetails("parallel", false, budget)([...allResults]),
+		});
+	};
+
+	const results = await mapWithConcurrencyLimit(
+		params.tasks,
+		budget.effectiveConcurrency,
+		async (t: TaskItemInput, idx: number) => {
+			const res = await runSingleAgent(
+				params.dispatchDefaults,
+				params.resolvedTasks[idx],
+				t.agent,
+				t.task,
+				undefined,
+				params.signal,
+				(partial: AgentToolResult<SubagentDetails>) => {
+					if (partial.details?.results[0]) {
+						allResults[idx] = partial.details.results[0];
+						emitParallelUpdate();
+					}
+				},
+				makeSubagentDetails("parallel", false, budget),
+			);
+			allResults[idx] = res;
+			emitParallelUpdate();
+			return res;
+		},
+	);
+
+	const successCount = results.filter((r) => !isFailedResult(r)).length;
+	const budgetHeader = budget.throttled && budget.reason ? `> AI-Rig backpressure: ${budget.reason}\n\n` : "";
+	const summaries = results.map((r) => {
+		const out = capSubagentOutput(getResultOutput(r), params.cwd, r.agent);
+		return `### [${r.agent}] ${r.status}\n\n${out}`;
+	});
+
+	return {
+		content: [
+			{
+				type: "text",
+				text: `${budgetHeader}Parallel: ${successCount}/${results.length} succeeded (slots=${budget.effectiveConcurrency})\n\n${summaries.join("\n\n---\n\n")}`,
+			},
+		],
+		details: makeSubagentDetails("parallel", false, budget)(results),
+	};
+}
+
+function renderSubagentResult(
+	result: AgentToolResult<SubagentDetails>,
+	{ expanded }: { expanded: boolean },
+	theme: { fg: (color: ThemeColor, text: string) => string; bold: (text: string) => string },
+) {
+	const details = result.details;
+	if (!details || details.results.length === 0) {
+		const first = result.content[0];
+		return new Text(first?.type === "text" ? first.text : "(no output)", 0, 0);
+	}
+	const mdTheme = getMarkdownTheme();
+	const iconOf = (r: SingleResult) =>
+		r.status === "pending" || r.status === "running"
+			? theme.fg("warning", "⏳")
+			: isFailedResult(r)
+				? theme.fg("error", "✗")
+				: theme.fg("success", "✓");
+
+	const renderItems = (items: DisplayItem[], limit?: number) => {
+		const slice = limit ? items.slice(-limit) : items;
+		return slice
+			.map((it) =>
+				it.type === "text"
+					? theme.fg("toolOutput", expanded ? it.text : it.text.split("\n").slice(0, 3).join("\n"))
+					: `${theme.fg("muted", "→ ")}${formatToolCall(it.name, it.args, theme.fg.bind(theme))}`,
+			)
+			.join("\n");
+	};
+
+	if (details.mode === "single" && details.results.length === 1) {
+		const r = details.results[0];
+		const items = getDisplayItems(r.messages);
+		const usageStr = formatUsageStats(r.usage, r.model);
+		if (expanded) {
+			const c = new Container();
+			c.addChild(new Text(`${iconOf(r)} ${theme.fg("toolTitle", theme.bold(r.agent))} (${r.agentSource})`, 0, 0));
+			const finalOut = getFinalOutput(r.messages);
+			if (finalOut) {
+				c.addChild(new Spacer(1));
+				c.addChild(new Markdown(finalOut.trim(), 0, 0, mdTheme));
+			}
+			if (usageStr) c.addChild(new Text(theme.fg("dim", usageStr), 0, 0));
+			return c;
+		}
+		let text = `${iconOf(r)} ${theme.fg("toolTitle", theme.bold(r.agent))} (${r.agentSource})`;
+		if (items.length > 0) text += `\n${renderItems(items, COLLAPSED_ITEM_COUNT)}`;
+		if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
+		return new Text(text, 0, 0);
+	}
+
+	const budgetBadge = details.budgetDecision
+		? theme.fg("muted", ` [slots=${details.budgetDecision.effectiveConcurrency}, freeKV=${details.budgetDecision.kvPagesFree}p]`)
+		: "";
+	const doneCount = details.results.filter((r) => r.status === "completed").length;
+	let text = `${theme.fg("toolTitle", theme.bold(`${details.mode} `))}${theme.fg("accent", `${doneCount}/${details.results.length} completed`)}${budgetBadge}`;
+	for (const r of details.results) {
+		const items = getDisplayItems(r.messages);
+		text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${iconOf(r)}`;
+		if (items.length > 0) text += `\n${renderItems(items, 4)}`;
+		const u = formatUsageStats(r.usage);
+		if (u) text += `\n${theme.fg("dim", u)}`;
+	}
+	if (!expanded) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
+	return new Text(text, 0, 0);
+}
+
 export function registerAiRigSubagentTool(pi: ExtensionAPI, builtinAgentsDir: string): void {
+	pi.registerTool<typeof DelegateResearchParams, SubagentDetails>({
+		name: "delegate_research",
+		label: "Delegate Research",
+		description:
+			"Run isolated web/documentation lookup in a disposable researcher subagent and return a <3 KB cited brief without polluting main context.",
+		parameters: DelegateResearchParams,
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+			const dispatchDefaults: DispatchDefaults = {
+				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+				thinkingLevel: ctx.thinkingLevel,
+				baseUrl: ctx.model?.baseUrl,
+			};
+			const resolved = resolveAgent(ctx.cwd, "user", "researcher", builtinAgentsDir);
+			const task = params.focus ? `${params.query}\nFocus: ${params.focus}` : params.query;
+			return executeSingleSubagent({
+				dispatchDefaults,
+				resolved,
+				agentName: "researcher",
+				task,
+				cwd: ctx.cwd,
+				signal,
+				onUpdate,
+			});
+		},
+		renderResult: renderSubagentResult,
+	});
+
+	pi.registerTool<typeof DelegateReconParams, SubagentDetails>({
+		name: "delegate_recon",
+		label: "Delegate Recon",
+		description:
+			"Fan out 1-4 independent read-only codebase inspection tasks in parallel across AI-Rig's GPU slots and return compact summaries.",
+		parameters: DelegateReconParams,
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+			const dispatchDefaults: DispatchDefaults = {
+				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+				thinkingLevel: ctx.thinkingLevel,
+				baseUrl: ctx.model?.baseUrl,
+			};
+			const tasks: TaskItemInput[] = params.tasks.map((t) => ({
+				agent: t.deep ? "analyst" : "scout",
+				task: `Investigate: ${t.focus}${t.paths ? `\nTarget paths: ${t.paths}` : ""}`,
+			}));
+			const resolvedTasks = tasks.map((t) => resolveAgent(ctx.cwd, "user", t.agent, builtinAgentsDir));
+			return executeParallelSubagents({
+				dispatchDefaults,
+				tasks,
+				resolvedTasks,
+				cwd: ctx.cwd,
+				baseUrl: ctx.model?.baseUrl,
+				signal,
+				onUpdate,
+				uiNotify: ctx.hasUI ? ctx.ui.notify.bind(ctx.ui) : undefined,
+			});
+		},
+		renderResult: renderSubagentResult,
+	});
+
+	pi.registerTool<typeof RunIsolatedParams, SubagentDetails>({
+		name: "run_isolated",
+		label: "Run Isolated",
+		description:
+			"Execute noisy CLI, test, log, or external MCP diagnostics inside an isolated runner/mcp-analyst subagent so raw logs stay out of main context.",
+		parameters: RunIsolatedParams,
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+			const dispatchDefaults: DispatchDefaults = {
+				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+				thinkingLevel: ctx.thinkingLevel,
+				baseUrl: ctx.model?.baseUrl,
+			};
+			const agentName = params.allow_mcp ? "mcp-analyst" : "runner";
+			const resolved = resolveAgent(ctx.cwd, "user", agentName, builtinAgentsDir);
+			const task = params.hints ? `${params.goal}\nHints: ${params.hints}` : params.goal;
+			return executeSingleSubagent({
+				dispatchDefaults,
+				resolved,
+				agentName,
+				task,
+				cwd: ctx.cwd,
+				signal,
+				onUpdate,
+			});
+		},
+		renderResult: renderSubagentResult,
+	});
+
 	pi.registerTool<typeof SubagentParams, SubagentDetails>({
 		name: "subagent",
 		label: "Subagent",
 		description: [
-			"Delegate tasks to isolated Pi subagents backed by AI-Rig's 4-slot continuous GPU batcher.",
-			"Modes: single ({agent, task}), parallel ({tasks} — runs up to 4 read-only scout/analyst workers simultaneously with automatic KV/slot cleanup on exit), or chain ({chain} with {previous} — sequential pipeline for worker -> reviewer builds/edits).",
-			"Built-in agents: scout (low thinking, fast recon), analyst (medium thinking, deep slice analysis), reviewer (medium thinking, read-only diff/bug review), worker (high thinking, full edit/bash tools).",
+			"Delegate tasks to isolated Pi subagents on AI-Rig's 4-slot GPU batcher.",
+			"Modes: single ({agent, task}), parallel ({tasks}), or chain ({chain} with {previous}, e.g. worker -> reviewer).",
+			"Roles: scout (low think, fast recon), researcher (low think, web/docs), runner (low think, CLI/logs), analyst (medium think, deep slice), mcp-analyst (medium think, MCP), reviewer (medium think, diff audit), worker (high think, edits).",
+			'Examples: {"agent":"scout","task":"Find where session cleanup runs"} | {"chain":[{"agent":"worker","task":"Fix bug"},{"agent":"reviewer","task":"Audit: {previous}"}]}',
 		].join(" "),
 		parameters: SubagentParams,
 
@@ -604,20 +971,11 @@ export function registerAiRigSubagentTool(pi: ExtensionAPI, builtinAgentsDir: st
 			const hasSingle = Boolean(params.agent && params.task);
 			const modeCount = Number(hasChain) + Number(hasTasks) + Number(hasSingle);
 
-			const makeDetails =
-				(mode: "single" | "parallel" | "chain", forceError = false, budgetDecision?: SubagentBudgetDecision) =>
-				(results: SingleResult[]): SubagentDetails => ({
-					mode,
-					results,
-					isError: forceError || results.some(isFailedResult),
-					budgetDecision,
-				});
-
 			if (modeCount !== 1) {
 				const available = agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
 				return {
 					content: [{ type: "text", text: `Provide exactly one of single, tasks, or chain.\nAvailable agents: ${available}` }],
-					details: makeDetails("single", true)([]),
+					details: makeSubagentDetails("single", true)([]),
 				};
 			}
 
@@ -647,7 +1005,7 @@ export function registerAiRigSubagentTool(pi: ExtensionAPI, builtinAgentsDir: st
 					if (!ok) {
 						return {
 							content: [{ type: "text", text: "Canceled: project-local agents not approved." }],
-							details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single")([]),
+							details: makeSubagentDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single")([]),
 						};
 					}
 				}
@@ -656,13 +1014,14 @@ export function registerAiRigSubagentTool(pi: ExtensionAPI, builtinAgentsDir: st
 			if (params.chain && params.chain.length > 0) {
 				const results: SingleResult[] = [];
 				let previousOutput = "";
+				const makeChain = makeSubagentDetails("chain");
 				for (let i = 0; i < params.chain.length; i++) {
 					const step = params.chain[i];
 					const taskWithContext = step.task.replace(/\{previous\}/g, previousOutput);
 					const chainUpdate = onUpdate
 						? (partial: AgentToolResult<SubagentDetails>) => {
 								const cur = partial.details?.results[0];
-								if (cur) onUpdate({ content: partial.content, details: makeDetails("chain")([...results, cur]) });
+								if (cur) onUpdate({ content: partial.content, details: makeChain([...results, cur]) });
 							}
 						: undefined;
 
@@ -674,7 +1033,7 @@ export function registerAiRigSubagentTool(pi: ExtensionAPI, builtinAgentsDir: st
 						i + 1,
 						signal,
 						chainUpdate,
-						makeDetails("chain"),
+						makeChain,
 					);
 					results.push(res);
 					if (isFailedResult(res)) {
@@ -685,157 +1044,46 @@ export function registerAiRigSubagentTool(pi: ExtensionAPI, builtinAgentsDir: st
 									text: truncateModelOutput(`Chain stopped at step ${i + 1} (${step.agent}): ${getResultOutput(res)}`),
 								},
 							],
-							details: makeDetails("chain")(results),
+							details: makeChain(results),
 						};
 					}
 					previousOutput = capSubagentOutput(getFinalOutput(res.messages), ctx.cwd, step.agent);
 				}
 				return {
 					content: [{ type: "text", text: truncateModelOutput(previousOutput || "(no output)") }],
-					details: makeDetails("chain")(results),
+					details: makeChain(results),
 				};
 			}
 
 			if (params.tasks && params.tasks.length > 0) {
-				if (params.tasks.length > MAX_PARALLEL_TASKS) {
-					return {
-						content: [{ type: "text", text: `Too many parallel tasks (${params.tasks.length}). Max is ${MAX_PARALLEL_TASKS}.` }],
-						details: makeDetails("parallel", true)([]),
-					};
-				}
-
-				const requestedConc =
-					params.concurrency ??
-					(Number.parseInt(process.env.PI_SUBAGENT_CONCURRENCY ?? "", 10) || DEFAULT_PARALLEL_CONCURRENCY);
-				const telemetry = await pollAiRigTelemetry({ baseUrl: ctx.model?.baseUrl });
-				let budget = computeSubagentBudget({
-					requestedConcurrency: requestedConc,
-					taskCount: params.tasks.length,
-					telemetry,
+				return executeParallelSubagents({
+					dispatchDefaults,
+					tasks: params.tasks,
+					resolvedTasks,
+					requestedConcurrency: params.concurrency,
+					cwd: ctx.cwd,
+					baseUrl: ctx.model?.baseUrl,
+					signal,
+					onUpdate,
+					uiNotify: ctx.hasUI ? ctx.ui.notify.bind(ctx.ui) : undefined,
 				});
-
-				// Prevent parallel single-GPU VRAM thrashing if custom agents specify distinct local AI-Rig models.
-				const distinctLocalModels = new Set<string>();
-				for (const r of resolvedTasks) {
-					const m = r.agent?.model ?? dispatchDefaults.model;
-					if (m && (m.startsWith("ai-rig/") || !m.includes("/"))) {
-						distinctLocalModels.add(m.replace(/^ai-rig\//, "").split("+")[0]);
-					}
-				}
-				if (distinctLocalModels.size > 1 && budget.effectiveConcurrency > 1) {
-					budget = {
-						...budget,
-						effectiveConcurrency: 1,
-						throttled: true,
-						reason: `Clamped parallel subagents ${budget.requestedConcurrency} -> 1 (distinct local AI-Rig models [${Array.from(distinctLocalModels).join(", ")}] serialized to avoid single-GPU VRAM hot-swap thrashing)`,
-					};
-				}
-
-				if (budget.throttled && ctx.hasUI && budget.reason) {
-					ctx.ui.notify(`pi-ai-rig: ${budget.reason}`, "warning");
-				}
-
-				const allResults: SingleResult[] = params.tasks.map((t: TaskItemInput) => ({
-					agent: t.agent,
-					agentSource: "unknown",
-					task: t.task,
-					status: "pending",
-					exitCode: null,
-					messages: [],
-					stderr: "",
-					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
-				}));
-
-				const emitParallelUpdate = () => {
-					if (!onUpdate) return;
-					const running = allResults.filter((r) => r.status === "running").length;
-					const pending = allResults.filter((r) => r.status === "pending").length;
-					const done = allResults.length - running - pending;
-					onUpdate({
-						content: [
-							{
-								type: "text",
-								text: `Parallel (slots=${budget.effectiveConcurrency}): ${done}/${allResults.length} done, ${running} running, ${pending} pending...`,
-							},
-						],
-						details: makeDetails("parallel", false, budget)([...allResults]),
-					});
-				};
-
-				const results = await mapWithConcurrencyLimit(
-					params.tasks,
-					budget.effectiveConcurrency,
-					async (t: TaskItemInput, idx: number) => {
-						const res = await runSingleAgent(
-							dispatchDefaults,
-							resolvedTasks[idx],
-							t.agent,
-							t.task,
-							undefined,
-							signal,
-							(partial: AgentToolResult<SubagentDetails>) => {
-								if (partial.details?.results[0]) {
-									allResults[idx] = partial.details.results[0];
-									emitParallelUpdate();
-								}
-							},
-							makeDetails("parallel", false, budget),
-						);
-						allResults[idx] = res;
-						emitParallelUpdate();
-						return res;
-					},
-				);
-
-				const successCount = results.filter((r) => !isFailedResult(r)).length;
-				const budgetHeader = budget.throttled && budget.reason ? `> AI-Rig backpressure: ${budget.reason}\n\n` : "";
-				const summaries = results.map((r) => {
-					const out = capSubagentOutput(getResultOutput(r), ctx.cwd, r.agent);
-					return `### [${r.agent}] ${r.status}\n\n${out}`;
-				});
-
-				return {
-					content: [
-						{
-							type: "text",
-							text: `${budgetHeader}Parallel: ${successCount}/${results.length} succeeded (slots=${budget.effectiveConcurrency})\n\n${summaries.join("\n\n---\n\n")}`,
-						},
-					],
-					details: makeDetails("parallel", false, budget)(results),
-				};
 			}
 
 			if (params.agent && params.task && resolvedSingle) {
-				const res = await runSingleAgent(
+				return executeSingleSubagent({
 					dispatchDefaults,
-					resolvedSingle,
-					params.agent,
-					params.task,
-					undefined,
+					resolved: resolvedSingle,
+					agentName: params.agent,
+					task: params.task,
+					cwd: ctx.cwd,
 					signal,
 					onUpdate,
-					makeDetails("single"),
-				);
-				if (isFailedResult(res)) {
-					return {
-						content: [{ type: "text", text: truncateModelOutput(`Agent ${res.stopReason || res.status}: ${getResultOutput(res)}`) }],
-						details: makeDetails("single")([res]),
-					};
-				}
-				return {
-					content: [
-						{
-							type: "text",
-							text: truncateModelOutput(capSubagentOutput(getFinalOutput(res.messages) || "(no output)", ctx.cwd, params.agent)),
-						},
-					],
-					details: makeDetails("single")([res]),
-				};
+				});
 			}
 
 			return {
 				content: [{ type: "text", text: `Invalid subagent parameters.` }],
-				details: makeDetails("single", true)([]),
+				details: makeSubagentDetails("single", true)([]),
 			};
 		},
 
@@ -870,66 +1118,6 @@ export function registerAiRigSubagentTool(pi: ExtensionAPI, builtinAgentsDir: st
 			);
 		},
 
-		renderResult(result, { expanded }, theme) {
-			const details = result.details as SubagentDetails | undefined;
-			if (!details || details.results.length === 0) {
-				const first = result.content[0];
-				return new Text(first?.type === "text" ? first.text : "(no output)", 0, 0);
-			}
-			const mdTheme = getMarkdownTheme();
-			const iconOf = (r: SingleResult) =>
-				r.status === "pending" || r.status === "running"
-					? theme.fg("warning", "⏳")
-					: isFailedResult(r)
-						? theme.fg("error", "✗")
-						: theme.fg("success", "✓");
-
-			const renderItems = (items: DisplayItem[], limit?: number) => {
-				const slice = limit ? items.slice(-limit) : items;
-				return slice
-					.map((it) =>
-						it.type === "text"
-							? theme.fg("toolOutput", expanded ? it.text : it.text.split("\n").slice(0, 3).join("\n"))
-							: `${theme.fg("muted", "→ ")}${formatToolCall(it.name, it.args, theme.fg.bind(theme))}`,
-					)
-					.join("\n");
-			};
-
-			if (details.mode === "single" && details.results.length === 1) {
-				const r = details.results[0];
-				const items = getDisplayItems(r.messages);
-				const usageStr = formatUsageStats(r.usage, r.model);
-				if (expanded) {
-					const c = new Container();
-					c.addChild(new Text(`${iconOf(r)} ${theme.fg("toolTitle", theme.bold(r.agent))} (${r.agentSource})`, 0, 0));
-					const finalOut = getFinalOutput(r.messages);
-					if (finalOut) {
-						c.addChild(new Spacer(1));
-						c.addChild(new Markdown(finalOut.trim(), 0, 0, mdTheme));
-					}
-					if (usageStr) c.addChild(new Text(theme.fg("dim", usageStr), 0, 0));
-					return c;
-				}
-				let text = `${iconOf(r)} ${theme.fg("toolTitle", theme.bold(r.agent))} (${r.agentSource})`;
-				if (items.length > 0) text += `\n${renderItems(items, COLLAPSED_ITEM_COUNT)}`;
-				if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
-				return new Text(text, 0, 0);
-			}
-
-			const budgetBadge = details.budgetDecision
-				? theme.fg("muted", ` [slots=${details.budgetDecision.effectiveConcurrency}, freeKV=${details.budgetDecision.kvPagesFree}p]`)
-				: "";
-			const doneCount = details.results.filter((r) => r.status === "completed").length;
-			let text = `${theme.fg("toolTitle", theme.bold(`${details.mode} `))}${theme.fg("accent", `${doneCount}/${details.results.length} completed`)}${budgetBadge}`;
-			for (const r of details.results) {
-				const items = getDisplayItems(r.messages);
-				text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${iconOf(r)}`;
-				if (items.length > 0) text += `\n${renderItems(items, 4)}`;
-				const u = formatUsageStats(r.usage);
-				if (u) text += `\n${theme.fg("dim", u)}`;
-			}
-			if (!expanded) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
-			return new Text(text, 0, 0);
-		},
+		renderResult: renderSubagentResult,
 	});
 }

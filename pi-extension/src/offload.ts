@@ -19,10 +19,22 @@ export interface OffloadOutcome {
 	omittedChars: number;
 }
 
-const DEFAULT_MAX_CHARS = 20_000;
-const DEFAULT_HEAD_CHARS = 8_000;
-const DEFAULT_TAIL_CHARS = 6_000;
-const DEFAULT_MAX_ANCHORS = 24;
+const DEFAULT_MAX_CHARS = 10_000;
+const READ_MAX_CHARS = 16_000;
+const DEFAULT_HEAD_CHARS = 3_500;
+const DEFAULT_TAIL_CHARS = 3_500;
+const DEFAULT_MAX_ANCHORS = 20;
+
+const OFFLOAD_INSPECTED_TOOLS = new Set([
+	"bash",
+	"powershell",
+	"web_search",
+	"fetch_content",
+	"source_check",
+	"codemode",
+	"grep",
+	"read",
+]);
 
 const HIGH_SIGNAL_LINE_RE =
 	/(?:\b(?:error|exception|traceback|panic|fatal|failed|failure|segfault|sigkill|oom|denied|warning)\b|0x[0-9a-fA-F]{6,}|\bhttps?:\/\/\S+|\b127\.0\.0\.1:\d+)/i;
@@ -77,7 +89,67 @@ function snapBackwardNewline(text: string, startFrom: number): number {
 
 export function shouldInspectToolForOffload(toolName: string, parentToolCallId?: string): boolean {
 	if (parentToolCallId) return false;
-	return toolName === "bash" || toolName === "powershell" || toolName.startsWith("mcp__");
+	return OFFLOAD_INSPECTED_TOOLS.has(toolName) || toolName.startsWith("mcp__");
+}
+
+export function defaultMaxCharsForTool(toolName: string): number {
+	return toolName === "read" ? READ_MAX_CHARS : DEFAULT_MAX_CHARS;
+}
+
+export function summarizeObservationHeader(rawText: string, toolName: string): string {
+	const lines = rawText.split(/\r?\n/);
+	const errCount = (rawText.match(/\b(?:error|failed|exception|traceback|panic|denied|timeout|errno)\b/gi) ?? []).length;
+	const refMatches = new Set(rawText.match(/(?:https?:\/\/[^\s"'<>]+|(?:\/[\w.-]+){2,}|[A-Za-z0-9_.-]+\.(?:ts|tsx|rs|py|md|json|kt|java|sh)\b)/g) ?? []);
+	return `[Summary tool=${toolName} lines=${lines.length} bytes=${Buffer.byteLength(rawText, "utf8")} errors=${errCount} refs=${refMatches.size}]`;
+}
+
+export async function processLargeObservation(
+	rawText: string,
+	opts: {
+		cwd: string;
+		toolName: string;
+		toolCallId: string;
+		maxChars?: number;
+		headChars?: number;
+		tailChars?: number;
+		maxAnchorLines?: number;
+		distill?: (prompt: string) => Promise<string | null>;
+	},
+): Promise<{ offloaded: boolean; text: string; savedPath?: string; distilled?: boolean }> {
+	const threshold = opts.maxChars ?? defaultMaxCharsForTool(opts.toolName);
+	const out = offloadLargeObservation(rawText, {
+		cwd: opts.cwd,
+		toolName: opts.toolName,
+		toolCallId: opts.toolCallId,
+		maxChars: threshold,
+		headChars: opts.headChars,
+		tailChars: opts.tailChars,
+		maxAnchorLines: opts.maxAnchorLines,
+	});
+	if (!out.offloaded) {
+		return out;
+	}
+	const summaryLine = summarizeObservationHeader(rawText, opts.toolName);
+	let textWithHeader = `${summaryLine}\n${out.text}`;
+	let distilled = false;
+	if (
+		process.env.PI_AIRIG_DISTILL_LARGE_OUTPUTS === "1" &&
+		rawText.length > 16_000 &&
+		opts.distill
+	) {
+		try {
+			const digest = await opts.distill(
+				`Summarize this ${opts.toolName} output into concise bullet points preserving file paths, symbol names, errors, and concrete results (<250 words):\n\n${rawText.slice(0, 24_000)}`,
+			);
+			if (digest && digest.trim().length > 0) {
+				textWithHeader = `${summaryLine}\n[Distilled Summary | full saved: ${out.savedPath ?? "n/a"}]\n${digest.trim()}\n\n${out.text.slice(0, 2000)}`;
+				distilled = true;
+			}
+		} catch {
+			// Fall back to deterministic offload text on distiller failure.
+		}
+	}
+	return { ...out, text: textWithHeader, distilled };
 }
 
 export function offloadLargeObservation(rawText: string, opts: OffloadOptions): OffloadOutcome {

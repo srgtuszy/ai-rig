@@ -1,21 +1,31 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { type JsonObject, type Usage, uuidv7 } from "@earendil-works/pi-ai";
 import type {
+	BoundaryResult,
 	ExtensionAPI,
 	ExtensionCommandContext,
+	SessionBoundaryDraft,
 	SessionEntry,
 	ToolResultEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { BorderedLoader, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
+import { scoreSession } from "../scripts/eval-session.ts";
 import {
 	appendDeterministicLedgerBlocks,
+	boundConversationForCompaction,
 	buildCompactionPrompts,
+	deduplicateLoopMessages,
 	extractDeterministicLedger,
 	persistContinuityBrief,
+	stripThinkingFromMessages,
 } from "../src/compaction.ts";
-import { offloadLargeObservation, shouldInspectToolForOffload } from "../src/offload.ts";
+import { planContextTrash, type ProjectedMessageLike } from "../src/context_trash.ts";
+import { ToolLoopGuard } from "../src/loop_guard.ts";
+import { processLargeObservation, shouldInspectToolForOffload } from "../src/offload.ts";
+import { readWorkingState, registerWorkingStateTool } from "../src/state_ledger.ts";
 import { registerAiRigSubagentTool, type SubagentDetails } from "../src/subagent.ts";
 import {
 	completeOneShotSummary,
@@ -30,14 +40,16 @@ import {
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BUILTIN_AGENTS_DIR = path.join(PACKAGE_ROOT, "agents");
 const AIRIG_CTL_BIN = path.resolve(PACKAGE_ROOT, "../target/release/airig-ctl");
+const SWARM_TOOL_NAMES = new Set(["subagent", "delegate_research", "delegate_recon", "run_isolated"]);
 
-const AIRIG_SUBAGENT_GUIDANCE = `## AI-Rig Local Subagent Orchestration
-You are running directly on **AI-Rig** (\`http://127.0.0.1:8091/v1\`, 131K paged FP8 KV context, systemd user service \`ai-rig-serve.service\`, CLI \`${AIRIG_CTL_BIN}\`).
-You have the \`subagent\` tool to delegate isolated work across AI-Rig's 4 concurrent GPU decode slots without bloating your main context window:
-- **Parallel read-only fan-out** (\`subagent({ tasks: [{ agent: "scout"|"analyst", task: "..." }, ...] })\`): Use when investigating 2-4 independent files, modules, logs, or subsystems simultaneously. AI-Rig batches up to 4 slots concurrently on GPU and automatically releases each subagent's KV pages on exit.
-- **Sequential edit/verify pipeline** (\`subagent({ chain: [{ agent: "worker", task: "..." }, { agent: "reviewer", task: "Review changes: {previous}" }] })\`): Use for multi-step edits, builds, or test runs so writers/compilers never contend.
-- **Single isolated delegate** (\`subagent({ agent: "scout"|"analyst"|"reviewer"|"worker", task: "..." })\`): Use for a self-contained deep dive or independent diff review.
-- **When NOT to spawn**: For trivial 1-file reads or quick checks, call \`read\`/\`grep\`/\`bash\` directly. Always give subagents explicit file paths, scope boundaries, and concise output expectations.`;
+const AIRIG_EXECUTION_DISCIPLINE = `## AI-Rig Local Subagent Orchestration
+Running locally on **AI-Rig** (\`http://127.0.0.1:8091/v1\`, paged FP8 + QSA sparse KV, CLI \`${AIRIG_CTL_BIN}\`). Keep the main context lean and offload heavy work across AI-Rig's 4 GPU slots:
+- **Direct tools**: targeted \`read\` (\`offset\`+\`limit\`), surgical \`edit\`/\`write\`, quick status checks, or single build/test commands.
+- **\`delegate_recon({ tasks })\`**: 1-4 parallel read-only codebase slices (auto-batched on GPU, KV released on exit).
+- **\`delegate_research({ query, focus? })\`**: isolated web/doc lookup returning a cited <3 KB brief without raw pages.
+- **\`run_isolated({ goal, hints?, allow_mcp? })\`**: noisy/iterative CLI, test, log, or external MCP diagnostics in a disposable subagent.
+- **\`subagent({ chain })\`**: sequential \`worker -> reviewer\` edit/audit pipelines or specialized agent roles.
+- **Execution hygiene**: consolidate multi-step shell checks into 1 bounded command; track goal/confirmed/dead-ends in \`.pi/state.md\` via \`update_state\`; use \`/handoff\` across major phases.`;
 
 const HANDOFF_SYSTEM_PROMPT = [
 	"You are a precision context-transfer assistant for an autonomous software engineering agent.",
@@ -100,49 +112,143 @@ async function canUseAiRigOneShot(baseUrl?: string, headers?: Record<string, str
 
 export default function (pi: ExtensionAPI) {
 	const isSubagent = process.env.PI_AIRIG_SUBAGENT === "1";
+	const loopGuard = new ToolLoopGuard();
 	const stats = {
 		offloadedCount: 0,
 		offloadedCharsSaved: 0,
+		trashedCount: 0,
+		trashedCharsSaved: 0,
+		trashEpochs: 0,
+		swarmCalls: 0,
+		parallelSwarmBatches: 0,
 		compactions: 0,
+		totalTurnsObserved: 0,
+		lastAutoCompactTurn: -100,
+		pendingForceTrash: false,
 		lastInputTokens: 0,
 		lastCacheReadTokens: 0,
 		lastTotalPromptTokens: 0,
 	};
 
-	// 1. Teach parent Pi harness how and when to spawn AI-Rig subagents (deterministic prefix-safe append)
+	// 0. Hot-refresh `models.json` on `/reload` & startup so contextWindow, samplingParams,
+	//    and compat flags take effect without requiring a full TUI exit.
 	if (!isSubagent) {
-		pi.on("before_agent_start", (event) => {
-			if (event.systemPrompt.includes("## AI-Rig Local Subagent Orchestration")) return undefined;
-			return {
-				systemPrompt: `${event.systemPrompt}\n\n${AIRIG_SUBAGENT_GUIDANCE}`,
-			};
+		pi.on("session_start", async (event, ctx) => {
+			loopGuard.reset();
+			if (event.reason !== "reload" && event.reason !== "startup") return;
+			try {
+				await ctx.modelRegistry.refresh();
+				if (ctx.model) {
+					const fresh = ctx.modelRegistry.find(ctx.model.provider, ctx.model.id);
+					if (fresh) {
+						await pi.setModel(fresh).catch(() => false);
+					}
+				}
+			} catch {
+				// Best-effort models.json refresh
+			}
 		});
 	}
 
-	// 2. Prefix-Invariant Ingestion Offload Guard + Subagent error propagation
-	pi.on("tool_result", (event, ctx) => {
-		if (event.toolName === "subagent") {
+	// 1. Teach parent Pi harness how and when to spawn AI-Rig subagents + reset per-run loop guard
+	pi.on("before_agent_start", (event) => {
+		loopGuard.onNewAgentRun();
+		if (isSubagent) return undefined;
+		if (event.systemPrompt.includes("## AI-Rig Local Subagent Orchestration")) return undefined;
+		return {
+			systemPrompt: `${event.systemPrompt}\n\n${AIRIG_EXECUTION_DISCIPLINE}`,
+		};
+	});
+
+	// 1b. Deterministic Agentic Tool-Loop Circuit Breaker
+	pi.on("tool_call", (event, ctx) => {
+		const decision = loopGuard.inspectToolCall({
+			toolCallId: event.toolCallId,
+			toolName: event.toolName,
+			input: event.input,
+			parentToolCallId: event.parentToolCallId,
+		});
+		if (!decision.block) return undefined;
+		if (ctx.hasUI) {
+			ctx.ui.notify(
+				decision.terminate
+					? `pi-ai-rig: Circuit breaker halted repeated ${event.toolName} loop (${decision.exactHits}x exact / ${decision.coreHits}x core).`
+					: `pi-ai-rig: Blocked duplicate ${event.toolName} call (${decision.exactHits}x exact / ${decision.coreHits}x core).`,
+				"warning",
+			);
+		}
+		return {
+			block: true,
+			terminate: decision.terminate,
+			reason: decision.reason,
+		};
+	});
+
+	// 2. Prefix-Invariant Ingestion Offload Guard + Loop Stagnation Warning + Subagent error propagation
+	pi.on("tool_result", async (event, ctx) => {
+		if (SWARM_TOOL_NAMES.has(event.toolName)) {
+			stats.swarmCalls++;
 			const details = event.details as SubagentDetails | undefined;
+			if (details?.mode === "parallel") stats.parallelSwarmBatches++;
 			if (details?.isError) return { isError: true };
 			return;
 		}
 
-		if (!shouldInspectToolForOffload(event.toolName, event.parentToolCallId)) return;
 		if (!Array.isArray(event.content) || event.content.length !== 1 || event.content[0]?.type !== "text") return;
-
 		const rawText = event.content[0].text;
-		const outcome = offloadLargeObservation(rawText, {
-			cwd: ctx.cwd,
-			toolName: event.toolName,
+
+		const loopOutcome = loopGuard.recordToolResult({
 			toolCallId: event.toolCallId,
+			toolName: event.toolName,
+			rawText,
+			isError: event.isError,
+			parentToolCallId: event.parentToolCallId,
 		});
-		if (!outcome.offloaded) return;
 
-		stats.offloadedCount++;
-		stats.offloadedCharsSaved += outcome.omittedChars;
+		const canOffload = shouldInspectToolForOffload(event.toolName, event.parentToolCallId);
+		const model = ctx.model;
+		const outcome = canOffload
+			? await processLargeObservation(rawText, {
+					cwd: ctx.cwd,
+					toolName: event.toolName,
+					toolCallId: event.toolCallId,
+					distill:
+						process.env.PI_AIRIG_DISTILL_LARGE_OUTPUTS === "1" && model
+							? async (prompt) => {
+									const ok = await canUseAiRigOneShot(model.baseUrl, model.headers);
+									if (!ok) return null;
+									const apiKey = await ctx.modelRegistry.getApiKeyForProvider(model.provider).catch(() => undefined);
+									const res = await completeOneShotSummary({
+										baseUrl: model.baseUrl,
+										apiKey,
+										headers: model.headers,
+										modelId: model.id,
+										userPrompt: prompt,
+										maxTokens: 512,
+										thinkingBudgetTokens: 0,
+									});
+									return res?.text ?? null;
+								}
+							: undefined,
+				})
+			: { offloaded: false, text: rawText, savedPath: undefined };
 
+		const probeHint =
+			!isSubagent && !event.parentToolCallId ? loopGuard.consumeProbeEscalationHint() : null;
+
+		if (!outcome.offloaded && !loopOutcome.appendWarning && !probeHint) return;
+
+		if (outcome.offloaded) {
+			stats.offloadedCount++;
+			stats.offloadedCharsSaved += Math.max(0, rawText.length - outcome.text.length);
+		}
+
+		const extras = [loopOutcome.appendWarning, probeHint ? `\n\n${probeHint}` : undefined]
+			.filter(Boolean)
+			.join("");
+		const finalText = `${outcome.text}${extras}`;
 		const patch: ToolResultEventResult = {
-			content: [{ type: "text", text: outcome.text }],
+			content: [{ type: "text", text: finalText }],
 		};
 
 		if (
@@ -153,8 +259,8 @@ export default function (pi: ExtensionAPI) {
 		) {
 			patch.structuredContent = {
 				...(event.structuredContent as JsonObject),
-				output: outcome.text,
-				truncated: true,
+				output: finalText,
+				...(outcome.offloaded ? { truncated: true } : {}),
 				...(outcome.savedPath ? { full_output_path: outcome.savedPath } : {}),
 			};
 		}
@@ -162,18 +268,140 @@ export default function (pi: ExtensionAPI) {
 		return patch;
 	});
 
-	// 3. Subagent Session ID & Ephemeral Flag Injection
-	pi.on("before_provider_request", (event) => {
-		const subSessionId = process.env.PI_AIRIG_SESSION_ID;
-		const ephemeral = process.env.PI_AIRIG_EPHEMERAL === "1";
-		if (!subSessionId && !ephemeral) return undefined;
+	// 2b. Epoch-Batched Context Trashing, Burst Checkpoint/Halt & Proactive 72K Compaction
+	pi.on("turn_end", (event, ctx): BoundaryResult | undefined => {
+		stats.totalTurnsObserved++;
+		const drafts: SessionBoundaryDraft[] = [...event.entries];
+		const ctxTokens = ctx.getContextUsage?.()?.tokens ?? stats.lastTotalPromptTokens;
+
+		const plan = planContextTrash(event.context.contextEntries as unknown as ProjectedMessageLike[], {
+			trigger: "turn_end",
+			contextTokens: ctxTokens,
+			force: stats.pendingForceTrash,
+			cwd: ctx.cwd,
+		});
+		if (plan.shouldApply && plan.edits.length > 0) {
+			stats.pendingForceTrash = false;
+			stats.trashEpochs++;
+			stats.trashedCount += plan.edits.length;
+			stats.trashedCharsSaved += plan.totalReclaimableChars;
+			const trashedPaths = plan.candidates.map((c) => c.filePath).filter((p): p is string => Boolean(p));
+			if (trashedPaths.length > 0) loopGuard.forgetReadPaths(trashedPaths);
+			drafts.push(...(plan.edits as SessionBoundaryDraft[]));
+		}
+
+		const burst = loopGuard.recordTurnEnd();
+		if (event.toolResults.length > 0) {
+			if (burst.shouldHalt) {
+				loopGuard.armBurstHalt();
+				drafts.push({
+					type: "custom_message",
+					customType: "airig-burst-halt",
+					display: true,
+					content:
+						"[AI-RIG BURST LIMIT REACHED] Autonomous turn budget exhausted. Do NOT call any further tools; summarize verified findings, exact current state, and any blocker for the user.",
+				});
+			} else if (burst.shouldCheckpoint) {
+				const state = readWorkingState(ctx.cwd);
+				const stateBlock = state ? `\n<working_state>\n${state}\n</working_state>` : "";
+				drafts.push({
+					type: "custom_message",
+					customType: "airig-checkpoint",
+					display: false,
+					content:
+						`[AI-RIG ${burst.checkpointTurns}-TURN CHECKPOINT] Pause to verify progress. Update .pi/state.md via update_state and delegate remaining multi-step exploration via delegate_recon / run_isolated.${stateBlock}`,
+				});
+			}
+
+			const compactThreshold = Number.parseInt(process.env.PI_AIRIG_COMPACT_TOKENS ?? "", 10) || 72_000;
+			if (
+				!isSubagent &&
+				ctxTokens >= compactThreshold &&
+				stats.totalTurnsObserved - stats.lastAutoCompactTurn >= 6
+			) {
+				stats.lastAutoCompactTurn = stats.totalTurnsObserved;
+				ctx.compact();
+			}
+		}
+
+		return drafts.length > event.entries.length ? { entries: drafts } : undefined;
+	});
+
+	pi.on("agent_before_settle", (event, ctx): BoundaryResult | undefined => {
+		const plan = planContextTrash(event.context.contextEntries as unknown as ProjectedMessageLike[], {
+			trigger: "agent_before_settle",
+			force: stats.pendingForceTrash,
+			cwd: ctx.cwd,
+		});
+		if (!plan.shouldApply || plan.edits.length === 0) return undefined;
+		stats.pendingForceTrash = false;
+		stats.trashEpochs++;
+		stats.trashedCount += plan.edits.length;
+		stats.trashedCharsSaved += plan.totalReclaimableChars;
+		const trashedPaths = plan.candidates.map((c) => c.filePath).filter((p): p is string => Boolean(p));
+		if (trashedPaths.length > 0) loopGuard.forgetReadPaths(trashedPaths);
+		return {
+			entries: [...event.entries, ...(plan.edits as SessionBoundaryDraft[])],
+		};
+	});
+
+	// 3. Subagent Session ID / Ephemeral Injection + Anti-Loop Sampling Floor & Dynamic Escalation
+	pi.on("before_provider_request", (event, ctx) => {
 		const payload = event.payload;
 		if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
-		return {
-			...(payload as Record<string, unknown>),
-			...(subSessionId ? { session_id: subSessionId } : {}),
-			...(ephemeral ? { ephemeral: true } : {}),
-		};
+
+		const subSessionId = process.env.PI_AIRIG_SESSION_ID;
+		const ephemeral = process.env.PI_AIRIG_EPHEMERAL === "1";
+		const isLocalAiRig =
+			ctx.model?.provider === "ai-rig" || isPrivateOrLoopbackUrl(ctx.model?.baseUrl);
+		const boost = loopGuard.getBoostLevel();
+
+		if (!subSessionId && !ephemeral && !isLocalAiRig && boost === 0) return undefined;
+
+		const p = { ...(payload as Record<string, unknown>) };
+		if (subSessionId) p.session_id = subSessionId;
+		if (ephemeral) p.ephemeral = true;
+
+		if (isLocalAiRig && p.response_format === undefined) {
+			const modelId = String(p.model ?? ctx.model?.id ?? "").toLowerCase();
+			const isQwen38 = modelId.includes("qwen3.8");
+			const isQwenMoe = modelId.includes("qwen4") || isQwen38;
+			const curTemp = typeof p.temperature === "number" ? p.temperature : undefined;
+			const hadExplicitPenalties =
+				p.presence_penalty !== undefined || p.repetition_penalty !== undefined;
+
+			if (isQwenMoe && (curTemp === undefined || curTemp > 0)) {
+				// Enforce anti-loop sampling floors on sparse GDN/QSA Qwen MoEs.
+				if (!hadExplicitPenalties && curTemp !== undefined && curTemp <= 0.45) {
+					p.temperature = isQwen38 ? 0.65 : 0.6;
+				}
+				if (p.min_p === undefined) p.min_p = 0.05;
+				if (p.presence_penalty === undefined) p.presence_penalty = isQwen38 ? 0.5 : 0.6;
+				if (p.repetition_penalty === undefined) p.repetition_penalty = isQwen38 ? 1.04 : 1.05;
+			}
+
+			if (boost > 0) {
+				p.temperature = Math.max(
+					typeof p.temperature === "number" ? p.temperature : 0.6,
+					boost >= 2 ? 0.85 : 0.75,
+				);
+				p.min_p = Math.max(typeof p.min_p === "number" ? p.min_p : 0.05, 0.06);
+				p.presence_penalty = Math.max(
+					typeof p.presence_penalty === "number" ? p.presence_penalty : 0.6,
+					boost >= 2 ? 1.1 : 0.9,
+				);
+				p.frequency_penalty = Math.max(
+					typeof p.frequency_penalty === "number" ? p.frequency_penalty : 0.0,
+					0.45,
+				);
+				p.repetition_penalty = Math.max(
+					typeof p.repetition_penalty === "number" ? p.repetition_penalty : 1.05,
+					1.08,
+				);
+			}
+		}
+
+		return p;
 	});
 
 	// 4. Real Engine Token & Prefix-Cache Hit Accounting
@@ -225,8 +453,10 @@ export default function (pi: ExtensionAPI) {
 		const allMessages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
 		if (allMessages.length === 0) return;
 
-		const llmMessages = convertToLlm(allMessages);
-		const conversationText = serializeConversation(llmMessages);
+		const rawLlmMessages = convertToLlm(allMessages);
+		const strippedMessages = stripThinkingFromMessages(rawLlmMessages);
+		const { messages: llmMessages } = deduplicateLoopMessages(strippedMessages);
+		const conversationText = boundConversationForCompaction(serializeConversation(llmMessages), 120_000);
 
 		let previousDetails: unknown;
 		for (let i = branchEntries.length - 1; i >= 0; i--) {
@@ -266,7 +496,8 @@ export default function (pi: ExtensionAPI) {
 					modelId: model.id,
 					systemPrompt,
 					userPrompt,
-					maxTokens: 4096,
+					maxTokens: 2048,
+					thinkingBudgetTokens: 512,
 					signal,
 				});
 				if (direct?.text) {
@@ -284,7 +515,7 @@ export default function (pi: ExtensionAPI) {
 						messages: [{ role: "user", content: [{ type: "text", text: userPrompt }], timestamp: Date.now() }],
 					},
 					{
-						maxTokens: 4096,
+						maxTokens: 2048,
 						signal,
 						cacheRetention: "none",
 						sessionId: uuidv7(),
@@ -301,7 +532,12 @@ export default function (pi: ExtensionAPI) {
 
 			if (!summaryText.trim()) return;
 
-			const fullSummary = appendDeterministicLedgerBlocks(summaryText, ledger);
+			const workingState = readWorkingState(ctx.cwd);
+			const ledged = appendDeterministicLedgerBlocks(summaryText, ledger);
+			const fullSummary = workingState
+				? `${ledged}\n\n<working-state>\n${workingState}\n</working-state>`
+				: ledged;
+			loopGuard.onContextCompact();
 			const continuityPath = persistContinuityBrief(ctx.cwd, ctx.sessionManager.getSessionId(), fullSummary);
 			stats.compactions++;
 
@@ -450,16 +686,19 @@ export default function (pi: ExtensionAPI) {
 				? tel.availableModels.map((m) => (m.loaded ? `*${m.id}` : m.id)).join(", ")
 				: tel.model ?? "n/a";
 
+		const lgStats = loopGuard.getStats();
 		const lines = [
 			`[pi-ai-rig]`,
 			`Pi projected context : ${ctxUsage?.tokens?.toLocaleString() ?? "0"} / ${ctxUsage?.contextWindow?.toLocaleString() ?? "?"} tokens (${ctxUsage?.percent?.toFixed(1) ?? "0"}%)`,
 			`Prefix KV reuse      : ${reusePct}`,
-			`AI-Rig server        : ${tel.reachable ? `${tel.baseUrl} (${tel.model ?? "loaded"}${tel.arch ? ` [${tel.arch}]` : ""}${swapNote}, slots=${tel.activeDecodeSlots}/${tel.maxActiveSlots}, sessions=${tel.activeSessions})` : `unreachable (${tel.baseUrl})`}`,
+			`AI-Rig server        : ${tel.reachable ? `${tel.baseUrl} (${tel.model ?? "loaded"}${tel.arch ? ` [${tel.arch}]` : ""}${swapNote}, slots=${tel.activeDecodeSlots}/${tel.maxActiveSlots}, sessions=${tel.activeSessions}${tel.maxRecrSlots ? `/${tel.maxRecrSlots}` : ""})` : `unreachable (${tel.baseUrl})`}`,
 			`Registered models    : ${availModelsLine}`,
 			`Paged FP8 KV pool    : ${tel.kvPagesUsed}/${tel.kvPagesTotal} pages (${kvUsedTok.toLocaleString()}/${kvCapTok.toLocaleString()} tok)`,
-			`GPU / MoE / MTP      : ${tel.freeVramMb !== undefined && tel.totalVramMb !== undefined ? `${(tel.totalVramMb - tel.freeVramMb).toFixed(0)}/${tel.totalVramMb.toFixed(0)} MiB VRAM` : "n/a"} | MoE ${tel.moeGpuExperts ?? "?"}/${tel.moeTotalExperts ?? "?"} (${moePct} hit) | MTP ${tel.mtpEnabled ? `on (${mtpPct} accept)` : "off"}`,
+			`GPU / MoE / MTP / QSA: ${tel.freeVramMb !== undefined && tel.totalVramMb !== undefined ? `${(tel.totalVramMb - tel.freeVramMb).toFixed(0)}/${tel.totalVramMb.toFixed(0)} MiB VRAM` : "n/a"} | MoE ${tel.moeGpuExperts ?? "?"}/${tel.moeTotalExperts ?? "?"} (${moePct} hit) | MTP ${tel.mtpEnabled ? `on (${mtpPct} accept)` : "off"} | QSA ${tel.qsaEnabled ? "on" : "off"}`,
 			`Host RAM             : ${(tel.hostFreeRamMib / 1024).toFixed(1)} GiB available / ${(tel.hostTotalRamMib / 1024).toFixed(1)} GiB RAM`,
-			`Session savings      : ${stats.offloadedCount} bloated tool output(s) offloaded (${Math.round(stats.offloadedCharsSaved / 1024)} KB saved), ${stats.compactions} compaction(s)`,
+			`Session savings      : ${stats.offloadedCount} output(s) offloaded (${Math.round(stats.offloadedCharsSaved / 1024)} KB saved), ${stats.compactions} compaction(s), ${lgStats.blockedTotal} duplicate tool loop(s) blocked (${lgStats.circuitBreaksTotal} circuit break(s))`,
+			`Context trashed      : ${stats.trashedCount} item(s) across ${stats.trashEpochs} epoch(s) (${Math.round(stats.trashedCharsSaved / 1024)} KB reclaimed)`,
+			`Swarm & bursts       : ${stats.swarmCalls} swarm call(s) (${stats.parallelSwarmBatches} parallel), ${lgStats.burstTurns} burst turn(s), ${lgStats.mainProbeStreak} probe streak`,
 		];
 		ctx.ui.notify(lines.join("\n"), "info");
 	};
@@ -471,6 +710,50 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("airig-status", {
 		description: "Alias for /context-status",
 		handler: statusHandler,
+	});
+	const trashHandler = async (_args: string, ctx: ExtensionCommandContext) => {
+		const projection = ctx.sessionManager.buildSessionProjection();
+		const plan = planContextTrash(projection.entries as unknown as ProjectedMessageLike[], {
+			trigger: "manual",
+			force: true,
+			cwd: ctx.cwd,
+		});
+		if (plan.candidates.length === 0) {
+			ctx.ui.notify("pi-ai-rig: No stale tool results or superseded reads eligible for context trashing.", "info");
+			return;
+		}
+		stats.pendingForceTrash = true;
+		ctx.ui.notify(
+			`pi-ai-rig: Armed context trash for ${plan.candidates.length} stale item(s) (~${Math.round(plan.totalReclaimableChars / 1024)} KB reclaimable) at the next boundary.`,
+			"info",
+		);
+	};
+	pi.registerCommand("trash-context", {
+		description: "Stage ContextEdit trashing for stale tool outputs & superseded reads at the next boundary",
+		handler: trashHandler,
+	});
+	pi.registerCommand("prune", {
+		description: "Alias for /trash-context",
+		handler: trashHandler,
+	});
+	pi.registerCommand("eval-session", {
+		description: "Run Layer-1 scorecard metrics on the current active session JSONL",
+		handler: async (_args, ctx) => {
+			const sessionFile = ctx.sessionManager.getSessionFile();
+			if (!sessionFile || !fs.existsSync(sessionFile)) {
+				ctx.ui.notify("pi-ai-rig: No persisted session JSONL file found (disabled in --no-session mode).", "warning");
+				return;
+			}
+			const s = scoreSession(sessionFile);
+			const summary = [
+				`[pi-ai-rig eval-session] ${s.file}`,
+				`Turns / Bursts : ${s.assistant_turns} asst, ${s.user_turns} user, max_burst=${s.max_burst_turns}, aborts=${s.aborts} (${s.aborts_per_100_turns}/100t)`,
+				`Loops & Errors : repeated_shape=${s.repeated_shape_hits}/${s.bash_calls} (${s.repeated_shape_rate}%), errors=${s.tool_errors_total} (tools.*=${s.hallucinated_tools_dot}, loop_guard=${s.loop_guard_blocks})`,
+				`Context & KV   : peak=${s.peak_context_tokens.toLocaleString()} tok, kv_hit=${s.prefix_kv_cache_hit_pct}%, think=${s.thinking_kb} KB vs text=${s.visible_text_kb} KB (${s.thinking_to_text_ratio}x)`,
+				`Hygiene/Swarm  : compactions=${s.compaction_count} (mean ${s.mean_compaction_summary_kb} KB), context_edits=${s.context_edit_count} (${s.context_edit_saved_kb} KB saved), swarm=${s.swarm_calls}`,
+			];
+			ctx.ui.notify(summary.join("\n"), "info");
+		},
 	});
 	pi.registerCommand("airig-model", {
 		description: "List or hot-swap active GPU model on AI-Rig (/airig-model [model-id-or-alias])",
@@ -553,7 +836,10 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// 8. Register Telemetry-Driven Subagent Tool (guarded against recursive subagent fork bombs)
+	// 8. Register Working State Ledger + Telemetry-Driven Swarm Tools
+	if (!isSubagent) {
+		registerWorkingStateTool(pi);
+	}
 	if (!isSubagent || process.env.PI_AIRIG_ALLOW_NESTED_SUBAGENTS === "1") {
 		registerAiRigSubagentTool(pi, BUILTIN_AGENTS_DIR);
 	}

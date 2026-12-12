@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
+import { normalizeBashShapeCommand, normalizeToolOutputForHash } from "./loop_guard.ts";
 import { ensurePiGitignore } from "./offload.ts";
 
 export interface AiRigCompactionDetails {
@@ -21,7 +22,7 @@ export interface FileOpsLike {
 const TECHNICAL_ANCHOR_RE =
 	/(?:\b0x[0-9a-fA-F]{6,16}\b|\b(?:127\.0\.0\.1|localhost):\d{2,5}\b|(?:^|(?<=[\s"'=`([,]))(\/[\w./-]+\.(?:gguf|db|jsonl|log|sock|toml|yaml|json)|[\w./-]+\.(?:gguf|db|jsonl|log|sock|toml|yaml|json))\b)/g;
 
-const MAX_ANCHORS = 32;
+const MAX_ANCHORS = 20;
 const MAX_TOOL_RESULT_HEAD_CHARS = 1536;
 const MAX_TOOL_RESULT_TAIL_CHARS = 512;
 const MAX_TOTAL_ANCHOR_SCAN_CHARS = 65_536;
@@ -39,6 +40,115 @@ function toSet(items?: Iterable<string> | string[]): Set<string> {
 		if (typeof item === "string" && item.trim()) out.add(item.trim());
 	}
 	return out;
+}
+
+function assistantTurnSignature(msg: Message): { sig: string; hasTools: boolean } | null {
+	if (msg.role !== "assistant" || !Array.isArray(msg.content)) return null;
+	const toolParts: string[] = [];
+	const textParts: string[] = [];
+	for (const block of msg.content) {
+		if (block.type === "toolCall") {
+			const args = (block.arguments ?? {}) as Record<string, unknown>;
+			if ((block.name === "bash" || block.name === "powershell") && typeof args.command === "string") {
+				toolParts.push(`call:${block.name}:${normalizeBashShapeCommand(args.command)}`);
+			} else {
+				toolParts.push(`call:${block.name}:${JSON.stringify(args)}`);
+			}
+		} else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+			textParts.push(`txt:${block.text.replace(/\s+/g, " ").trim()}`);
+		}
+	}
+	if (toolParts.length > 0) {
+		return { sig: toolParts.join("|"), hasTools: true };
+	}
+	return textParts.length > 0 ? { sig: textParts.join("|"), hasTools: false } : null;
+}
+
+function normalizedToolResultsDigest(results: Message[]): { digest: string; allErrors: boolean } {
+	if (results.length === 0) return { digest: "", allErrors: false };
+	let allErrors = true;
+	const parts: string[] = [];
+	for (const res of results) {
+		if (res.role !== "toolResult") continue;
+		if (!res.isError) allErrors = false;
+		const text = Array.isArray(res.content)
+			? res.content
+					.filter((c): c is { type: "text"; text: string } => c.type === "text")
+					.map((c) => c.text)
+					.join("\n")
+			: "";
+		parts.push(`${res.toolName}:${Boolean(res.isError)}:${normalizeToolOutputForHash(text).slice(0, 512)}`);
+	}
+	return { digest: parts.join("|"), allErrors };
+}
+
+/**
+ * Strips historical `<thinking>` blocks before serialization so compaction never feeds stale scratchpads
+ * back into the summarizer prompt.
+ */
+export function stripThinkingFromMessages(messages: Message[]): Message[] {
+	return messages.map((msg) => {
+		if (msg.role !== "assistant" || !Array.isArray(msg.content)) {
+			return msg;
+		}
+		const filtered = msg.content.filter((block) => block.type !== "thinking");
+		if (filtered.length === msg.content.length) return msg;
+		return { ...msg, content: filtered };
+	});
+}
+
+/** Bounds serialized conversation text prior to compaction summarization. */
+export function boundConversationForCompaction(text: string, maxChars = 120_000): string {
+	if (text.length <= maxChars) return text;
+	const marker = "\n\n[... middle transcript omitted for compaction budget ...]\n\n";
+	const headCap = Math.min(24_000, Math.floor(maxChars * 0.2));
+	const tailCap = Math.max(1000, maxChars - headCap - marker.length);
+	return `${text.slice(0, headCap)}${marker}${text.slice(-tailCap)}`;
+}
+
+/**
+ * Collapses consecutive duplicate or same-shape assistant + toolResult loop turns before compaction
+ * so loop bursts never poison compaction summaries or `.pi/continuity.md`.
+ */
+export function deduplicateLoopMessages(messages: Message[]): { messages: Message[]; droppedTurns: number } {
+	const out: Message[] = [];
+	let prevSig: string | null = null;
+	let prevResDigest = "";
+	let droppedTurns = 0;
+	let i = 0;
+	while (i < messages.length) {
+		const msg = messages[i];
+		const parsed = assistantTurnSignature(msg);
+		if (parsed !== null) {
+			let j = i + 1;
+			while (j < messages.length && messages[j].role === "toolResult") {
+				j++;
+			}
+			const resMeta = normalizedToolResultsDigest(messages.slice(i + 1, j));
+			const sameTurnShape = parsed.sig === prevSig;
+			const redundantResult =
+				resMeta.digest === prevResDigest || (parsed.hasTools && resMeta.allErrors);
+			if (sameTurnShape && redundantResult) {
+				droppedTurns++;
+				i = j;
+				continue;
+			}
+			prevSig = parsed.sig;
+			prevResDigest = resMeta.digest;
+			for (let k = i; k < j; k++) {
+				out.push(messages[k]);
+			}
+			i = j;
+			continue;
+		}
+		if (msg.role === "user") {
+			prevSig = null;
+			prevResDigest = "";
+		}
+		out.push(msg);
+		i++;
+	}
+	return { messages: out, droppedTurns };
 }
 
 export function extractDeterministicLedger(params: {
@@ -118,10 +228,10 @@ export function extractDeterministicLedger(params: {
 	for (const mod of modSet) readSet.delete(mod);
 
 	return {
-		readFiles: Array.from(readSet).slice(-80),
-		modifiedFiles: Array.from(modSet).slice(-80),
-		recentCommands: commands.slice(-12),
-		technicalAnchors: Array.from(anchors).slice(-32),
+		readFiles: Array.from(readSet).slice(-25),
+		modifiedFiles: Array.from(modSet).slice(-30),
+		recentCommands: commands.slice(-8),
+		technicalAnchors: Array.from(anchors).slice(-20),
 	};
 }
 

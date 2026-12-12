@@ -27,9 +27,11 @@ export interface AiRigTelemetry {
 	moeHitRate?: number;
 	mtpEnabled?: boolean;
 	mtpAcceptRate?: number;
+	qsaEnabled?: boolean;
 	kvPagesUsed: number;
 	kvPagesTotal: number;
 	activeSessions: number;
+	maxRecrSlots?: number;
 	activeDecodeSlots: number;
 	maxActiveSlots: number;
 	cpuPinnedWorkers: number;
@@ -214,11 +216,13 @@ export async function pollAiRigTelemetry(options?: {
 		moeHitRate: typeof moe?.hit_rate === "number" ? moe.hit_rate : undefined,
 		mtpEnabled: typeof spec?.mtp_enabled === "boolean" ? spec.mtp_enabled : undefined,
 		mtpAcceptRate: typeof spec?.accept_rate === "number" ? spec.accept_rate : undefined,
+		qsaEnabled: typeof gpu?.qsa_enabled === "boolean" ? gpu.qsa_enabled : undefined,
 		kvPagesUsed: Number(sched?.kv_pages_used ?? 0) || 0,
 		kvPagesTotal: Number(sched?.kv_pages_total ?? 0) || 0,
 		activeSessions: Number(sched?.active_sessions ?? 0) || 0,
+		maxRecrSlots: typeof sched?.max_recr_slots === "number" ? sched.max_recr_slots : undefined,
 		activeDecodeSlots: Number(sched?.active_decode_slots ?? 0) || 0,
-		maxActiveSlots: AIRIG_MAX_ACTIVE_SLOTS,
+		maxActiveSlots: Number(sched?.max_active_slots ?? AIRIG_MAX_ACTIVE_SLOTS) || AIRIG_MAX_ACTIVE_SLOTS,
 		cpuPinnedWorkers: Number(sched?.cpu_pinned_workers ?? 0) || 0,
 		hostFreeRamMib: mem.availableMib,
 		hostTotalRamMib: mem.totalMib,
@@ -336,7 +340,11 @@ export function computeSubagentBudget(params: {
 	const freeDecodeSlots = params.telemetry.reachable
 		? Math.max(1, maxSlots - params.telemetry.activeDecodeSlots)
 		: maxSlots;
-	const slotCapped = Math.min(requested, freeDecodeSlots, swappingCap);
+	const recrSafeSlots =
+		params.telemetry.reachable && params.telemetry.maxRecrSlots && params.telemetry.maxRecrSlots > 0
+			? Math.max(1, params.telemetry.maxRecrSlots - 1)
+			: maxSlots;
+	const slotCapped = Math.min(requested, freeDecodeSlots, recrSafeSlots, swappingCap);
 
 	const kvPagesFree = Math.max(0, params.telemetry.kvPagesTotal - params.telemetry.kvPagesUsed);
 	const pagesPerChild = 320; // ~5,120 tokens per concurrent subagent
@@ -363,6 +371,9 @@ export function computeSubagentBudget(params: {
 		}
 		if (params.telemetry.reachable && freeDecodeSlots < requested) {
 			reasons.push(`free batch slots=${freeDecodeSlots}/${maxSlots}`);
+		}
+		if (params.telemetry.reachable && recrSafeSlots < requested) {
+			reasons.push(`recurrent slots=${params.telemetry.maxRecrSlots}`);
 		}
 		if (params.telemetry.reachable && params.telemetry.kvPagesTotal > 0 && kvSafeSlots < requested) {
 			reasons.push(`free KV pages=${kvPagesFree}/${params.telemetry.kvPagesTotal} (${(kvPagesFree * AIRIG_TOKENS_PER_KV_PAGE).toLocaleString()} tok)`);
@@ -420,6 +431,7 @@ export async function completeOneShotSummary(params: {
 	systemPrompt?: string;
 	userPrompt: string;
 	maxTokens?: number;
+	thinkingBudgetTokens?: number;
 	signal?: AbortSignal;
 }): Promise<OneShotCompletionResult | null> {
 	const origin = resolveAiRigOrigin(params.baseUrl);
@@ -437,14 +449,22 @@ export async function completeOneShotSummary(params: {
 		reqHeaders.Authorization = `Bearer ${params.apiKey}`;
 	}
 
+	const maxTok = params.maxTokens ?? 2048;
+	const thinkBudget = params.thinkingBudgetTokens ?? Math.min(512, Math.max(0, Math.floor(maxTok / 4)));
 	const payload = {
 		model: params.modelId,
 		messages,
 		stream: false,
-		temperature: 0.2,
-		max_tokens: params.maxTokens ?? 4096,
-		enable_thinking: true,
+		temperature: 0.4,
+		top_p: 0.95,
+		top_k: 20,
+		min_p: 0.05,
+		presence_penalty: 0.6,
+		repetition_penalty: 1.05,
+		max_tokens: maxTok,
+		enable_thinking: thinkBudget > 0,
 		reasoning_effort: "low",
+		thinking_budget_tokens: thinkBudget,
 		ephemeral: true,
 	};
 

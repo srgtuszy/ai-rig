@@ -4,8 +4,28 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { discoverAgents } from "../src/agents.ts";
-import { appendDeterministicLedgerBlocks, extractDeterministicLedger } from "../src/compaction.ts";
-import { offloadLargeObservation, shouldInspectToolForOffload } from "../src/offload.ts";
+import {
+	appendDeterministicLedgerBlocks,
+	boundConversationForCompaction,
+	deduplicateLoopMessages,
+	extractDeterministicLedger,
+	stripThinkingFromMessages,
+} from "../src/compaction.ts";
+import { planContextTrash, type ProjectedMessageLike } from "../src/context_trash.ts";
+import {
+	ToolLoopGuard,
+	normalizeBashCoreCommand,
+	normalizeBashShapeCommand,
+	normalizeToolOutputForHash,
+} from "../src/loop_guard.ts";
+import {
+	defaultMaxCharsForTool,
+	offloadLargeObservation,
+	processLargeObservation,
+	shouldInspectToolForOffload,
+} from "../src/offload.ts";
+import { MAX_WORKING_STATE_BYTES, readWorkingState, writeWorkingState } from "../src/state_ledger.ts";
+import { buildSubagentTaskPrompt, defaultChildMaxBurstTurns } from "../src/subagent.ts";
 import {
 	computeSubagentBudget,
 	type AiRigTelemetry,
@@ -56,6 +76,17 @@ describe("pi-ai-rig telemetry & budgeting", () => {
 		assert.equal(b4.effectiveConcurrency, 1);
 		assert.equal(b4.throttled, true);
 		assert.match(b4.reason ?? "", /hot-swapping/);
+
+		const tightRecr: AiRigTelemetry = { ...healthy, maxRecrSlots: 3 };
+		const b5 = computeSubagentBudget({ requestedConcurrency: 4, taskCount: 4, telemetry: tightRecr });
+		assert.equal(b5.effectiveConcurrency, 2);
+		assert.equal(b5.throttled, true);
+		assert.match(b5.reason ?? "", /recurrent slots/);
+
+		const qwen4Recr: AiRigTelemetry = { ...healthy, kvPagesTotal: 14336, maxRecrSlots: 8, qsaEnabled: true };
+		const b6 = computeSubagentBudget({ requestedConcurrency: 4, taskCount: 4, telemetry: qwen4Recr });
+		assert.equal(b6.effectiveConcurrency, 4);
+		assert.equal(b6.throttled, false);
 	});
 
 	it("strips reasoning scratchpad tags cleanly", () => {
@@ -64,14 +95,20 @@ describe("pi-ai-rig telemetry & budgeting", () => {
 });
 
 describe("pi-ai-rig built-in agents & offload", () => {
-	it("discovers all 4 built-in agents", () => {
+	it("discovers all 7 generic built-in agents without domain leaks", () => {
 		const builtinDir = path.resolve(import.meta.dirname, "../agents");
+		const promptsDir = path.resolve(import.meta.dirname, "../prompts");
 		const res = discoverAgents(os.tmpdir(), "user", builtinDir);
 		const names = res.agents.map((a) => a.name).sort();
-		assert.ok(names.includes("scout"));
-		assert.ok(names.includes("analyst"));
-		assert.ok(names.includes("reviewer"));
-		assert.ok(names.includes("worker"));
+		for (const expected of ["scout", "analyst", "reviewer", "worker", "researcher", "runner", "mcp-analyst"]) {
+			assert.ok(names.includes(expected), `missing agent ${expected}`);
+		}
+		for (const dir of [builtinDir, promptsDir]) {
+			for (const file of fs.readdirSync(dir)) {
+				const content = fs.readFileSync(path.join(dir, file), "utf8");
+				assert.equal(/\b(?:adb|frida|ghidra|uber)\b/i.test(content), false, `domain leak in ${file}`);
+			}
+		}
 	});
 
 	it("offloads >20 KB bash output while preserving high-signal lines", () => {
@@ -120,5 +157,385 @@ describe("pi-ai-rig built-in agents & offload", () => {
 		assert.deepEqual(ledger.modifiedFiles, ["crates/airig-router/src/server.rs"]);
 		const block = appendDeterministicLedgerBlocks("## Goal\nTest", ledger);
 		assert.match(block, /<modified-files>\ncrates\/airig-router\/src\/server\.rs\n<\/modified-files>/);
+	});
+
+	it("blocks 2nd duplicate probe, terminates on 3rd repeat, and resets after file edit", () => {
+		const guard = new ToolLoopGuard();
+		const cmd1 = 'cd /workspace/app\necho "=== Check service install state ==="\nsystemctl --user status demo-srv --no-pager | grep active | tail -20';
+		const cmdBannerOnly = 'cd /workspace/app\necho "=== Check service full state ==="\nsystemctl --user status demo-srv --no-pager | grep active | tail -20';
+		assert.equal(normalizeBashCoreCommand(cmd1), normalizeBashCoreCommand(cmdBannerOnly));
+
+		// 1st call executes normally
+		const d1 = guard.inspectToolCall({ toolCallId: "c1", toolName: "bash", input: { command: cmd1 } });
+		assert.equal(d1.block, false);
+		guard.recordToolResult({ toolCallId: "c1", toolName: "bash", rawText: "demo-srv daemon started" });
+
+		// 2nd identical call is blocked (terminate=false) and raises sampling boost to 1
+		const d2 = guard.inspectToolCall({ toolCallId: "c2", toolName: "bash", input: { command: cmd1 } });
+		assert.equal(d2.block, true);
+		assert.equal(d2.terminate, false);
+		assert.equal(guard.getBoostLevel(), 1);
+
+		// 3rd identical call triggers hard circuit breaker (terminate=true) and boost=2
+		const d3 = guard.inspectToolCall({ toolCallId: "c3", toolName: "bash", input: { command: cmd1 } });
+		assert.equal(d3.block, true);
+		assert.equal(d3.terminate, true);
+		assert.equal(guard.getBoostLevel(), 2);
+
+		// Editing a file resets probe counts so re-running verification is permitted
+		const dEdit = guard.inspectToolCall({
+			toolCallId: "c4",
+			toolName: "edit",
+			input: { path: "scripts/pi_probe.js" },
+		});
+		assert.equal(dEdit.block, false);
+		const dAfterEdit = guard.inspectToolCall({ toolCallId: "c5", toolName: "bash", input: { command: cmd1 } });
+		assert.equal(dAfterEdit.block, false);
+	});
+
+	it("collapses consecutive duplicate assistant+toolResult loop turns before compaction", () => {
+		const zeroUsage = {
+			input: 10,
+			output: 10,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 20,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const makeAsst = (id: string) => ({
+			role: "assistant" as const,
+			content: [
+				{ type: "text" as const, text: "Let me check service logs." },
+				{ type: "toolCall" as const, id, name: "bash", arguments: { command: "journalctl --user -u demo-srv -n 20" } },
+			],
+			api: "openai-completions" as const,
+			provider: "ai-rig",
+			model: "qwen4",
+			usage: zeroUsage,
+			stopReason: "toolUse" as const,
+			timestamp: Date.now(),
+		});
+		const makeRes = (id: string) => ({
+			role: "toolResult" as const,
+			toolCallId: id,
+			toolName: "bash",
+			content: [{ type: "text" as const, text: "same 668 bytes" }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+
+		const raw = [
+			makeAsst("t1"),
+			makeRes("t1"),
+			makeAsst("t2"),
+			makeRes("t2"),
+			makeAsst("t3"),
+			makeRes("t3"),
+		];
+		const dedup = deduplicateLoopMessages(raw);
+		assert.equal(dedup.droppedTurns, 2);
+		assert.equal(dedup.messages.length, 2);
+	});
+});
+
+describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", () => {
+	it("catches parameterized bash shape loops while allowing sequential read offsets", () => {
+		const guard = new ToolLoopGuard();
+		assert.equal(
+			normalizeBashShapeCommand("cd /tmp && export FOO=bar && timeout 20 python3 probe.py --port 8080 0xdeadbeef"),
+			normalizeBashShapeCommand("python3 probe.py --port 9090 0xcafebabe"),
+		);
+
+		// 8 sequential chunked read calls must never trigger any loop block.
+		for (let i = 0; i < 8; i++) {
+			const id = `r${i}`;
+			const d = guard.inspectToolCall({
+				toolCallId: id,
+				toolName: "read",
+				input: { path: "big.ts", offset: i * 100 + 1, limit: 100 },
+			});
+			assert.equal(d.block, false);
+			guard.recordToolResult({ toolCallId: id, toolName: "read", rawText: `chunk ${i} lines...\n${"x".repeat(40)}` });
+		}
+
+		// Alternating A-B-A-B cycle detection (with volatile timestamps/durations stripped)
+		const cycGuard = new ToolLoopGuard();
+		const probes = [
+			{ cmd: "curl -s http://127.0.0.1:9001", out: "2026-12-10T01:00:01Z status=DOWN latency=12ms 0x1000" },
+			{ cmd: "ps aux | grep srv", out: "2026-12-10T01:00:02Z pid=111 state=SLEEPING 0x2000" },
+			{ cmd: "curl -s http://127.0.0.1:9002", out: "2026-12-10T01:00:03Z status=DOWN latency=19ms 0x3000" },
+			{ cmd: "ps aux | grep srv_check", out: "2026-12-10T01:00:04Z pid=222 state=SLEEPING 0x4000" },
+		];
+		assert.equal(normalizeToolOutputForHash(probes[0].out), normalizeToolOutputForHash(probes[2].out));
+		let sawCycleWarn = false;
+		for (let i = 0; i < probes.length; i++) {
+			const id = `cy${i}`;
+			cycGuard.inspectToolCall({ toolCallId: id, toolName: "bash", input: { command: probes[i].cmd } });
+			const out = cycGuard.recordToolResult({ toolCallId: id, toolName: "bash", rawText: probes[i].out });
+			if (out.alternatingCycle) sawCycleWarn = true;
+		}
+		assert.equal(sawCycleWarn, true);
+
+		// Shape window: warn@4, block@6, halt@8 even with distinct numeric ports
+		const shapeGuard = new ToolLoopGuard();
+		for (let i = 1; i <= 8; i++) {
+			const id = `s${i}`;
+			const dec = shapeGuard.inspectToolCall({
+				toolCallId: id,
+				toolName: "bash",
+				input: { command: `curl -sf http://127.0.0.1:${18000 + i}/health` },
+			});
+			if (i <= 5) {
+				assert.equal(dec.block, false);
+				const resOut = shapeGuard.recordToolResult({
+					toolCallId: id,
+					toolName: "bash",
+					rawText: `curl exit 7 on port ${18000 + i} attempt ${i} long detail line`,
+				});
+				if (i >= 4) {
+					assert.match(resOut.appendWarning ?? "", /AI-RIG SHAPE WARNING/);
+				}
+			} else if (i <= 7) {
+				assert.equal(dec.block, true);
+				assert.equal(dec.terminate, false);
+			} else {
+				assert.equal(dec.block, true);
+				assert.equal(dec.terminate, true);
+			}
+		}
+	});
+
+	it("enforces /tmp edit immunity, 3rd-edit halving, probe escalation, & burst turn budgets", () => {
+		const guard = new ToolLoopGuard();
+		for (let i = 1; i <= 6; i++) {
+			const id = `p${i}`;
+			guard.inspectToolCall({ toolCallId: id, toolName: "grep", input: { pattern: `sym_${i}` } });
+			guard.recordToolResult({ toolCallId: id, toolName: "grep", rawText: `match_${i}: line_content_${"z".repeat(25)}` });
+		}
+		assert.equal(guard.getMainProbeStreak(), 6);
+		assert.match(guard.consumeProbeEscalationHint() ?? "", /delegate_recon/);
+
+		// /tmp write must NOT reset mainProbeStreak or shape hits
+		guard.inspectToolCall({ toolCallId: "tmpw", toolName: "write", input: { path: "/tmp/probe.py" } });
+		assert.equal(guard.getMainProbeStreak(), 6);
+
+		// 3 edits to the same real file halves shapeWindow rather than wiping completely
+		for (let e = 1; e <= 3; e++) {
+			guard.inspectToolCall({ toolCallId: `e${e}`, toolName: "edit", input: { path: "src/app.ts" } });
+			guard.inspectToolCall({
+				toolCallId: `b${e}`,
+				toolName: "bash",
+				input: { command: `npm test -- --grep test_${e}` },
+			});
+			guard.recordToolResult({ toolCallId: `b${e}`, toolName: "bash", rawText: `fail test_${e} ${"a".repeat(30)}` });
+		}
+
+		// Turn burst checkpoint@25 & halt@60 + armBurstHalt
+		const burstGuard = new ToolLoopGuard();
+		for (let t = 1; t <= 60; t++) {
+			const st = burstGuard.recordTurnEnd(25, 60);
+			assert.equal(st.shouldCheckpoint, t === 25 || t === 50);
+			assert.equal(st.shouldHalt, t === 60);
+		}
+		burstGuard.armBurstHalt();
+		const afterHalt = burstGuard.inspectToolCall({ toolCallId: "z1", toolName: "bash", input: { command: "ls" } });
+		assert.equal(afterHalt.block, true);
+		assert.equal(afterHalt.terminate, true);
+	});
+
+	it("broadens offload coverage, summary header, and per-tool thresholds", async () => {
+		assert.equal(shouldInspectToolForOffload("web_search"), true);
+		assert.equal(shouldInspectToolForOffload("fetch_content"), true);
+		assert.equal(shouldInspectToolForOffload("grep"), true);
+		assert.equal(shouldInspectToolForOffload("read"), true);
+		assert.equal(defaultMaxCharsForTool("read"), 16_000);
+		assert.equal(defaultMaxCharsForTool("web_search"), 10_000);
+
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-airig-offload-v2-"));
+		try {
+			const midRead = "line\n".repeat(2200); // ~11 KB (< 16 KB read threshold)
+			const rRes = await processLargeObservation(midRead, { cwd: tmpDir, toolName: "read", toolCallId: "rc1" });
+			assert.equal(rRes.offloaded, false);
+
+			const bigSearch = `${"result ok\n".repeat(900)}Error: timeout fetching https://example.com/docs\n${"more\n".repeat(900)}`;
+			const sRes = await processLargeObservation(bigSearch, {
+				cwd: tmpDir,
+				toolName: "web_search",
+				toolCallId: "ws1",
+			});
+			assert.equal(sRes.offloaded, true);
+			assert.match(sRes.text, /^\[Summary tool=web_search /);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("plans epoch-batched ContextEdit trash across Rules A-E while preserving pairing", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-airig-trash-"));
+		try {
+			const mkAsst = (id: string, callId: string, name: string, args: Record<string, unknown>): ProjectedMessageLike => ({
+				sourceEntry: { id },
+				messages: [{ role: "assistant", content: [{ type: "toolCall", id: callId, name, arguments: args }] }],
+			});
+			const mkRes = (
+				id: string,
+				callId: string,
+				toolName: string,
+				text: string,
+				isError = false,
+			): ProjectedMessageLike => ({
+				sourceEntry: { id },
+				messages: [{ role: "toolResult", toolCallId: callId, toolName, isError, content: [{ type: "text", text }] }],
+			});
+
+			const entries: ProjectedMessageLike[] = [
+				// Turn 0: initial full read of a.ts (superseded at turn 2)
+				mkAsst("a0", "c0", "read", { path: "a.ts" }),
+				mkRes("r0", "c0", "read", "alpha\n".repeat(300)),
+				// Turn 1: research dump (~12 KB)
+				mkAsst("a1", "c1", "web_search", { query: "test" }),
+				mkRes("r1", "c1", "web_search", "web result line\n".repeat(800)),
+				// Turn 2: overlapping full read of a.ts + non-overlapping chunked read
+				mkAsst("a2", "c2", "read", { path: "a.ts" }),
+				mkRes("r2", "c2", "read", "alpha\n".repeat(300)),
+				// Turn 3: chunk 1 of big.ts (must NOT be superseded by chunk 2!)
+				mkAsst("a3", "c3", "read", { path: "big.ts", offset: 1, limit: 100 }),
+				mkRes("r3", "c3", "read", "chunk1\n".repeat(200)),
+				// Turn 4: failed bash later resolved
+				mkAsst("a4", "c4", "bash", { command: "false" }),
+				mkRes("r4", "c4", "bash", "Traceback error line\n".repeat(40), true),
+				// Turn 5: heavy bash dump (~15 KB)
+				mkAsst("a5", "c5", "bash", { command: "cat server.log" }),
+				mkRes("r5", "c5", "bash", "log line info\n".repeat(1100)),
+				// Turn 6..12: recent turns + chunk 2 of big.ts + passing bash
+				mkAsst("a6", "c6", "read", { path: "big.ts", offset: 101, limit: 100 }),
+				mkRes("r6", "c6", "read", "chunk2\n".repeat(200)),
+				mkAsst("a7", "c7", "subagent", { agent: "scout", task: "old" }),
+				mkRes("r7", "c7", "subagent", "subagent output\n".repeat(250)),
+			];
+			// Add 10 trailing fresh turns so turnsAgo pushes r0,r1,r4,r5,r7 past thresholds
+			for (let t = 8; t <= 17; t++) {
+				entries.push(mkAsst(`a${t}`, `c${t}`, "bash", { command: `echo step_${t}` }));
+				entries.push(mkRes(`r${t}`, `c${t}`, "bash", `ok ${t}`));
+			}
+
+			// Below 24K mid-run check -> test custom high threshold first
+			const deferred = planContextTrash(entries, { trigger: "turn_end", midRunThresholdChars: 100_000 });
+			assert.equal(deferred.shouldApply, false);
+
+			const applied = planContextTrash(entries, { trigger: "turn_end", cwd: tmpDir });
+			assert.equal(applied.shouldApply, true);
+			const byId = new Map(applied.candidates.map((c) => [c.targetId, c]));
+			assert.equal(byId.get("r0")?.rule, "A_superseded_read");
+			assert.equal(byId.has("r3"), false, "non-overlapping chunk 1 read must not be trashed");
+			assert.equal(byId.get("r1")?.rule, "C_research");
+			assert.equal(byId.get("r4")?.rule, "B_resolved_error");
+			assert.equal(byId.get("r5")?.rule, "D_heavy_probe");
+			assert.equal(byId.get("r7")?.rule, "E_old_swarm");
+			for (const e of applied.edits) {
+				assert.notEqual(e.replacement, null);
+				assert.match(e.replacement.content[0].text, /^\[TRASHED:/);
+			}
+			// Verify raw output persistence for C/D
+			assert.ok(fs.existsSync(path.join(tmpDir, ".pi", "scratch", "tool-outputs", "trashed-r5.txt")));
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("strips thinking, deduplicates shape loops, caps ledgers, & bounds compaction text", () => {
+		const zeroUsage = {
+			input: 10,
+			output: 10,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 20,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const mkProbe = (id: string, port: number) => ({
+			role: "assistant" as const,
+			content: [
+				{ type: "thinking" as const, thinking: "internal chain" },
+				{ type: "toolCall" as const, id, name: "bash", arguments: { command: `curl http://127.0.0.1:${port}` } },
+			],
+			api: "openai-completions" as const,
+			provider: "ai-rig",
+			model: "qwen4",
+			usage: zeroUsage,
+			stopReason: "toolUse" as const,
+			timestamp: Date.now(),
+		});
+		const mkRes = (id: string) => ({
+			role: "toolResult" as const,
+			toolCallId: id,
+			toolName: "bash",
+			content: [{ type: "text" as const, text: "2026-12-10T01:02:03Z Connection refused" }],
+			isError: true,
+			timestamp: Date.now(),
+		});
+
+		const rawMsgs = [mkProbe("1", 8001), mkRes("1"), mkProbe("2", 8002), mkRes("2"), mkProbe("3", 8003), mkRes("3")];
+		const stripped = stripThinkingFromMessages(rawMsgs);
+		assert.equal(
+			(stripped[0] as any).content.some((b: any) => b.type === "thinking"),
+			false,
+		);
+		const dedup = deduplicateLoopMessages(stripped);
+		assert.equal(dedup.droppedTurns, 2);
+
+		const manyCalls = Array.from({ length: 40 }, (_, i) => ({
+			type: "toolCall" as const,
+			id: `r${i}`,
+			name: "read",
+			arguments: { path: `file_${i}.ts` },
+		}));
+		const ledger = extractDeterministicLedger({
+			llmMessages: [
+				{
+					role: "assistant",
+					content: manyCalls,
+					api: "openai-completions",
+					provider: "ai-rig",
+					model: "qwen4",
+					usage: zeroUsage,
+					stopReason: "toolUse",
+					timestamp: Date.now(),
+				},
+			],
+		});
+		assert.equal(ledger.readFiles.length, 25);
+
+		const hugeText = "A".repeat(150_000);
+		const bounded = boundConversationForCompaction(hugeText, 120_000);
+		assert.ok(bounded.length <= 120_000);
+		assert.match(bounded, /middle transcript omitted/);
+	});
+
+	it("bounds .pi/state.md <=2 KB and injects it into child Task prompt", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-airig-state-"));
+		try {
+			const longFacts = Array.from({ length: 40 }, (_, i) => `Verified invariant #${i}: ${"x".repeat(60)}`);
+			const res = writeWorkingState(tmpDir, {
+				goal: "Fix race condition",
+				confirmed: longFacts,
+				dead_ends: ["Increasing buffer size did not fix it"],
+				next_step: "Run regression test",
+			});
+			assert.ok(res.bytes <= MAX_WORKING_STATE_BYTES);
+			assert.ok(readWorkingState(tmpDir));
+
+			// Partial update preserves Goal & Dead Ends
+			const res2 = writeWorkingState(tmpDir, { next_step: "Verify clean exit" });
+			assert.match(res2.content, /Fix race condition/);
+			assert.match(res2.content, /Verify clean exit/);
+
+			const taskPrompt = buildSubagentTaskPrompt(tmpDir, "Check worker.ts");
+			assert.match(taskPrompt, /<parent_working_state>/);
+			assert.match(taskPrompt, /Task: Check worker\.ts$/);
+			assert.equal(defaultChildMaxBurstTurns("scout"), "20");
+			assert.equal(defaultChildMaxBurstTurns("worker"), "30");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });
