@@ -1,13 +1,18 @@
 use airig_router::glm_chat::{
     GlmPromptOptions, GlmStreamParser, extract_glm_options, format_glm5_fork_delta,
-    format_glm5_prompt,
+    format_glm5_prompt, format_glm5_tail_messages,
 };
 use airig_router::qwen_chat::{
-    ParsedDelta, QwenStreamParser, extract_qwen_options, extract_qwen_options_for_model,
-    format_qwen4_fork_delta, format_qwen4_prompt, format_qwen38_prompt, is_rich_openai_request,
+    ParsedDelta, QwenStreamParser, canonical_assistant_output_digest, canonical_message_digest,
+    detect_content_loop, detect_thinking_loop, extract_qwen_options,
+    extract_qwen_options_for_model, format_qwen4_fork_delta, format_qwen4_prompt,
+    format_qwen4_tail_messages, format_qwen38_prompt, is_rich_openai_request,
 };
+use airig_router::server::select_eviction_victim;
 use airig_router::{ColabCircuitBreaker, SwarmConfig};
 use serde_json::json;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 #[test]
 fn test_nodes_toml_and_colab_circuit_breaker() {
@@ -26,6 +31,9 @@ fn test_nodes_toml_and_colab_circuit_breaker() {
     assert_eq!(q4.id, "qwen4-35b-a3b-abliterated-q5_k_xl");
     assert_eq!(q4.shards.len(), 2);
     assert!(q4.mtp_path.is_none());
+    assert_eq!(q4.kv_pages, Some(14336));
+    assert_eq!(q4.recr_slots, Some(8));
+    assert_eq!(q4.spec_k, Some(4));
     let q38 = cfg
         .find_local_model("qwen3.8-flash-next+repo:rust")
         .expect("resolve qwen3.8 alias with adapter suffix");
@@ -459,4 +467,326 @@ fn test_qwen4_prompt_and_stream_parser_roundtrip() {
         fork_delta,
         "<|im_start|>user\nWorker task.<|im_end|>\n<|im_start|>assistant\n<think></think>"
     );
+}
+
+#[test]
+fn test_semantic_transcript_digest_and_tail_delta_survive_think_cutoffs() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "limit": {"type": "integer"}
+                }
+            }
+        }
+    })];
+    let opts = extract_qwen_options_for_model(
+        &json!({
+            "messages": [{"role": "user", "content": "Read Cargo.toml"}],
+            "tools": tools
+        }),
+        false,
+        true,
+    );
+
+    // Simulate Turn 1 output with extra newlines after `</think>` AND forced budget cutoff:
+    let raw_turn1 = "  Let me inspect Cargo.toml carefully before editing.\n</think>\n\n<tool_call>\n<function=read>\n<parameter=path>\nCargo.toml\n</parameter>\n<parameter=limit>\n20\n</parameter>\n</function>\n</tool_call>";
+    let parsed = QwenStreamParser::parse_full(raw_turn1, true, &opts.tools, 5);
+    let asst_digest = canonical_assistant_output_digest(&parsed);
+
+    // Case A: Pi replays assistant message with omitted `reasoning_content` AND reordered JSON keys!
+    let replayed_omitted_think = json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+            "id": "call_999_0",
+            "type": "function",
+            "function": {
+                "name": "read",
+                "arguments": "{ \"limit\": 20, \"path\": \"Cargo.toml\" }"
+            }
+        }]
+    });
+    assert_eq!(
+        canonical_message_digest(&replayed_omitted_think),
+        asst_digest,
+        "Semantic digest must match even when Pi omits reasoning_content and reformats JSON arguments"
+    );
+
+    // Case B: Pi replays assistant message with full or trimmed `reasoning_content`
+    let replayed_with_think = json!({
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Let me inspect Cargo.toml carefully before editing.",
+        "tool_calls": [{
+            "id": "call_5_0",
+            "type": "function",
+            "function": {
+                "name": "read",
+                "arguments": parsed.tool_calls[0].arguments
+            }
+        }]
+    });
+    assert_eq!(canonical_message_digest(&replayed_with_think), asst_digest);
+
+    let tail_msgs = vec![
+        json!({"role": "tool", "tool_call_id": "call_5_0", "content": "[workspace]\nmembers = [\"crates/*\"]"}),
+    ];
+    let tail_delta = format!(
+        "<|im_end|>\n{}",
+        format_qwen4_tail_messages(&tail_msgs, &opts, true)
+    );
+    assert_eq!(
+        tail_delta,
+        "<|im_end|>\n<|im_start|>tool\n[workspace]\nmembers = [\"crates/*\"]\n<|im_end|>\n<|im_start|>assistant\n<think>"
+    );
+
+    // Also verify GLM-5 parallel tool result ordering in `format_glm5_tail_messages`
+    let glm_prev_asst = json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": "tc_a", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.rs\"}"}},
+            {"id": "tc_b", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"b.rs\"}"}}
+        ]
+    });
+    let glm_tail_unsorted = vec![
+        json!({"role": "tool", "tool_call_id": "tc_b", "content": "B_BODY"}),
+        json!({"role": "tool", "tool_call_id": "tc_a", "content": "A_BODY"}),
+    ];
+    let glm_delta = format_glm5_tail_messages(
+        Some(&glm_prev_asst),
+        &glm_tail_unsorted,
+        &GlmPromptOptions::default(),
+        true,
+    );
+    assert_eq!(
+        glm_delta,
+        "<|observation|><tool_response>A_BODY</tool_response><tool_response>B_BODY</tool_response><|assistant|><think>"
+    );
+}
+
+#[test]
+fn test_online_thinking_and_content_loop_detectors() {
+    // 1. 2-token formatting divider (`| --- | --- |`) must NEVER false-positive
+    let divider: Vec<u32> = (0..120).map(|i| if i % 2 == 0 { 10 } else { 11 }).collect();
+    assert!(!detect_thinking_loop(&divider));
+    assert_eq!(detect_content_loop(&divider), None);
+
+    // 2. 2x consecutive 26-token exact block repeat inside `<think>` -> triggers!
+    let mut think_2x: Vec<u32> = vec![1, 2, 3, 4, 5];
+    let block26: Vec<u32> = (100..126).collect();
+    think_2x.extend_from_slice(&block26);
+    think_2x.extend_from_slice(&block26);
+    assert!(detect_thinking_loop(&think_2x));
+
+    // 3. 3x consecutive 10-token exact block repeat inside `<think>` -> triggers!
+    let mut think_3x: Vec<u32> = vec![9, 8, 7];
+    let block10: Vec<u32> = (200..210).collect();
+    for _ in 0..3 {
+        think_3x.extend_from_slice(&block10);
+    }
+    assert!(detect_thinking_loop(&think_3x));
+
+    // 4. Non-adjacent `ABACADA` 12-token phrase oscillation inside `<think>`:
+    //    2 occurrences do not false-positive; 3rd occurrence triggers immediately!
+    let phrase12: Vec<u32> = (300..312).collect();
+    let mut cyclic_think: Vec<u32> = Vec::new();
+    for step in 0..2 {
+        cyclic_think.extend((500 + step * 15..514 + step * 15).map(|x| x as u32));
+        cyclic_think.extend_from_slice(&phrase12);
+    }
+    assert!(!detect_thinking_loop(&cyclic_think));
+    cyclic_think.extend(540..555);
+    cyclic_think.extend_from_slice(&phrase12);
+    assert!(detect_thinking_loop(&cyclic_think));
+
+    // 5. Post-think 3x consecutive 22-token block repeat -> returns duplicate tail length (44)
+    let mut post_think: Vec<u32> = vec![42, 43, 44];
+    let block22: Vec<u32> = (700..722).collect();
+    for _ in 0..3 {
+        post_think.extend_from_slice(&block22);
+    }
+    assert_eq!(detect_content_loop(&post_think), Some(44));
+}
+
+#[test]
+fn test_syscache_evicted_before_live_user_sessions() {
+    let now = Instant::now();
+    let mut last_used = HashMap::new();
+    // User session is older (60s ago), while __syscache__ was touched 1s ago!
+    last_used.insert("pi-main-session".to_owned(), now - Duration::from_secs(60));
+    last_used.insert("pi-worker-1".to_owned(), now - Duration::from_secs(30));
+    last_used.insert(
+        "__syscache_deadbeefcafebabe__".to_owned(),
+        now - Duration::from_secs(1),
+    );
+
+    let sids = vec![
+        "pi-main-session".to_owned(),
+        "pi-worker-1".to_owned(),
+        "__syscache_deadbeefcafebabe__".to_owned(),
+    ];
+
+    // Clean NVMe-backed `__syscache__` MUST be evicted first (`0 us` release) even though `pi-main-session` is older!
+    let v1 = select_eviction_victim(
+        &sids,
+        &["pi-worker-1"],
+        &[],
+        |sid| sid.starts_with("__syscache_"),
+        &last_used,
+        now,
+    );
+    assert_eq!(v1.as_deref(), Some("__syscache_deadbeefcafebabe__"));
+
+    // Once `__syscache__` is gone, oldest non-active, non-protected user session is chosen.
+    let sids_after = vec!["pi-main-session".to_owned(), "pi-worker-1".to_owned()];
+    let v2 = select_eviction_victim(&sids_after, &["pi-worker-1"], &[], |_| false, &last_used, now);
+    assert_eq!(v2.as_deref(), Some("pi-main-session"));
+
+    // Protected parent session is never evicted.
+    let v3 = select_eviction_victim(
+        &sids_after,
+        &["pi-worker-1"],
+        &["pi-main-session"],
+        |_| false,
+        &last_used,
+        now,
+    );
+    assert_eq!(v3, None);
+}
+
+#[test]
+fn explicit_zero_thinking_budget_disables_thinking() {
+    let qwen_zero = json!({
+        "model": "qwen4-35b-a3b-abliterated-q5_k_xl",
+        "thinking_budget_tokens": 0,
+        "messages": [{"role": "user", "content": "ping"}]
+    });
+    let q_opts = extract_qwen_options_for_model(&qwen_zero, false, true);
+    assert!(!q_opts.enable_thinking);
+    assert_eq!(q_opts.reasoning_effort, "off");
+
+    let qwen_unlimited = json!({
+        "model": "qwen4-35b-a3b-abliterated-q5_k_xl",
+        "thinking_budget_tokens": -1,
+        "messages": [{"role": "user", "content": "ping"}]
+    });
+    let q_unlim_opts = extract_qwen_options_for_model(&qwen_unlimited, false, true);
+    assert!(q_unlim_opts.enable_thinking);
+
+    let glm_zero = json!({
+        "model": "huihui-glm-5.3-flash-abliterated-iq2",
+        "thinking_budget_tokens": 0,
+        "messages": [{"role": "user", "content": "ping"}]
+    });
+    let g_opts = extract_glm_options(&glm_zero, false);
+    assert!(!g_opts.enable_thinking);
+}
+
+#[tokio::test]
+async fn test_wait_client_disconnect_fires_immediately_without_server_writes() {
+    use airig_router::server::wait_client_disconnect;
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (mut rd, _wr) = sock.split();
+        let disconnect = wait_client_disconnect(&mut rd);
+        tokio::pin!(disconnect);
+
+        // Must stay pending while client keeps the connection open (e.g. during prefill or tool_call buffering).
+        let still_open = tokio::time::timeout(Duration::from_millis(40), &mut disconnect).await;
+        assert!(still_open.is_err(), "disconnect fired prematurely while client was connected");
+
+        let t0 = Instant::now();
+        tokio::time::timeout(Duration::from_secs(1), &mut disconnect)
+            .await
+            .expect("disconnect must resolve immediately on client TCP close");
+        t0.elapsed()
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    // Send a dummy request payload and stay connected briefly before aborting.
+    client.write_all(b"POST /v1/chat/completions HTTP/1.1\r\n\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    drop(client);
+
+    let elapsed = server.await.unwrap();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "expected immediate disconnect detection, got {elapsed:?}"
+    );
+}
+
+#[test]
+fn test_qwen_parser_normalizes_codemode_tools_prefix() {
+    let tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "count": { "type": "integer" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "codemode",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "tools.literal",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "string" }
+                    }
+                }
+            }
+        }),
+    ];
+
+    let raw = concat!(
+        "<think>need search</think>\n",
+        "<tool_call>\n<function=tools.web_search>\n<parameter=query>\nhello\n</parameter>\n<parameter=count>\n5\n</parameter>\n</function>\n</tool_call>\n",
+        "<tool_call>\n<function=tools.unknown_fn>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>\n",
+        "<tool_call>\n{\"name\": \"tools.codemode\", \"arguments\": {\"code\": \"tools.web_search()\"}}\n</tool_call>\n",
+        "<tool_call>\n<function=tools.literal>\n<parameter=x>\nok\n</parameter>\n</function>\n</tool_call>",
+    );
+
+    let parsed = QwenStreamParser::parse_full(raw, true, &tools, 11);
+    assert_eq!(parsed.tool_calls.len(), 4);
+
+    assert_eq!(parsed.tool_calls[0].name, "web_search");
+    let args0: serde_json::Value = serde_json::from_str(&parsed.tool_calls[0].arguments).unwrap();
+    assert_eq!(args0["query"], json!("hello"));
+    assert_eq!(args0["count"], json!(5));
+
+    assert_eq!(parsed.tool_calls[1].name, "tools.unknown_fn");
+    assert_eq!(parsed.tool_calls[2].name, "codemode");
+    assert_eq!(parsed.tool_calls[3].name, "tools.literal");
 }

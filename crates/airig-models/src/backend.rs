@@ -9,6 +9,11 @@ use airig_gguf::{BpeTokenizer, GgufFile};
 use airig_grammar::{CompiledGrammar, VocabBytes};
 use std::path::Path;
 
+pub enum EngineCheckpoint {
+    Qwen4Exp(airig_scheduler::RecurrentCheckpoint),
+    Glm5Next(airig_scheduler::MlaRecurrentCheckpoint),
+}
+
 pub enum EngineBackend {
     Qwen4Exp(Box<Qwen4ExpEngine>),
     Glm5Next(Box<Glm5NextEngine>),
@@ -108,6 +113,13 @@ impl EngineBackend {
         }
     }
 
+    pub fn max_chunk_tokens(&self) -> usize {
+        match self {
+            Self::Qwen4Exp(e) => e.max_chunk_tokens(),
+            Self::Glm5Next(e) => e.max_chunk_tokens(),
+        }
+    }
+
     pub fn stats(&self) -> EngineStats {
         match self {
             Self::Qwen4Exp(e) => e.stats(),
@@ -146,7 +158,12 @@ impl EngineBackend {
                     (e.hp.vocab_size as u64) ^ ((e.hp.total_routed_experts() as u64) << 32),
                     e.hp.block_count as u64,
                     e.state_pool.page_size as u64,
-                    e.state_pool.n_attn_layers as u64,
+                    (e.state_pool.n_attn_layers as u64)
+                        ^ (if e.state_pool.any_qsa {
+                            0x5153_4134_u64
+                        } else {
+                            0
+                        }),
                     gdn_b as u64,
                     (conv_b as u64) ^ e.lora.active_hash64(),
                 ]
@@ -188,6 +205,13 @@ impl EngineBackend {
         }
     }
 
+    pub fn min_free_pages(&self) -> usize {
+        match self {
+            Self::Qwen4Exp(e) => e.state_pool.min_free_pages(),
+            Self::Glm5Next(e) => e.state_pool.min_free_pages(),
+        }
+    }
+
     pub fn active_sessions(&self) -> usize {
         match self {
             Self::Qwen4Exp(e) => e.state_pool.active_sessions(),
@@ -195,10 +219,52 @@ impl EngineBackend {
         }
     }
 
+    pub fn free_recr_slots(&self) -> usize {
+        match self {
+            Self::Qwen4Exp(e) => e.state_pool.free_recr_slots(),
+            Self::Glm5Next(e) => e.state_pool.free_recr_slots(),
+        }
+    }
+
     pub fn max_recr_slots(&self) -> usize {
         match self {
             Self::Qwen4Exp(e) => e.state_pool.recr_slots.len(),
             Self::Glm5Next(e) => e.state_pool.recr_slots.len(),
+        }
+    }
+
+    pub fn capture_checkpoint(&self, session_id: &str) -> Result<EngineCheckpoint, ModelError> {
+        match self {
+            Self::Qwen4Exp(e) => e
+                .state_pool
+                .capture_checkpoint(session_id, &e.stream)
+                .map(EngineCheckpoint::Qwen4Exp)
+                .map_err(ModelError::from),
+            Self::Glm5Next(e) => e
+                .state_pool
+                .capture_checkpoint(session_id, &e.stream)
+                .map(EngineCheckpoint::Glm5Next)
+                .map_err(ModelError::from),
+        }
+    }
+
+    pub fn restore_checkpoint(
+        &mut self,
+        session_id: &str,
+        ckpt: &EngineCheckpoint,
+    ) -> Result<(), ModelError> {
+        match (self, ckpt) {
+            (Self::Qwen4Exp(e), EngineCheckpoint::Qwen4Exp(c)) => e
+                .state_pool
+                .restore_checkpoint(session_id, c, &e.stream)
+                .map_err(ModelError::from),
+            (Self::Glm5Next(e), EngineCheckpoint::Glm5Next(c)) => e
+                .state_pool
+                .restore_checkpoint(session_id, c, &e.stream)
+                .map_err(ModelError::from),
+            _ => Err(ModelError::Format(
+                "EngineCheckpoint variant mismatch".to_owned(),
+            )),
         }
     }
 
@@ -274,13 +340,42 @@ impl EngineBackend {
         params: &SamplingParams,
         grammar: Option<&mut CompiledGrammar>,
     ) -> Result<(u32, f64), ModelError> {
+        self.prefill_session_cancellable(
+            session_id,
+            prompt_tokens,
+            reset_session,
+            params,
+            grammar,
+            None,
+        )
+    }
+
+    pub fn prefill_session_cancellable(
+        &mut self,
+        session_id: &str,
+        prompt_tokens: &[u32],
+        reset_session: bool,
+        params: &SamplingParams,
+        grammar: Option<&mut CompiledGrammar>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(u32, f64), ModelError> {
         match self {
-            Self::Qwen4Exp(e) => {
-                e.prefill_session(session_id, prompt_tokens, reset_session, params, grammar)
-            }
-            Self::Glm5Next(e) => {
-                e.prefill_session(session_id, prompt_tokens, reset_session, params, grammar)
-            }
+            Self::Qwen4Exp(e) => e.prefill_session_cancellable(
+                session_id,
+                prompt_tokens,
+                reset_session,
+                params,
+                grammar,
+                cancel,
+            ),
+            Self::Glm5Next(e) => e.prefill_session_cancellable(
+                session_id,
+                prompt_tokens,
+                reset_session,
+                params,
+                grammar,
+                cancel,
+            ),
         }
     }
 

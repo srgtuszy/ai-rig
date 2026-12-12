@@ -129,6 +129,16 @@ impl KdaRecurrentSlot {
     }
 }
 
+pub struct MlaRecurrentCheckpoint {
+    pub token_len: usize,
+    pub mtp_seq_len: usize,
+    pub kda_states: Vec<u16>,
+    pub conv_states: Vec<f32>,
+    pub kpool_tail_ik: Vec<f32>,
+    pub kpool_tail_ig: Vec<f32>,
+    pub mtp_pending_h: Vec<f32>,
+}
+
 pub struct MlaSessionState {
     pub session_id: String,
     pub tokens: Vec<u32>,
@@ -294,6 +304,18 @@ impl MlaSwarmStatePool {
 
     pub fn used_pages(&self) -> usize {
         self.num_pages - self.free_pages.len()
+    }
+
+    pub fn min_free_pages(&self) -> usize {
+        self.free_pages.len().min(self.mtp_free_pages.len())
+    }
+
+    pub fn free_recr_slots(&self) -> usize {
+        self.recr_slots.iter().filter(|r| !r.in_use).count()
+    }
+
+    pub fn max_recr_slots(&self) -> usize {
+        self.recr_slots.len()
     }
 
     pub fn active_sessions(&self) -> usize {
@@ -658,6 +680,69 @@ impl MlaSwarmStatePool {
             }
             self.recr_slots[s.recr_slot].in_use = false;
         }
+    }
+
+    pub fn capture_checkpoint(
+        &self,
+        session_id: &str,
+        stream: &HipStream,
+    ) -> Result<MlaRecurrentCheckpoint, RadixKvError> {
+        let s = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| RadixKvError::SessionNotFound(session_id.to_owned()))?;
+        let slot = &self.recr_slots[s.recr_slot];
+        let mut kda_states = vec![0u16; slot.kda_states.len()];
+        let mut conv_states = vec![0.0f32; slot.conv_states.len()];
+        let mut kpool_tail_ik = vec![0.0f32; slot.kpool_tail_ik.len()];
+        let mut kpool_tail_ig = vec![0.0f32; slot.kpool_tail_ig.len()];
+        let mut mtp_pending_h = vec![0.0f32; slot.mtp_pending_h.len()];
+        slot.kda_states.copy_to_host(&mut kda_states, stream)?;
+        slot.conv_states.copy_to_host(&mut conv_states, stream)?;
+        slot.kpool_tail_ik.copy_to_host(&mut kpool_tail_ik, stream)?;
+        slot.kpool_tail_ig.copy_to_host(&mut kpool_tail_ig, stream)?;
+        slot.mtp_pending_h.copy_to_host(&mut mtp_pending_h, stream)?;
+        stream.synchronize()?;
+        Ok(MlaRecurrentCheckpoint {
+            token_len: s.tokens.len(),
+            mtp_seq_len: s.mtp_seq_len,
+            kda_states,
+            conv_states,
+            kpool_tail_ik,
+            kpool_tail_ig,
+            mtp_pending_h,
+        })
+    }
+
+    pub fn restore_checkpoint(
+        &mut self,
+        session_id: &str,
+        ckpt: &MlaRecurrentCheckpoint,
+        stream: &HipStream,
+    ) -> Result<(), RadixKvError> {
+        let cur_len = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| RadixKvError::SessionNotFound(session_id.to_owned()))?
+            .tokens
+            .len();
+        if cur_len > ckpt.token_len {
+            self.rollback_tail(session_id, cur_len - ckpt.token_len);
+        }
+        self.truncate_mtp_kv(session_id, ckpt.mtp_seq_len);
+        let rslot = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| RadixKvError::SessionNotFound(session_id.to_owned()))?
+            .recr_slot;
+        let slot = &mut self.recr_slots[rslot];
+        slot.kda_states.copy_from_host(&ckpt.kda_states, stream)?;
+        slot.conv_states.copy_from_host(&ckpt.conv_states, stream)?;
+        slot.kpool_tail_ik.copy_from_host(&ckpt.kpool_tail_ik, stream)?;
+        slot.kpool_tail_ig.copy_from_host(&ckpt.kpool_tail_ig, stream)?;
+        slot.mtp_pending_h.copy_from_host(&ckpt.mtp_pending_h, stream)?;
+        stream.synchronize()?;
+        Ok(())
     }
 
     fn page_byte_strides(&self) -> (usize, usize, usize, usize) {

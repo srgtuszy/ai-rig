@@ -213,6 +213,12 @@ pub struct HipKernels {
     pub lora_down_bf16_f32: HipFunction,
     pub lora_up_add_bf16_f32: HipFunction,
     pub lora_u_ws: Arc<std::sync::OnceLock<DeviceBuffer<f32>>>,
+    pub qsa_pool_paged_bf16: HipFunction,
+    pub qsa_save_tail_f32: HipFunction,
+    pub qsa_prep_iq_rope_f32: HipFunction,
+    pub qsa_kpool_score_f32: HipFunction,
+    pub attn_gqa_sparse_split_fp8_gfx12: HipFunction,
+    pub apply_token_penalties_f32: HipFunction,
 }
 
 impl HipKernels {
@@ -414,6 +420,12 @@ impl HipKernels {
             lora_down_bf16_f32: ctx.function("lora_down_bf16_f32")?,
             lora_up_add_bf16_f32: ctx.function("lora_up_add_bf16_f32")?,
             lora_u_ws: Arc::new(std::sync::OnceLock::new()),
+            qsa_pool_paged_bf16: ctx.function("qsa_pool_paged_bf16")?,
+            qsa_save_tail_f32: ctx.function("qsa_save_tail_f32")?,
+            qsa_prep_iq_rope_f32: ctx.function("qsa_prep_iq_rope_f32")?,
+            qsa_kpool_score_f32: ctx.function("qsa_kpool_score_f32")?,
+            attn_gqa_sparse_split_fp8_gfx12: ctx.function("attn_gqa_sparse_split_fp8_gfx12")?,
+            apply_token_penalties_f32: ctx.function("apply_token_penalties_f32")?,
             ctx,
         })
     }
@@ -1524,6 +1536,7 @@ impl HipKernels {
             eps,
             n_tokens,
             nh_kv * hd,
+            i32::MAX,
         )
     }
 
@@ -1554,8 +1567,9 @@ impl HipKernels {
         eps: f32,
         n_tokens: i32,
         kv_row_stride: i32,
+        num_pages: i32,
     ) -> Result<(), HipError> {
-        let mut args: [*mut c_void; 23] = [
+        let mut args: [*mut c_void; 24] = [
             &q_full as *const _ as *mut c_void,
             &k_proj as *const _ as *mut c_void,
             &v_proj as *const _ as *mut c_void,
@@ -1579,6 +1593,7 @@ impl HipKernels {
             &eps as *const _ as *mut c_void,
             &n_tokens as *const _ as *mut c_void,
             &kv_row_stride as *const _ as *mut c_void,
+            &num_pages as *const _ as *mut c_void,
         ];
         unsafe {
             self.qkv_prep_rope_kv_fp8_f32.launch(
@@ -4201,5 +4216,321 @@ impl HipKernels {
             t0 += cur_nt;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_update_kpool(
+        &self,
+        stream: &HipStream,
+        k_raw: *const f32,
+        k_norm_w: *const f32,
+        tail_inout: *mut f32,
+        page_ids: *const i32,
+        kpool_pages: *mut u16,
+        start_pos: i32,
+        nt: i32,
+        rope_dim: i32,
+        freq_base: f32,
+        eps: f32,
+        snap_out: *mut f32,
+        snap_slot_stride: i32,
+        k_snaps: i32,
+        num_pages: i32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 || start_pos < 0 {
+            return Ok(());
+        }
+        let p_first = start_pos >> 2;
+        let p_end = (start_pos + nt) >> 2;
+        let n_new_pools = p_end - p_first;
+        if n_new_pools > 0 {
+            let tail_ro = tail_inout as *const f32;
+            let mut pargs: [*mut c_void; 12] = [
+                &k_raw as *const _ as *mut c_void,
+                &k_norm_w as *const _ as *mut c_void,
+                &tail_ro as *const _ as *mut c_void,
+                &page_ids as *const _ as *mut c_void,
+                &kpool_pages as *const _ as *mut c_void,
+                &p_first as *const _ as *mut c_void,
+                &n_new_pools as *const _ as *mut c_void,
+                &start_pos as *const _ as *mut c_void,
+                &rope_dim as *const _ as *mut c_void,
+                &freq_base as *const _ as *mut c_void,
+                &eps as *const _ as *mut c_void,
+                &num_pages as *const _ as *mut c_void,
+            ];
+            unsafe {
+                self.qsa_pool_paged_bf16.launch(
+                    (n_new_pools as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut pargs,
+                )?;
+            }
+        }
+        let mut targs: [*mut c_void; 7] = [
+            &k_raw as *const _ as *mut c_void,
+            &tail_inout as *const _ as *mut c_void,
+            &snap_out as *const _ as *mut c_void,
+            &snap_slot_stride as *const _ as *mut c_void,
+            &k_snaps as *const _ as *mut c_void,
+            &start_pos as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.qsa_save_tail_f32
+                .launch((1, 1, 1), (128, 1, 1), 0, stream, &mut targs)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_prep_iq_rope(
+        &self,
+        stream: &HipStream,
+        iq: *mut f32,
+        q_norm_w: *const f32,
+        pos_ids: *const i32,
+        n_idx_h: i32,
+        rope_dim: i32,
+        freq_base: f32,
+        eps: f32,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 || n_idx_h <= 0 {
+            return Ok(());
+        }
+        let mut args: [*mut c_void; 8] = [
+            &iq as *const _ as *mut c_void,
+            &q_norm_w as *const _ as *mut c_void,
+            &pos_ids as *const _ as *mut c_void,
+            &n_idx_h as *const _ as *mut c_void,
+            &rope_dim as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+            &eps as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.qsa_prep_iq_rope_f32.launch(
+                (n_idx_h as u32, nt as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_select_topk(
+        &self,
+        stream: &HipStream,
+        iq: *const f32,
+        kpool_pages: *const u16,
+        block_table: *const i32,
+        scores_scratch: *mut f32,
+        score_stride: i32,
+        sel_indices: *mut i32,
+        sel_counts: *mut i32,
+        max_sel: i32,
+        n_idx_h: i32,
+        top_k_pools: i32,
+        start_pos: i32,
+        nt: i32,
+        num_pages: i32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 {
+            return Ok(());
+        }
+        let max_vis_pools = (start_pos + nt) >> 2;
+        if max_vis_pools > top_k_pools {
+            assert!(
+                max_vis_pools <= score_stride,
+                "qsa_select_topk score_stride ({score_stride}) < max_vis_pools ({max_vis_pools})"
+            );
+            let blocks_x = (max_vis_pools as u32).div_ceil(4).max(1);
+            let mut sargs: [*mut c_void; 9] = [
+                &iq as *const _ as *mut c_void,
+                &kpool_pages as *const _ as *mut c_void,
+                &block_table as *const _ as *mut c_void,
+                &scores_scratch as *const _ as *mut c_void,
+                &score_stride as *const _ as *mut c_void,
+                &n_idx_h as *const _ as *mut c_void,
+                &start_pos as *const _ as *mut c_void,
+                &nt as *const _ as *mut c_void,
+                &num_pages as *const _ as *mut c_void,
+            ];
+            unsafe {
+                self.qsa_kpool_score_f32.launch(
+                    (blocks_x, nt as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut sargs,
+                )?;
+            }
+        }
+        self.kpool_topk_expand(
+            stream,
+            scores_scratch,
+            score_stride,
+            sel_indices,
+            sel_counts,
+            max_sel,
+            top_k_pools,
+            start_pos,
+            nt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_gqa_sparse_fp8(
+        &self,
+        stream: &HipStream,
+        q: *const f32,
+        k_pages: *const u8,
+        v_pages: *const u8,
+        k_scales: *const f32,
+        v_scales: *const f32,
+        block_table: *const i32,
+        sel_indices: *const i32,
+        sel_counts: *const i32,
+        max_sel: i32,
+        seq_len: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        kq_scale: f32,
+        n_tokens_q: u32,
+        num_pages: i32,
+        out: *mut f32,
+    ) -> Result<(), HipError> {
+        if n_tokens_q == 0 || n_head <= 0 || n_head_kv <= 0 || seq_len <= 0 || max_sel <= 0 {
+            return Ok(());
+        }
+        let gqa = n_head / n_head_kv;
+        assert!(
+            n_head == n_head_kv * gqa
+                && (1..=12).contains(&gqa)
+                && n_head <= FLASH_DECODE_MAX_HEADS as i32,
+            "attn_gqa_sparse_fp8 unsupported head config: n_head={n_head}, n_head_kv={n_head_kv}"
+        );
+        let max_items = (seq_len.min(max_sel).max(1)) as u32;
+        let p_acc = self.flash_decode_ws.partial_acc.as_ptr() as *mut f32;
+        let p_ml = self.flash_decode_ws.partial_ml.as_ptr() as *mut f32;
+
+        let mut t0 = 0u32;
+        while t0 < n_tokens_q {
+            let slice_nt = (n_tokens_q - t0).min(FLASH_DECODE_MAX_TOK_Q as u32);
+            let q_slice = unsafe { q.add((t0 as usize) * (n_head as usize) * 256) };
+            let sel_idx_slice = unsafe { sel_indices.add((t0 as usize) * (max_sel as usize)) };
+            let sel_cnt_slice = unsafe { sel_counts.add(t0 as usize) };
+            let out_slice = unsafe { out.add((t0 as usize) * (n_head as usize) * 256) };
+
+            // Use a query-count-invariant split stride (`272` tokens/split -> `8` splits at `max_sel = 2051`,
+            // `8 * 16 = 128 <= FLASH_DECODE_MAX_SPLIT_TOK_PRODUCT`) so `spec_k = 4` (`nt = 5`) and `spec_k = 0` (`nt = 1`)
+            // execute the exact bit-for-bit identical online softmax reduction tree!
+            let prod_cap = (FLASH_DECODE_MAX_SPLIT_TOK_PRODUCT as u32) / slice_nt.max(1);
+            let min_ips = ((max_items.div_ceil(prod_cap.max(1)) + 15) & !15).max(16);
+            let items_per_split = 272u32.max(min_ips);
+            let num_splits = max_items.div_ceil(items_per_split).clamp(1, prod_cap.max(1));
+
+            let slice_nt_i = slice_nt as i32;
+            let ips_i = items_per_split as i32;
+            let ns_i = num_splits as i32;
+            let mut split_args: [*mut c_void; 20] = [
+                &q_slice as *const _ as *mut c_void,
+                &k_pages as *const _ as *mut c_void,
+                &v_pages as *const _ as *mut c_void,
+                &k_scales as *const _ as *mut c_void,
+                &v_scales as *const _ as *mut c_void,
+                &block_table as *const _ as *mut c_void,
+                &sel_idx_slice as *const _ as *mut c_void,
+                &sel_cnt_slice as *const _ as *mut c_void,
+                &max_sel as *const _ as *mut c_void,
+                &seq_len as *const _ as *mut c_void,
+                &n_head as *const _ as *mut c_void,
+                &n_head_kv as *const _ as *mut c_void,
+                &kq_scale as *const _ as *mut c_void,
+                &slice_nt_i as *const _ as *mut c_void,
+                &ips_i as *const _ as *mut c_void,
+                &ns_i as *const _ as *mut c_void,
+                &num_pages as *const _ as *mut c_void,
+                &p_acc as *const _ as *mut c_void,
+                &p_ml as *const _ as *mut c_void,
+                &out_slice as *const _ as *mut c_void,
+            ];
+            unsafe {
+                self.attn_gqa_sparse_split_fp8_gfx12.launch(
+                    (num_splits, (n_head_kv as u32) * slice_nt, 1),
+                    ((gqa as u32) * 32, 1, 1),
+                    0,
+                    stream,
+                    &mut split_args,
+                )?;
+            }
+            if num_splits > 1 {
+                let p_acc_c = p_acc as *const f32;
+                let p_ml_c = p_ml as *const f32;
+                let mut red_args: [*mut c_void; 6] = [
+                    &p_acc_c as *const _ as *mut c_void,
+                    &p_ml_c as *const _ as *mut c_void,
+                    &n_head as *const _ as *mut c_void,
+                    &slice_nt_i as *const _ as *mut c_void,
+                    &ns_i as *const _ as *mut c_void,
+                    &out_slice as *const _ as *mut c_void,
+                ];
+                unsafe {
+                    self.attn_flash_decode_reduce_f32.launch(
+                        (n_head as u32, slice_nt, 1),
+                        (32, 1, 1),
+                        0,
+                        stream,
+                        &mut red_args,
+                    )?;
+                }
+            }
+            t0 += slice_nt;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_token_penalties(
+        &self,
+        stream: &HipStream,
+        logits: *mut f32,
+        pen_ids: *const u32,
+        pen_counts: *const u32,
+        n_pen: i32,
+        vocab_size: i32,
+        nt: i32,
+        rep_penalty: f32,
+        pres_penalty: f32,
+        freq_penalty: f32,
+    ) -> Result<(), HipError> {
+        if n_pen <= 0 || nt <= 0 || vocab_size <= 0 {
+            return Ok(());
+        }
+        let blocks_x = (n_pen as u32).div_ceil(256);
+        let mut args: [*mut c_void; 9] = [
+            &logits as *const _ as *mut c_void,
+            &pen_ids as *const _ as *mut c_void,
+            &pen_counts as *const _ as *mut c_void,
+            &n_pen as *const _ as *mut c_void,
+            &vocab_size as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+            &rep_penalty as *const _ as *mut c_void,
+            &pres_penalty as *const _ as *mut c_void,
+            &freq_penalty as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.apply_token_penalties_f32.launch(
+                (blocks_x, nt as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
     }
 }

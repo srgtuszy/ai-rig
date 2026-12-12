@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use airig_gguf::ChatMessage;
 use airig_grammar::{CompiledGrammar, SchemaDfa};
-use airig_models::{EngineConfig, Qwen4ExpEngine, SamplingParams, SwarmStepItem};
+use airig_models::{BatchPrefillReq, EngineConfig, Qwen4ExpEngine, SamplingParams, SwarmStepItem};
 
 fn generate_with_spec_k(
     engine: &mut Qwen4ExpEngine,
@@ -19,6 +19,31 @@ fn generate_with_spec_k(
     let t_decode = Instant::now();
     if params.max_tokens > 0 && next_tok != engine.tokenizer.eos_token_id {
         generated.push(next_tok);
+        let track_pen = (params.repetition_penalty > 0.0
+            && (params.repetition_penalty - 1.0).abs() > 1e-6)
+            || params.presence_penalty.abs() > 1e-6
+            || params.frequency_penalty.abs() > 1e-6;
+        let mut pen_vec: Vec<(u32, u32)> = if track_pen {
+            let mut v = params.penalty_tokens.clone();
+            if v.is_empty() {
+                let tail = &prompt_tokens[prompt_tokens.len().saturating_sub(512)..];
+                for &pt in tail {
+                    if let Some(e) = v.iter_mut().find(|x| x.0 == pt) {
+                        e.1 = e.1.saturating_add(1);
+                    } else {
+                        v.push((pt, 1));
+                    }
+                }
+            }
+            if let Some(e) = v.iter_mut().find(|x| x.0 == next_tok) {
+                e.1 = e.1.saturating_add(1);
+            } else {
+                v.push((next_tok, 1));
+            }
+            v
+        } else {
+            Vec::new()
+        };
         let mut done = false;
         while !done && generated.len() < params.max_tokens {
             let rem = params.max_tokens - generated.len();
@@ -30,6 +55,11 @@ fn generate_with_spec_k(
                 temperature: params.temperature,
                 top_k: params.top_k,
                 top_p: params.top_p,
+                min_p: params.min_p,
+                presence_penalty: params.presence_penalty,
+                frequency_penalty: params.frequency_penalty,
+                repetition_penalty: params.repetition_penalty,
+                penalty_tokens: &pen_vec,
                 grammar: None,
             };
             let mut step_out = engine
@@ -39,6 +69,13 @@ fn generate_with_spec_k(
             for tok in out.emitted_tokens {
                 if generated.len() >= params.max_tokens {
                     break;
+                }
+                if track_pen {
+                    if let Some(e) = pen_vec.iter_mut().find(|x| x.0 == tok) {
+                        e.1 = e.1.saturating_add(1);
+                    } else {
+                        pen_vec.push((tok, 1));
+                    }
                 }
                 generated.push(tok);
             }
@@ -111,6 +148,7 @@ fn test_live_qwen4exp_generation_and_fork() {
         temperature: 0.0,
         top_k: 20,
         top_p: 0.95,
+        ..SamplingParams::default()
     };
 
     let (text, gen_ids, gstats) = engine
@@ -169,6 +207,7 @@ fn test_live_qwen4exp_generation_and_fork() {
         temperature: 0.0,
         top_k: 20,
         top_p: 0.95,
+        ..SamplingParams::default()
     };
     let (spec0_ids, _p0_ms, d0_ms) =
         generate_with_spec_k(&mut engine, "parity-spec0", &parity_ids, true, &parity_params, 0);
@@ -226,6 +265,7 @@ fn test_live_qwen4exp_generation_and_fork() {
                 temperature: 0.0,
                 top_k: 20,
                 top_p: 0.95,
+                ..SamplingParams::default()
             },
             None,
         )
@@ -274,6 +314,7 @@ fn test_live_qwen4exp_generation_and_fork() {
                 temperature: 0.0,
                 top_k: 20,
                 top_p: 0.95,
+                ..SamplingParams::default()
             },
             Some(&mut grammar),
         )
@@ -303,6 +344,7 @@ fn test_live_qwen4exp_generation_and_fork() {
         temperature: 0.0,
         top_k: 20,
         top_p: 0.95,
+        ..SamplingParams::default()
     };
     let c_w0 = format!(
         "\n```\n<|im_end|>\n{}",
@@ -352,6 +394,11 @@ fn test_live_qwen4exp_generation_and_fork() {
                 temperature: 0.0,
                 top_k: 20,
                 top_p: 0.95,
+                min_p: 0.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                repetition_penalty: 1.0,
+                penalty_tokens: &[],
                 grammar: None,
             });
             active_idx.push(0usize);
@@ -365,6 +412,11 @@ fn test_live_qwen4exp_generation_and_fork() {
                 temperature: 0.0,
                 top_k: 20,
                 top_p: 0.95,
+                min_p: 0.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                repetition_penalty: 1.0,
+                penalty_tokens: &[],
                 grammar: None,
             });
             active_idx.push(1usize);
@@ -412,7 +464,196 @@ fn test_live_qwen4exp_generation_and_fork() {
     );
     assert!(toks0.len() >= 4 && !text0.trim().is_empty());
     assert!(toks1.len() >= 4 && !text1.trim().is_empty());
+    {
+        let sw0 = engine.state_pool.get_session("w0").unwrap();
+        let sw1 = engine.state_pool.get_session("w1").unwrap();
+        assert_eq!(
+            sw0.mtp_seq_len,
+            sw0.tokens.len(),
+            "w0 mtp_seq_len desynced from tokens.len() on turn end"
+        );
+        assert_eq!(
+            sw1.mtp_seq_len,
+            sw1.tokens.len(),
+            "w1 mtp_seq_len desynced from tokens.len() on turn end"
+        );
+    }
+
+    // Turn 2 continuation on `w0` & `w1`: batched `prefill_sessions_batch` with penalties + batched `step_swarm_batch`
+    let mut t2_w0 = vec![anchor0];
+    t2_w0.extend(engine.tokenizer.encode("\nAnd is it zero-allocation?", false));
+    let mut t2_w1 = vec![anchor1];
+    t2_w1.extend(engine.tokenizer.encode("\nAnd what is its space complexity?", false));
+    let pen_w0 = SamplingParams {
+        max_tokens: 12,
+        temperature: 0.0,
+        presence_penalty: 0.4,
+        frequency_penalty: 0.2,
+        repetition_penalty: 1.05,
+        penalty_tokens: vec![(t2_w0[0], 2)],
+        ..SamplingParams::default()
+    };
+    let pen_w1 = SamplingParams {
+        max_tokens: 12,
+        temperature: 0.0,
+        presence_penalty: 0.5,
+        frequency_penalty: 0.1,
+        repetition_penalty: 1.05,
+        penalty_tokens: vec![(t2_w1[0], 3)],
+        ..SamplingParams::default()
+    };
+    let mut prefill_reqs = [
+        BatchPrefillReq {
+            session_id: "w0",
+            prompt_tokens: &t2_w0,
+            reset_session: false,
+            params: &pen_w0,
+            grammar: None,
+        },
+        BatchPrefillReq {
+            session_id: "w1",
+            prompt_tokens: &t2_w1,
+            reset_session: false,
+            params: &pen_w1,
+            grammar: None,
+        },
+    ];
+    let (t2_first, _) = engine
+        .prefill_sessions_batch(&mut prefill_reqs)
+        .expect("Turn 2 batched prefill with penalties");
+    let mut t2_items = [
+        SwarmStepItem {
+            session_id: "w0".to_owned(),
+            anchor_tok: t2_first[0],
+            max_new_tokens: 8,
+            spec_k: 2,
+            temperature: 0.0,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            presence_penalty: 0.4,
+            frequency_penalty: 0.2,
+            repetition_penalty: 1.05,
+            penalty_tokens: &pen_w0.penalty_tokens,
+            grammar: None,
+        },
+        SwarmStepItem {
+            session_id: "w1".to_owned(),
+            anchor_tok: t2_first[1],
+            max_new_tokens: 8,
+            spec_k: 2,
+            temperature: 0.0,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            presence_penalty: 0.5,
+            frequency_penalty: 0.1,
+            repetition_penalty: 1.05,
+            penalty_tokens: &pen_w1.penalty_tokens,
+            grammar: None,
+        },
+    ];
+    let t2_outs = engine
+        .step_swarm_batch(&mut t2_items)
+        .expect("Turn 2 batched step_swarm_batch");
+    assert_eq!(t2_outs.len(), 2);
+    {
+        let sw0 = engine.state_pool.get_session("w0").unwrap();
+        let sw1 = engine.state_pool.get_session("w1").unwrap();
+        assert_eq!(sw0.mtp_seq_len, sw0.tokens.len());
+        assert_eq!(sw1.mtp_seq_len, sw1.tokens.len());
+    }
     engine.state_pool.release_session("w0");
     engine.state_pool.release_session("w1");
     engine.state_pool.release_session("leader");
+
+    // 6. Long-context (> 2,200 tokens, past QSA 2,051 dense cutoff) + GPU penalties speculative parity.
+    if engine.hp.nextn_predict_layers > 0 || engine.hp.block_count == 40 {
+        assert!(
+            st.qsa_enabled,
+            "Expected QSA sparse attention indexer enabled on Qwen4"
+        );
+    }
+    let qsa_body = "fn rolling_fnv1a(chunks: &[&[u8]], init: u64) -> u64 { let mut h = init ^ 0xcbf29ce484222325; for c in chunks { for &b in *c { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); } } h }\n".repeat(38);
+    let qsa_prompt = engine.tokenizer.format_chat_prompt(
+        &[
+            ChatMessage {
+                role: "system".into(),
+                content: "You are a concise Rust engineer.".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: format!(
+                    "{qsa_body}\nSummarize what `rolling_fnv1a` computes and name its prime multiplier."
+                ),
+            },
+        ],
+        true,
+    );
+    let qsa_ids = engine.tokenizer.encode(&qsa_prompt, true);
+    assert!(
+        qsa_ids.len() > 2200,
+        "Expected >2200 tokens to exercise QSA sparse GQA path (>2051), got {}",
+        qsa_ids.len()
+    );
+    // Prefill the >2.2K prefix once into `qsa-base` (Regime C WMMA MoE uses `atomicAdd`),
+    // CoW-fork `qsa-spec0` and `qsa-spec4` from `qsa-base`, and decode the 11-token tail + 32
+    // tokens with GPU penalties under `spec_k=0` vs `spec_k=4` to verify exact speculative parity!
+    let split_at = qsa_ids.len() - 11;
+    let base_sp = SamplingParams {
+        max_tokens: 0,
+        ..SamplingParams::default()
+    };
+    engine
+        .prefill_session("qsa-base", &qsa_ids[..split_at], true, &base_sp, None)
+        .expect("prefill qsa-base");
+    engine
+        .state_pool
+        .fork_session("qsa-base", "qsa-spec0", &engine.stream)
+        .expect("fork qsa-base -> qsa-spec0");
+    engine
+        .state_pool
+        .fork_session("qsa-base", "qsa-spec4", &engine.stream)
+        .expect("fork qsa-base -> qsa-spec4");
+    engine.state_pool.release_session("qsa-base");
+
+    let tail_ids = &qsa_ids[split_at..];
+    let mut pen_seed = Vec::new();
+    for &pt in &qsa_ids[qsa_ids.len().saturating_sub(512)..] {
+        if let Some(e) = pen_seed.iter_mut().find(|x: &&mut (u32, u32)| x.0 == pt) {
+            e.1 += 1;
+        } else {
+            pen_seed.push((pt, 1));
+        }
+    }
+    let qsa_pen_params = SamplingParams {
+        max_tokens: 32,
+        temperature: 0.0,
+        top_k: 20,
+        top_p: 0.95,
+        presence_penalty: 0.6,
+        frequency_penalty: 0.2,
+        repetition_penalty: 1.05,
+        penalty_tokens: pen_seed,
+        ..SamplingParams::default()
+    };
+    let (qsa_spec0, _, _) =
+        generate_with_spec_k(&mut engine, "qsa-spec0", tail_ids, false, &qsa_pen_params, 0);
+    let (qsa_text, qsa_spec4, qsa_st) = engine
+        .generate("qsa-spec4", tail_ids, false, &qsa_pen_params, None)
+        .expect("qsa + penalty spec4 generate");
+    println!(
+        "QSA + GPU penalty parity ({} prompt toks, qsa_enabled={}): spec_k=4 {:.2} tok/s (accept={:.1}%) -> {:?}",
+        qsa_ids.len(),
+        st.qsa_enabled,
+        qsa_st.decode_tok_s,
+        qsa_st.draft_accept_rate * 100.0,
+        qsa_text,
+    );
+    assert_eq!(
+        qsa_spec4, qsa_spec0,
+        "QSA >2.2K + GPU penalties spec_k=4 greedy output diverged from spec_k=0!"
+    );
+    engine.state_pool.release_session("qsa-spec0");
+    engine.state_pool.release_session("qsa-spec4");
 }

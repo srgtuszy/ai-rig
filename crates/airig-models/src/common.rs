@@ -18,6 +18,8 @@ pub enum ModelError {
     Format(String),
     #[error("Empty prompt tokens")]
     EmptyPrompt,
+    #[error("Request cancelled")]
+    Cancelled,
 }
 
 pub(crate) struct GpuTensor {
@@ -720,4 +722,20 @@ pub fn build_think_token_mask(
         return vec![true; tokens.len()];
     }
     mask
+}
+
+pub(crate) struct QsaIndexerWeights {
+    pub q_proj: GpuTensor,
+    pub k_proj: GpuTensor,
+    pub q_norm: GpuTensor,
+    pub k_norm: GpuTensor,
+}
+
+impl QsaIndexerWeights {
+    pub fn byte_len(&self) -> usize {
+        self.q_proj.buf.byte_len()
+            + self.k_proj.buf.byte_len()
+            + self.q_norm.buf.byte_len()
+            + self.k_norm.buf.byte_len()
+    }
 }

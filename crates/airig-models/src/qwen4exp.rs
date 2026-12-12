@@ -1,9 +1,9 @@
 use crate::common::{
-    GpuTensor, ModelError, ReapLayerProfile, build_think_token_mask, run_hc_mix_opt,
-    run_hc_mix_opt_host_cur, run_shared_expert,
+    GpuTensor, ModelError, QsaIndexerWeights, ReapLayerProfile, build_think_token_mask,
+    run_hc_mix_opt, run_hc_mix_opt_host_cur, run_shared_expert,
 };
 use crate::lora::GpuLoraRegistry;
-use crate::mtp::{MtpDraftEngine, MtpKvWorkBufs};
+use crate::mtp::{MtpDraftEngine, MtpKvWorkBufs, assert_valid_kv_meta, reserve_meta_offset};
 use airig_cpu::{
     ExpertRankEntry, PinnedPool, PleGatherer, compute_ple_indices,
     load_expert_rank_table, load_expert_rank_table_header, moe_ffn_cpu_missed_ext,
@@ -97,6 +97,11 @@ pub struct SamplingParams {
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
+    pub min_p: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub repetition_penalty: f32,
+    pub penalty_tokens: Vec<(u32, u32)>,
 }
 
 impl Default for SamplingParams {
@@ -106,7 +111,22 @@ impl Default for SamplingParams {
             temperature: 0.0,
             top_k: 20,
             top_p: 0.95,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            penalty_tokens: Vec::new(),
         }
+    }
+}
+
+impl SamplingParams {
+    #[inline]
+    pub fn has_penalties(&self) -> bool {
+        !self.penalty_tokens.is_empty()
+            && ((self.repetition_penalty > 0.0 && (self.repetition_penalty - 1.0).abs() > 1e-6)
+                || self.presence_penalty.abs() > 1e-6
+                || self.frequency_penalty.abs() > 1e-6)
     }
 }
 
@@ -140,6 +160,7 @@ pub struct EngineStats {
     pub moe_vram_mb: usize,
     pub kv_state_vram_mb: usize,
     pub mtp_enabled: bool,
+    pub qsa_enabled: bool,
     pub moe_lookups: u64,
     pub moe_hits: u64,
     pub moe_hit_rate: f64,
@@ -156,7 +177,22 @@ pub struct SwarmStepItem<'a> {
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
+    pub min_p: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub repetition_penalty: f32,
+    pub penalty_tokens: &'a [(u32, u32)],
     pub grammar: Option<&'a mut CompiledGrammar>,
+}
+
+impl<'a> SwarmStepItem<'a> {
+    #[inline]
+    pub fn has_penalties(&self) -> bool {
+        !self.penalty_tokens.is_empty()
+            && ((self.repetition_penalty > 0.0 && (self.repetition_penalty - 1.0).abs() > 1e-6)
+                || self.presence_penalty.abs() > 1e-6
+                || self.frequency_penalty.abs() > 1e-6)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +248,7 @@ enum LayerAttnWeights {
         kv: KvProjWeights,
         q_norm: GpuTensor,
         k_norm: GpuTensor,
+        qsa: Option<QsaIndexerWeights>,
         output: GpuTensor,
     },
 }
@@ -356,9 +393,11 @@ struct SpecSnapBuffers {
     gdn_slot_stride: usize,
     conv_slot_stride: usize,
     ple_slot_stride: usize,
+    qsa_tail_slot_stride: usize,
     gdn_snaps: DeviceBuffer<f32>,
     conv_snaps: DeviceBuffer<f32>,
     ple_snaps: DeviceBuffer<f32>,
+    qsa_tail_snaps: DeviceBuffer<f32>,
 }
 
 impl SpecSnapBuffers {
@@ -368,23 +407,35 @@ impl SpecSnapBuffers {
         gdn_elems_per_layer: usize,
         conv_elems_per_layer: usize,
         ple_elems: usize,
+        n_attn_layers: usize,
+        any_qsa: bool,
     ) -> Result<Self, HipError> {
         let gdn_slot_stride = n_recr_layers * gdn_elems_per_layer;
         let conv_slot_stride = n_recr_layers * conv_elems_per_layer;
         let ple_slot_stride = ple_elems.max(16);
+        let qsa_tail_slot_stride = if any_qsa {
+            (n_attn_layers * 3 * 128).max(16)
+        } else {
+            0
+        };
         Ok(Self {
             max_snaps,
             gdn_slot_stride,
             conv_slot_stride,
             ple_slot_stride,
+            qsa_tail_slot_stride,
             gdn_snaps: DeviceBuffer::alloc(max_snaps * gdn_slot_stride)?,
             conv_snaps: DeviceBuffer::alloc(max_snaps * conv_slot_stride)?,
             ple_snaps: DeviceBuffer::alloc(max_snaps * ple_slot_stride)?,
+            qsa_tail_snaps: DeviceBuffer::alloc_or_empty(max_snaps * qsa_tail_slot_stride)?,
         })
     }
 
     fn byte_len(&self) -> usize {
-        self.gdn_snaps.byte_len() + self.conv_snaps.byte_len() + self.ple_snaps.byte_len()
+        self.gdn_snaps.byte_len()
+            + self.conv_snaps.byte_len()
+            + self.ple_snaps.byte_len()
+            + self.qsa_tail_snaps.byte_len()
     }
 }
 
@@ -502,7 +553,11 @@ impl HeadOutMode {
         if has_grammar {
             Self::FullLogits
         } else if temperature > 0.0 {
-            let k = top_k.max(1);
+            let k = if top_k == 0 {
+                airig_hip::ops::TOPK_LOGITS_MAX_K
+            } else {
+                top_k
+            };
             if k <= airig_hip::ops::TOPK_LOGITS_MAX_K
                 && vocab_size <= airig_hip::ops::TOPK_LOGITS_MAX_VOCAB
             {
@@ -525,6 +580,9 @@ impl HeadOutMode {
     }
 }
 
+const QSA_QUERY_CHUNK: usize = 64;
+const PENALTY_CAP_PER_ROW: usize = 1024;
+
 struct ScratchBuffers {
     res_hc: DeviceBuffer<f32>,
     xn: DeviceBuffer<f32>,
@@ -536,6 +594,13 @@ struct ScratchBuffers {
     conv_out: DeviceBuffer<f32>,
     attn_out: DeviceBuffer<f32>,
     ple_emb: DeviceBuffer<f32>,
+    qsa_kraw: DeviceBuffer<f32>,
+    qsa_iq: DeviceBuffer<f32>,
+    qsa_score_stride: usize,
+    qsa_scores: DeviceBuffer<f32>,
+    qsa_max_sel: usize,
+    qsa_sel_idx: DeviceBuffer<i32>,
+    qsa_sel_cnt: DeviceBuffer<i32>,
     router_logits: DeviceBuffer<f32>,
     top_idx: DeviceBuffer<i32>,
     top_wts: DeviceBuffer<f32>,
@@ -553,6 +618,8 @@ struct ScratchBuffers {
     argmax_out: DeviceBuffer<i32>,
     d_topk_ids: DeviceBuffer<i32>,
     d_topk_vals: DeviceBuffer<f32>,
+    d_pen_ids: DeviceBuffer<u32>,
+    d_pen_cnts: DeviceBuffer<u32>,
     // Small pinned host staging buffers
     h_top_idx: PinnedHostBuffer<i32>,
     h_top_wts: PinnedHostBuffer<f32>,
@@ -563,14 +630,22 @@ struct ScratchBuffers {
     h_sparse_out: [PinnedHostBuffer<f32>; 2],
     h_ple: PinnedHostBuffer<f32>,
     h_meta: PinnedHostBuffer<i32>,
+    meta_cursor: usize,
     h_logits: PinnedHostBuffer<f32>,
     h_argmax: PinnedHostBuffer<i32>,
     h_topk_ids: PinnedHostBuffer<i32>,
     h_topk_vals: PinnedHostBuffer<f32>,
+    h_pen_ids: PinnedHostBuffer<u32>,
+    h_pen_cnts: PinnedHostBuffer<u32>,
 }
 
 impl ScratchBuffers {
-    fn alloc(hp: &Qwen4ExpHyperParams, max_t: usize, max_pages_per_seq: usize) -> Result<Self, HipError> {
+    fn alloc(
+        hp: &Qwen4ExpHyperParams,
+        max_t: usize,
+        max_pages_per_seq: usize,
+        any_qsa: bool,
+    ) -> Result<Self, HipError> {
         let hc_dim = hp.hc_count * hp.n_embd;
         let conv_ch = hp.ssm_n_group * hp.ssm_d_state * 2 + hp.ssm_d_inner;
         let q_full = hp.n_head * hp.key_length * 2;
@@ -583,6 +658,20 @@ impl ScratchBuffers {
         let xfer_len = 1 + 2 * cpu_t * hp.expert_used_count;
         let meta_cap = 4 * max_t + 8 * max_pages_per_seq.max(64);
         let sparse_cap = max_t.max(128);
+        let idx_dim = hp.indexer_head_size.max(128);
+        let n_idx_h = hp.indexer_n_head.max(4);
+        let qsa_score_stride = if any_qsa {
+            (max_pages_per_seq * 4).max(512)
+        } else {
+            0
+        };
+        let qsa_max_sel = if any_qsa {
+            (hp.indexer_top_k + 3).max(2051)
+        } else {
+            0
+        };
+        let qsa_q_cap = if any_qsa { QSA_QUERY_CHUNK } else { 0 };
+        let pen_buf_len = max_out_logits * PENALTY_CAP_PER_ROW;
         Ok(Self {
             res_hc: DeviceBuffer::alloc(max_t * hc_dim)?,
             xn: DeviceBuffer::alloc(max_t * hc_dim.max(2 * hp.n_ff_shexp))?,
@@ -594,6 +683,13 @@ impl ScratchBuffers {
             conv_out: DeviceBuffer::alloc(max_t * conv_ch.max(hp.n_head * hp.key_length))?,
             attn_out: DeviceBuffer::alloc(max_t * (hp.n_head * hp.value_length).max(hp.ssm_d_inner))?,
             ple_emb: DeviceBuffer::alloc(max_t * hp.n_embd)?,
+            qsa_kraw: DeviceBuffer::alloc_or_empty(if any_qsa { max_t * idx_dim } else { 0 })?,
+            qsa_iq: DeviceBuffer::alloc_or_empty(qsa_q_cap * n_idx_h * idx_dim)?,
+            qsa_score_stride,
+            qsa_scores: DeviceBuffer::alloc_or_empty(qsa_q_cap * qsa_score_stride)?,
+            qsa_max_sel,
+            qsa_sel_idx: DeviceBuffer::alloc_or_empty(qsa_q_cap * qsa_max_sel)?,
+            qsa_sel_cnt: DeviceBuffer::alloc_or_empty(qsa_q_cap)?,
             router_logits: DeviceBuffer::alloc(max_t * hp.expert_count)?,
             top_idx: DeviceBuffer::alloc(max_t * hp.expert_used_count)?,
             top_wts: DeviceBuffer::alloc(max_t * hp.expert_used_count)?,
@@ -611,6 +707,8 @@ impl ScratchBuffers {
             argmax_out: DeviceBuffer::alloc(max_out_logits)?,
             d_topk_ids: DeviceBuffer::alloc(max_out_logits * airig_hip::ops::TOPK_LOGITS_MAX_K)?,
             d_topk_vals: DeviceBuffer::alloc(max_out_logits * airig_hip::ops::TOPK_LOGITS_MAX_K)?,
+            d_pen_ids: DeviceBuffer::alloc(pen_buf_len)?,
+            d_pen_cnts: DeviceBuffer::alloc(pen_buf_len)?,
             h_top_idx: PinnedHostBuffer::alloc(max_t * hp.expert_used_count)?,
             h_top_wts: PinnedHostBuffer::alloc(max_t * hp.expert_used_count)?,
             h_moe_xfer: PinnedHostBuffer::alloc(xfer_len)?,
@@ -626,10 +724,13 @@ impl ScratchBuffers {
             ],
             h_ple: PinnedHostBuffer::alloc(max_t * hp.n_embd)?,
             h_meta: PinnedHostBuffer::alloc(meta_cap)?,
+            meta_cursor: 0,
             h_logits: PinnedHostBuffer::alloc(max_out_logits * hp.vocab_size)?,
             h_argmax: PinnedHostBuffer::alloc(max_out_logits)?,
             h_topk_ids: PinnedHostBuffer::alloc(max_out_logits * airig_hip::ops::TOPK_LOGITS_MAX_K)?,
             h_topk_vals: PinnedHostBuffer::alloc(max_out_logits * airig_hip::ops::TOPK_LOGITS_MAX_K)?,
+            h_pen_ids: PinnedHostBuffer::alloc(pen_buf_len)?,
+            h_pen_cnts: PinnedHostBuffer::alloc(pen_buf_len)?,
         })
     }
 }
@@ -743,22 +844,45 @@ impl Qwen4ExpEngine {
             + output_hc_down.buf.byte_len()
             + output_hc_up.buf.byte_len();
 
+        let qsa_supported = cfg.enable_qsa
+            && hp.indexer_n_head > 0
+            && hp.indexer_head_size == 128
+            && hp.indexer_top_k >= 4
+            && cfg.page_size == 16;
+        let has_qsa_tensors = |layer_il: usize| -> bool {
+            qsa_supported
+                && hp.compress_ratio(layer_il) == 4
+                && gguf.tensor(&format!("blk.{layer_il}.indexer.q_proj.weight")).is_some()
+                && gguf.tensor(&format!("blk.{layer_il}.indexer.k_proj.weight")).is_some()
+                && gguf.tensor(&format!("blk.{layer_il}.indexer.q_norm.weight")).is_some()
+                && gguf.tensor(&format!("blk.{layer_il}.indexer.k_norm.weight")).is_some()
+        };
+
         let mut n_recr_layers = 0usize;
         let mut n_attn_layers = 0usize;
+        let mut attn_has_qsa = Vec::new();
         for il in 0..hp.block_count {
             if hp.is_recurrent(il) {
                 n_recr_layers += 1;
             } else {
                 n_attn_layers += 1;
+                attn_has_qsa.push(has_qsa_tensors(il));
             }
         }
+        let mtp_il_probe = hp.block_count;
+        let mtp_has_qsa = cfg.enable_mtp
+            && hp.nextn_predict_layers > 0
+            && gguf
+                .tensor(&format!("blk.{mtp_il_probe}.nextn.eh_proj.weight"))
+                .is_some()
+            && has_qsa_tensors(mtp_il_probe);
 
         let conv_ch = hp.ssm_n_group * hp.ssm_d_state * 2 + hp.ssm_d_inner;
         let gdn_elems = hp.ssm_dt_rank * hp.ssm_d_state * hp.ssm_d_state;
         let conv_elems = hp.ssm_conv_kernel.saturating_sub(1) * conv_ch;
         let ple_elems = hp.ple_conv_kernel.saturating_sub(1) * hp.ple_ngram_size * hp.hc_count * hp.n_embd;
 
-        let state_pool = SwarmStatePool::alloc(
+        let state_pool = SwarmStatePool::alloc_with_qsa(
             cfg.kv_pages,
             cfg.page_size,
             n_attn_layers,
@@ -769,9 +893,21 @@ impl Qwen4ExpEngine {
             conv_elems,
             ple_elems,
             cfg.recr_slots,
+            4,
+            hp.indexer_head_size,
+            &attn_has_qsa,
+            mtp_has_qsa,
         )?;
-        let scratch = ScratchBuffers::alloc(&hp, cfg.max_chunk_tokens, cfg.kv_pages)?;
-        let spec_snaps = SpecSnapBuffers::alloc(4, n_recr_layers, gdn_elems, conv_elems, ple_elems)?;
+        let scratch = ScratchBuffers::alloc(&hp, cfg.max_chunk_tokens, cfg.kv_pages, state_pool.any_qsa)?;
+        let spec_snaps = SpecSnapBuffers::alloc(
+            4,
+            n_recr_layers,
+            gdn_elems,
+            conv_elems,
+            ple_elems,
+            n_attn_layers,
+            state_pool.any_qsa,
+        )?;
         let kv_state_bytes = state_pool.total_vram_bytes() + spec_snaps.byte_len();
 
         let mut layers = Vec::with_capacity(hp.block_count);
@@ -903,11 +1039,39 @@ impl Qwen4ExpEngine {
                 let q_norm = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.attn_q_norm.weight"))?, &mut staging, &stream)?;
                 let k_norm = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.attn_k_norm.weight"))?, &mut staging, &stream)?;
                 let output_w = GpuTensor::upload_staged(&gguf.req_tensor(&format!("blk.{il}.attn_output.weight"))?, &mut staging, &stream)?;
-                for idx_suf in ["q_proj", "k_proj", "q_norm", "k_norm"] {
-                    if let Some(t) = gguf.tensor(&format!("blk.{il}.indexer.{idx_suf}.weight")) {
-                        t.advise_dontneed();
+                let qsa = if attn_has_qsa.get(attn_idx).copied().unwrap_or(false) {
+                    let qw = QsaIndexerWeights {
+                        q_proj: GpuTensor::upload_staged(
+                            &gguf.req_tensor(&format!("blk.{il}.indexer.q_proj.weight"))?,
+                            &mut staging,
+                            &stream,
+                        )?,
+                        k_proj: GpuTensor::upload_staged(
+                            &gguf.req_tensor(&format!("blk.{il}.indexer.k_proj.weight"))?,
+                            &mut staging,
+                            &stream,
+                        )?,
+                        q_norm: GpuTensor::upload_staged(
+                            &gguf.req_tensor(&format!("blk.{il}.indexer.q_norm.weight"))?,
+                            &mut staging,
+                            &stream,
+                        )?,
+                        k_norm: GpuTensor::upload_staged(
+                            &gguf.req_tensor(&format!("blk.{il}.indexer.k_norm.weight"))?,
+                            &mut staging,
+                            &stream,
+                        )?,
+                    };
+                    dense_bytes += qw.byte_len();
+                    Some(qw)
+                } else {
+                    for idx_suf in ["q_proj", "k_proj", "q_norm", "k_norm"] {
+                        if let Some(t) = gguf.tensor(&format!("blk.{il}.indexer.{idx_suf}.weight")) {
+                            t.advise_dontneed();
+                        }
                     }
-                }
+                    None
+                };
                 dense_bytes += q.buf.byte_len() + kv_bytes
                     + q_norm.buf.byte_len() + k_norm.buf.byte_len() + output_w.buf.byte_len();
                 LayerAttnWeights::FullAttn {
@@ -916,6 +1080,7 @@ impl Qwen4ExpEngine {
                     kv,
                     q_norm,
                     k_norm,
+                    qsa,
                     output: output_w,
                 }
             };
@@ -976,6 +1141,7 @@ impl Qwen4ExpEngine {
                     &mut staging,
                     &stream,
                     cfg.kv_pages,
+                    cfg.enable_qsa,
                 )?)
             } else if let Some(ref mtp_p) = cfg.mtp_path
                 && mtp_p.exists()
@@ -998,6 +1164,7 @@ impl Qwen4ExpEngine {
                         &mut staging,
                         &stream,
                         cfg.kv_pages,
+                        cfg.enable_qsa,
                     )?)
                 } else {
                     None
@@ -1236,6 +1403,7 @@ impl Qwen4ExpEngine {
             moe_vram_mb: moe_vram_bytes / (1024 * 1024),
             kv_state_vram_mb: kv_state_bytes / (1024 * 1024),
             mtp_enabled,
+            qsa_enabled: state_pool.any_qsa,
             moe_lookups: 0,
             moe_hits: 0,
             moe_hit_rate: 1.0,
@@ -1321,6 +1489,10 @@ impl Qwen4ExpEngine {
         }
     }
 
+    pub fn max_chunk_tokens(&self) -> usize {
+        self.max_chunk_tokens
+    }
+
     pub fn stats(&self) -> EngineStats {
         let free_mb = self
             .hip
@@ -1366,7 +1538,7 @@ impl Qwen4ExpEngine {
         session_id: &str,
         tokens: &[u32],
         n_out: usize,
-        head_mode: HeadOutMode,
+        head_mode: Option<HeadOutMode>,
         snap_slots_offset: Option<usize>,
         sync_mtp: bool,
     ) -> Result<Vec<u32>, ModelError> {
@@ -1408,11 +1580,24 @@ impl Qwen4ExpEngine {
             &self.stream,
         )?;
 
+        assert_valid_kv_meta(
+            &pids,
+            &poffs,
+            &kv_pages_all,
+            self.state_pool.num_pages,
+            self.state_pool.page_size,
+        );
         let np = kv_pages_all.len();
         let meta_total = 4 * nt + np;
-        assert!(meta_total <= self.scratch.h_meta.as_slice().len());
+        let meta_cap = self.scratch.h_meta.as_slice().len();
+        let meta_off = reserve_meta_offset(
+            &mut self.scratch.meta_cursor,
+            meta_cap,
+            meta_total,
+            &self.stream,
+        )?;
         {
-            let hm = self.scratch.h_meta.as_mut_slice();
+            let hm = &mut self.scratch.h_meta.as_mut_slice()[meta_off..meta_off + meta_total];
             for (i, &t) in tokens.iter().enumerate() {
                 hm[i] = t as i32;
             }
@@ -1423,10 +1608,12 @@ impl Qwen4ExpEngine {
             hm[3 * nt..4 * nt].copy_from_slice(&poffs);
             hm[4 * nt..meta_total].copy_from_slice(&kv_pages_all);
         }
-        self.scratch
-            .d_meta
-            .copy_from_host(&self.scratch.h_meta.as_slice()[..meta_total], &self.stream)?;
-        let d_tok = self.scratch.d_meta.as_ptr();
+        self.scratch.d_meta.copy_chunk_from_host(
+            meta_off,
+            &self.scratch.h_meta.as_slice()[meta_off..meta_off + meta_total],
+            &self.stream,
+        )?;
+        let d_tok = unsafe { self.scratch.d_meta.as_ptr().add(meta_off) };
         let d_pos = unsafe { d_tok.add(nt) };
         let d_pids = unsafe { d_tok.add(2 * nt) };
         let d_poffs = unsafe { d_tok.add(3 * nt) };
@@ -1462,7 +1649,7 @@ impl Qwen4ExpEngine {
         let gdn_stride_per_layer = self.state_pool.gdn_elems_per_layer;
         let conv_stride_per_layer = self.state_pool.conv_elems_per_layer;
 
-        let (snap_gdn_ptr, snap_conv_ptr, snap_ple_ptr) = if let Some(s_off) = snap_slots_offset {
+        let (snap_gdn_ptr, snap_conv_ptr, snap_ple_ptr, snap_qsa_ptr) = if let Some(s_off) = snap_slots_offset {
             assert!(s_off + nt - 1 <= self.spec_snaps.max_snaps);
             unsafe {
                 (
@@ -1478,10 +1665,23 @@ impl Qwen4ExpEngine {
                         .ple_snaps
                         .as_mut_ptr()
                         .add(s_off * self.spec_snaps.ple_slot_stride),
+                    if self.state_pool.any_qsa {
+                        self.spec_snaps
+                            .qsa_tail_snaps
+                            .as_mut_ptr()
+                            .add(s_off * self.spec_snaps.qsa_tail_slot_stride)
+                    } else {
+                        std::ptr::null_mut()
+                    },
                 )
             }
         } else {
-            (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+            (
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
         };
 
         let mut xn_attn_ready = false;
@@ -1739,6 +1939,7 @@ impl Qwen4ExpEngine {
                         kv,
                         q_norm,
                         k_norm,
+                        qsa,
                         output,
                     } => {
                         let hd = self.hp.key_length as i32;
@@ -1797,6 +1998,7 @@ impl Qwen4ExpEngine {
                             }
                         };
 
+                        let num_pages_i = self.state_pool.num_pages as i32;
                         let kv_layer = &mut self.state_pool.kv_layers[*attn_idx];
                         k.qkv_prep_rope_kv_fp8_strided(
                             stream,
@@ -1823,26 +2025,141 @@ impl Qwen4ExpEngine {
                             eps,
                             nt_i,
                             kv_stride,
+                            num_pages_i,
                         )?;
-                        k.attn_dkq256_fp8(
-                            stream,
-                            self.scratch.conv_out.as_ptr(),
-                            kv_layer.k_pages.as_ptr(),
-                            kv_layer.v_pages.as_ptr(),
-                            kv_layer.k_scales.as_ptr(),
-                            kv_layer.v_scales.as_ptr(),
-                            d_tbl,
-                            std::ptr::null(),
-                            total_seq_len as i32,
-                            self.state_pool.page_size as i32,
-                            nh,
-                            nh_kv,
-                            hd,
-                            1.0 / (self.hp.key_length as f32).sqrt(),
-                            start_pos as i32,
-                            nt_u,
-                            self.scratch.attn_out.as_mut_ptr(),
-                        )?;
+                        let top_k_pools = (self.hp.indexer_top_k / 4).max(1);
+                        let dense_cutoff = top_k_pools * 4 + 3;
+                        let kq_scale = 1.0 / (self.hp.key_length as f32).sqrt();
+                        if let Some(qsa_w) = qsa
+                            && kv_layer.has_qsa
+                        {
+                            k.gemm_quant(
+                                stream,
+                                qsa_w.k_proj.as_u8_ptr(),
+                                self.scratch.cur.as_ptr(),
+                                self.scratch.qsa_kraw.as_mut_ptr(),
+                                qsa_w.k_proj.ne1 as i32,
+                                qsa_w.k_proj.ne0 as i32,
+                                qsa_w.k_proj.qt,
+                                nt_u,
+                            )?;
+                            let tail_ptr = unsafe {
+                                self.state_pool.recr_slots[recr_slot_idx]
+                                    .qsa_k_tail
+                                    .as_mut_ptr()
+                                    .add(*attn_idx * 384)
+                            };
+                            let (sq_ptr, k_snaps) = if !snap_qsa_ptr.is_null() && nt > 1 {
+                                (unsafe { snap_qsa_ptr.add(*attn_idx * 384) }, (nt - 1) as i32)
+                            } else {
+                                (std::ptr::null_mut(), 0)
+                            };
+                            k.qsa_update_kpool(
+                                stream,
+                                self.scratch.qsa_kraw.as_ptr(),
+                                qsa_w.k_norm.as_f32_ptr(),
+                                tail_ptr,
+                                d_pids,
+                                kv_layer.kpool_pages.as_mut_ptr(),
+                                start_pos as i32,
+                                nt_i,
+                                self.hp.rope_dim_count as i32,
+                                self.hp.rope_freq_base,
+                                eps,
+                                sq_ptr,
+                                self.spec_snaps.qsa_tail_slot_stride as i32,
+                                k_snaps,
+                                num_pages_i,
+                            )?;
+                        }
+                        if let Some(qsa_w) = qsa
+                            && kv_layer.has_qsa
+                            && total_seq_len > dense_cutoff
+                        {
+                            let q_s = self.hp.n_head * self.hp.key_length;
+                            let n_idx_h = self.hp.indexer_n_head as i32;
+                            let mut q0 = 0usize;
+                            while q0 < nt {
+                                let q_cnt = (nt - q0).min(QSA_QUERY_CHUNK);
+                                k.gemm_quant(
+                                    stream,
+                                    qsa_w.q_proj.as_u8_ptr(),
+                                    unsafe { self.scratch.cur.as_ptr().add(q0 * self.hp.n_embd) },
+                                    self.scratch.qsa_iq.as_mut_ptr(),
+                                    qsa_w.q_proj.ne1 as i32,
+                                    qsa_w.q_proj.ne0 as i32,
+                                    qsa_w.q_proj.qt,
+                                    q_cnt as u32,
+                                )?;
+                                k.qsa_prep_iq_rope(
+                                    stream,
+                                    self.scratch.qsa_iq.as_mut_ptr(),
+                                    qsa_w.q_norm.as_f32_ptr(),
+                                    unsafe { d_pos.add(q0) },
+                                    n_idx_h,
+                                    self.hp.rope_dim_count as i32,
+                                    self.hp.rope_freq_base,
+                                    eps,
+                                    q_cnt as i32,
+                                )?;
+                                k.qsa_select_topk(
+                                    stream,
+                                    self.scratch.qsa_iq.as_ptr(),
+                                    kv_layer.kpool_pages.as_ptr(),
+                                    d_tbl,
+                                    self.scratch.qsa_scores.as_mut_ptr(),
+                                    self.scratch.qsa_score_stride as i32,
+                                    self.scratch.qsa_sel_idx.as_mut_ptr(),
+                                    self.scratch.qsa_sel_cnt.as_mut_ptr(),
+                                    self.scratch.qsa_max_sel as i32,
+                                    n_idx_h,
+                                    top_k_pools as i32,
+                                    (start_pos + q0) as i32,
+                                    q_cnt as i32,
+                                    num_pages_i,
+                                )?;
+                                k.attn_gqa_sparse_fp8(
+                                    stream,
+                                    unsafe { self.scratch.conv_out.as_ptr().add(q0 * q_s) },
+                                    kv_layer.k_pages.as_ptr(),
+                                    kv_layer.v_pages.as_ptr(),
+                                    kv_layer.k_scales.as_ptr(),
+                                    kv_layer.v_scales.as_ptr(),
+                                    d_tbl,
+                                    self.scratch.qsa_sel_idx.as_ptr(),
+                                    self.scratch.qsa_sel_cnt.as_ptr(),
+                                    self.scratch.qsa_max_sel as i32,
+                                    total_seq_len as i32,
+                                    nh,
+                                    nh_kv,
+                                    kq_scale,
+                                    q_cnt as u32,
+                                    num_pages_i,
+                                    unsafe { self.scratch.attn_out.as_mut_ptr().add(q0 * q_s) },
+                                )?;
+                                q0 += q_cnt;
+                            }
+                        } else {
+                            k.attn_dkq256_fp8(
+                                stream,
+                                self.scratch.conv_out.as_ptr(),
+                                kv_layer.k_pages.as_ptr(),
+                                kv_layer.v_pages.as_ptr(),
+                                kv_layer.k_scales.as_ptr(),
+                                kv_layer.v_scales.as_ptr(),
+                                d_tbl,
+                                std::ptr::null(),
+                                total_seq_len as i32,
+                                self.state_pool.page_size as i32,
+                                nh,
+                                nh_kv,
+                                hd,
+                                kq_scale,
+                                start_pos as i32,
+                                nt_u,
+                                self.scratch.attn_out.as_mut_ptr(),
+                            )?;
+                        }
                         k.mul_sigmoid_gate(
                             stream,
                             self.scratch.attn_out.as_ptr(),
@@ -1980,7 +2297,12 @@ impl Qwen4ExpEngine {
         }
 
         // Compute final head on the trailing `n_out` rows of `self.scratch.res_hc`!
-        let greedy_ids = self.eval_tail_output_head(nt, n_out, head_mode)?;
+        let greedy_ids = if let Some(mode) = head_mode {
+            self.eval_tail_output_head(nt, n_out, mode)?
+        } else {
+            self.compute_tail_output_logits(nt, n_out)?;
+            Vec::new()
+        };
 
         if sync_mtp && let Some(ref mut mtp_eng) = self.mtp {
             let large_scratch = (tokens.len() > mtp_eng.max_t()).then_some(MtpKvWorkBufs {
@@ -1993,8 +2315,10 @@ impl Qwen4ExpEngine {
                 hc_gate: &mut self.scratch.hc_gate,
                 lo: &mut self.scratch.lo,
                 inject: &mut self.scratch.inject,
+                qsa_kraw: &mut self.scratch.qsa_kraw,
                 d_meta: &mut self.scratch.d_meta,
                 h_meta: &mut self.scratch.h_meta,
+                meta_cursor: &mut self.scratch.meta_cursor,
             });
             mtp_eng.process_accepted(
                 session_id,
@@ -2010,6 +2334,8 @@ impl Qwen4ExpEngine {
                 large_scratch,
             )?;
             self.stream.synchronize()?;
+            self.scratch.meta_cursor = 0;
+            mtp_eng.reset_meta_cursor();
         }
 
         Ok(greedy_ids)
@@ -3605,13 +3931,9 @@ impl Qwen4ExpEngine {
         Ok(())
     }
 
-    /// Evaluate the final HC mixer and `output.weight` projection for the trailing `n_out` rows of `scratch.res_hc`.
-    fn eval_tail_output_head(
-        &mut self,
-        nt: usize,
-        n_out: usize,
-        head_mode: HeadOutMode,
-    ) -> Result<Vec<u32>, ModelError> {
+    /// Evaluate the final HC mixer and `output.weight` projection for the trailing `n_out` rows of `scratch.res_hc`,
+    /// writing raw vocabulary logits into `scratch.logits [0..n_out, vocab_size]`.
+    fn compute_tail_output_logits(&mut self, nt: usize, n_out: usize) -> Result<(), ModelError> {
         let k = &self.kernels;
         let stream = &self.stream;
         let n_embd = self.hp.n_embd as i32;
@@ -3726,8 +4048,203 @@ impl Qwen4ExpEngine {
                 n_out_i,
             )?;
         }
+        Ok(())
+    }
 
-        match head_mode {
+    fn apply_penalties_packed(
+        &mut self,
+        rows: &[(usize, usize, usize, f32, f32, f32)],
+        total_pen: usize,
+    ) -> Result<(), ModelError> {
+        if total_pen == 0 || rows.is_empty() {
+            return Ok(());
+        }
+        self.scratch.d_pen_ids.copy_chunk_from_host(
+            0,
+            &self.scratch.h_pen_ids.as_slice()[..total_pen],
+            &self.stream,
+        )?;
+        self.scratch.d_pen_cnts.copy_chunk_from_host(
+            0,
+            &self.scratch.h_pen_cnts.as_slice()[..total_pen],
+            &self.stream,
+        )?;
+        let vocab_sz = self.hp.vocab_size;
+        for &(row_idx, pen_off, n_pen, rep_p, pres_p, freq_p) in rows {
+            if n_pen > 0 {
+                self.kernels.apply_token_penalties(
+                    &self.stream,
+                    unsafe { self.scratch.logits.as_mut_ptr().add(row_idx * vocab_sz) },
+                    unsafe { self.scratch.d_pen_ids.as_ptr().add(pen_off) },
+                    unsafe { self.scratch.d_pen_cnts.as_ptr().add(pen_off) },
+                    n_pen as i32,
+                    vocab_sz as i32,
+                    1,
+                    rep_p,
+                    pres_p,
+                    freq_p,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_single_row_penalties(
+        &mut self,
+        row_idx: usize,
+        params: &SamplingParams,
+    ) -> Result<(), ModelError> {
+        if !params.has_penalties() {
+            return Ok(());
+        }
+        let src = if params.penalty_tokens.len() > PENALTY_CAP_PER_ROW {
+            &params.penalty_tokens[params.penalty_tokens.len() - PENALTY_CAP_PER_ROW..]
+        } else {
+            &params.penalty_tokens[..]
+        };
+        let n = src.len();
+        {
+            let h_ids = self.scratch.h_pen_ids.as_mut_slice();
+            let h_cnts = self.scratch.h_pen_cnts.as_mut_slice();
+            for (i, &(tok, cnt)) in src.iter().enumerate() {
+                h_ids[i] = tok;
+                h_cnts[i] = cnt;
+            }
+        }
+        let spec = [(
+            row_idx,
+            0usize,
+            n,
+            params.repetition_penalty,
+            params.presence_penalty,
+            params.frequency_penalty,
+        )];
+        self.apply_penalties_packed(&spec, n)
+    }
+
+    fn apply_batch_prefill_penalties(
+        &mut self,
+        reqs: &[BatchPrefillReq<'_>],
+    ) -> Result<(), ModelError> {
+        let mut specs: Vec<(usize, usize, usize, f32, f32, f32)> = Vec::with_capacity(reqs.len());
+        let mut cursor = 0usize;
+        {
+            let h_ids = self.scratch.h_pen_ids.as_mut_slice();
+            let h_cnts = self.scratch.h_pen_cnts.as_mut_slice();
+            for (bi, r) in reqs.iter().enumerate() {
+                if !r.params.has_penalties() {
+                    continue;
+                }
+                let src = if r.params.penalty_tokens.len() > PENALTY_CAP_PER_ROW {
+                    &r.params.penalty_tokens[r.params.penalty_tokens.len() - PENALTY_CAP_PER_ROW..]
+                } else {
+                    &r.params.penalty_tokens[..]
+                };
+                let start_c = cursor;
+                for &(tok, cnt) in src {
+                    if cursor < h_ids.len() {
+                        h_ids[cursor] = tok;
+                        h_cnts[cursor] = cnt;
+                        cursor += 1;
+                    }
+                }
+                let n_pen = cursor - start_c;
+                if n_pen > 0 {
+                    specs.push((
+                        bi,
+                        start_c,
+                        n_pen,
+                        r.params.repetition_penalty,
+                        r.params.presence_penalty,
+                        r.params.frequency_penalty,
+                    ));
+                }
+            }
+        }
+        self.apply_penalties_packed(&specs, cursor)
+    }
+
+    fn apply_swarm_penalties(
+        &mut self,
+        items: &[SwarmStepItem<'_>],
+        row_slices: &[(usize, usize)],
+        drafts_per_item: &[Vec<u32>],
+    ) -> Result<(), ModelError> {
+        let mut specs: Vec<(usize, usize, usize, f32, f32, f32)> = Vec::new();
+        let mut cursor = 0usize;
+        {
+            let h_ids = self.scratch.h_pen_ids.as_mut_slice();
+            let h_cnts = self.scratch.h_pen_cnts.as_mut_slice();
+            for (bi, item) in items.iter().enumerate() {
+                let active_params = (item.repetition_penalty > 0.0
+                    && (item.repetition_penalty - 1.0).abs() > 1e-6)
+                    || item.presence_penalty.abs() > 1e-6
+                    || item.frequency_penalty.abs() > 1e-6;
+                if !active_params {
+                    continue;
+                }
+                let (row_off, w_len) = row_slices[bi];
+                let dvec = &drafts_per_item[bi];
+                let base_src = if item.penalty_tokens.len() > PENALTY_CAP_PER_ROW.saturating_sub(16)
+                {
+                    &item.penalty_tokens
+                        [item.penalty_tokens.len() - PENALTY_CAP_PER_ROW.saturating_sub(16)..]
+                } else {
+                    item.penalty_tokens
+                };
+                for idx in 0..w_len {
+                    if base_src.is_empty() && idx == 0 {
+                        continue;
+                    }
+                    let start_c = cursor;
+                    for &(tok, cnt) in base_src {
+                        if cursor < h_ids.len() {
+                            h_ids[cursor] = tok;
+                            h_cnts[cursor] = cnt;
+                            cursor += 1;
+                        }
+                    }
+                    for &dtok in &dvec[..idx.min(dvec.len())] {
+                        let mut found = false;
+                        for p in start_c..cursor {
+                            if h_ids[p] == dtok {
+                                h_cnts[p] = h_cnts[p].saturating_add(1);
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found && cursor < h_ids.len() {
+                            h_ids[cursor] = dtok;
+                            h_cnts[cursor] = 1;
+                            cursor += 1;
+                        }
+                    }
+                    let n_pen = cursor - start_c;
+                    if n_pen > 0 {
+                        specs.push((
+                            row_off + idx,
+                            start_c,
+                            n_pen,
+                            item.repetition_penalty,
+                            item.presence_penalty,
+                            item.frequency_penalty,
+                        ));
+                    }
+                }
+            }
+        }
+        self.apply_penalties_packed(&specs, cursor)
+    }
+
+    fn extract_head_outputs(
+        &mut self,
+        n_out: usize,
+        head_mode: HeadOutMode,
+    ) -> Result<Vec<u32>, ModelError> {
+        let k = &self.kernels;
+        let stream = &self.stream;
+        let n_out_u = n_out as u32;
+        let res = match head_mode {
             HeadOutMode::FullLogits => {
                 self.scratch.logits.copy_slice_to_host(
                     0,
@@ -3735,7 +4252,7 @@ impl Qwen4ExpEngine {
                     stream,
                 )?;
                 stream.synchronize()?;
-                Ok(vec![0u32; n_out])
+                vec![0u32; n_out]
             }
             HeadOutMode::TopK(k_req) => {
                 let k_top = k_req.clamp(1, airig_hip::ops::TOPK_LOGITS_MAX_K);
@@ -3760,7 +4277,7 @@ impl Qwen4ExpEngine {
                 )?;
                 stream.synchronize()?;
                 let ids_s = self.scratch.h_topk_ids.as_slice();
-                Ok((0..n_out).map(|r| ids_s[r * k_top].max(0) as u32).collect())
+                (0..n_out).map(|r| ids_s[r * k_top].max(0) as u32).collect()
             }
             HeadOutMode::Greedy => {
                 k.argmax_batch(
@@ -3776,12 +4293,27 @@ impl Qwen4ExpEngine {
                     stream,
                 )?;
                 stream.synchronize()?;
-                Ok(self.scratch.h_argmax.as_slice()[..n_out]
+                self.scratch.h_argmax.as_slice()[..n_out]
                     .iter()
                     .map(|&v| v as u32)
-                    .collect())
+                    .collect()
             }
+        };
+        self.scratch.meta_cursor = 0;
+        if let Some(ref mut mtp_eng) = self.mtp {
+            mtp_eng.reset_meta_cursor();
         }
+        Ok(res)
+    }
+
+    fn eval_tail_output_head(
+        &mut self,
+        nt: usize,
+        n_out: usize,
+        head_mode: HeadOutMode,
+    ) -> Result<Vec<u32>, ModelError> {
+        self.compute_tail_output_logits(nt, n_out)?;
+        self.extract_head_outputs(n_out, head_mode)
     }
 
     /// Execute one chunk (`<= max_chunk_tokens`) returning the argmax token of the last row.
@@ -3796,7 +4328,7 @@ impl Qwen4ExpEngine {
         } else {
             HeadOutMode::Greedy
         };
-        let ids = self.forward_trunk_single(session_id, tokens, 1, mode, None, true)?;
+        let ids = self.forward_trunk_single(session_id, tokens, 1, Some(mode), None, true)?;
         Ok(ids[0])
     }
 
@@ -3854,7 +4386,14 @@ impl Qwen4ExpEngine {
                             cs.think_mask.clear();
                             cs.think_mask.extend_from_slice(cmask);
                         }
-                        self.forward_trunk_single(sid, chunk, 1, HeadOutMode::Greedy, None, false)?;
+                        self.forward_trunk_single(
+                            sid,
+                            chunk,
+                            1,
+                            Some(HeadOutMode::Greedy),
+                            None,
+                            false,
+                        )?;
                     }
                 }
             }
@@ -3911,18 +4450,25 @@ impl Qwen4ExpEngine {
         let res = (|| -> Result<Vec<f32>, ModelError> {
             let max_c = self.max_chunk_tokens;
             if tokens.len() <= max_c {
-                self.forward_trunk_single(sid, tokens, k, HeadOutMode::FullLogits, None, false)?;
+                self.forward_trunk_single(
+                    sid,
+                    tokens,
+                    k,
+                    Some(HeadOutMode::FullLogits),
+                    None,
+                    false,
+                )?;
             } else {
                 let tail_len = max_c.max(k).min(tokens.len());
                 let prefix_end = tokens.len() - tail_len;
                 for ch in tokens[..prefix_end].chunks(max_c) {
-                    self.forward_trunk_single(sid, ch, 1, HeadOutMode::Greedy, None, false)?;
+                    self.forward_trunk_single(sid, ch, 1, Some(HeadOutMode::Greedy), None, false)?;
                 }
                 self.forward_trunk_single(
                     sid,
                     &tokens[prefix_end..],
                     k,
-                    HeadOutMode::FullLogits,
+                    Some(HeadOutMode::FullLogits),
                     None,
                     false,
                 )?;
@@ -3941,8 +4487,32 @@ impl Qwen4ExpEngine {
         prompt_tokens: &[u32],
         reset_session: bool,
         params: &SamplingParams,
-        mut grammar: Option<&mut CompiledGrammar>,
+        grammar: Option<&mut CompiledGrammar>,
     ) -> Result<(u32, f64), ModelError> {
+        self.prefill_session_cancellable(
+            session_id,
+            prompt_tokens,
+            reset_session,
+            params,
+            grammar,
+            None,
+        )
+    }
+
+    /// Cancellable variant of [`Self::prefill_session`]: checks `cancel` before every prefill chunk
+    /// and prior to final sampling, returning [`ModelError::Cancelled`] immediately on abort.
+    pub fn prefill_session_cancellable(
+        &mut self,
+        session_id: &str,
+        prompt_tokens: &[u32],
+        reset_session: bool,
+        params: &SamplingParams,
+        mut grammar: Option<&mut CompiledGrammar>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(u32, f64), ModelError> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(ModelError::Cancelled);
+        }
         if prompt_tokens.is_empty() && self.state_pool.get_session(session_id).is_none() {
             return Err(ModelError::EmptyPrompt);
         }
@@ -3960,12 +4530,20 @@ impl Qwen4ExpEngine {
             params.top_k,
             grammar.is_some(),
         );
+        let has_pen = params.has_penalties();
         let t0 = Instant::now();
         let mut next_tok = 0u32;
         for (ci, chunk) in prompt_tokens.chunks(self.max_chunk_tokens).enumerate() {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(ModelError::Cancelled);
+            }
             let is_last = (ci + 1) * self.max_chunk_tokens >= prompt_tokens.len();
-            let mode = if is_last { last_mode } else { HeadOutMode::Greedy };
-            let res = self.forward_trunk_single(
+            let mode = if is_last {
+                if has_pen { None } else { Some(last_mode) }
+            } else {
+                Some(HeadOutMode::Greedy)
+            };
+            let mut res = self.forward_trunk_single(
                 session_id,
                 chunk,
                 1,
@@ -3973,7 +4551,14 @@ impl Qwen4ExpEngine {
                 None,
                 true,
             )?;
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(ModelError::Cancelled);
+            }
             if is_last {
+                if has_pen {
+                    self.apply_single_row_penalties(0, params)?;
+                    res = self.extract_head_outputs(1, last_mode)?;
+                }
                 next_tok = match last_mode {
                     HeadOutMode::FullLogits => sample_from_logits(
                         &mut self.scratch.h_logits.as_mut_slice()[..self.hp.vocab_size],
@@ -4061,8 +4646,10 @@ impl Qwen4ExpEngine {
                     hc_gate: &mut self.scratch.hc_gate,
                     lo: &mut self.scratch.lo,
                     inject: &mut self.scratch.inject,
+                    qsa_kraw: &mut self.scratch.qsa_kraw,
                     d_meta: &mut self.scratch.d_meta,
                     h_meta: &mut self.scratch.h_meta,
+                    meta_cursor: &mut self.scratch.meta_cursor,
                 });
                 mtp_eng.process_accepted(
                     r.session_id,
@@ -4079,6 +4666,8 @@ impl Qwen4ExpEngine {
                 )?;
                 if use_large {
                     self.stream.synchronize()?;
+                    self.scratch.meta_cursor = 0;
+                    mtp_eng.reset_meta_cursor();
                 }
             }
         }
@@ -4103,7 +4692,9 @@ impl Qwen4ExpEngine {
         )?;
 
         let mut head_mode = HeadOutMode::Greedy;
+        let mut any_pen = false;
         for r in reqs.iter() {
+            any_pen |= r.params.has_penalties();
             head_mode = head_mode.merge(HeadOutMode::for_single(
                 self.hp.vocab_size,
                 r.params.temperature,
@@ -4111,7 +4702,13 @@ impl Qwen4ExpEngine {
                 r.grammar.is_some(),
             ));
         }
-        let greedy = self.eval_tail_output_head(b_cnt, b_cnt, head_mode)?;
+        let greedy = if any_pen {
+            self.compute_tail_output_logits(b_cnt, b_cnt)?;
+            self.apply_batch_prefill_penalties(reqs)?;
+            self.extract_head_outputs(b_cnt, head_mode)?
+        } else {
+            self.eval_tail_output_head(b_cnt, b_cnt, head_mode)?
+        };
         let vocab_sz = self.hp.vocab_size;
         let mut next_toks = Vec::with_capacity(b_cnt);
         for (bi, r) in reqs.iter_mut().enumerate() {
@@ -4119,7 +4716,11 @@ impl Qwen4ExpEngine {
                 match head_mode {
                     HeadOutMode::TopK(k_stride) => {
                         let k_top = k_stride.clamp(1, airig_hip::ops::TOPK_LOGITS_MAX_K);
-                        let k_item = r.params.top_k.max(1).min(k_top);
+                        let k_item = if r.params.top_k == 0 {
+                            k_top
+                        } else {
+                            r.params.top_k.min(k_top)
+                        };
                         let base = bi * k_top;
                         sample_or_verify_topk(
                             &self.scratch.h_topk_ids.as_slice()[base..base + k_item],
@@ -4231,6 +4832,13 @@ impl Qwen4ExpEngine {
 
         let mut meta_len = 2 * total_nt;
         for bi in 0..b_cnt {
+            assert_valid_kv_meta(
+                &pids_vec[bi],
+                &poffs_vec[bi],
+                &pages_vec[bi],
+                self.state_pool.num_pages,
+                self.state_pool.page_size,
+            );
             let pid_off = meta_len;
             let poff_off = pid_off + pids_vec[bi].len();
             let pg_off = poff_off + poffs_vec[bi].len();
@@ -4239,9 +4847,15 @@ impl Qwen4ExpEngine {
             metas[bi].poffs_off = poff_off;
             metas[bi].pages_off = pg_off;
         }
-        assert!(meta_len <= self.scratch.h_meta.as_slice().len());
+        let meta_cap = self.scratch.h_meta.as_slice().len();
+        let meta_base = reserve_meta_offset(
+            &mut self.scratch.meta_cursor,
+            meta_cap,
+            meta_len,
+            &self.stream,
+        )?;
         {
-            let hm = self.scratch.h_meta.as_mut_slice();
+            let hm = &mut self.scratch.h_meta.as_mut_slice()[meta_base..meta_base + meta_len];
             hm[..total_nt].copy_from_slice(&flat_toks);
             hm[total_nt..2 * total_nt].copy_from_slice(&flat_pos);
             for bi in 0..b_cnt {
@@ -4261,10 +4875,12 @@ impl Qwen4ExpEngine {
             &self.scratch.h_ple.as_slice()[..total_nt * self.hp.n_embd],
             &self.stream,
         )?;
-        self.scratch
-            .d_meta
-            .copy_from_host(&self.scratch.h_meta.as_slice()[..meta_len], &self.stream)?;
-        let d_tok_base = self.scratch.d_meta.as_ptr();
+        self.scratch.d_meta.copy_chunk_from_host(
+            meta_base,
+            &self.scratch.h_meta.as_slice()[meta_base..meta_base + meta_len],
+            &self.stream,
+        )?;
+        let d_tok_base = unsafe { self.scratch.d_meta.as_ptr().add(meta_base) };
         let d_pos_base = unsafe { d_tok_base.add(total_nt) };
 
         let k = &self.kernels;
@@ -4587,6 +5203,7 @@ impl Qwen4ExpEngine {
                         kv,
                         q_norm,
                         k_norm,
+                        qsa,
                         output,
                     } => {
                         let hd = self.hp.key_length as i32;
@@ -4646,6 +5263,26 @@ impl Qwen4ExpEngine {
                             }
                         };
 
+                        let layer_has_qsa =
+                            qsa.is_some() && self.state_pool.kv_layers[*attn_idx].has_qsa;
+                        if layer_has_qsa && let Some(qsa_w) = qsa {
+                            k.gemm_quant(
+                                stream,
+                                qsa_w.k_proj.as_u8_ptr(),
+                                self.scratch.cur.as_ptr(),
+                                self.scratch.qsa_kraw.as_mut_ptr(),
+                                qsa_w.k_proj.ne1 as i32,
+                                qsa_w.k_proj.ne0 as i32,
+                                qsa_w.k_proj.qt,
+                                nt_u,
+                            )?;
+                        }
+                        let top_k_pools = (self.hp.indexer_top_k / 4).max(1);
+                        let dense_cutoff = top_k_pools * 4 + 3;
+                        let kq_scale = 1.0 / (self.hp.key_length as f32).sqrt();
+                        let idx_dim = self.hp.indexer_head_size.max(128);
+                        let n_idx_h = self.hp.indexer_n_head as i32;
+
                         for m in &metas {
                             let kv_layer = &mut self.state_pool.kv_layers[*attn_idx];
                             let (m_k_ptr, m_v_ptr) = if kv_is_concat {
@@ -4659,6 +5296,7 @@ impl Qwen4ExpEngine {
                                     )
                                 }
                             };
+                            let num_pages_i = self.state_pool.num_pages as i32;
                             k.qkv_prep_rope_kv_fp8_strided(
                                 stream,
                                 unsafe { self.scratch.qkv_or_qfull.as_ptr().add(m.off * qf_s) },
@@ -4684,26 +5322,143 @@ impl Qwen4ExpEngine {
                                 eps,
                                 m.len as i32,
                                 kv_stride_i,
+                                num_pages_i,
                             )?;
-                            k.attn_dkq256_fp8(
-                                stream,
-                                unsafe { self.scratch.conv_out.as_ptr().add(m.off * q_s) },
-                                kv_layer.k_pages.as_ptr(),
-                                kv_layer.v_pages.as_ptr(),
-                                kv_layer.k_scales.as_ptr(),
-                                kv_layer.v_scales.as_ptr(),
-                                unsafe { d_tok_base.add(m.pages_off) },
-                                std::ptr::null(),
-                                m.total_seq_len as i32,
-                                self.state_pool.page_size as i32,
-                                nh,
-                                nh_kv,
-                                hd,
-                                1.0 / (self.hp.key_length as f32).sqrt(),
-                                m.start_pos as i32,
-                                m.len as u32,
-                                unsafe { self.scratch.attn_out.as_mut_ptr().add(m.off * q_s) },
-                            )?;
+                            if layer_has_qsa && let Some(qsa_w) = qsa {
+                                let tail_ptr = unsafe {
+                                    self.state_pool.recr_slots[m.recr_slot]
+                                        .qsa_k_tail
+                                        .as_mut_ptr()
+                                        .add(*attn_idx * 384)
+                                };
+                                let (sq_ptr, k_snaps) = if let Some(so) = m.snap_off
+                                    && m.len > 1
+                                {
+                                    (
+                                        unsafe {
+                                            self.spec_snaps
+                                                .qsa_tail_snaps
+                                                .as_mut_ptr()
+                                                .add(
+                                                    so * self.spec_snaps.qsa_tail_slot_stride
+                                                        + *attn_idx * 384,
+                                                )
+                                        },
+                                        (m.len - 1) as i32,
+                                    )
+                                } else {
+                                    (std::ptr::null_mut(), 0)
+                                };
+                                k.qsa_update_kpool(
+                                    stream,
+                                    unsafe { self.scratch.qsa_kraw.as_ptr().add(m.off * idx_dim) },
+                                    qsa_w.k_norm.as_f32_ptr(),
+                                    tail_ptr,
+                                    unsafe { d_tok_base.add(m.pids_off) },
+                                    kv_layer.kpool_pages.as_mut_ptr(),
+                                    m.start_pos as i32,
+                                    m.len as i32,
+                                    self.hp.rope_dim_count as i32,
+                                    self.hp.rope_freq_base,
+                                    eps,
+                                    sq_ptr,
+                                    self.spec_snaps.qsa_tail_slot_stride as i32,
+                                    k_snaps,
+                                    num_pages_i,
+                                )?;
+                            }
+                            if layer_has_qsa
+                                && m.total_seq_len > dense_cutoff
+                                && let Some(qsa_w) = qsa
+                            {
+                                let d_tbl = unsafe { d_tok_base.add(m.pages_off) };
+                                let mut q0 = 0usize;
+                                while q0 < m.len {
+                                    let q_cnt = (m.len - q0).min(QSA_QUERY_CHUNK);
+                                    let r_off = m.off + q0;
+                                    k.gemm_quant(
+                                        stream,
+                                        qsa_w.q_proj.as_u8_ptr(),
+                                        unsafe {
+                                            self.scratch.cur.as_ptr().add(r_off * self.hp.n_embd)
+                                        },
+                                        self.scratch.qsa_iq.as_mut_ptr(),
+                                        qsa_w.q_proj.ne1 as i32,
+                                        qsa_w.q_proj.ne0 as i32,
+                                        qsa_w.q_proj.qt,
+                                        q_cnt as u32,
+                                    )?;
+                                    k.qsa_prep_iq_rope(
+                                        stream,
+                                        self.scratch.qsa_iq.as_mut_ptr(),
+                                        qsa_w.q_norm.as_f32_ptr(),
+                                        unsafe { d_pos_base.add(r_off) },
+                                        n_idx_h,
+                                        self.hp.rope_dim_count as i32,
+                                        self.hp.rope_freq_base,
+                                        eps,
+                                        q_cnt as i32,
+                                    )?;
+                                    k.qsa_select_topk(
+                                        stream,
+                                        self.scratch.qsa_iq.as_ptr(),
+                                        kv_layer.kpool_pages.as_ptr(),
+                                        d_tbl,
+                                        self.scratch.qsa_scores.as_mut_ptr(),
+                                        self.scratch.qsa_score_stride as i32,
+                                        self.scratch.qsa_sel_idx.as_mut_ptr(),
+                                        self.scratch.qsa_sel_cnt.as_mut_ptr(),
+                                        self.scratch.qsa_max_sel as i32,
+                                        n_idx_h,
+                                        top_k_pools as i32,
+                                        (m.start_pos + q0) as i32,
+                                        q_cnt as i32,
+                                        num_pages_i,
+                                    )?;
+                                    k.attn_gqa_sparse_fp8(
+                                        stream,
+                                        unsafe { self.scratch.conv_out.as_ptr().add(r_off * q_s) },
+                                        kv_layer.k_pages.as_ptr(),
+                                        kv_layer.v_pages.as_ptr(),
+                                        kv_layer.k_scales.as_ptr(),
+                                        kv_layer.v_scales.as_ptr(),
+                                        d_tbl,
+                                        self.scratch.qsa_sel_idx.as_ptr(),
+                                        self.scratch.qsa_sel_cnt.as_ptr(),
+                                        self.scratch.qsa_max_sel as i32,
+                                        m.total_seq_len as i32,
+                                        nh,
+                                        nh_kv,
+                                        kq_scale,
+                                        q_cnt as u32,
+                                        num_pages_i,
+                                        unsafe {
+                                            self.scratch.attn_out.as_mut_ptr().add(r_off * q_s)
+                                        },
+                                    )?;
+                                    q0 += q_cnt;
+                                }
+                            } else {
+                                k.attn_dkq256_fp8(
+                                    stream,
+                                    unsafe { self.scratch.conv_out.as_ptr().add(m.off * q_s) },
+                                    kv_layer.k_pages.as_ptr(),
+                                    kv_layer.v_pages.as_ptr(),
+                                    kv_layer.k_scales.as_ptr(),
+                                    kv_layer.v_scales.as_ptr(),
+                                    unsafe { d_tok_base.add(m.pages_off) },
+                                    std::ptr::null(),
+                                    m.total_seq_len as i32,
+                                    self.state_pool.page_size as i32,
+                                    nh,
+                                    nh_kv,
+                                    hd,
+                                    kq_scale,
+                                    m.start_pos as i32,
+                                    m.len as u32,
+                                    unsafe { self.scratch.attn_out.as_mut_ptr().add(m.off * q_s) },
+                                )?;
+                            }
                         }
                         k.mul_sigmoid_gate(
                             stream,
@@ -4991,20 +5746,38 @@ impl Qwen4ExpEngine {
         }
 
         // 2. Run unified target trunk verification (`b_cnt == 1` uses clean single-seq fast path; `b_cnt > 1` batches!)
+        let any_pen = items.iter().any(|it| {
+            (it.repetition_penalty > 0.0 && (it.repetition_penalty - 1.0).abs() > 1e-6)
+                || it.presence_penalty.abs() > 1e-6
+                || it.frequency_penalty.abs() > 1e-6
+        });
         let mut row_slices: Vec<(usize, usize)> = Vec::with_capacity(b_cnt);
         let greedy_all: Vec<u32>;
 
         if b_cnt == 1 {
             let vtoks = &tokens_per_item[0];
-            greedy_all = self.forward_trunk_single(
-                &items[0].session_id,
-                vtoks,
-                vtoks.len(),
-                head_mode,
-                snap_offsets[0],
-                false, // we sync MTP AFTER checking acceptance A!
-            )?;
             row_slices.push((0, vtoks.len()));
+            if any_pen {
+                self.forward_trunk_single(
+                    &items[0].session_id,
+                    vtoks,
+                    vtoks.len(),
+                    None,
+                    snap_offsets[0],
+                    false,
+                )?;
+                self.apply_swarm_penalties(items, &row_slices, &drafts_per_item)?;
+                greedy_all = self.extract_head_outputs(vtoks.len(), head_mode)?;
+            } else {
+                greedy_all = self.forward_trunk_single(
+                    &items[0].session_id,
+                    vtoks,
+                    vtoks.len(),
+                    Some(head_mode),
+                    snap_offsets[0],
+                    false, // we sync MTP AFTER checking acceptance A!
+                )?;
+            }
         } else {
             let seqs: Vec<MultiSeqTrunkItem<'_>> = (0..b_cnt)
                 .map(|bi| MultiSeqTrunkItem {
@@ -5016,10 +5789,16 @@ impl Qwen4ExpEngine {
             let (slices, _, total_nt) = self.forward_trunk_multi(&seqs)?;
             assert!(total_nt <= max_total);
             row_slices = slices;
-            greedy_all = self.eval_tail_output_head(total_nt, total_nt, head_mode)?;
+            if any_pen {
+                self.compute_tail_output_logits(total_nt, total_nt)?;
+                self.apply_swarm_penalties(items, &row_slices, &drafts_per_item)?;
+                greedy_all = self.extract_head_outputs(total_nt, head_mode)?;
+            } else {
+                greedy_all = self.eval_tail_output_head(total_nt, total_nt, head_mode)?;
+            }
         }
 
-        // 3. Verify each session's drafts, apply exact KV + GDN/PLE rollback, and sync MTP KV!
+        // 3. Verify each session's drafts, apply exact KV + GDN/PLE (+ QSA) rollback, and sync MTP KV!
         let mut outputs = Vec::with_capacity(b_cnt);
         let vocab_sz = self.hp.vocab_size;
 
@@ -5034,6 +5813,11 @@ impl Qwen4ExpEngine {
                 temperature: item.temperature,
                 top_k: item.top_k,
                 top_p: item.top_p,
+                min_p: item.min_p,
+                presence_penalty: item.presence_penalty,
+                frequency_penalty: item.frequency_penalty,
+                repetition_penalty: item.repetition_penalty,
+                penalty_tokens: Vec::new(),
             };
             let item_needs_logits = item.grammar.is_some() || item.temperature > 0.0;
 
@@ -5048,7 +5832,11 @@ impl Qwen4ExpEngine {
                     match head_mode {
                         HeadOutMode::TopK(k_stride) => {
                             let k_top = k_stride.clamp(1, airig_hip::ops::TOPK_LOGITS_MAX_K);
-                            let k_item = sp.top_k.max(1).min(k_top);
+                            let k_item = if sp.top_k == 0 {
+                                k_top
+                            } else {
+                                sp.top_k.min(k_top)
+                            };
                             let base = (row_off + idx) * k_top;
                             sample_or_verify_topk(
                                 &self.scratch.h_topk_ids.as_slice()[base..base + k_item],
@@ -5136,11 +5924,21 @@ impl Qwen4ExpEngine {
                         self.spec_snaps.ple_slot_stride,
                         &self.stream,
                     )?;
+                    if self.state_pool.any_qsa && self.state_pool.n_attn_layers > 0 {
+                        slot.qsa_k_tail.copy_slice_from_device(
+                            0,
+                            &self.spec_snaps.qsa_tail_snaps,
+                            snap_idx * self.spec_snaps.qsa_tail_slot_stride,
+                            self.state_pool.n_attn_layers * 384,
+                            &self.stream,
+                        )?;
+                    }
                 }
             }
 
-            // Sync MTP KV over `[anchor_tok, d_0 .. d_{a-1}]` (`1 + a` accepted target tokens)
-            if !finished && let Some(ref mut mtp_eng) = self.mtp {
+            // Sync MTP KV over `[anchor_tok, d_0 .. d_{a-1}]` (`1 + a` accepted target tokens),
+            // including turn-ending steps (`finished == true`) so multi-turn continuations stay 100% aligned!
+            if let Some(ref mut mtp_eng) = self.mtp {
                 let s_pos = self.state_pool.get_session(&item.session_id).unwrap().tokens.len() - (1 + a);
                 mtp_eng.process_accepted(
                     &item.session_id,
@@ -5169,6 +5967,10 @@ impl Qwen4ExpEngine {
             });
         }
         self.stream.synchronize()?;
+        self.scratch.meta_cursor = 0;
+        if let Some(ref mut mtp_eng) = self.mtp {
+            mtp_eng.reset_meta_cursor();
+        }
         Ok(outputs)
     }
 
@@ -5199,6 +6001,31 @@ impl Qwen4ExpEngine {
 
         if params.max_tokens > 0 && next_tok != self.tokenizer.eos_token_id {
             generated.push(next_tok);
+            let track_pen = (params.repetition_penalty > 0.0
+                && (params.repetition_penalty - 1.0).abs() > 1e-6)
+                || params.presence_penalty.abs() > 1e-6
+                || params.frequency_penalty.abs() > 1e-6;
+            let mut pen_vec: Vec<(u32, u32)> = if track_pen {
+                let mut v = params.penalty_tokens.clone();
+                if v.is_empty() {
+                    let tail = &prompt_tokens[prompt_tokens.len().saturating_sub(512)..];
+                    for &pt in tail {
+                        if let Some(e) = v.iter_mut().find(|x| x.0 == pt) {
+                            e.1 = e.1.saturating_add(1);
+                        } else {
+                            v.push((pt, 1));
+                        }
+                    }
+                }
+                if let Some(e) = v.iter_mut().find(|x| x.0 == next_tok) {
+                    e.1 = e.1.saturating_add(1);
+                } else {
+                    v.push((next_tok, 1));
+                }
+                v
+            } else {
+                Vec::new()
+            };
             let mut done = if let Some(g) = grammar.as_deref_mut() {
                 let ok = g.advance_token(&self.vocab_bytes, next_tok);
                 !ok || g.is_finished()
@@ -5216,6 +6043,11 @@ impl Qwen4ExpEngine {
                     temperature: params.temperature,
                     top_k: params.top_k,
                     top_p: params.top_p,
+                    min_p: params.min_p,
+                    presence_penalty: params.presence_penalty,
+                    frequency_penalty: params.frequency_penalty,
+                    repetition_penalty: params.repetition_penalty,
+                    penalty_tokens: &pen_vec,
                     grammar: grammar.as_deref_mut(),
                 };
                 let mut step_out = self.step_swarm_batch(std::slice::from_mut(&mut item))?;
@@ -5225,6 +6057,13 @@ impl Qwen4ExpEngine {
                 for tok in out.emitted_tokens {
                     if generated.len() >= params.max_tokens {
                         break;
+                    }
+                    if track_pen {
+                        if let Some(e) = pen_vec.iter_mut().find(|x| x.0 == tok) {
+                            e.1 = e.1.saturating_add(1);
+                        } else {
+                            pen_vec.push((tok, 1));
+                        }
                     }
                     generated.push(tok);
                 }
@@ -5324,11 +6163,18 @@ fn sample_or_verify_topk(
 
     let max_v = probs[0];
     let inv_t = 1.0 / params.temperature;
-    let mut sum_p = 0.0f32;
     for p in &mut probs[..n] {
         *p = ((*p - max_v) * inv_t).exp();
-        sum_p += *p;
     }
+    let min_p = params.min_p.clamp(0.0, 1.0);
+    if min_p > 0.0 && n > 1 {
+        let mut keep = 1usize;
+        while keep < n && probs[keep] >= min_p {
+            keep += 1;
+        }
+        n = keep;
+    }
+    let sum_p: f32 = probs[..n].iter().sum();
     if sum_p <= 0.0 {
         return ids[0];
     }
@@ -5407,7 +6253,11 @@ fn verify_or_sample_from_logits(
         return sample_from_logits(logits, params, grammar, vocab);
     }
     let d = draft_tok.unwrap();
-    let k = params.top_k.max(1).min(logits.len());
+    let k = if params.top_k == 0 {
+        logits.len().min(256)
+    } else {
+        params.top_k.min(logits.len())
+    };
     let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
     let mut min_top = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
@@ -5435,6 +6285,14 @@ fn verify_or_sample_from_logits(
         .into_iter()
         .map(|(i, v)| (i, ((v - max_v) * inv_t).exp()))
         .collect();
+    let min_p = params.min_p.clamp(0.0, 1.0);
+    if min_p > 0.0 && probs.len() > 1 {
+        let mut keep = 1usize;
+        while keep < probs.len() && probs[keep].1 >= min_p {
+            keep += 1;
+        }
+        probs.truncate(keep);
+    }
     let sum_p: f32 = probs.iter().map(|&(_, p)| p).sum();
     if sum_p <= 0.0 {
         return probs[0].0;
@@ -5511,7 +6369,11 @@ fn sample_from_logits(
         return best_i as u32;
     }
 
-    let k = params.top_k.max(1).min(logits.len());
+    let k = if params.top_k == 0 {
+        logits.len().min(256)
+    } else {
+        params.top_k.min(logits.len())
+    };
     let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
     let mut min_top = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
@@ -5536,6 +6398,14 @@ fn sample_from_logits(
         .into_iter()
         .map(|(i, v)| (i, ((v - max_v) * inv_t).exp()))
         .collect();
+    let min_p = params.min_p.clamp(0.0, 1.0);
+    if min_p > 0.0 && probs.len() > 1 {
+        let mut keep = 1usize;
+        while keep < probs.len() && probs[keep].1 >= min_p {
+            keep += 1;
+        }
+        probs.truncate(keep);
+    }
     let sum_p: f32 = probs.iter().map(|&(_, p)| p).sum();
     if sum_p <= 0.0 {
         return probs[0].0 as u32;

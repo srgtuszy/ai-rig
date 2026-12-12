@@ -5,7 +5,7 @@ pub mod lora;
 pub mod mtp;
 pub mod qwen4exp;
 
-pub use backend::EngineBackend;
+pub use backend::{EngineBackend, EngineCheckpoint};
 pub use common::{ModelError, ReapLayerProfile};
 pub use glm5next::{
     Glm5NextEngine, GlmLayerHealSample, GlmStudentLayerEval, GlmTeacherHealCapture,

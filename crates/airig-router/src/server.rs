@@ -1,27 +1,30 @@
 use crate::config::{ColabCircuitBreaker, LocalModelConfig, SwarmConfig};
 use crate::glm_chat::{
     GlmPromptOptions, GlmStreamParser, append_glm5_generation_prompt, extract_glm_options,
-    format_glm5_fork_delta, format_glm5_prompt,
+    format_glm5_fork_delta, format_glm5_prompt, format_glm5_tail_messages,
 };
 use crate::qwen_chat::{
     ParsedDelta, ParsedFullOutput, QwenPromptOptions, QwenStreamParser,
-    extract_qwen_options_for_model, format_qwen4_fork_delta, format_qwen4_prompt,
-    format_qwen38_prompt, is_rich_openai_request, render_message_text, tool_call_to_openai_json,
+    canonical_assistant_output_digest, canonical_message_digest, canonical_tools_digest,
+    detect_content_loop, detect_thinking_loop, extract_qwen_options_for_model,
+    format_qwen4_fork_delta, format_qwen4_prompt, format_qwen4_tail_messages,
+    format_qwen38_prompt, format_qwen38_tail_messages, is_rich_openai_request,
+    render_message_text, tool_call_to_openai_json,
 };
 use airig_gguf::{ChatMessage, resolve_cache_home, resolve_data_home};
 use airig_grammar::{CompiledGrammar, SchemaDfa};
 use airig_models::{
-    BatchPrefillReq, EngineBackend, EngineConfig, EngineStats, GenerationStats, SamplingParams,
-    SwarmStepItem,
+    BatchPrefillReq, EngineBackend, EngineCheckpoint, EngineConfig, EngineStats, GenerationStats,
+    ModelError, SamplingParams, SwarmStepItem,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc as tokio_mpsc, oneshot};
 
@@ -207,6 +210,7 @@ pub struct TelemetrySnapshot {
     pub kv_pages_used: usize,
     pub kv_pages_total: usize,
     pub active_sessions: usize,
+    pub max_recr_slots: usize,
     pub active_decode_slots: usize,
     pub cpu_pinned_workers: usize,
     pub default_spec_k: usize,
@@ -230,6 +234,7 @@ impl TelemetrySnapshot {
             kv_pages_used: eng.used_pages(),
             kv_pages_total: eng.total_pages(),
             active_sessions: eng.active_sessions(),
+            max_recr_slots: eng.max_recr_slots(),
             active_decode_slots,
             cpu_pinned_workers: eng.cpu_workers(),
             default_spec_k: eng.default_spec_k(),
@@ -289,6 +294,60 @@ struct ReleaseResult {
     kv_pages_used: usize,
 }
 
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[inline]
+fn is_request_cancelled(
+    cancel: &AtomicBool,
+    event_tx: &tokio_mpsc::UnboundedSender<ChatStreamEvent>,
+) -> bool {
+    cancel.load(Ordering::Acquire) || event_tx.is_closed()
+}
+
+/// Resolves as soon as the remote TCP client closes (`FIN` -> `Ok(0)`) or resets (`Err(_)`)
+/// the connection. Exposed `pub` for deterministic router integration tests.
+pub async fn wait_client_disconnect(rd: &mut tokio::net::tcp::ReadHalf<'_>) {
+    let mut scratch = [0u8; 64];
+    loop {
+        match rd.read(&mut scratch).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => continue,
+        }
+    }
+}
+
+fn rollback_or_release_aborted(
+    eng: &mut EngineBackend,
+    last_used: &mut HashMap<String, Instant>,
+    transcript_tracker: &mut HashMap<String, TrackedTranscript>,
+    session_id: &str,
+    ephemeral: bool,
+    abort_ckpt: Option<(EngineCheckpoint, Option<TrackedTranscript>)>,
+) {
+    if ephemeral {
+        eng.release_session(session_id);
+        last_used.remove(session_id);
+    } else if let Some((ckpt, prev_tr)) = abort_ckpt {
+        let _ = eng.restore_checkpoint(session_id, &ckpt);
+        if let Some(tr) = prev_tr {
+            transcript_tracker.insert(session_id.to_owned(), tr);
+        } else {
+            transcript_tracker.remove(session_id);
+        }
+        last_used.insert(session_id.to_owned(), Instant::now());
+    } else {
+        eng.release_session(session_id);
+        last_used.remove(session_id);
+        transcript_tracker.remove(session_id);
+    }
+}
+
 enum EngineCmd {
     Chat {
         session_id: String,
@@ -302,6 +361,7 @@ enum EngineCmd {
         spec_k_override: Option<usize>,
         sampling: SamplingParams,
         grammar: Option<CompiledGrammar>,
+        cancel: Arc<AtomicBool>,
         event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
     },
     Fork {
@@ -357,16 +417,109 @@ fn spawn_engine_worker(
     (tx, telemetry)
 }
 
+const PENALTY_WINDOW_TOKENS: usize = 1024;
+const PENALTY_ASSISTANT_HISTORY_TOKENS: usize = 768;
+const PENALTY_PROMPT_TAIL_TOKENS: usize = 128;
+
+#[inline]
+fn fnv1a_tokens(tokens: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &t in tokens {
+        h ^= t as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[derive(Clone, Debug)]
+pub struct TrackedTranscript {
+    pub tools_hash: u64,
+    pub msg_digests: Vec<u64>,
+    pub token_len: usize,
+    pub token_hash: u64,
+    pub assistant_tokens: Vec<u32>,
+    pub recent_turn_sigs: Vec<(u64, u64)>,
+    pub repeat_streak: u32,
+}
+
+#[derive(Clone)]
+struct TranscriptTurnMeta {
+    is_glm5: bool,
+    prompt_opens_think: bool,
+    tools: Vec<Value>,
+    tools_hash: u64,
+    input_msg_digests: Vec<u64>,
+}
+
+struct PenaltyTracker {
+    active: bool,
+    ring: VecDeque<u32>,
+    counts: Vec<(u32, u32)>,
+}
+
+impl PenaltyTracker {
+    fn new(params: &SamplingParams, seed_tokens: &[u32]) -> Self {
+        let active = (params.repetition_penalty > 0.0
+            && (params.repetition_penalty - 1.0).abs() > 1e-6)
+            || params.presence_penalty.abs() > 1e-6
+            || params.frequency_penalty.abs() > 1e-6;
+        if !active {
+            return Self {
+                active: false,
+                ring: VecDeque::new(),
+                counts: Vec::new(),
+            };
+        }
+        let tail = &seed_tokens[seed_tokens.len().saturating_sub(PENALTY_WINDOW_TOKENS)..];
+        let mut tracker = Self {
+            active: true,
+            ring: VecDeque::with_capacity(PENALTY_WINDOW_TOKENS),
+            counts: Vec::with_capacity(tail.len().min(256)),
+        };
+        for &tok in tail {
+            tracker.push(tok);
+        }
+        tracker
+    }
+
+    #[inline]
+    fn push(&mut self, tok: u32) {
+        if !self.active {
+            return;
+        }
+        if self.ring.len() >= PENALTY_WINDOW_TOKENS
+            && let Some(old) = self.ring.pop_front()
+            && let Some(pos) = self.counts.iter().position(|x| x.0 == old)
+        {
+            if self.counts[pos].1 <= 1 {
+                self.counts.swap_remove(pos);
+            } else {
+                self.counts[pos].1 -= 1;
+            }
+        }
+        self.ring.push_back(tok);
+        if let Some(entry) = self.counts.iter_mut().find(|x| x.0 == tok) {
+            entry.1 = entry.1.saturating_add(1);
+        } else {
+            self.counts.push((tok, 1));
+        }
+    }
+}
+
 struct ActiveDecodeSlot {
     session_id: String,
     ephemeral: bool,
     is_stream: bool,
     keep_special_tokens: bool,
     closed_think: bool,
+    post_think_start: usize,
     thinking_budget: usize,
     spec_k_override: Option<usize>,
     anchor_tok: u32,
     sampling: SamplingParams,
+    penalty_tracker: PenaltyTracker,
+    turn_meta: Option<TranscriptTurnMeta>,
+    abort_ckpt: Option<(EngineCheckpoint, Option<TrackedTranscript>)>,
     grammar: Option<CompiledGrammar>,
     generated: Vec<u32>,
     emitted_utf8_len: usize,
@@ -380,7 +533,126 @@ struct ActiveDecodeSlot {
     drafts_accepted: usize,
     moe_lookups_start: u64,
     moe_hits_start: u64,
+    cancel: Arc<AtomicBool>,
     event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
+}
+
+fn record_completed_transcript(
+    eng: &EngineBackend,
+    transcript_tracker: &mut HashMap<String, TrackedTranscript>,
+    slot: &ActiveDecodeSlot,
+    full_text: &str,
+) {
+    if slot.ephemeral || slot.sampling.max_tokens == 0 {
+        return;
+    }
+    let Some(ref meta) = slot.turn_meta else {
+        return;
+    };
+    let Some(sess_tokens) = eng.session_tokens(&slot.session_id) else {
+        return;
+    };
+    if sess_tokens.is_empty() {
+        return;
+    }
+    let parsed = ActiveStreamParser::parse_full(
+        meta.is_glm5,
+        full_text,
+        meta.prompt_opens_think,
+        &meta.tools,
+        0,
+    );
+    let mut digests = Vec::with_capacity(meta.input_msg_digests.len() + 1);
+    digests.extend_from_slice(&meta.input_msg_digests);
+    digests.push(canonical_assistant_output_digest(&parsed));
+
+    let (mut assistant_tokens, mut recent_turn_sigs, prev_streak) =
+        if slot.cached_tokens > 0
+            && let Some(prev) = transcript_tracker.get(&slot.session_id)
+        {
+            (
+                prev.assistant_tokens.clone(),
+                prev.recent_turn_sigs.clone(),
+                prev.repeat_streak,
+            )
+        } else {
+            (Vec::new(), Vec::new(), 0)
+        };
+
+    let full_sig = fnv1a_tokens(&slot.generated);
+    let prefix_len = slot.generated.len().min(20);
+    let prefix_sig = if prefix_len >= 12 {
+        fnv1a_tokens(&slot.generated[..prefix_len])
+    } else {
+        full_sig
+    };
+    let is_repeat = !slot.generated.is_empty()
+        && recent_turn_sigs
+            .iter()
+            .rev()
+            .take(4)
+            .any(|&(f, p)| f == full_sig || (prefix_len >= 12 && p == prefix_sig));
+    let repeat_streak = if is_repeat {
+        prev_streak.saturating_add(1)
+    } else {
+        0
+    };
+
+    assistant_tokens.extend_from_slice(&slot.generated);
+    if assistant_tokens.len() > PENALTY_ASSISTANT_HISTORY_TOKENS {
+        let drop_n = assistant_tokens.len() - PENALTY_ASSISTANT_HISTORY_TOKENS;
+        assistant_tokens.drain(..drop_n);
+    }
+    if !slot.generated.is_empty() {
+        recent_turn_sigs.push((full_sig, prefix_sig));
+        if recent_turn_sigs.len() > 6 {
+            let drop_n = recent_turn_sigs.len() - 6;
+            recent_turn_sigs.drain(..drop_n);
+        }
+    }
+
+    transcript_tracker.insert(
+        slot.session_id.clone(),
+        TrackedTranscript {
+            tools_hash: meta.tools_hash,
+            msg_digests: digests,
+            token_len: sess_tokens.len(),
+            token_hash: fnv1a_tokens(sess_tokens),
+            assistant_tokens,
+            recent_turn_sigs,
+            repeat_streak,
+        },
+    );
+}
+
+#[inline]
+pub fn eviction_priority_tier(sid: &str, has_nvme_snapshot: bool) -> u8 {
+    if sid.starts_with(SYSCACHE_PREFIX) {
+        if has_nvme_snapshot { 0 } else { 1 }
+    } else {
+        2
+    }
+}
+
+pub fn select_eviction_victim<F>(
+    session_ids: &[String],
+    active_sids: &[&str],
+    protected: &[&str],
+    has_nvme_snapshot: F,
+    last_used: &HashMap<String, Instant>,
+    now: Instant,
+) -> Option<String>
+where
+    F: Fn(&str) -> bool,
+{
+    session_ids
+        .iter()
+        .filter(|sid| !active_sids.contains(&sid.as_str()) && !protected.contains(&sid.as_str()))
+        .min_by_key(|sid| {
+            let tier = eviction_priority_tier(sid, has_nvme_snapshot(sid));
+            (tier, last_used.get(sid.as_str()).copied().unwrap_or(now))
+        })
+        .cloned()
 }
 
 fn refresh_telemetry(
@@ -413,7 +685,8 @@ fn sweep_idle_and_lru(
     last_used: &mut HashMap<String, Instant>,
     active: &[ActiveDecodeSlot],
     protected: &[&str],
-    need_slot_room: bool,
+    need_free_recr_slots: usize,
+    min_free_pages_needed: usize,
 ) {
     let now = Instant::now();
     let existing = eng.session_ids();
@@ -425,33 +698,43 @@ fn sweep_idle_and_lru(
             .get(&sid)
             .is_some_and(|t| now.duration_since(*t) > IDLE_EVICT_TIMEOUT);
         if stale {
-            disk_cache.spill_session(eng, &sid);
+            if !(sid.starts_with(SYSCACHE_PREFIX) && disk_cache.has_session(&sid)) {
+                disk_cache.spill_session(eng, &sid);
+            }
             eng.release_session(&sid);
             last_used.remove(&sid);
         }
     }
 
-    if !need_slot_room {
+    let high_watermark_free = if need_free_recr_slots > 0 {
+        ((eng.total_pages() * 10) / 100).min(256)
+    } else {
+        0
+    };
+    let target_free_pages = min_free_pages_needed.max(high_watermark_free);
+    if need_free_recr_slots == 0 && target_free_pages == 0 {
         return;
     }
 
-    let max_recr = eng.max_recr_slots();
-    let high_pages = (eng.total_pages() * 85) / 100;
-    while eng.active_sessions() >= max_recr
-        || (max_recr > 0 && eng.used_pages() > high_pages && eng.active_sessions() > 1)
+    let active_sids: Vec<&str> = active.iter().map(|s| s.session_id.as_str()).collect();
+    while (need_free_recr_slots > 0 && eng.free_recr_slots() < need_free_recr_slots)
+        || (target_free_pages > 0 && eng.min_free_pages() < target_free_pages)
     {
-        let victim = eng
-            .session_ids()
-            .into_iter()
-            .filter(|sid| !is_slot_active(active, sid) && !protected.contains(&sid.as_str()))
-            .min_by_key(|sid| {
-                let is_sys = u8::from(sid.starts_with(SYSCACHE_PREFIX));
-                (is_sys, last_used.get(sid).copied().unwrap_or(now))
-            });
+        let cur_ids = eng.session_ids();
+        let victim = select_eviction_victim(
+            &cur_ids,
+            &active_sids,
+            protected,
+            |sid| disk_cache.has_session(sid),
+            last_used,
+            now,
+        );
         let Some(v) = victim else {
             break;
         };
-        disk_cache.spill_session(eng, &v);
+        if !(v.starts_with(SYSCACHE_PREFIX) && disk_cache.has_session(&v)) {
+            disk_cache.spill_session(eng, &v);
+        }
         eng.release_session(&v);
         last_used.remove(&v);
     }
@@ -459,6 +742,7 @@ fn sweep_idle_and_lru(
 
 fn build_prompt_ids_and_cache(
     eng: &EngineBackend,
+    transcript_tracker: &HashMap<String, TrackedTranscript>,
     session_id: &str,
     did_fork: bool,
     reset: bool,
@@ -650,6 +934,35 @@ fn build_prompt_ids_and_cache(
                     let cached = sess_tokens.len();
                     return (delta, cached + delta_len, cached, false);
                 }
+                // Semantic transcript delta reuse: survives `thinking_budget_tokens` cutoffs,
+                // `<think>` newline stripping (`AfterThinkSkipNl`), historical `reasoning_content`
+                // omission by Pi, and `.airs` NVMe spills/restores!
+                if let Some(rec) = transcript_tracker.get(session_id)
+                    && sess_tokens.len() == rec.token_len
+                    && fnv1a_tokens(sess_tokens) == rec.token_hash
+                    && canonical_tools_digest(&opts.tools) == rec.tools_hash
+                    && messages.len() > rec.msg_digests.len()
+                    && messages[..rec.msg_digests.len()]
+                        .iter()
+                        .zip(&rec.msg_digests)
+                        .all(|(m, &d)| canonical_message_digest(m) == d)
+                {
+                    let tail = &messages[rec.msg_digests.len()..];
+                    let mut formatted = if is_qwen4 {
+                        format_qwen4_tail_messages(tail, opts, add_gen)
+                    } else {
+                        format_qwen38_tail_messages(tail, opts, add_gen)
+                    };
+                    if session_open_turn(sess_tokens) {
+                        formatted = format!("<|im_end|>\n{formatted}");
+                    }
+                    let delta = tok.encode(&formatted, true);
+                    if !delta.is_empty() {
+                        let delta_len = delta.len();
+                        let cached = sess_tokens.len();
+                        return (delta, cached + delta_len, cached, false);
+                    }
+                }
             }
 
             let total = full_ids.len();
@@ -693,6 +1006,30 @@ fn build_prompt_ids_and_cache(
                     let delta_len = delta.len();
                     let cached = sess_tokens.len();
                     return (delta, cached + delta_len, cached, false);
+                }
+                if let Some(rec) = transcript_tracker.get(session_id)
+                    && sess_tokens.len() == rec.token_len
+                    && fnv1a_tokens(sess_tokens) == rec.token_hash
+                    && canonical_tools_digest(&opts.tools) == rec.tools_hash
+                    && messages.len() > rec.msg_digests.len()
+                    && messages[..rec.msg_digests.len()]
+                        .iter()
+                        .zip(&rec.msg_digests)
+                        .all(|(m, &d)| canonical_message_digest(m) == d)
+                {
+                    let prev_asst = rec
+                        .msg_digests
+                        .len()
+                        .checked_sub(1)
+                        .and_then(|idx| messages.get(idx));
+                    let tail = &messages[rec.msg_digests.len()..];
+                    let formatted = format_glm5_tail_messages(prev_asst, tail, opts, add_gen);
+                    let delta = tok.encode(&formatted, true);
+                    if !delta.is_empty() {
+                        let delta_len = delta.len();
+                        let cached = sess_tokens.len();
+                        return (delta, cached + delta_len, cached, false);
+                    }
                 }
             }
 
@@ -769,6 +1106,7 @@ fn handle_fork_cmd(
     disk_cache: &DiskSessionCache,
     last_used: &mut HashMap<String, Instant>,
     forked_sessions: &mut HashSet<String>,
+    transcript_tracker: &mut HashMap<String, TrackedTranscript>,
     active_slots: &[ActiveDecodeSlot],
     parent_id: &str,
     child_id: &str,
@@ -787,18 +1125,20 @@ fn handle_fork_cmd(
             last_used,
             active_slots,
             &[parent_id, child_id],
-            true,
+            1,
+            32,
         );
         let _ = disk_cache.restore_file_as(eng, parent_id, parent_id);
     }
-    let need_room = eng.session_tokens(child_id).is_none();
+    let need_slots = usize::from(eng.session_tokens(child_id).is_none());
     sweep_idle_and_lru(
         eng,
         disk_cache,
         last_used,
         active_slots,
         &[parent_id, child_id],
-        need_room,
+        need_slots,
+        16,
     );
     let us = eng
         .fork_session(parent_id, child_id)
@@ -811,6 +1151,13 @@ fn handle_fork_cmd(
     last_used.insert(parent_id.to_owned(), now);
     last_used.insert(child_id.to_owned(), now);
     forked_sessions.insert(child_id.to_owned());
+    if parent_id != child_id {
+        if let Some(parent_tr) = transcript_tracker.get(parent_id).cloned() {
+            transcript_tracker.insert(child_id.to_owned(), parent_tr);
+        } else {
+            transcript_tracker.remove(child_id);
+        }
+    }
     Ok((child_id.to_owned(), us, inherited))
 }
 
@@ -819,6 +1166,7 @@ fn handle_release_cmd(
     disk_cache: &DiskSessionCache,
     last_used: &mut HashMap<String, Instant>,
     forked_sessions: &mut HashSet<String>,
+    transcript_tracker: &mut HashMap<String, TrackedTranscript>,
     active_slots: &[ActiveDecodeSlot],
     session_id: Option<String>,
 ) -> ReleaseResult {
@@ -828,6 +1176,7 @@ fn handle_release_cmd(
             if !is_slot_active(active_slots, &sid) {
                 disk_cache.remove_session(&sid);
                 forked_sessions.remove(&sid);
+                transcript_tracker.remove(&sid);
                 if eng.session_tokens(&sid).is_some() {
                     eng.release_session(&sid);
                     last_used.remove(&sid);
@@ -837,6 +1186,7 @@ fn handle_release_cmd(
         }
         None => {
             disk_cache.clear_user_sessions();
+            transcript_tracker.retain(|sid, _| is_slot_active(active_slots, sid));
             for sid in eng.session_ids() {
                 if !is_slot_active(active_slots, &sid) {
                     if sid.starts_with(SYSCACHE_PREFIX) && !disk_cache.has_session(&sid) {
@@ -868,12 +1218,12 @@ struct PendingChat {
     spec_k_override: Option<usize>,
     sampling: SamplingParams,
     grammar: Option<CompiledGrammar>,
+    cancel: Arc<AtomicBool>,
     event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
 }
 
 struct PreparedChat {
     session_id: String,
-    did_fork: bool,
     ephemeral: bool,
     is_stream: bool,
     keep_special_tokens: bool,
@@ -885,10 +1235,14 @@ struct PreparedChat {
     cached_tokens: usize,
     actual_reset: bool,
     sampling: SamplingParams,
+    penalty_tracker: PenaltyTracker,
+    turn_meta: Option<TranscriptTurnMeta>,
+    abort_ckpt: Option<(EngineCheckpoint, Option<TrackedTranscript>)>,
     grammar: Option<CompiledGrammar>,
     t_start: Instant,
     moe_lookups_start: u64,
     moe_hits_start: u64,
+    cancel: Arc<AtomicBool>,
     event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
 }
 
@@ -947,11 +1301,15 @@ fn resolve_adapter_path(spec: &str) -> Option<PathBuf> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn admit_chat_batch(
     eng: &mut EngineBackend,
+    cur_loaded_model: &str,
+    telem: &Arc<RwLock<TelemetrySnapshot>>,
     disk_cache: &DiskSessionCache,
     last_used: &mut HashMap<String, Instant>,
     forked_sessions: &mut HashSet<String>,
+    transcript_tracker: &mut HashMap<String, TrackedTranscript>,
     active_slots: &mut Vec<ActiveDecodeSlot>,
     newly_admitted: &mut Vec<usize>,
     batch: Vec<PendingChat>,
@@ -962,6 +1320,9 @@ fn admit_chat_batch(
 
     let mut protected_owned: Vec<String> = Vec::with_capacity(batch.len() * 2);
     for c in &batch {
+        if is_request_cancelled(&c.cancel, &c.event_tx) {
+            continue;
+        }
         protected_owned.push(c.session_id.clone());
         if let Some(ref pid) = c.parent_id {
             protected_owned.push(pid.clone());
@@ -974,10 +1335,14 @@ fn admit_chat_batch(
     let moe_hits_start = estats_start.moe_hits;
 
     let mut prepared: Vec<PreparedChat> = Vec::with_capacity(batch.len());
-    for c in batch {
+    for mut c in batch {
+        if is_request_cancelled(&c.cancel, &c.event_tx) {
+            continue;
+        }
         let t_start = Instant::now();
         let post_swarm_fork = if c.reset {
             forked_sessions.remove(&c.session_id);
+            transcript_tracker.remove(&c.session_id);
             false
         } else {
             forked_sessions.remove(&c.session_id)
@@ -991,7 +1356,7 @@ fn admit_chat_batch(
                 last_used.remove(&c.session_id);
             }
             if eng.session_tokens(pid).is_none() && disk_cache.has_session(pid) {
-                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
+                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, 1, 64);
                 if pid == &c.session_id {
                     if disk_cache.restore_file_as(eng, pid, &c.session_id) {
                         last_used.insert(c.session_id.clone(), t_start);
@@ -1002,46 +1367,60 @@ fn admit_chat_batch(
                 }
             }
             if !did_fork {
-                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
+                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, 1, 32);
                 if let Err(e) = eng.fork_session(pid, &c.session_id) {
                     let _ = c.event_tx.send(ChatStreamEvent::Error(e.to_string()));
                     continue;
                 }
                 last_used.insert(pid.clone(), t_start);
+                if pid != &c.session_id
+                    && let Some(parent_tr) = transcript_tracker.get(pid).cloned()
+                {
+                    transcript_tracker.insert(c.session_id.clone(), parent_tr);
+                }
                 did_fork = true;
             }
         } else if c.reset || eng.session_tokens(&c.session_id).is_none() {
             if c.reset {
                 disk_cache.remove_session(&c.session_id);
+                transcript_tracker.remove(&c.session_id);
                 if eng.session_tokens(&c.session_id).is_some() {
                     eng.release_session(&c.session_id);
                     last_used.remove(&c.session_id);
                 }
-                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
+                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, 1, 64);
             } else {
-                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
+                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, 1, 64);
                 if !c.ephemeral && disk_cache.restore_file_as(eng, &c.session_id, &c.session_id) {
                     last_used.insert(c.session_id.clone(), t_start);
                 }
             }
         } else {
-            sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, false);
+            sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, 0, 0);
         }
 
         let (mut prompt_ids, total_prompt_tokens, mut cached_tokens, mut actual_reset) =
             build_prompt_ids_and_cache(
                 eng,
+                transcript_tracker,
                 &c.session_id,
                 did_fork || post_swarm_fork,
                 c.reset,
                 &c.prompt,
                 c.sampling.max_tokens,
             );
-        if actual_reset && eng.session_tokens(&c.session_id).is_some() {
-            disk_cache.remove_session(&c.session_id);
-            eng.release_session(&c.session_id);
-            last_used.remove(&c.session_id);
-            sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, true);
+        if actual_reset {
+            transcript_tracker.remove(&c.session_id);
+            if eng.session_tokens(&c.session_id).is_some() {
+                disk_cache.remove_session(&c.session_id);
+                eng.release_session(&c.session_id);
+                last_used.remove(&c.session_id);
+            }
+        }
+
+        let mut base_prot: Vec<&str> = prot_refs.clone();
+        for p in &prepared {
+            base_prot.push(p.session_id.as_str());
         }
 
         // Automatic System-Prefix CoW + NVMe Snapshot Cache (`__syscache_<hash>__`):
@@ -1050,11 +1429,9 @@ fn admit_chat_batch(
             && !did_fork
             && let Some((sys_sid, sys_len)) = detect_syscache_prefix(eng, &prompt_ids)
         {
-            let mut ext_prot: Vec<&str> = prot_refs.clone();
+            let mut ext_prot: Vec<&str> = base_prot.clone();
             ext_prot.push(sys_sid.as_str());
-            for p in &prepared {
-                ext_prot.push(p.session_id.as_str());
-            }
+            let sys_pages = sys_len.div_ceil(16) + 16;
 
             let mut restored_direct = false;
             if eng.session_tokens(&sys_sid).is_none() {
@@ -1066,23 +1443,28 @@ fn admit_chat_batch(
                 existing_sys.sort_by_key(|s| last_used.get(s).copied().unwrap_or(t_start));
                 while existing_sys.len() >= MAX_SYSCACHE_SLOTS {
                     let old = existing_sys.remove(0);
-                    disk_cache.spill_session(eng, &old);
+                    if !disk_cache.has_session(&old) {
+                        disk_cache.spill_session(eng, &old);
+                    }
                     eng.release_session(&old);
                     last_used.remove(&old);
                 }
-                while eng.active_sessions() + 2 > eng.max_recr_slots() {
-                    let prev_n = eng.active_sessions();
-                    sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &ext_prot, true);
-                    if eng.active_sessions() >= prev_n {
-                        break;
-                    }
-                }
+                sweep_idle_and_lru(
+                    eng,
+                    disk_cache,
+                    last_used,
+                    active_slots,
+                    &ext_prot,
+                    2,
+                    sys_pages,
+                );
                 if disk_cache.has_session(&sys_sid) {
-                    if eng.active_sessions() + 2 <= eng.max_recr_slots() {
+                    if eng.free_recr_slots() >= 2 && eng.min_free_pages() >= sys_pages {
                         if disk_cache.restore_file_as(eng, &sys_sid, &sys_sid) {
                             last_used.insert(sys_sid.clone(), t_start);
                         }
-                    } else if eng.active_sessions() < eng.max_recr_slots()
+                    } else if eng.free_recr_slots() >= 1
+                        && eng.min_free_pages() >= sys_pages
                         && disk_cache.restore_file_as(eng, &sys_sid, &c.session_id)
                     {
                         restored_direct = true;
@@ -1094,27 +1476,52 @@ fn admit_chat_batch(
                 }
                 if !restored_direct
                     && eng.session_tokens(&sys_sid).is_none()
-                    && eng.active_sessions() + 2 <= eng.max_recr_slots()
+                    && eng.free_recr_slots() >= 2
+                    && eng.min_free_pages() >= sys_pages
                 {
                     let sys_sp = SamplingParams {
                         max_tokens: 0,
                         temperature: 0.0,
                         top_k: 1,
                         top_p: 1.0,
+                        ..SamplingParams::default()
                     };
-                    if eng
-                        .prefill_session(&sys_sid, &prompt_ids[..sys_len], true, &sys_sp, None)
-                        .is_ok()
-                    {
-                        disk_cache.spill_session(eng, &sys_sid);
-                        last_used.insert(sys_sid.clone(), t_start);
+                    refresh_telemetry(
+                        eng,
+                        cur_loaded_model,
+                        None,
+                        telem,
+                        active_slots.len() + prepared.len() + 1,
+                        false,
+                    );
+                    match eng.prefill_session_cancellable(
+                        &sys_sid,
+                        &prompt_ids[..sys_len],
+                        true,
+                        &sys_sp,
+                        None,
+                        Some(&c.cancel),
+                    ) {
+                        Ok(_) => {
+                            disk_cache.spill_session(eng, &sys_sid);
+                            last_used.insert(sys_sid.clone(), t_start);
+                        }
+                        Err(ModelError::Cancelled) => {
+                            eng.release_session(&sys_sid);
+                            last_used.remove(&sys_sid);
+                            continue;
+                        }
+                        Err(_) => {
+                            eng.release_session(&sys_sid);
+                            last_used.remove(&sys_sid);
+                        }
                     }
                 }
             }
 
             if !restored_direct && eng.session_tokens(&sys_sid).is_some() {
-                if eng.active_sessions() >= eng.max_recr_slots() {
-                    sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &ext_prot, true);
+                if eng.free_recr_slots() == 0 {
+                    sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &ext_prot, 1, 16);
                 }
                 if eng.fork_session(&sys_sid, &c.session_id).is_ok() {
                     last_used.insert(sys_sid, t_start);
@@ -1125,17 +1532,133 @@ fn admit_chat_batch(
                 }
             }
         }
-        let (keep_special_tokens, prompt_opens_think) = match &c.prompt {
-            PromptInput::RichQwen { opts, .. } => (true, opts.enable_thinking),
-            PromptInput::RichGlm { opts, .. } => (true, opts.enable_thinking),
+
+        // Guarantee sufficient recurrent slots AND paged FP8 KV headroom (across trunk + MTP!)
+        // for BOTH new and multi-turn continuation sessions before running batch prefill.
+        let need_slot = usize::from(eng.session_tokens(&c.session_id).is_none());
+        let pages_needed = prompt_ids.len().div_ceil(16)
+            + c.sampling.max_tokens.min(256).div_ceil(16)
+            + 8;
+        sweep_idle_and_lru(
+            eng,
+            disk_cache,
+            last_used,
+            active_slots,
+            &base_prot,
+            need_slot,
+            pages_needed,
+        );
+
+        let prev_tracked = (!actual_reset)
+            .then(|| transcript_tracker.get(&c.session_id))
+            .flatten();
+
+        // Cross-turn fixed-point breaker: if prior assistant turns on this session repeated their
+        // `<think>` / `<tool_call>` token signature, automatically escalate sampling temperature
+        // and penalties to shatter induction-head lock-in.
+        if c.grammar.is_none()
+            && let Some(streak) = prev_tracked.map(|r| r.repeat_streak).filter(|&s| s > 0)
+        {
+            c.sampling.temperature = c
+                .sampling
+                .temperature
+                .max(if streak >= 2 { 0.90 } else { 0.75 });
+            c.sampling.min_p = c.sampling.min_p.max(0.06);
+            c.sampling.presence_penalty = c
+                .sampling
+                .presence_penalty
+                .max(if streak >= 2 { 1.20 } else { 0.90 });
+            c.sampling.frequency_penalty = c
+                .sampling
+                .frequency_penalty
+                .max(if streak >= 2 { 0.65 } else { 0.40 });
+            c.sampling.repetition_penalty = c
+                .sampling
+                .repetition_penalty
+                .max(if streak >= 2 { 1.12 } else { 1.08 });
+        }
+
+        let penalty_tracker = {
+            let mut seed: Vec<u32> = Vec::with_capacity(
+                PENALTY_ASSISTANT_HISTORY_TOKENS + PENALTY_PROMPT_TAIL_TOKENS,
+            );
+            // Primary seed: session's own prior assistant-generated tokens (never wiped out by
+            // large toolResult payloads!). Fall back to session token tail for untracked sessions.
+            if let Some(rec) = prev_tracked
+                && !rec.assistant_tokens.is_empty()
+            {
+                seed.extend_from_slice(&rec.assistant_tokens);
+            } else if let Some(stoks) = (!actual_reset)
+                .then(|| eng.session_tokens(&c.session_id))
+                .flatten()
+            {
+                let keep_prev = PENALTY_ASSISTANT_HISTORY_TOKENS.min(stoks.len());
+                seed.extend_from_slice(&stoks[stoks.len() - keep_prev..]);
+            }
+            seed.extend_from_slice(
+                &prompt_ids[prompt_ids.len().saturating_sub(PENALTY_PROMPT_TAIL_TOKENS)..],
+            );
+            PenaltyTracker::new(&c.sampling, &seed)
+        };
+        if penalty_tracker.active {
+            c.sampling.penalty_tokens = penalty_tracker.counts.clone();
+        }
+
+        let (keep_special_tokens, prompt_opens_think, turn_meta) = match &c.prompt {
+            PromptInput::RichQwen { messages, opts } => {
+                let meta = (!c.ephemeral && c.sampling.max_tokens > 0).then(|| {
+                    TranscriptTurnMeta {
+                        is_glm5: false,
+                        prompt_opens_think: opts.enable_thinking,
+                        tools: opts.tools.clone(),
+                        tools_hash: canonical_tools_digest(&opts.tools),
+                        input_msg_digests: messages.iter().map(canonical_message_digest).collect(),
+                    }
+                });
+                (true, opts.enable_thinking, meta)
+            }
+            PromptInput::RichGlm { messages, opts } => {
+                let meta = (!c.ephemeral && c.sampling.max_tokens > 0).then(|| {
+                    TranscriptTurnMeta {
+                        is_glm5: true,
+                        prompt_opens_think: opts.enable_thinking,
+                        tools: opts.tools.clone(),
+                        tools_hash: canonical_tools_digest(&opts.tools),
+                        input_msg_digests: messages.iter().map(canonical_message_digest).collect(),
+                    }
+                });
+                (true, opts.enable_thinking, meta)
+            }
             PromptInput::Legacy(_) => {
                 let structured = eng.is_glm5() || eng.is_qwen4();
-                (structured, structured)
+                (structured, structured, None)
             }
         };
+
+        let abort_ckpt = if !c.ephemeral
+            && !actual_reset
+            && eng
+                .session_tokens(&c.session_id)
+                .is_some_and(|t| !t.is_empty())
+        {
+            eng.capture_checkpoint(&c.session_id)
+                .ok()
+                .map(|ckpt| (ckpt, transcript_tracker.get(&c.session_id).cloned()))
+        } else {
+            None
+        };
+
+        if is_request_cancelled(&c.cancel, &c.event_tx) {
+            if did_fork || c.ephemeral {
+                eng.release_session(&c.session_id);
+                last_used.remove(&c.session_id);
+                transcript_tracker.remove(&c.session_id);
+            }
+            continue;
+        }
+
         prepared.push(PreparedChat {
             session_id: c.session_id,
-            did_fork,
             ephemeral: c.ephemeral,
             is_stream: c.is_stream,
             keep_special_tokens,
@@ -1147,10 +1670,14 @@ fn admit_chat_batch(
             cached_tokens,
             actual_reset,
             sampling: c.sampling,
+            penalty_tracker,
+            turn_meta,
+            abort_ckpt,
             grammar: c.grammar,
             t_start,
             moe_lookups_start,
             moe_hits_start,
+            cancel: c.cancel,
             event_tx: c.event_tx,
         });
     }
@@ -1159,50 +1686,154 @@ fn admit_chat_batch(
         return;
     }
 
-    let prefill_res = {
-        let mut reqs: Vec<BatchPrefillReq<'_>> = prepared
-            .iter_mut()
-            .map(|p| BatchPrefillReq {
-                session_id: &p.session_id,
-                prompt_tokens: &p.prompt_ids,
-                reset_session: p.actual_reset,
-                params: &p.sampling,
-                grammar: p.grammar.as_mut(),
-            })
-            .collect();
-        eng.prefill_sessions_batch(&mut reqs)
-    };
+    // Reflect in-flight prefill slots in `/v1/status` immediately so long prefills are observable.
+    refresh_telemetry(
+        eng,
+        cur_loaded_model,
+        None,
+        telem,
+        active_slots.len() + prepared.len(),
+        false,
+    );
 
-    let (first_toks, prefill_ms) = match prefill_res {
-        Ok(v) => v,
-        Err(e) => {
-            let msg = e.to_string();
-            for p in prepared {
-                if p.ephemeral || p.did_fork {
-                    eng.release_session(&p.session_id);
-                    last_used.remove(&p.session_id);
+    let total_nt: usize = prepared.iter().map(|p| p.prompt_ids.len()).sum();
+    let use_batched = prepared.len() > 1 && total_nt <= eng.max_chunk_tokens();
+    let mut prefilled: Vec<(PreparedChat, u32, f64)> = Vec::with_capacity(prepared.len());
+
+    if use_batched {
+        let prefill_res = {
+            let mut reqs: Vec<BatchPrefillReq<'_>> = prepared
+                .iter_mut()
+                .map(|p| BatchPrefillReq {
+                    session_id: &p.session_id,
+                    prompt_tokens: &p.prompt_ids,
+                    reset_session: p.actual_reset,
+                    params: &p.sampling,
+                    grammar: p.grammar.as_mut(),
+                })
+                .collect();
+            eng.prefill_sessions_batch(&mut reqs)
+        };
+        match prefill_res {
+            Ok((first_toks, prefill_ms)) => {
+                for (p, first_tok) in prepared.into_iter().zip(first_toks) {
+                    if is_request_cancelled(&p.cancel, &p.event_tx) {
+                        rollback_or_release_aborted(
+                            eng,
+                            last_used,
+                            transcript_tracker,
+                            &p.session_id,
+                            p.ephemeral,
+                            p.abort_ckpt,
+                        );
+                        continue;
+                    }
+                    prefilled.push((p, first_tok, prefill_ms));
                 }
-                let _ = p.event_tx.send(ChatStreamEvent::Error(msg.clone()));
             }
-            return;
+            Err(e) => {
+                let msg = e.to_string();
+                for p in prepared {
+                    rollback_or_release_aborted(
+                        eng,
+                        last_used,
+                        transcript_tracker,
+                        &p.session_id,
+                        p.ephemeral,
+                        p.abort_ckpt,
+                    );
+                    let _ = p.event_tx.send(ChatStreamEvent::Error(msg.clone()));
+                }
+                return;
+            }
         }
-    };
+    } else {
+        for mut p in prepared {
+            if is_request_cancelled(&p.cancel, &p.event_tx) {
+                rollback_or_release_aborted(
+                    eng,
+                    last_used,
+                    transcript_tracker,
+                    &p.session_id,
+                    p.ephemeral,
+                    p.abort_ckpt,
+                );
+                continue;
+            }
+            match eng.prefill_session_cancellable(
+                &p.session_id,
+                &p.prompt_ids,
+                p.actual_reset,
+                &p.sampling,
+                p.grammar.as_mut(),
+                Some(&p.cancel),
+            ) {
+                Ok((first_tok, prefill_ms)) => {
+                    if is_request_cancelled(&p.cancel, &p.event_tx) {
+                        rollback_or_release_aborted(
+                            eng,
+                            last_used,
+                            transcript_tracker,
+                            &p.session_id,
+                            p.ephemeral,
+                            p.abort_ckpt,
+                        );
+                        continue;
+                    }
+                    prefilled.push((p, first_tok, prefill_ms));
+                }
+                Err(ModelError::Cancelled) => {
+                    rollback_or_release_aborted(
+                        eng,
+                        last_used,
+                        transcript_tracker,
+                        &p.session_id,
+                        p.ephemeral,
+                        p.abort_ckpt,
+                    );
+                }
+                Err(e) => {
+                    rollback_or_release_aborted(
+                        eng,
+                        last_used,
+                        transcript_tracker,
+                        &p.session_id,
+                        p.ephemeral,
+                        p.abort_ckpt,
+                    );
+                    let _ = p.event_tx.send(ChatStreamEvent::Error(e.to_string()));
+                }
+            }
+        }
+    }
 
     let end_think_tok = eng.tokenizer().token_id("</think>");
     let now_touch = Instant::now();
-    for (prep, first_tok) in prepared.into_iter().zip(first_toks) {
+    for (prep, first_tok, prefill_ms) in prefilled {
         last_used.insert(prep.session_id.clone(), now_touch);
+        let init_closed_think = !prep.prompt_opens_think || end_think_tok == Some(first_tok);
+        let init_post_think_start = if !prep.prompt_opens_think {
+            0
+        } else if end_think_tok == Some(first_tok) {
+            1
+        } else {
+            usize::MAX
+        };
 
         let mut slot = ActiveDecodeSlot {
             session_id: prep.session_id,
             ephemeral: prep.ephemeral,
             is_stream: prep.is_stream,
             keep_special_tokens: prep.keep_special_tokens,
-            closed_think: !prep.prompt_opens_think || end_think_tok == Some(first_tok),
+            closed_think: init_closed_think,
+            post_think_start: init_post_think_start,
             thinking_budget: prep.thinking_budget,
             spec_k_override: prep.spec_k_override,
             anchor_tok: first_tok,
             sampling: prep.sampling,
+            penalty_tracker: prep.penalty_tracker,
+            turn_meta: prep.turn_meta,
+            abort_ckpt: prep.abort_ckpt,
             grammar: prep.grammar,
             generated: Vec::new(),
             emitted_utf8_len: 0,
@@ -1216,10 +1847,12 @@ fn admit_chat_batch(
             drafts_accepted: 0,
             moe_lookups_start: prep.moe_lookups_start,
             moe_hits_start: prep.moe_hits_start,
+            cancel: prep.cancel,
             event_tx: prep.event_tx,
         };
 
         if slot.sampling.max_tokens == 0 || eng.tokenizer().is_eos(first_tok) {
+            record_completed_transcript(eng, transcript_tracker, &slot, "");
             let stats = finish_slot_stats(eng, &slot);
             let _ = slot.event_tx.send(ChatStreamEvent::Finished {
                 full_text: String::new(),
@@ -1236,6 +1869,7 @@ fn admit_chat_batch(
         }
 
         slot.generated.push(first_tok);
+        slot.penalty_tracker.push(first_tok);
         let grammar_done = if let Some(ref mut g) = slot.grammar {
             let ok = g.advance_token(eng.vocab_bytes(), first_tok);
             !ok || g.is_finished()
@@ -1251,6 +1885,7 @@ fn admit_chat_batch(
             String::new()
         };
         if done {
+            record_completed_transcript(eng, transcript_tracker, &slot, &decoded);
             let stats = finish_slot_stats(eng, &slot);
             let _ = slot.event_tx.send(ChatStreamEvent::Finished {
                 full_text: decoded,
@@ -1263,6 +1898,18 @@ fn admit_chat_batch(
                 eng.release_session(&slot.session_id);
                 last_used.remove(&slot.session_id);
             }
+            continue;
+        }
+
+        if is_request_cancelled(&slot.cancel, &slot.event_tx) {
+            rollback_or_release_aborted(
+                eng,
+                last_used,
+                transcript_tracker,
+                &slot.session_id,
+                slot.ephemeral,
+                slot.abort_ckpt,
+            );
             continue;
         }
 
@@ -1286,6 +1933,7 @@ fn engine_worker_loop(
     let mut eng_opt: Option<EngineBackend> = Some(init_eng);
     let mut last_used: HashMap<String, Instant> = HashMap::new();
     let mut forked_sessions: HashSet<String> = HashSet::new();
+    let mut transcript_tracker: HashMap<String, TrackedTranscript> = HashMap::new();
     let mut active_slots: Vec<ActiveDecodeSlot> = Vec::with_capacity(MAX_ACTIVE_SLOTS);
     let mut pending: VecDeque<EngineCmd> = VecDeque::new();
     let mut step_counter: u64 = 0;
@@ -1324,7 +1972,8 @@ fn engine_worker_loop(
                             &mut last_used,
                             &active_slots,
                             &[],
-                            false,
+                            0,
+                            0,
                         );
                         refresh_telemetry(eng, &cur_loaded_model, None, &telem, 0, true);
                     }
@@ -1351,9 +2000,12 @@ fn engine_worker_loop(
                         if let Some(ref mut eng) = eng_opt {
                             admit_chat_batch(
                                 eng,
+                                &cur_loaded_model,
+                                &telem,
                                 &disk_cache,
                                 &mut last_used,
                                 &mut forked_sessions,
+                                &mut transcript_tracker,
                                 &mut active_slots,
                                 &mut newly_admitted,
                                 std::mem::take(&mut chat_batch),
@@ -1386,12 +2038,15 @@ fn engine_worker_loop(
                     }
                     if let Some(ref mut old_eng) = eng_opt {
                         for sid in old_eng.session_ids() {
-                            disk_cache.spill_session(old_eng, &sid);
+                            if !(sid.starts_with(SYSCACHE_PREFIX) && disk_cache.has_session(&sid)) {
+                                disk_cache.spill_session(old_eng, &sid);
+                            }
                             old_eng.release_session(&sid);
                         }
                     }
                     last_used.clear();
                     forked_sessions.clear();
+                    transcript_tracker.clear();
                     cur_adapter_spec = None;
 
                     eprintln!(
@@ -1480,9 +2135,12 @@ fn engine_worker_loop(
                     if !chat_batch.is_empty() {
                         admit_chat_batch(
                             eng,
+                            &cur_loaded_model,
+                            &telem,
                             &disk_cache,
                             &mut last_used,
                             &mut forked_sessions,
+                            &mut transcript_tracker,
                             &mut active_slots,
                             &mut newly_admitted,
                             std::mem::take(&mut chat_batch),
@@ -1493,6 +2151,7 @@ fn engine_worker_loop(
                         &disk_cache,
                         &mut last_used,
                         &mut forked_sessions,
+                        &mut transcript_tracker,
                         &active_slots,
                         &parent_id,
                         &child_id,
@@ -1516,9 +2175,12 @@ fn engine_worker_loop(
                     if !chat_batch.is_empty() {
                         admit_chat_batch(
                             eng,
+                            &cur_loaded_model,
+                            &telem,
                             &disk_cache,
                             &mut last_used,
                             &mut forked_sessions,
+                            &mut transcript_tracker,
                             &mut active_slots,
                             &mut newly_admitted,
                             std::mem::take(&mut chat_batch),
@@ -1529,6 +2191,7 @@ fn engine_worker_loop(
                         &disk_cache,
                         &mut last_used,
                         &mut forked_sessions,
+                        &mut transcript_tracker,
                         &active_slots,
                         session_id,
                     );
@@ -1547,8 +2210,12 @@ fn engine_worker_loop(
                     spec_k_override,
                     sampling,
                     grammar,
+                    cancel,
                     event_tx,
                 } => {
+                    if is_request_cancelled(&cancel, &event_tx) {
+                        continue;
+                    }
                     if swap_barrier {
                         deferred.push_back(EngineCmd::Chat {
                             session_id,
@@ -1562,6 +2229,7 @@ fn engine_worker_loop(
                             spec_k_override,
                             sampling,
                             grammar,
+                            cancel,
                             event_tx,
                         });
                         continue;
@@ -1586,6 +2254,7 @@ fn engine_worker_loop(
                             spec_k_override,
                             sampling,
                             grammar,
+                            cancel,
                             event_tx,
                         });
                         continue;
@@ -1593,11 +2262,14 @@ fn engine_worker_loop(
                     if adapter_mismatch {
                         // Spill outgoing adapter's resident sessions before switching weight packs.
                         for sid in eng.session_ids() {
-                            disk_cache.spill_session(eng, &sid);
+                            if !(sid.starts_with(SYSCACHE_PREFIX) && disk_cache.has_session(&sid)) {
+                                disk_cache.spill_session(eng, &sid);
+                            }
                             eng.release_session(&sid);
                             last_used.remove(&sid);
                             forked_sessions.remove(&sid);
                         }
+                        transcript_tracker.clear();
                         if let Some(ref spec) = adapter_spec {
                             if spec.is_empty()
                                 || spec.eq_ignore_ascii_case("none")
@@ -1627,8 +2299,9 @@ fn engine_worker_loop(
                         disk_cache = DiskSessionCache::from_engine(eng);
                     }
 
+                    let slot_cap = eng.max_recr_slots().clamp(1, MAX_ACTIVE_SLOTS);
                     let dup_in_batch = chat_batch.iter().any(|c| c.session_id == session_id);
-                    if active_slots.len() + chat_batch.len() >= MAX_ACTIVE_SLOTS
+                    if active_slots.len() + chat_batch.len() >= slot_cap
                         || is_slot_active(&active_slots, &session_id)
                         || dup_in_batch
                     {
@@ -1644,6 +2317,7 @@ fn engine_worker_loop(
                             spec_k_override,
                             sampling,
                             grammar,
+                            cancel,
                             event_tx,
                         });
                         continue;
@@ -1659,6 +2333,7 @@ fn engine_worker_loop(
                         spec_k_override,
                         sampling,
                         grammar,
+                        cancel,
                         event_tx,
                     });
                 }
@@ -1673,9 +2348,12 @@ fn engine_worker_loop(
         if !chat_batch.is_empty() {
             admit_chat_batch(
                 eng,
+                &cur_loaded_model,
+                &telem,
                 &disk_cache,
                 &mut last_used,
                 &mut forked_sessions,
+                &mut transcript_tracker,
                 &mut active_slots,
                 &mut newly_admitted,
                 chat_batch,
@@ -1702,15 +2380,21 @@ fn engine_worker_loop(
             refresh_telemetry(eng, &cur_loaded_model, None, &telem, active_slots.len(), false);
         }
 
-        // Drop any slots whose HTTP client disconnected (e.g. interactive Ctrl+C / Escape abort).
+        // Drop any slots whose HTTP client disconnected (e.g. interactive Ctrl+C / Escape abort),
+        // rolling persistent sessions back cleanly to their pre-turn `EngineCheckpoint` (< 15 ms)
+        // so half-generated `<think>` tokens never poison the next turn's KV+GDN cache.
         let mut dropped_any = false;
         for idx in (0..active_slots.len()).rev() {
-            if active_slots[idx].event_tx.is_closed() {
+            if is_request_cancelled(&active_slots[idx].cancel, &active_slots[idx].event_tx) {
                 let slot = active_slots.remove(idx);
-                if slot.ephemeral {
-                    eng.release_session(&slot.session_id);
-                    last_used.remove(&slot.session_id);
-                }
+                rollback_or_release_aborted(
+                    eng,
+                    &mut last_used,
+                    &mut transcript_tracker,
+                    &slot.session_id,
+                    slot.ephemeral,
+                    slot.abort_ckpt,
+                );
                 dropped_any = true;
             }
         }
@@ -1727,6 +2411,20 @@ fn engine_worker_loop(
 
         if active_slots.is_empty() {
             continue;
+        }
+
+        // Proactively reclaim KV pages from idle cached sessions before active streams run low.
+        let decode_pages_guard = active_slots.len() * 4 + 16;
+        if eng.min_free_pages() < decode_pages_guard {
+            sweep_idle_and_lru(
+                eng,
+                &disk_cache,
+                &mut last_used,
+                &active_slots,
+                &[],
+                0,
+                decode_pages_guard,
+            );
         }
 
         let d = eng.default_spec_k();
@@ -1747,6 +2445,11 @@ fn engine_worker_loop(
                     temperature: slot.sampling.temperature,
                     top_k: slot.sampling.top_k,
                     top_p: slot.sampling.top_p,
+                    min_p: slot.sampling.min_p,
+                    presence_penalty: slot.sampling.presence_penalty,
+                    frequency_penalty: slot.sampling.frequency_penalty,
+                    repetition_penalty: slot.sampling.repetition_penalty,
+                    penalty_tokens: &slot.penalty_tracker.counts,
                     grammar: slot.grammar.as_mut(),
                 })
                 .collect();
@@ -1756,62 +2459,100 @@ fn engine_worker_loop(
         match step_res {
             Ok(outputs) => {
                 let end_think_tok = eng.tokenizer().token_id("</think>");
-                let close_think_ids = if eng.is_glm5() || eng.is_qwen4() {
+                let close_think_ids = if eng.is_qwen4() {
+                    eng.tokenizer().encode("</think>", true)
+                } else if eng.is_glm5() {
                     eng.tokenizer().encode("\n</think>", true)
                 } else {
                     eng.tokenizer().encode("\n</think>\n\n", true)
                 };
-                let mut completed_indices = Vec::new();
+                let mut completed_indices: Vec<(usize, Option<(String, bool)>)> = Vec::new();
                 for (idx, out) in outputs.into_iter().enumerate() {
                     let slot = &mut active_slots[idx];
+                    if is_request_cancelled(&slot.cancel, &slot.event_tx) {
+                        completed_indices.push((idx, None));
+                        continue;
+                    }
                     slot.drafts_proposed += out.drafts_proposed;
                     slot.drafts_accepted += out.drafts_accepted;
                     for tok in out.emitted_tokens {
                         if slot.generated.len() >= slot.sampling.max_tokens {
                             break;
                         }
-                        if end_think_tok == Some(tok) {
-                            slot.closed_think = true;
-                        }
                         slot.generated.push(tok);
+                        slot.penalty_tracker.push(tok);
+                        if !slot.closed_think && end_think_tok == Some(tok) {
+                            slot.closed_think = true;
+                            slot.post_think_start = slot.generated.len();
+                        }
                     }
                     slot.anchor_tok = out.next_anchor_tok;
                     let mut done = out.finished || slot.generated.len() >= slot.sampling.max_tokens;
                     let mut stopped_by_eos =
                         out.finished && eng.tokenizer().is_eos(out.next_anchor_tok);
 
-                    // Enforce `thinking_budget_tokens`: if the `<think>` phase hits its token ceiling,
-                    // cleanly append `\n</think>` into both state and `slot.generated` so the model
-                    // transitions immediately into streaming the visible response/tool call.
-                    if !done
-                        && !slot.closed_think
+                    // Enforce `thinking_budget_tokens` AND online `<think>` loop breaker:
+                    // If the `<think>` phase hits its token ceiling or enters a periodic reasoning
+                    // loop, cleanly append `close_think_ids` (`</think>` on Qwen4) so the model
+                    // immediately transitions into streaming the visible answer or `<tool_call>`.
+                    let budget_hit = !slot.closed_think
                         && slot.thinking_budget > 0
-                        && slot.generated.len() >= slot.thinking_budget
-                        && slot.generated.len() + close_think_ids.len() + 1 < slot.sampling.max_tokens
+                        && slot.generated.len() >= slot.thinking_budget;
+                    let think_looped = !slot.closed_think && detect_thinking_loop(&slot.generated);
+                    if !done
+                        && (budget_hit || think_looped)
+                        && !is_request_cancelled(&slot.cancel, &slot.event_tx)
+                        && slot.generated.len() + close_think_ids.len() + 1
+                            < slot.sampling.max_tokens
                     {
                         let mut force_seq = Vec::with_capacity(1 + close_think_ids.len());
                         force_seq.push(slot.anchor_tok);
                         force_seq.extend_from_slice(&close_think_ids);
-                        if let Ok((after_think_tok, _)) = eng.prefill_session(
+                        for &ct in &close_think_ids {
+                            slot.penalty_tracker.push(ct);
+                        }
+                        if slot.penalty_tracker.active {
+                            slot.sampling.penalty_tokens = slot.penalty_tracker.counts.clone();
+                        }
+                        if let Ok((after_think_tok, _)) = eng.prefill_session_cancellable(
                             &slot.session_id,
                             &force_seq,
                             false,
                             &slot.sampling,
                             slot.grammar.as_mut(),
+                            Some(&slot.cancel),
                         ) {
                             slot.generated.extend_from_slice(&close_think_ids);
                             slot.closed_think = true;
+                            slot.post_think_start = slot.generated.len();
                             slot.anchor_tok = after_think_tok;
                             if eng.tokenizer().is_eos(after_think_tok) {
                                 done = true;
                                 stopped_by_eos = true;
                             } else {
                                 slot.generated.push(after_think_tok);
+                                slot.penalty_tracker.push(after_think_tok);
                                 if slot.generated.len() >= slot.sampling.max_tokens {
                                     done = true;
                                 }
                             }
                         }
+                    }
+
+                    if is_request_cancelled(&slot.cancel, &slot.event_tx) {
+                        completed_indices.push((idx, None));
+                        continue;
+                    }
+
+                    // Online post-`</think>` visible content loop breaker:
+                    if !done
+                        && slot.closed_think
+                        && slot.grammar.is_none()
+                        && slot.post_think_start < slot.generated.len()
+                        && detect_content_loop(&slot.generated[slot.post_think_start..]).is_some()
+                    {
+                        done = true;
+                        stopped_by_eos = true;
                     }
 
                     let decoded = if slot.is_stream {
@@ -1823,23 +2564,43 @@ fn engine_worker_loop(
                     };
                     last_used.insert(slot.session_id.clone(), Instant::now());
                     if done {
-                        completed_indices.push((idx, decoded, stopped_by_eos));
+                        completed_indices.push((idx, Some((decoded, stopped_by_eos))));
                     }
                 }
 
-                for (idx, full_text, stopped_by_eos) in completed_indices.iter().rev() {
+                for (idx, finished_opt) in completed_indices.iter().rev() {
                     let slot = active_slots.remove(*idx);
-                    let stats = finish_slot_stats(eng, &slot);
-                    let _ = slot.event_tx.send(ChatStreamEvent::Finished {
-                        full_text: full_text.clone(),
-                        stats,
-                        total_prompt_tokens: slot.total_prompt_tokens,
-                        cached_tokens: slot.cached_tokens,
-                        stopped_by_eos: *stopped_by_eos,
-                    });
-                    if slot.ephemeral {
-                        eng.release_session(&slot.session_id);
-                        last_used.remove(&slot.session_id);
+                    match finished_opt {
+                        Some((full_text, stopped_by_eos)) => {
+                            record_completed_transcript(
+                                eng,
+                                &mut transcript_tracker,
+                                &slot,
+                                full_text,
+                            );
+                            let stats = finish_slot_stats(eng, &slot);
+                            let _ = slot.event_tx.send(ChatStreamEvent::Finished {
+                                full_text: full_text.clone(),
+                                stats,
+                                total_prompt_tokens: slot.total_prompt_tokens,
+                                cached_tokens: slot.cached_tokens,
+                                stopped_by_eos: *stopped_by_eos,
+                            });
+                            if slot.ephemeral {
+                                eng.release_session(&slot.session_id);
+                                last_used.remove(&slot.session_id);
+                            }
+                        }
+                        None => {
+                            rollback_or_release_aborted(
+                                eng,
+                                &mut last_used,
+                                &mut transcript_tracker,
+                                &slot.session_id,
+                                slot.ephemeral,
+                                slot.abort_ckpt,
+                            );
+                        }
                     }
                 }
                 step_counter += 1;
@@ -1861,6 +2622,15 @@ fn engine_worker_loop(
                     if slot.ephemeral {
                         eng.release_session(&slot.session_id);
                         last_used.remove(&slot.session_id);
+                    } else if let Some((ckpt, prev_tr)) = slot.abort_ckpt {
+                        let _ = eng.restore_checkpoint(&slot.session_id, &ckpt);
+                        if let Some(tr) = prev_tr {
+                            transcript_tracker.insert(slot.session_id.clone(), tr);
+                        } else {
+                            transcript_tracker.remove(&slot.session_id);
+                        }
+                    } else {
+                        transcript_tracker.remove(&slot.session_id);
                     }
                 }
                 refresh_telemetry(eng, &cur_loaded_model, None, &telem, 0, true);
@@ -2026,8 +2796,8 @@ async fn read_http_request(
     Ok(Some((method, path, headers, body)))
 }
 
-async fn write_http_response(
-    stream: &mut TcpStream,
+async fn write_http_response<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     status: &str,
     content_type: &str,
     body: &[u8],
@@ -2091,6 +2861,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
                     "moe_vram_mb": est.moe_vram_mb,
                     "kv_state_vram_mb": est.kv_state_vram_mb,
                     "mtp_enabled": est.mtp_enabled,
+                    "qsa_enabled": est.qsa_enabled,
                 },
                 "moe": {
                     "lookups": est.moe_lookups,
@@ -2110,6 +2881,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
                     "kv_page_size": 16,
                     "max_context_tokens": snap.kv_pages_total * 16,
                     "max_active_slots": MAX_ACTIVE_SLOTS,
+                    "max_recr_slots": snap.max_recr_slots,
                     "active_sessions": snap.active_sessions,
                     "active_decode_slots": snap.active_decode_slots,
                     "cpu_pinned_workers": snap.cpu_pinned_workers,
@@ -2187,6 +2959,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
                  # TYPE airig_kv_pages_used gauge\nairig_kv_pages_used {}\n\
                  # TYPE airig_kv_pages_total gauge\nairig_kv_pages_total {}\n\
                  # TYPE airig_active_sessions gauge\nairig_active_sessions {}\n\
+                 # TYPE airig_max_recr_slots gauge\nairig_max_recr_slots {}\n\
                  # TYPE airig_active_decode_slots gauge\nairig_active_decode_slots {}\n\
                  # TYPE airig_moe_gpu_experts gauge\nairig_moe_gpu_experts {}\n\
                  # TYPE airig_moe_lookups_total counter\nairig_moe_lookups_total {}\n\
@@ -2203,6 +2976,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
                 snap.kv_pages_used,
                 snap.kv_pages_total,
                 snap.active_sessions,
+                snap.max_recr_slots,
                 snap.active_decode_slots,
                 est.moe_gpu_experts,
                 est.moe_lookups,
@@ -2661,14 +3435,53 @@ async fn handle_chat_completions(
         .and_then(|v| v.as_u64())
         .map(|n| n as usize)
         .unwrap_or(default_max);
+    let raw_temp = req
+        .get("temperature")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+    let qwen4_antiloop_floor = is_qwen4 && grammar.is_none() && raw_temp > 0.0;
+    let default_min_p = if qwen4_antiloop_floor { 0.05 } else { 0.0 };
+    let default_presence = if qwen4_antiloop_floor { 0.60 } else { 0.0 };
+    let default_rep = if qwen4_antiloop_floor { 1.05 } else { 1.0 };
+
     let sampling = SamplingParams {
         max_tokens,
-        temperature: req
-            .get("temperature")
+        temperature: raw_temp,
+        top_k: req
+            .get("top_k")
+            .or_else(|| req.pointer("/extra_body/top_k"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(20) as usize,
+        top_p: req
+            .get("top_p")
+            .or_else(|| req.pointer("/extra_body/top_p"))
             .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as f32,
-        top_k: req.get("top_k").and_then(|v| v.as_u64()).unwrap_or(20) as usize,
-        top_p: req.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32,
+            .unwrap_or(0.95) as f32,
+        min_p: req
+            .get("min_p")
+            .or_else(|| req.pointer("/extra_body/min_p"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(default_min_p)
+            .clamp(0.0, 1.0) as f32,
+        presence_penalty: req
+            .get("presence_penalty")
+            .or_else(|| req.pointer("/extra_body/presence_penalty"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(default_presence)
+            .clamp(-2.0, 2.0) as f32,
+        frequency_penalty: req
+            .get("frequency_penalty")
+            .or_else(|| req.pointer("/extra_body/frequency_penalty"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .clamp(-2.0, 2.0) as f32,
+        repetition_penalty: req
+            .get("repetition_penalty")
+            .or_else(|| req.pointer("/extra_body/repetition_penalty"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(default_rep)
+            .clamp(0.5, 2.0) as f32,
+        penalty_tokens: Vec::new(),
     };
 
     let header_sid = headers
@@ -2709,14 +3522,19 @@ async fn handle_chat_completions(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let thinking_budget = req
+    let raw_thinking_budget = req
         .get("thinking_budget_tokens")
         .or_else(|| req.get("thinking_budget"))
         .or_else(|| req.get("thinking_token_budget"))
         .or_else(|| req.get("reasoning_budget_tokens"))
-        .and_then(|v| v.as_i64())
-        .map(|n| n.max(0) as usize)
-        .unwrap_or(0);
+        .or_else(|| req.pointer("/extra_body/thinking_budget_tokens"))
+        .or_else(|| req.pointer("/extra_body/thinking_budget"))
+        .and_then(|v| v.as_i64());
+    let thinking_budget = match raw_thinking_budget {
+        Some(0) if prompt_opens_think => 1,
+        Some(n) if n > 0 => n as usize,
+        _ => 0,
+    };
 
     let spec_k_override = req
         .get("spec_k")
@@ -2737,6 +3555,8 @@ async fn handle_chat_completions(
         });
 
     let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     if state
         .cmd_tx
         .send(EngineCmd::Chat {
@@ -2751,6 +3571,7 @@ async fn handle_chat_completions(
             spec_k_override,
             sampling,
             grammar,
+            cancel,
             event_tx,
         })
         .is_err()
@@ -2766,6 +3587,9 @@ async fn handle_chat_completions(
 
     let now = unix_ts();
     let cmpl_id = format!("chatcmpl-{now}-{req_seq}");
+    let (mut rd, mut wr) = stream.split();
+    let disconnect = wait_client_disconnect(&mut rd);
+    tokio::pin!(disconnect);
 
     if is_stream {
         let mut headers_sent = false;
@@ -2785,7 +3609,17 @@ async fn handle_chat_completions(
             format!("data: {chunk}\n\n")
         };
 
-        while let Some(ev) = event_rx.recv().await {
+        loop {
+            let ev = tokio::select! {
+                biased;
+                _ = &mut disconnect => {
+                    return Ok(());
+                }
+                ev = event_rx.recv() => match ev {
+                    Some(ev) => ev,
+                    None => break,
+                },
+            };
             match ev {
                 ChatStreamEvent::Delta(delta) => {
                     if let Some(ref mut p) = parser {
@@ -2793,7 +3627,7 @@ async fn handle_chat_completions(
                         for item in parsed {
                             if !headers_sent {
                                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                                stream.write_all(hdr.as_bytes()).await?;
+                                wr.write_all(hdr.as_bytes()).await?;
                                 headers_sent = true;
                             }
                             let mut delta_obj = serde_json::Map::new();
@@ -2815,15 +3649,14 @@ async fn handle_chat_completions(
                                     );
                                 }
                             }
-                            stream
-                                .write_all(write_sse_delta(Value::Object(delta_obj)).as_bytes())
+                            wr.write_all(write_sse_delta(Value::Object(delta_obj)).as_bytes())
                                 .await?;
-                            stream.flush().await?;
+                            wr.flush().await?;
                         }
                     } else {
                         if !headers_sent {
                             let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                            stream.write_all(hdr.as_bytes()).await?;
+                            wr.write_all(hdr.as_bytes()).await?;
                             headers_sent = true;
                         }
                         let delta_obj = if !role_sent {
@@ -2832,10 +3665,8 @@ async fn handle_chat_completions(
                         } else {
                             json!({"content": delta})
                         };
-                        stream
-                            .write_all(write_sse_delta(delta_obj).as_bytes())
-                            .await?;
-                        stream.flush().await?;
+                        wr.write_all(write_sse_delta(delta_obj).as_bytes()).await?;
+                        wr.flush().await?;
                     }
                 }
                 ChatStreamEvent::Finished {
@@ -2851,7 +3682,7 @@ async fn handle_chat_completions(
                         .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
                     if !headers_sent {
                         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                        stream.write_all(hdr.as_bytes()).await?;
+                        wr.write_all(hdr.as_bytes()).await?;
                     }
                     let mut tool_calls_emitted = 0usize;
                     if let Some(ref mut p) = parser {
@@ -2875,19 +3706,16 @@ async fn handle_chat_completions(
                                     );
                                 }
                             }
-                            stream
-                                .write_all(write_sse_delta(Value::Object(delta_obj)).as_bytes())
+                            wr.write_all(write_sse_delta(Value::Object(delta_obj)).as_bytes())
                                 .await?;
                         }
                         tool_calls_emitted = p.tool_call_count();
                     }
                     if !role_sent {
-                        stream
-                            .write_all(
-                                write_sse_delta(json!({"role": "assistant", "content": ""}))
-                                    .as_bytes(),
-                            )
-                            .await?;
+                        wr.write_all(
+                            write_sse_delta(json!({"role": "assistant", "content": ""})).as_bytes(),
+                        )
+                        .await?;
                     }
                     let finish_reason = if tool_calls_emitted > 0 {
                         "tool_calls"
@@ -2913,32 +3741,56 @@ async fn handle_chat_completions(
                         },
                         "airig_stats": airig_stats_json(&session_id, &stats)
                     });
-                    stream
-                        .write_all(format!("data: {chunk_end}\n\ndata: [DONE]\n\n").as_bytes())
+                    wr.write_all(format!("data: {chunk_end}\n\ndata: [DONE]\n\n").as_bytes())
                         .await?;
-                    return stream.flush().await;
+                    return wr.flush().await;
                 }
                 ChatStreamEvent::Error(msg) => {
                     if !headers_sent {
                         return write_http_response(
-                            stream,
+                            &mut wr,
                             "500 Internal Server Error",
                             "application/json",
                             json!({"error": msg}).to_string().as_bytes(),
                         )
                         .await;
                     }
-                    let err_chunk = json!({"error": msg});
-                    stream
-                        .write_all(format!("data: {err_chunk}\n\ndata: [DONE]\n\n").as_bytes())
+                    let mut delta_obj = serde_json::Map::new();
+                    if !role_sent {
+                        delta_obj.insert("role".into(), json!("assistant"));
+                    }
+                    delta_obj.insert("content".into(), json!(format!("\n\n[airig error: {msg}]")));
+                    let err_chunk = json!({
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": now,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": Value::Object(delta_obj),
+                            "finish_reason": "stop"
+                        }],
+                        "error": {"message": msg}
+                    });
+                    wr.write_all(format!("data: {err_chunk}\n\ndata: [DONE]\n\n").as_bytes())
                         .await?;
-                    return stream.flush().await;
+                    return wr.flush().await;
                 }
             }
         }
         Ok(())
     } else {
-        while let Some(ev) = event_rx.recv().await {
+        loop {
+            let ev = tokio::select! {
+                biased;
+                _ = &mut disconnect => {
+                    return Ok(());
+                }
+                ev = event_rx.recv() => match ev {
+                    Some(ev) => ev,
+                    None => break,
+                },
+            };
             match ev {
                 ChatStreamEvent::Delta(_) => {}
                 ChatStreamEvent::Finished {
@@ -3021,7 +3873,7 @@ async fn handle_chat_completions(
                         "airig_stats": airig_stats_json(&session_id, &stats)
                     });
                     return write_http_response(
-                        stream,
+                        &mut wr,
                         "200 OK",
                         "application/json",
                         resp.to_string().as_bytes(),
@@ -3030,7 +3882,7 @@ async fn handle_chat_completions(
                 }
                 ChatStreamEvent::Error(msg) => {
                     return write_http_response(
-                        stream,
+                        &mut wr,
                         "500 Internal Server Error",
                         "application/json",
                         json!({"error": msg}).to_string().as_bytes(),
@@ -3040,7 +3892,7 @@ async fn handle_chat_completions(
             }
         }
         write_http_response(
-            stream,
+            &mut wr,
             "503 Service Unavailable",
             "application/json",
             br#"{"error":"engine worker terminated"}"#,
@@ -3094,6 +3946,7 @@ async fn handle_anthropic_messages(
         temperature: req.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
         top_k: 20,
         top_p: 0.95,
+        ..SamplingParams::default()
     };
     let raw_model_opt = req.get("model").and_then(|v| v.as_str());
     let snap = match ensure_local_model_loaded(&state, raw_model_opt).await {
@@ -3125,6 +3978,8 @@ async fn handle_anthropic_messages(
         .map(|s| s.to_owned())
         .or_else(|| model.split_once('+').map(|(_, a)| a.to_owned()));
     let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     if state
         .cmd_tx
         .send(EngineCmd::Chat {
@@ -3139,6 +3994,7 @@ async fn handle_anthropic_messages(
             spec_k_override: None,
             sampling,
             grammar: None,
+            cancel,
             event_tx,
         })
         .is_err()
@@ -3152,7 +4008,21 @@ async fn handle_anthropic_messages(
         .await;
     }
 
-    while let Some(ev) = event_rx.recv().await {
+    let (mut rd, mut wr) = stream.split();
+    let disconnect = wait_client_disconnect(&mut rd);
+    tokio::pin!(disconnect);
+
+    loop {
+        let ev = tokio::select! {
+            biased;
+            _ = &mut disconnect => {
+                return Ok(());
+            }
+            ev = event_rx.recv() => match ev {
+                Some(ev) => ev,
+                None => break,
+            },
+        };
         match ev {
             ChatStreamEvent::Delta(_) => {}
             ChatStreamEvent::Finished {
@@ -3182,7 +4052,7 @@ async fn handle_anthropic_messages(
                     }
                 });
                 return write_http_response(
-                    stream,
+                    &mut wr,
                     "200 OK",
                     "application/json",
                     resp.to_string().as_bytes(),
@@ -3191,7 +4061,7 @@ async fn handle_anthropic_messages(
             }
             ChatStreamEvent::Error(msg) => {
                 return write_http_response(
-                    stream,
+                    &mut wr,
                     "500 Internal Server Error",
                     "application/json",
                     json!({"error": {"type": "api_error", "message": msg}})
@@ -3203,7 +4073,7 @@ async fn handle_anthropic_messages(
         }
     }
     write_http_response(
-        stream,
+        &mut wr,
         "503 Service Unavailable",
         "application/json",
         br#"{"error":{"type":"api_error","message":"engine worker terminated"}}"#,

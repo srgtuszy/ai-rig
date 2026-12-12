@@ -284,6 +284,22 @@ unsafe impl<T: Copy + Send> Send for DeviceBuffer<T> {}
 unsafe impl<T: Copy + Sync> Sync for DeviceBuffer<T> {}
 
 impl<T: Copy> DeviceBuffer<T> {
+    pub fn empty() -> Self {
+        Self {
+            ptr: ptr::null_mut(),
+            len: 0,
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn alloc_or_empty(len: usize) -> Result<Self, HipError> {
+        if len == 0 {
+            Ok(Self::empty())
+        } else {
+            Self::alloc(len)
+        }
+    }
+
     pub fn alloc(len: usize) -> Result<Self, HipError> {
         let bytes = len.saturating_mul(std::mem::size_of::<T>()).max(16);
         let mut raw = ptr::null_mut();

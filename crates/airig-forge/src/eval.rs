@@ -567,6 +567,7 @@ fn run_chat_turn_with_budget(
         temperature: 0.0,
         top_k: 20,
         top_p: 0.95,
+        ..SamplingParams::default()
     };
 
     let sid = "__forge_eval__";
@@ -636,6 +637,11 @@ fn run_chat_turn_with_budget(
             temperature: 0.0,
             top_k: 20,
             top_p: 0.95,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            penalty_tokens: &[],
             grammar: grammar.as_deref_mut(),
         };
         let mut outs = eng

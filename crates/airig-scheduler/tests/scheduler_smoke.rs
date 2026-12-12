@@ -348,3 +348,170 @@ fn test_mla_kpool_kda_cow_and_airs_v2() {
 
     let _ = ctx;
 }
+
+#[test]
+fn test_qsa_kpool_cow_airs_v2_and_checkpoint_rollback() {
+    let ctx = HipContext::init(0).unwrap();
+    let stream = HipStream::new_non_blocking().unwrap();
+
+    // Qwen4-35B-A3B shape: 10 trunk full-attn + 1 MTP full-attn, 30 GDN layers (32*128*128), QSA kpool=4, idx_dim=128
+    let attn_qsa = vec![true; 10];
+    let mut pool = SwarmStatePool::alloc_with_qsa(
+        64,
+        16,
+        10,
+        2,
+        256,
+        30,
+        32 * 128 * 128,
+        3 * 8192,
+        16,
+        4,
+        4,
+        128,
+        &attn_qsa,
+        true,
+    )
+    .expect("alloc QSA SwarmStatePool");
+    assert!(pool.any_qsa);
+    assert_eq!(pool.min_free_pages(), 64);
+    assert_eq!(pool.free_recr_slots(), 4);
+
+    pool.create_session("qwen4_sess", &stream).unwrap();
+    let base_toks: Vec<u32> = (1000..1021).collect(); // 21 tokens -> 2 pages (16 + 5)
+    pool.prepare_append("qwen4_sess", &base_toks, &stream).unwrap();
+    pool.prepare_mtp_append("qwen4_sess", 21, &stream).unwrap();
+    assert_eq!(pool.min_free_pages(), 62);
+    assert_eq!(pool.free_recr_slots(), 3);
+
+    // Populate QSA kpool_pages on tail page + qsa_k_tail + gdn_states
+    let p1 = pool.get_session("qwen4_sess").unwrap().kv_pages[1] as usize;
+    let kp_elems = 4 * 128;
+    let sample_kp: Vec<u16> = (0..kp_elems).map(|i| 0x3e00u16.wrapping_add(i as u16)).collect();
+    unsafe {
+        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+            (pool.kv_layers[0].kpool_pages.as_ptr() as *mut u8).add(p1 * kp_elems * 2) as *mut _,
+            sample_kp.as_ptr() as *const _,
+            kp_elems * 2,
+            airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
+            stream.handle,
+        ))
+        .unwrap();
+    }
+    let rslot = pool.get_session("qwen4_sess").unwrap().recr_slot;
+    let tail_len = pool.recr_slots[rslot].qsa_k_tail.len();
+    assert_eq!(tail_len, 11 * 3 * 128);
+    let sample_tail: Vec<f32> = (0..tail_len).map(|i| (i as f32) * 0.015625 - 1.5).collect();
+    let gdn_len = pool.recr_slots[rslot].gdn_states.len();
+    let sample_gdn: Vec<f32> = (0..gdn_len).map(|i| ((i % 113) as f32) * 0.0625 - 2.0).collect();
+    pool.recr_slots[rslot]
+        .qsa_k_tail
+        .copy_from_host(&sample_tail, &stream)
+        .unwrap();
+    pool.recr_slots[rslot]
+        .gdn_states
+        .copy_from_host(&sample_gdn, &stream)
+        .unwrap();
+    stream.synchronize().unwrap();
+
+    // 1. Test CoW fork preserves QSA kpool_pages on tail-page split and qsa_k_tail
+    let _warm_us = pool.fork_session("qwen4_sess", "qwen4_warm", &stream).unwrap();
+    let fork_us = pool.fork_session("qwen4_sess", "qwen4_child", &stream).unwrap();
+    println!("QSA CoW fork latency: {fork_us} us");
+    assert!(fork_us < 2000, "QSA CoW fork took {fork_us} us >= 2000 us");
+    pool.release_session("qwen4_warm");
+    pool.prepare_append("qwen4_child", &[2001, 2002], &stream).unwrap();
+    let child_p1 = pool.get_session("qwen4_child").unwrap().kv_pages[1] as usize;
+    assert_ne!(child_p1, p1);
+    let mut got_child_kp = vec![0u16; kp_elems];
+    unsafe {
+        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+            got_child_kp.as_mut_ptr() as *mut _,
+            pool.kv_layers[0].kpool_pages.as_ptr().add(child_p1 * kp_elems) as *const _,
+            kp_elems * 2,
+            airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+            stream.handle,
+        ))
+        .unwrap();
+    }
+    stream.synchronize().unwrap();
+    assert_eq!(got_child_kp, sample_kp);
+    pool.release_session("qwen4_child");
+
+    // 2. Test RecurrentCheckpoint capture + mid-decode abort rollback
+    let ckpt = pool.capture_checkpoint("qwen4_sess", &stream).unwrap();
+    pool.prepare_append("qwen4_sess", &(3000..3040).collect::<Vec<_>>(), &stream)
+        .unwrap();
+    pool.prepare_mtp_append("qwen4_sess", 40, &stream).unwrap();
+    pool.recr_slots[rslot].qsa_k_tail.zero_async(&stream).unwrap();
+    pool.recr_slots[rslot].gdn_states.zero_async(&stream).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(pool.get_session("qwen4_sess").unwrap().tokens.len(), 61);
+
+    let t_rb = std::time::Instant::now();
+    pool.restore_checkpoint("qwen4_sess", &ckpt, &stream).unwrap();
+    let rb_us = t_rb.elapsed().as_micros();
+    println!("QSA RecurrentCheckpoint restore latency: {rb_us} us");
+    assert_eq!(pool.get_session("qwen4_sess").unwrap().tokens, base_toks);
+    assert_eq!(pool.get_session("qwen4_sess").unwrap().mtp_seq_len, 21);
+    assert_eq!(pool.min_free_pages(), 62);
+
+    let mut rb_tail = vec![0.0f32; tail_len];
+    let mut rb_gdn = vec![0.0f32; gdn_len];
+    pool.recr_slots[rslot].qsa_k_tail.copy_to_host(&mut rb_tail, &stream).unwrap();
+    pool.recr_slots[rslot].gdn_states.copy_to_host(&mut rb_gdn, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(rb_tail, sample_tail);
+    assert_eq!(rb_gdn[..2048], sample_gdn[..2048]);
+
+    // 3. Test AIRS v2 NVMe snapshot save & restore bit-identity for QSA SwarmStatePool
+    let snap_path = std::env::temp_dir().join(format!("airig_qsa_sched_v2_{}.airs", std::process::id()));
+    pool.save_session_to_file("qwen4_sess", &snap_path, &stream)
+        .unwrap();
+    pool.release_session("qwen4_sess");
+    assert_eq!(pool.min_free_pages(), 64);
+
+    let restored = pool
+        .load_session_from_file("qwen4_restored", &snap_path, &stream)
+        .unwrap();
+    let _ = std::fs::remove_file(&snap_path);
+    assert_eq!(restored, 21);
+    let rest = pool.get_session("qwen4_restored").unwrap();
+    assert_eq!(rest.tokens, base_toks);
+    let mut rest_tail = vec![0.0f32; tail_len];
+    pool.recr_slots[rest.recr_slot]
+        .qsa_k_tail
+        .copy_to_host(&mut rest_tail, &stream)
+        .unwrap();
+    let mut rest_kp = vec![0u16; kp_elems];
+    let rest_p1 = rest.kv_pages[1] as usize;
+    unsafe {
+        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+            rest_kp.as_mut_ptr() as *mut _,
+            pool.kv_layers[0].kpool_pages.as_ptr().add(rest_p1 * kp_elems) as *const _,
+            kp_elems * 2,
+            airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+            stream.handle,
+        ))
+        .unwrap();
+    }
+    stream.synchronize().unwrap();
+    assert_eq!(rest_tail, sample_tail);
+    assert_eq!(rest_kp, sample_kp);
+
+    // 4. Test `align_mtp_kv` self-healing across both underflow (`mtp_seq_len < target_len`) and overflow (`> target_len`)
+    pool.truncate_mtp_kv("qwen4_restored", 13);
+    assert_eq!(pool.get_session("qwen4_restored").unwrap().mtp_seq_len, 13);
+    assert_eq!(pool.get_session("qwen4_restored").unwrap().mtp_kv_pages.len(), 1);
+    pool.align_mtp_kv("qwen4_restored", 35, &stream).unwrap();
+    assert_eq!(pool.get_session("qwen4_restored").unwrap().mtp_seq_len, 35);
+    assert_eq!(pool.get_session("qwen4_restored").unwrap().mtp_kv_pages.len(), 3);
+    pool.align_mtp_kv("qwen4_restored", 21, &stream).unwrap();
+    assert_eq!(pool.get_session("qwen4_restored").unwrap().mtp_seq_len, 21);
+    assert_eq!(pool.get_session("qwen4_restored").unwrap().mtp_kv_pages.len(), 2);
+    pool.release_session("qwen4_restored");
+    assert_eq!(pool.free_kv_pages(), 64);
+    assert_eq!(pool.free_mtp_pages(), 64);
+
+    let _ = ctx;
+}

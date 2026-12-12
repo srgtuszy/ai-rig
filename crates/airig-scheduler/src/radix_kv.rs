@@ -6,8 +6,10 @@ use std::time::Instant;
 use thiserror::Error;
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"AIRS";
-const SNAPSHOT_VERSION: u32 = 1;
-const SNAPSHOT_HEADER_LEN: usize = 80;
+const SNAPSHOT_VERSION_V1: u32 = 1;
+const SNAPSHOT_VERSION_V2: u32 = 2;
+const SNAPSHOT_HEADER_V1_LEN: usize = 80;
+const SNAPSHOT_HEADER_V2_LEN: usize = 96;
 
 #[derive(Debug, Error)]
 pub enum RadixKvError {
@@ -30,22 +32,49 @@ pub struct LayerKvGpu {
     pub v_pages: DeviceBuffer<u8>,
     pub k_scales: DeviceBuffer<f32>,
     pub v_scales: DeviceBuffer<f32>,
+    pub kpool_pages: DeviceBuffer<u16>,
+    pub kp_bytes_per_page: usize,
+    pub has_qsa: bool,
 }
 
 impl LayerKvGpu {
     pub fn alloc(num_pages: usize, page_size: usize, n_head_kv: usize, head_dim: usize) -> Result<Self, HipError> {
+        Self::alloc_ext(num_pages, page_size, n_head_kv, head_dim, 0, 0, false)
+    }
+
+    pub fn alloc_ext(
+        num_pages: usize,
+        page_size: usize,
+        n_head_kv: usize,
+        head_dim: usize,
+        kpool: usize,
+        indexer_head_size: usize,
+        has_qsa: bool,
+    ) -> Result<Self, HipError> {
         let kv_elems = num_pages * page_size * n_head_kv * head_dim;
         let sc_elems = num_pages * page_size * n_head_kv;
+        let kp_elems_per_page = if has_qsa && kpool > 0 && page_size > 0 && page_size % kpool == 0 {
+            (page_size / kpool) * indexer_head_size
+        } else {
+            0
+        };
         Ok(Self {
             k_pages: DeviceBuffer::alloc(kv_elems)?,
             v_pages: DeviceBuffer::alloc(kv_elems)?,
             k_scales: DeviceBuffer::alloc(sc_elems)?,
             v_scales: DeviceBuffer::alloc(sc_elems)?,
+            kpool_pages: DeviceBuffer::alloc_or_empty(num_pages * kp_elems_per_page)?,
+            kp_bytes_per_page: kp_elems_per_page * 2,
+            has_qsa: kp_elems_per_page > 0,
         })
     }
 
     pub fn byte_size(&self) -> usize {
-        self.k_pages.byte_len() + self.v_pages.byte_len() + self.k_scales.byte_len() + self.v_scales.byte_len()
+        self.k_pages.byte_len()
+            + self.v_pages.byte_len()
+            + self.k_scales.byte_len()
+            + self.v_scales.byte_len()
+            + if self.has_qsa { self.kpool_pages.byte_len() } else { 0 }
     }
 }
 
@@ -58,6 +87,8 @@ pub struct RecurrentSlot {
     pub ple_state: DeviceBuffer<f32>,
     /// Last trunk pre-head `hc`-wide hidden state `[hc_dim]` (`10,240` floats) carried across MTP draft steps
     pub mtp_pending_h: DeviceBuffer<f32>,
+    /// Incomplete QSA 4-token raw key tail across trunk + MTP full-attn layers: `[(n_attn_layers + 1), 3, indexer_head_size]`
+    pub qsa_k_tail: DeviceBuffer<f32>,
     pub in_use: bool,
 }
 
@@ -68,12 +99,38 @@ impl RecurrentSlot {
         conv_elems_per_layer: usize,
         ple_elems: usize,
     ) -> Result<Self, HipError> {
+        Self::alloc_ext(
+            n_recr_layers,
+            gdn_elems_per_layer,
+            conv_elems_per_layer,
+            ple_elems,
+            0,
+            0,
+            false,
+        )
+    }
+
+    pub fn alloc_ext(
+        n_recr_layers: usize,
+        gdn_elems_per_layer: usize,
+        conv_elems_per_layer: usize,
+        ple_elems: usize,
+        n_attn_layers: usize,
+        indexer_head_size: usize,
+        has_qsa: bool,
+    ) -> Result<Self, HipError> {
         let hc_dim = (conv_elems_per_layer / 3).max(10240);
+        let qsa_tail_elems = if has_qsa && indexer_head_size > 0 {
+            (n_attn_layers + 1) * 3 * indexer_head_size
+        } else {
+            0
+        };
         Ok(Self {
             gdn_states: DeviceBuffer::alloc(n_recr_layers * gdn_elems_per_layer)?,
             conv_states: DeviceBuffer::alloc(n_recr_layers * conv_elems_per_layer)?,
             ple_state: DeviceBuffer::alloc(ple_elems.max(16))?,
             mtp_pending_h: DeviceBuffer::alloc(hc_dim)?,
+            qsa_k_tail: DeviceBuffer::alloc_or_empty(qsa_tail_elems)?,
             in_use: false,
         })
     }
@@ -83,6 +140,7 @@ impl RecurrentSlot {
         self.conv_states.zero_async(stream)?;
         self.ple_state.zero_async(stream)?;
         self.mtp_pending_h.zero_async(stream)?;
+        self.qsa_k_tail.zero_async(stream)?;
         Ok(())
     }
 
@@ -91,6 +149,7 @@ impl RecurrentSlot {
         self.conv_states.copy_from_device(&src.conv_states, stream)?;
         self.ple_state.copy_from_device(&src.ple_state, stream)?;
         self.mtp_pending_h.copy_from_device(&src.mtp_pending_h, stream)?;
+        self.qsa_k_tail.copy_from_device(&src.qsa_k_tail, stream)?;
         Ok(())
     }
 
@@ -99,7 +158,18 @@ impl RecurrentSlot {
             + self.conv_states.byte_len()
             + self.ple_state.byte_len()
             + self.mtp_pending_h.byte_len()
+            + self.qsa_k_tail.byte_len()
     }
+}
+
+pub struct RecurrentCheckpoint {
+    pub token_len: usize,
+    pub mtp_seq_len: usize,
+    pub gdn_states: Vec<f32>,
+    pub conv_states: Vec<f32>,
+    pub ple_state: Vec<f32>,
+    pub mtp_pending_h: Vec<f32>,
+    pub qsa_k_tail: Vec<f32>,
 }
 
 pub struct SessionState {
@@ -129,6 +199,9 @@ fn fnv1a_step(prev: u64, toks: &[u32]) -> u64 {
 pub struct SwarmStatePool {
     pub num_pages: usize,
     pub page_size: usize,
+    pub kpool: usize,
+    pub indexer_head_size: usize,
+    pub any_qsa: bool,
     pub n_attn_layers: usize,
     pub n_recr_layers: usize,
     pub gdn_elems_per_layer: usize,
@@ -158,18 +231,74 @@ impl SwarmStatePool {
         ple_elems: usize,
         num_recr_slots: usize,
     ) -> Result<Self, RadixKvError> {
+        Self::alloc_with_qsa(
+            num_pages,
+            page_size,
+            n_attn_layers,
+            n_head_kv,
+            head_dim,
+            n_recr_layers,
+            gdn_elems_per_layer,
+            conv_elems_per_layer,
+            ple_elems,
+            num_recr_slots,
+            0,
+            0,
+            &[],
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_with_qsa(
+        num_pages: usize,
+        page_size: usize,
+        n_attn_layers: usize,
+        n_head_kv: usize,
+        head_dim: usize,
+        n_recr_layers: usize,
+        gdn_elems_per_layer: usize,
+        conv_elems_per_layer: usize,
+        ple_elems: usize,
+        num_recr_slots: usize,
+        kpool: usize,
+        indexer_head_size: usize,
+        attn_has_qsa: &[bool],
+        mtp_has_qsa: bool,
+    ) -> Result<Self, RadixKvError> {
         let mut kv_layers = Vec::with_capacity(n_attn_layers);
-        for _ in 0..n_attn_layers {
-            kv_layers.push(LayerKvGpu::alloc(num_pages, page_size, n_head_kv, head_dim)?);
+        for i in 0..n_attn_layers {
+            let has_qsa = attn_has_qsa.get(i).copied().unwrap_or(false);
+            kv_layers.push(LayerKvGpu::alloc_ext(
+                num_pages,
+                page_size,
+                n_head_kv,
+                head_dim,
+                kpool,
+                indexer_head_size,
+                has_qsa,
+            )?);
         }
-        let mtp_kv_layer = LayerKvGpu::alloc(num_pages, page_size, n_head_kv, head_dim)?;
+        let mtp_kv_layer = LayerKvGpu::alloc_ext(
+            num_pages,
+            page_size,
+            n_head_kv,
+            head_dim,
+            kpool,
+            indexer_head_size,
+            mtp_has_qsa,
+        )?;
+        let any_qsa = mtp_kv_layer.has_qsa || kv_layers.iter().any(|l| l.has_qsa);
         let mut recr_slots = Vec::with_capacity(num_recr_slots);
         for _ in 0..num_recr_slots {
-            recr_slots.push(RecurrentSlot::alloc(
+            recr_slots.push(RecurrentSlot::alloc_ext(
                 n_recr_layers,
                 gdn_elems_per_layer,
                 conv_elems_per_layer,
                 ple_elems,
+                n_attn_layers,
+                indexer_head_size,
+                any_qsa,
             )?);
         }
         let free_pages = (0..num_pages as i32).rev().collect();
@@ -177,6 +306,9 @@ impl SwarmStatePool {
         Ok(Self {
             num_pages,
             page_size,
+            kpool: if any_qsa { kpool } else { 0 },
+            indexer_head_size: if any_qsa { indexer_head_size } else { 0 },
+            any_qsa,
             n_attn_layers,
             n_recr_layers,
             gdn_elems_per_layer,
@@ -203,6 +335,26 @@ impl SwarmStatePool {
         self.num_pages - self.free_pages.len()
     }
 
+    pub fn free_kv_pages(&self) -> usize {
+        self.free_pages.len()
+    }
+
+    pub fn free_mtp_pages(&self) -> usize {
+        self.mtp_free_pages.len()
+    }
+
+    pub fn min_free_pages(&self) -> usize {
+        self.free_pages.len().min(self.mtp_free_pages.len())
+    }
+
+    pub fn free_recr_slots(&self) -> usize {
+        self.recr_slots.iter().filter(|r| !r.in_use).count()
+    }
+
+    pub fn max_recr_slots(&self) -> usize {
+        self.recr_slots.len()
+    }
+
     pub fn active_sessions(&self) -> usize {
         self.sessions.len()
     }
@@ -224,11 +376,22 @@ impl SwarmStatePool {
             .free_pages
             .pop()
             .ok_or(RadixKvError::OutOfKvPages(self.num_pages))?;
+        assert!(
+            p >= 0 && (p as usize) < self.num_pages,
+            "alloc_page invalid page_id {p} (num_pages={})",
+            self.num_pages
+        );
+        debug_assert_eq!(self.page_refcounts[p as usize], 0);
         self.page_refcounts[p as usize] = 1;
         Ok(p)
     }
 
     fn release_page(&mut self, page_id: i32) {
+        assert!(
+            page_id >= 0 && (page_id as usize) < self.num_pages,
+            "release_page invalid page_id {page_id} (num_pages={})",
+            self.num_pages
+        );
         let idx = page_id as usize;
         if self.page_refcounts[idx] > 0 {
             self.page_refcounts[idx] -= 1;
@@ -243,11 +406,22 @@ impl SwarmStatePool {
             .mtp_free_pages
             .pop()
             .ok_or(RadixKvError::OutOfKvPages(self.num_pages))?;
+        assert!(
+            p >= 0 && (p as usize) < self.num_pages,
+            "alloc_mtp_page invalid page_id {p} (num_pages={})",
+            self.num_pages
+        );
+        debug_assert_eq!(self.mtp_page_refcounts[p as usize], 0);
         self.mtp_page_refcounts[p as usize] = 1;
         Ok(p)
     }
 
     fn release_mtp_page(&mut self, page_id: i32) {
+        assert!(
+            page_id >= 0 && (page_id as usize) < self.num_pages,
+            "release_mtp_page invalid page_id {page_id} (num_pages={})",
+            self.num_pages
+        );
         let idx = page_id as usize;
         if self.mtp_page_refcounts[idx] > 0 {
             self.mtp_page_refcounts[idx] -= 1;
@@ -375,6 +549,27 @@ impl SwarmStatePool {
         }
     }
 
+    /// Align a session's MTP KV cache length to `target_len`, truncating surplus trailing tokens/pages
+    /// or padding missing pages if `mtp_seq_len < target_len` so `mtp_seq_len == target_len` holds.
+    pub fn align_mtp_kv(
+        &mut self,
+        session_id: &str,
+        target_len: usize,
+        stream: &HipStream,
+    ) -> Result<(), RadixKvError> {
+        let cur_len = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| RadixKvError::SessionNotFound(session_id.to_owned()))?
+            .mtp_seq_len;
+        if cur_len > target_len {
+            self.truncate_mtp_kv(session_id, target_len);
+        } else if cur_len < target_len {
+            let _ = self.prepare_mtp_append(session_id, target_len - cur_len, stream)?;
+        }
+        Ok(())
+    }
+
     /// Prepare MTP KV pages for `count` new draft/catchup tokens with CoW tail page cloning.
     pub fn prepare_mtp_append(
         &mut self,
@@ -429,40 +624,58 @@ impl SwarmStatePool {
         dst_page: i32,
         stream: &HipStream,
     ) -> Result<(), HipError> {
+        assert!(
+            src_page >= 0
+                && dst_page >= 0
+                && (src_page as usize) < num_pages
+                && (dst_page as usize) < num_pages,
+            "copy_pages_slice_device out-of-range page ({src_page} -> {dst_page}, num_pages={num_pages})"
+        );
         let src_u = src_page as usize;
         let dst_u = dst_page as usize;
         for layer in layers {
             let kv_bytes_per_page = layer.k_pages.byte_len() / num_pages;
             let sc_bytes_per_page = layer.k_scales.byte_len() / num_pages;
             unsafe {
-                airig_hip::ffi::hipMemcpyAsync(
+                airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
                     (layer.k_pages.as_ptr() as *mut u8).add(dst_u * kv_bytes_per_page) as *mut _,
                     layer.k_pages.as_ptr().add(src_u * kv_bytes_per_page) as *const _,
                     kv_bytes_per_page,
                     airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
                     stream.handle,
-                );
-                airig_hip::ffi::hipMemcpyAsync(
+                ))?;
+                airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
                     (layer.v_pages.as_ptr() as *mut u8).add(dst_u * kv_bytes_per_page) as *mut _,
                     layer.v_pages.as_ptr().add(src_u * kv_bytes_per_page) as *const _,
                     kv_bytes_per_page,
                     airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
                     stream.handle,
-                );
-                airig_hip::ffi::hipMemcpyAsync(
+                ))?;
+                airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
                     (layer.k_scales.as_ptr() as *mut u8).add(dst_u * sc_bytes_per_page) as *mut _,
                     (layer.k_scales.as_ptr() as *const u8).add(src_u * sc_bytes_per_page) as *const _,
                     sc_bytes_per_page,
                     airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
                     stream.handle,
-                );
-                airig_hip::ffi::hipMemcpyAsync(
+                ))?;
+                airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
                     (layer.v_scales.as_ptr() as *mut u8).add(dst_u * sc_bytes_per_page) as *mut _,
                     (layer.v_scales.as_ptr() as *const u8).add(src_u * sc_bytes_per_page) as *const _,
                     sc_bytes_per_page,
                     airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
                     stream.handle,
-                );
+                ))?;
+                if layer.kp_bytes_per_page > 0 {
+                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                        (layer.kpool_pages.as_ptr() as *mut u8).add(dst_u * layer.kp_bytes_per_page)
+                            as *mut _,
+                        (layer.kpool_pages.as_ptr() as *const u8)
+                            .add(src_u * layer.kp_bytes_per_page) as *const _,
+                        layer.kp_bytes_per_page,
+                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        stream.handle,
+                    ))?;
+                }
             }
         }
         Ok(())
@@ -565,6 +778,91 @@ impl SwarmStatePool {
         }
     }
 
+    pub fn capture_checkpoint(
+        &self,
+        session_id: &str,
+        stream: &HipStream,
+    ) -> Result<RecurrentCheckpoint, RadixKvError> {
+        let s = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| RadixKvError::SessionNotFound(session_id.to_owned()))?;
+        let slot = &self.recr_slots[s.recr_slot];
+        let mut gdn_states = vec![0.0f32; slot.gdn_states.len()];
+        let mut conv_states = vec![0.0f32; slot.conv_states.len()];
+        let mut ple_state = vec![0.0f32; slot.ple_state.len()];
+        let mut mtp_pending_h = vec![0.0f32; slot.mtp_pending_h.len()];
+        let mut qsa_k_tail = vec![0.0f32; slot.qsa_k_tail.len()];
+        slot.gdn_states.copy_to_host(&mut gdn_states, stream)?;
+        slot.conv_states.copy_to_host(&mut conv_states, stream)?;
+        slot.ple_state.copy_to_host(&mut ple_state, stream)?;
+        slot.mtp_pending_h.copy_to_host(&mut mtp_pending_h, stream)?;
+        slot.qsa_k_tail.copy_to_host(&mut qsa_k_tail, stream)?;
+        stream.synchronize()?;
+        Ok(RecurrentCheckpoint {
+            token_len: s.tokens.len(),
+            mtp_seq_len: s.mtp_seq_len,
+            gdn_states,
+            conv_states,
+            ple_state,
+            mtp_pending_h,
+            qsa_k_tail,
+        })
+    }
+
+    pub fn restore_checkpoint(
+        &mut self,
+        session_id: &str,
+        ckpt: &RecurrentCheckpoint,
+        stream: &HipStream,
+    ) -> Result<(), RadixKvError> {
+        let cur_len = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| RadixKvError::SessionNotFound(session_id.to_owned()))?
+            .tokens
+            .len();
+        if cur_len > ckpt.token_len {
+            self.rollback_tail(session_id, cur_len - ckpt.token_len);
+        }
+        self.truncate_mtp_kv(session_id, ckpt.mtp_seq_len);
+        let rslot = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| RadixKvError::SessionNotFound(session_id.to_owned()))?
+            .recr_slot;
+        let slot = &mut self.recr_slots[rslot];
+        slot.gdn_states.copy_from_host(&ckpt.gdn_states, stream)?;
+        slot.conv_states.copy_from_host(&ckpt.conv_states, stream)?;
+        slot.ple_state.copy_from_host(&ckpt.ple_state, stream)?;
+        slot.mtp_pending_h.copy_from_host(&ckpt.mtp_pending_h, stream)?;
+        slot.qsa_k_tail.copy_from_host(&ckpt.qsa_k_tail, stream)?;
+        stream.synchronize()?;
+        Ok(())
+    }
+
+    fn qsa_layer_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (i, l) in self.kv_layers.iter().enumerate() {
+            if l.has_qsa && i < 31 {
+                mask |= 1u32 << i;
+            }
+        }
+        if self.mtp_kv_layer.has_qsa {
+            mask |= 1u32 << 31;
+        }
+        mask
+    }
+
+    fn max_kp_bytes_per_page(&self) -> usize {
+        self.kv_layers
+            .iter()
+            .map(|l| l.kp_bytes_per_page)
+            .max()
+            .unwrap_or(0)
+            .max(self.mtp_kv_layer.kp_bytes_per_page)
+    }
+
     fn page_byte_strides(&self) -> (usize, usize) {
         if self.num_pages == 0 {
             return (0, 0);
@@ -576,8 +874,8 @@ impl SwarmStatePool {
         )
     }
 
-    /// Persist a session's tokens, active FP8 KV + MTP KV pages, and GPU recurrent slot (`GDN` + `Conv1d` + `PLE` + `MTP h`)
-    /// atomically to NVMe (`AIRS` v1 binary snapshot) using a single coalesced `stream.synchronize()`.
+    /// Persist a session's tokens, active FP8 KV + MTP KV (+ optional QSA `kpool_pages`), and GPU recurrent slot
+    /// (`GDN` + `Conv1d` + `PLE` + `MTP h` + optional `qsa_k_tail`) atomically to NVMe (`AIRS` v1/v2 binary snapshot).
     pub fn save_session_to_file(
         &self,
         session_id: &str,
@@ -590,22 +888,42 @@ impl SwarmStatePool {
             .ok_or_else(|| RadixKvError::SessionNotFound(session_id.to_owned()))?;
         let slot = &self.recr_slots[s.recr_slot];
         let (kv_b, sc_b) = self.page_byte_strides();
-        let per_page_bytes = 2 * kv_b + 2 * sc_b;
+        let base_page_bytes = 2 * kv_b + 2 * sc_b;
         let gdn_b = slot.gdn_states.byte_len();
         let conv_b = slot.conv_states.byte_len();
         let ple_b = slot.ple_state.byte_len();
         let mtp_h_b = slot.mtp_pending_h.byte_len();
+        let qsa_tail_b = if self.any_qsa {
+            slot.qsa_k_tail.byte_len()
+        } else {
+            0
+        };
 
+        let header_len = if self.any_qsa {
+            SNAPSHOT_HEADER_V2_LEN
+        } else {
+            SNAPSHOT_HEADER_V1_LEN
+        };
+        let ver = if self.any_qsa {
+            SNAPSHOT_VERSION_V2
+        } else {
+            SNAPSHOT_VERSION_V1
+        };
         let tok_bytes = s.tokens.len() * 4;
-        let kv_total_bytes = s.kv_pages.len() * self.n_attn_layers * per_page_bytes;
-        let mtp_kv_total_bytes = s.mtp_kv_pages.len() * per_page_bytes;
-        let recr_total_bytes = gdn_b + conv_b + ple_b + mtp_h_b;
+        let kv_total_bytes: usize = self
+            .kv_layers
+            .iter()
+            .map(|l| s.kv_pages.len() * (base_page_bytes + l.kp_bytes_per_page))
+            .sum();
+        let mtp_kv_total_bytes =
+            s.mtp_kv_pages.len() * (base_page_bytes + self.mtp_kv_layer.kp_bytes_per_page);
+        let recr_total_bytes = gdn_b + conv_b + ple_b + mtp_h_b + qsa_tail_b;
         let total_bytes =
-            SNAPSHOT_HEADER_LEN + tok_bytes + kv_total_bytes + mtp_kv_total_bytes + recr_total_bytes;
+            header_len + tok_bytes + kv_total_bytes + mtp_kv_total_bytes + recr_total_bytes;
 
         let mut buf = vec![0u8; total_bytes];
         buf[0..4].copy_from_slice(SNAPSHOT_MAGIC);
-        buf[4..8].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        buf[4..8].copy_from_slice(&ver.to_le_bytes());
         buf[8..12].copy_from_slice(&(self.page_size as u32).to_le_bytes());
         buf[12..16].copy_from_slice(&(self.n_attn_layers as u32).to_le_bytes());
         buf[16..20].copy_from_slice(&(kv_b as u32).to_le_bytes());
@@ -618,61 +936,79 @@ impl SwarmStatePool {
         buf[64..68].copy_from_slice(&(s.kv_pages.len() as u32).to_le_bytes());
         buf[68..72].copy_from_slice(&(s.mtp_kv_pages.len() as u32).to_le_bytes());
         buf[72..80].copy_from_slice(&(s.mtp_seq_len as u64).to_le_bytes());
+        if self.any_qsa {
+            buf[80..88].copy_from_slice(&(qsa_tail_b as u64).to_le_bytes());
+            buf[88..92].copy_from_slice(&self.qsa_layer_mask().to_le_bytes());
+            buf[92..96].copy_from_slice(&(self.max_kp_bytes_per_page() as u32).to_le_bytes());
+        }
 
-        let mut cur = SNAPSHOT_HEADER_LEN;
+        let mut cur = header_len;
         for &tok in &s.tokens {
             buf[cur..cur + 4].copy_from_slice(&tok.to_le_bytes());
             cur += 4;
         }
 
-        let copy_layer_page_d2h = |layer: &LayerKvGpu, page_id: i32, dst: &mut [u8]| -> Result<(), HipError> {
-            let pid = page_id as usize;
-            unsafe {
-                if kv_b > 0 {
-                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        dst.as_mut_ptr() as *mut _,
-                        layer.k_pages.as_ptr().add(pid * kv_b) as *const _,
-                        kv_b,
-                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
-                        stream.handle,
-                    ))?;
-                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        dst.as_mut_ptr().add(kv_b) as *mut _,
-                        layer.v_pages.as_ptr().add(pid * kv_b) as *const _,
-                        kv_b,
-                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
-                        stream.handle,
-                    ))?;
+        let copy_layer_page_d2h =
+            |layer: &LayerKvGpu, page_id: i32, dst: &mut [u8]| -> Result<(), HipError> {
+                let pid = page_id as usize;
+                let kp_b = layer.kp_bytes_per_page;
+                unsafe {
+                    if kv_b > 0 {
+                        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                            dst.as_mut_ptr() as *mut _,
+                            layer.k_pages.as_ptr().add(pid * kv_b) as *const _,
+                            kv_b,
+                            airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+                            stream.handle,
+                        ))?;
+                        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                            dst.as_mut_ptr().add(kv_b) as *mut _,
+                            layer.v_pages.as_ptr().add(pid * kv_b) as *const _,
+                            kv_b,
+                            airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+                            stream.handle,
+                        ))?;
+                    }
+                    if sc_b > 0 {
+                        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                            dst.as_mut_ptr().add(2 * kv_b) as *mut _,
+                            (layer.k_scales.as_ptr() as *const u8).add(pid * sc_b) as *const _,
+                            sc_b,
+                            airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+                            stream.handle,
+                        ))?;
+                        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                            dst.as_mut_ptr().add(2 * kv_b + sc_b) as *mut _,
+                            (layer.v_scales.as_ptr() as *const u8).add(pid * sc_b) as *const _,
+                            sc_b,
+                            airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+                            stream.handle,
+                        ))?;
+                    }
+                    if kp_b > 0 {
+                        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                            dst.as_mut_ptr().add(2 * kv_b + 2 * sc_b) as *mut _,
+                            (layer.kpool_pages.as_ptr() as *const u8).add(pid * kp_b) as *const _,
+                            kp_b,
+                            airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+                            stream.handle,
+                        ))?;
+                    }
                 }
-                if sc_b > 0 {
-                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        dst.as_mut_ptr().add(2 * kv_b) as *mut _,
-                        (layer.k_scales.as_ptr() as *const u8).add(pid * sc_b) as *const _,
-                        sc_b,
-                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
-                        stream.handle,
-                    ))?;
-                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        dst.as_mut_ptr().add(2 * kv_b + sc_b) as *mut _,
-                        (layer.v_scales.as_ptr() as *const u8).add(pid * sc_b) as *const _,
-                        sc_b,
-                        airig_hip::ffi::HIP_MEMCPY_DEVICE_TO_HOST,
-                        stream.handle,
-                    ))?;
-                }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
 
         for layer in &self.kv_layers {
+            let l_page_bytes = base_page_bytes + layer.kp_bytes_per_page;
             for &pid in &s.kv_pages {
-                copy_layer_page_d2h(layer, pid, &mut buf[cur..cur + per_page_bytes])?;
-                cur += per_page_bytes;
+                copy_layer_page_d2h(layer, pid, &mut buf[cur..cur + l_page_bytes])?;
+                cur += l_page_bytes;
             }
         }
+        let mtp_page_bytes = base_page_bytes + self.mtp_kv_layer.kp_bytes_per_page;
         for &pid in &s.mtp_kv_pages {
-            copy_layer_page_d2h(&self.mtp_kv_layer, pid, &mut buf[cur..cur + per_page_bytes])?;
-            cur += per_page_bytes;
+            copy_layer_page_d2h(&self.mtp_kv_layer, pid, &mut buf[cur..cur + mtp_page_bytes])?;
+            cur += mtp_page_bytes;
         }
 
         for (dev_ptr, len) in [
@@ -680,6 +1016,7 @@ impl SwarmStatePool {
             (slot.conv_states.as_ptr() as *const u8, conv_b),
             (slot.ple_state.as_ptr() as *const u8, ple_b),
             (slot.mtp_pending_h.as_ptr() as *const u8, mtp_h_b),
+            (slot.qsa_k_tail.as_ptr() as *const u8, qsa_tail_b),
         ] {
             if len > 0 {
                 unsafe {
@@ -721,12 +1058,27 @@ impl SwarmStatePool {
         stream: &HipStream,
     ) -> Result<usize, RadixKvError> {
         let buf = std::fs::read(path)?;
-        if buf.len() < SNAPSHOT_HEADER_LEN || &buf[0..4] != SNAPSHOT_MAGIC {
+        if buf.len() < SNAPSHOT_HEADER_V1_LEN || &buf[0..4] != SNAPSHOT_MAGIC {
             return Err(RadixKvError::InvalidSnapshot("bad magic or truncated header".into()));
         }
         let ver = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-        if ver != SNAPSHOT_VERSION {
-            return Err(RadixKvError::InvalidSnapshot(format!("unsupported version {ver}")));
+        let expected_ver = if self.any_qsa {
+            SNAPSHOT_VERSION_V2
+        } else {
+            SNAPSHOT_VERSION_V1
+        };
+        if ver != expected_ver {
+            return Err(RadixKvError::InvalidSnapshot(format!(
+                "unsupported version {ver} (expected {expected_ver})"
+            )));
+        }
+        let header_len = if ver == SNAPSHOT_VERSION_V2 {
+            SNAPSHOT_HEADER_V2_LEN
+        } else {
+            SNAPSHOT_HEADER_V1_LEN
+        };
+        if buf.len() < header_len {
+            return Err(RadixKvError::InvalidSnapshot("truncated v2 header".into()));
         }
         let snap_page_size = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
         let snap_attn_layers = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
@@ -740,10 +1092,24 @@ impl SwarmStatePool {
         let n_kv_pages = u32::from_le_bytes(buf[64..68].try_into().unwrap()) as usize;
         let n_mtp_pages = u32::from_le_bytes(buf[68..72].try_into().unwrap()) as usize;
         let mtp_seq_len = u64::from_le_bytes(buf[72..80].try_into().unwrap()) as usize;
+        let (snap_qsa_tail_b, snap_qsa_mask, snap_kp_b) = if ver == SNAPSHOT_VERSION_V2 {
+            (
+                u64::from_le_bytes(buf[80..88].try_into().unwrap()) as usize,
+                u32::from_le_bytes(buf[88..92].try_into().unwrap()),
+                u32::from_le_bytes(buf[92..96].try_into().unwrap()) as usize,
+            )
+        } else {
+            (0, 0, 0)
+        };
 
         let (kv_b, sc_b) = self.page_byte_strides();
         let Some(proto_slot) = self.recr_slots.first() else {
             return Err(RadixKvError::OutOfRecurrentSlots(0));
+        };
+        let exp_qsa_tail_b = if self.any_qsa {
+            proto_slot.qsa_k_tail.byte_len()
+        } else {
+            0
         };
         if snap_page_size != self.page_size
             || snap_attn_layers != self.n_attn_layers
@@ -753,16 +1119,32 @@ impl SwarmStatePool {
             || snap_conv_b != proto_slot.conv_states.byte_len()
             || snap_ple_b != proto_slot.ple_state.byte_len()
             || snap_mtp_h_b != proto_slot.mtp_pending_h.byte_len()
+            || snap_qsa_tail_b != exp_qsa_tail_b
+            || n_kv_pages < n_tokens.div_ceil(self.page_size)
+            || n_mtp_pages < mtp_seq_len.div_ceil(self.page_size)
+            || (self.any_qsa
+                && (snap_qsa_mask != self.qsa_layer_mask()
+                    || snap_kp_b != self.max_kp_bytes_per_page()))
         {
             return Err(RadixKvError::InvalidSnapshot("model/pool geometry mismatch".into()));
         }
 
-        let per_page_bytes = 2 * kv_b + 2 * sc_b;
-        let expected_len = SNAPSHOT_HEADER_LEN
+        let base_page_bytes = 2 * kv_b + 2 * sc_b;
+        let kv_total_bytes: usize = self
+            .kv_layers
+            .iter()
+            .map(|l| n_kv_pages.saturating_mul(base_page_bytes + l.kp_bytes_per_page))
+            .sum();
+        let mtp_page_bytes = base_page_bytes + self.mtp_kv_layer.kp_bytes_per_page;
+        let expected_len = header_len
             .checked_add(n_tokens.saturating_mul(4))
-            .and_then(|x| x.checked_add(n_kv_pages.saturating_mul(self.n_attn_layers).saturating_mul(per_page_bytes)))
-            .and_then(|x| x.checked_add(n_mtp_pages.saturating_mul(per_page_bytes)))
-            .and_then(|x| x.checked_add(snap_gdn_b + snap_conv_b + snap_ple_b + snap_mtp_h_b))
+            .and_then(|x| x.checked_add(kv_total_bytes))
+            .and_then(|x| x.checked_add(n_mtp_pages.saturating_mul(mtp_page_bytes)))
+            .and_then(|x| {
+                x.checked_add(
+                    snap_gdn_b + snap_conv_b + snap_ple_b + snap_mtp_h_b + snap_qsa_tail_b,
+                )
+            })
             .ok_or_else(|| RadixKvError::InvalidSnapshot("size overflow".into()))?;
         if buf.len() != expected_len {
             return Err(RadixKvError::InvalidSnapshot(format!(
@@ -798,62 +1180,74 @@ impl SwarmStatePool {
         }
         let recr_slot = self.acquire_recr_slot()?;
 
-        let mut cur = SNAPSHOT_HEADER_LEN;
+        let mut cur = header_len;
         let mut tokens = Vec::with_capacity(n_tokens);
         for _ in 0..n_tokens {
             tokens.push(u32::from_le_bytes(buf[cur..cur + 4].try_into().unwrap()));
             cur += 4;
         }
 
-        let copy_layer_page_h2d = |layer: &LayerKvGpu, page_id: i32, src: &[u8]| -> Result<(), HipError> {
-            let pid = page_id as usize;
-            unsafe {
-                if kv_b > 0 {
-                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        (layer.k_pages.as_ptr() as *mut u8).add(pid * kv_b) as *mut _,
-                        src.as_ptr() as *const _,
-                        kv_b,
-                        airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
-                        stream.handle,
-                    ))?;
-                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        (layer.v_pages.as_ptr() as *mut u8).add(pid * kv_b) as *mut _,
-                        src.as_ptr().add(kv_b) as *const _,
-                        kv_b,
-                        airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
-                        stream.handle,
-                    ))?;
+        let copy_layer_page_h2d =
+            |layer: &LayerKvGpu, page_id: i32, src: &[u8]| -> Result<(), HipError> {
+                let pid = page_id as usize;
+                let kp_b = layer.kp_bytes_per_page;
+                unsafe {
+                    if kv_b > 0 {
+                        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                            (layer.k_pages.as_ptr() as *mut u8).add(pid * kv_b) as *mut _,
+                            src.as_ptr() as *const _,
+                            kv_b,
+                            airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
+                            stream.handle,
+                        ))?;
+                        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                            (layer.v_pages.as_ptr() as *mut u8).add(pid * kv_b) as *mut _,
+                            src.as_ptr().add(kv_b) as *const _,
+                            kv_b,
+                            airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
+                            stream.handle,
+                        ))?;
+                    }
+                    if sc_b > 0 {
+                        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                            (layer.k_scales.as_ptr() as *mut u8).add(pid * sc_b) as *mut _,
+                            src.as_ptr().add(2 * kv_b) as *const _,
+                            sc_b,
+                            airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
+                            stream.handle,
+                        ))?;
+                        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                            (layer.v_scales.as_ptr() as *mut u8).add(pid * sc_b) as *mut _,
+                            src.as_ptr().add(2 * kv_b + sc_b) as *const _,
+                            sc_b,
+                            airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
+                            stream.handle,
+                        ))?;
+                    }
+                    if kp_b > 0 {
+                        airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
+                            (layer.kpool_pages.as_ptr() as *mut u8).add(pid * kp_b) as *mut _,
+                            src.as_ptr().add(2 * kv_b + 2 * sc_b) as *const _,
+                            kp_b,
+                            airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
+                            stream.handle,
+                        ))?;
+                    }
                 }
-                if sc_b > 0 {
-                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        (layer.k_scales.as_ptr() as *mut u8).add(pid * sc_b) as *mut _,
-                        src.as_ptr().add(2 * kv_b) as *const _,
-                        sc_b,
-                        airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
-                        stream.handle,
-                    ))?;
-                    airig_hip::runtime::check(airig_hip::ffi::hipMemcpyAsync(
-                        (layer.v_scales.as_ptr() as *mut u8).add(pid * sc_b) as *mut _,
-                        src.as_ptr().add(2 * kv_b + sc_b) as *const _,
-                        sc_b,
-                        airig_hip::ffi::HIP_MEMCPY_HOST_TO_DEVICE,
-                        stream.handle,
-                    ))?;
-                }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
 
         let upload_res = (|| -> Result<(), HipError> {
             for layer in &self.kv_layers {
+                let l_page_bytes = base_page_bytes + layer.kp_bytes_per_page;
                 for &pid in &kv_pages {
-                    copy_layer_page_h2d(layer, pid, &buf[cur..cur + per_page_bytes])?;
-                    cur += per_page_bytes;
+                    copy_layer_page_h2d(layer, pid, &buf[cur..cur + l_page_bytes])?;
+                    cur += l_page_bytes;
                 }
             }
             for &pid in &mtp_kv_pages {
-                copy_layer_page_h2d(&self.mtp_kv_layer, pid, &buf[cur..cur + per_page_bytes])?;
-                cur += per_page_bytes;
+                copy_layer_page_h2d(&self.mtp_kv_layer, pid, &buf[cur..cur + mtp_page_bytes])?;
+                cur += mtp_page_bytes;
             }
             let slot = &mut self.recr_slots[recr_slot];
             for (dev_ptr, len) in [
@@ -861,6 +1255,7 @@ impl SwarmStatePool {
                 (slot.conv_states.as_mut_ptr() as *mut u8, snap_conv_b),
                 (slot.ple_state.as_mut_ptr() as *mut u8, snap_ple_b),
                 (slot.mtp_pending_h.as_mut_ptr() as *mut u8, snap_mtp_h_b),
+                (slot.qsa_k_tail.as_mut_ptr() as *mut u8, snap_qsa_tail_b),
             ] {
                 if len > 0 {
                     unsafe {

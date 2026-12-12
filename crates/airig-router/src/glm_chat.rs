@@ -60,11 +60,22 @@ pub fn extract_glm_options(req: &Value, has_grammar: bool) -> GlmPromptOptions {
         .or_else(|| req.pointer("/extra_body/chat_template_kwargs/enable_thinking"))
         .and_then(|v| v.as_bool());
 
+    let explicit_zero_budget = req
+        .get("thinking_budget_tokens")
+        .or_else(|| req.get("thinking_budget"))
+        .or_else(|| req.get("thinking_token_budget"))
+        .or_else(|| req.get("reasoning_budget_tokens"))
+        .or_else(|| req.pointer("/extra_body/thinking_budget_tokens"))
+        .or_else(|| req.pointer("/extra_body/thinking_budget"))
+        .and_then(|v| v.as_i64())
+        == Some(0);
+
     let enable_thinking = if let Some(b) = explicit_think {
         b
     } else if raw_effort
         .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "none" | "off"))
         || has_grammar
+        || explicit_zero_budget
     {
         false
     } else {
@@ -392,6 +403,44 @@ pub fn format_glm5_fork_delta(
         append_glm5_generation_prompt(&mut out, opts.enable_thinking);
     }
     out
+}
+
+/// Format new tail messages after `prev_assistant` for GLM-5 transcript delta caching,
+/// preserving `tool_call_id` ordering when `tail_messages` starts with parallel tool results.
+pub fn format_glm5_tail_messages(
+    prev_assistant: Option<&Value>,
+    tail_messages: &[Value],
+    opts: &GlmPromptOptions,
+    add_generation_prompt: bool,
+) -> String {
+    if let Some(prev) = prev_assistant
+        && prev.get("role").and_then(|v| v.as_str()) == Some("assistant")
+        && tail_messages
+            .first()
+            .and_then(|m| m.get("role"))
+            .and_then(|v| v.as_str())
+            == Some("tool")
+    {
+        let mut prefix_only = String::with_capacity(256);
+        append_glm5_messages_body(std::slice::from_ref(prev), false, &mut prefix_only);
+        let mut combined = Vec::with_capacity(1 + tail_messages.len());
+        combined.push(prev.clone());
+        combined.extend_from_slice(tail_messages);
+        let mut full = String::with_capacity(prefix_only.len() + 1024);
+        append_glm5_messages_body(&combined, opts.clear_thinking, &mut full);
+        let mut out = if let Some(stripped) = full.strip_prefix(&prefix_only) {
+            stripped.to_owned()
+        } else {
+            let mut fallback = String::with_capacity(1024);
+            append_glm5_messages_body(tail_messages, opts.clear_thinking, &mut fallback);
+            fallback
+        };
+        if add_generation_prompt {
+            append_glm5_generation_prompt(&mut out, opts.enable_thinking);
+        }
+        return out;
+    }
+    format_glm5_fork_delta(tail_messages, opts, add_generation_prompt)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

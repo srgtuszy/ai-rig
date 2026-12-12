@@ -1688,7 +1688,8 @@ extern "C" __global__ void qkv_prep_rope_kv_fp8_f32(
     float freq_base,
     float eps,
     int n_tokens,
-    int kv_row_stride
+    int kv_row_stride,
+    int num_pages
 ) {
     int bx = (int)blockIdx.x;
     int t = (int)blockIdx.y;
@@ -1772,15 +1773,19 @@ extern "C" __global__ void qkv_prep_rope_kv_fp8_f32(
 
         float ksc = sh_warp[0];
         float vsc = sh_vmax[0];
-        int slot = page_ids[t] * page_size + page_offs[t];
-        size_t s_idx = (size_t)slot * (size_t)nh_kv + (size_t)kh;
-        if (d == 0) {
-            k_scales[s_idx] = ksc;
-            v_scales[s_idx] = vsc;
+        int pid = page_ids[t];
+        int poff = page_offs[t];
+        if (pid >= 0 && pid < num_pages && poff >= 0 && poff < page_size) {
+            int slot = pid * page_size + poff;
+            size_t s_idx = (size_t)slot * (size_t)nh_kv + (size_t)kh;
+            if (d == 0) {
+                k_scales[s_idx] = ksc;
+                v_scales[s_idx] = vsc;
+            }
+            size_t dst_off = s_idx * (size_t)hd + (size_t)d;
+            k_pages[dst_off] = f32_to_fp8_e4m3(rot / ksc);
+            v_pages[dst_off] = f32_to_fp8_e4m3(v_val / vsc);
         }
-        size_t dst_off = s_idx * (size_t)hd + (size_t)d;
-        k_pages[dst_off] = f32_to_fp8_e4m3(rot / ksc);
-        v_pages[dst_off] = f32_to_fp8_e4m3(v_val / vsc);
     }
 }
 
@@ -6911,7 +6916,8 @@ extern "C" __global__ void argmax_mapped_prob_f32(
         float tot = (lane < n_warps) ? sh_v[lane] : 0.0f;
         tot = warp_reduce_sum(tot);
         if (lane == 0) {
-            out_ids[t] = map_ids ? map_ids[win_i] : win_i;
+            int safe_i = (win_i >= 0 && win_i < vocab_size) ? win_i : 0;
+            out_ids[t] = (vocab_size > 0 && map_ids != nullptr) ? map_ids[safe_i] : safe_i;
             out_probs[t] = (tot > 0.0f) ? (1.0f / tot) : 1.0f;
         }
     }
@@ -8252,28 +8258,48 @@ extern "C" __global__ void kpool_topk_expand_i32(
     }
 
     uint32_t thresh = sh_prefix;
-    // Pass 1: emit all strictly greater pools (`key > thresh`)
-    for (int p = tid; p < n_vis_pools; p += 1024) {
-        uint32_t key = float_to_sortable_u32(sc[p]);
-        if (key > thresh) {
-            int slot = atomicAdd(&sh_out_cnt, 1);
-            if (slot < top_k_pools) {
-                int out_p = slot * 4;
-                int base_pos = p * 4;
-                if (out_p + 3 < max_sel) {
-                    dst[out_p + 0] = base_pos + 0;
-                    dst[out_p + 1] = base_pos + 1;
-                    dst[out_p + 2] = base_pos + 2;
-                    dst[out_p + 3] = base_pos + 3;
-                }
-            }
-        }
-    }
-    __syncthreads();
-
-    // Pass 2: deterministic small-pool-idx gather of remaining tied pools (`key == thresh`)
     int wid = tid >> 5;
     int lane = tid & 31;
+    // Pass 1: deterministic ascending-pool-idx gather of all strictly greater pools (`key > thresh`)
+    for (int base = 0; base < n_vis_pools; base += 1024) {
+        int cur_cnt = sh_out_cnt;
+        if (cur_cnt >= top_k_pools) break;
+        int p = base + tid;
+        bool hit = (p < n_vis_pools) && (float_to_sortable_u32(sc[p]) > thresh);
+        uint32_t mask = (uint32_t)__ballot(hit);
+        int w_cnt = __popc(mask);
+        int w_rank = __popc(mask & ((lane == 0) ? 0u : (0xffffffffu >> (32 - lane))));
+        if (lane == 0) sh_warp_cnt[wid] = w_cnt;
+        __syncthreads();
+
+        if (wid == 0) {
+            int x = sh_warp_cnt[lane];
+            int incl = x;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                int y = __shfl_up(incl, off, 32);
+                if (lane >= off) incl += y;
+            }
+            sh_warp_cnt[lane] = incl - x;
+        }
+        __syncthreads();
+
+        int global_rank = cur_cnt + sh_warp_cnt[wid] + w_rank;
+        if (hit && global_rank < top_k_pools && (global_rank * 4 + 3) < max_sel) {
+            int out_p = global_rank * 4;
+            int base_pos = p * 4;
+            dst[out_p + 0] = base_pos + 0;
+            dst[out_p + 1] = base_pos + 1;
+            dst[out_p + 2] = base_pos + 2;
+            dst[out_p + 3] = base_pos + 3;
+        }
+        if (wid == 31 && lane == 0) {
+            sh_out_cnt = min(top_k_pools, cur_cnt + sh_warp_cnt[31] + w_cnt);
+        }
+        __syncthreads();
+    }
+
+    // Pass 2: deterministic ascending-pool-idx gather of remaining tied pools (`key == thresh`)
     for (int base = 0; base < n_vis_pools; base += 1024) {
         int cur_cnt = sh_out_cnt;
         if (cur_cnt >= top_k_pools) break;
@@ -9080,4 +9106,437 @@ extern "C" __global__ __launch_bounds__(256, 4) void lora_up_add_bf16_f32(
             y_inout[y_idx] = fmaf(scale, acc[ti], y_inout[y_idx]);
         }
     }
+}
+
+// ========================= GROUP H: PAGED QSA SPARSE GQA & TOKEN PENALTIES =========================
+
+__device__ __forceinline__ uint16_t f32_to_bf16_bits(float v) {
+    uint32_t u = __float_as_uint(v);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+// Pool newly completed 4-token raw QSA indexer keys `[4*p .. 4*p+4)` into paged BF16 `kpool_pages [num_pages, 4, 128]`.
+// Grid = (n_new_pools, 1, 1), Block = (128, 1, 1).
+extern "C" __global__ void qsa_pool_paged_bf16(
+    const float* __restrict__ k_raw,      // [nt, 128]
+    const float* __restrict__ k_norm_w,   // [128]
+    const float* __restrict__ tail_in,    // [3, 128] (pre-batch incomplete tail for pos < start_pos)
+    const int32_t* __restrict__ page_ids, // [nt]
+    uint16_t* __restrict__ kpool_pages,   // [num_pages, 4, 128]
+    int p_first,
+    int n_new_pools,
+    int start_pos,
+    int rope_dim,
+    float freq_base,
+    float eps,
+    int num_pages
+) {
+    int p_rel = (int)blockIdx.x;
+    int d = (int)threadIdx.x;
+    if (p_rel >= n_new_pools || d >= 128) return;
+    int p = p_first + p_rel;
+    int base_pos = p * 4;
+
+    float sum = 0.0f;
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        int pos_m = base_pos + m;
+        if (pos_m < start_pos) {
+            sum += tail_in[(size_t)m * 128u + (size_t)d];
+        } else {
+            sum += k_raw[(size_t)(pos_m - start_pos) * 128u + (size_t)d];
+        }
+    }
+    float mean = sum * 0.25f;
+
+    float ss = warp_reduce_sum(mean * mean);
+    __shared__ float sh_warp[4];
+    __shared__ float sh_val[128];
+    int wid = d >> 5;
+    int lane = d & 31;
+    if (lane == 0) sh_warp[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (lane < 4) ? sh_warp[lane] : 0.0f;
+        tot = warp_reduce_sum(tot);
+        if (lane == 0) sh_warp[0] = rsqrtf(tot * (1.0f / 128.0f) + eps);
+    }
+    __syncthreads();
+    sh_val[d] = mean * sh_warp[0] * k_norm_w[d];
+    __syncthreads();
+
+    int half_r = rope_dim >> 1;
+    float out_v = sh_val[d];
+    if (d < half_r) {
+        float theta = (float)base_pos * powf(freq_base, -2.0f * (float)d / (float)rope_dim);
+        float s, c;
+        sincosf(theta, &s, &c);
+        out_v = sh_val[d] * c - sh_val[d + half_r] * s;
+    } else if (d < rope_dim) {
+        int pair = d - half_r;
+        float theta = (float)base_pos * powf(freq_base, -2.0f * (float)pair / (float)rope_dim);
+        float s, c;
+        sincosf(theta, &s, &c);
+        out_v = sh_val[pair] * s + sh_val[d] * c;
+    }
+
+    int tok_rel = (base_pos + 3) - start_pos;
+    if (tok_rel < 0) return;
+    int phys_pg = page_ids[tok_rel];
+    if (phys_pg < 0 || phys_pg >= num_pages) return;
+    int pool_in_pg = p & 3;
+    kpool_pages[((size_t)phys_pg * 4u + (size_t)pool_in_pg) * 128u + (size_t)d] = f32_to_bf16_bits(out_v);
+}
+
+// Save speculative QSA incomplete-tail snapshots (`0..k_snaps`) and update `tail_inout [3, 128]`.
+// Grid = (1, 1, 1), Block = (128, 1, 1).
+extern "C" __global__ void qsa_save_tail_f32(
+    const float* __restrict__ k_raw,      // [nt, 128]
+    float* __restrict__ tail_inout,       // [3, 128]
+    float* __restrict__ snap_out,         // nullable: base + so * snap_slot_stride + layer_slot * 384
+    int snap_slot_stride,
+    int k_snaps,
+    int start_pos,
+    int nt
+) {
+    int d = (int)threadIdx.x;
+    if (d >= 128) return;
+
+    float prev0 = tail_inout[0 * 128 + d];
+    float prev1 = tail_inout[1 * 128 + d];
+    float prev2 = tail_inout[2 * 128 + d];
+
+    if (snap_out != nullptr && k_snaps > 0) {
+        for (int s = 0; s < k_snaps; ++s) {
+            int snap_end = start_pos + 1 + s;
+            int snap_rem = snap_end & 3;
+            int blk_start = snap_end & ~3;
+            float* dst = snap_out + (size_t)s * (size_t)snap_slot_stride;
+            #pragma unroll
+            for (int m = 0; m < 3; ++m) {
+                float val = 0.0f;
+                if (m < snap_rem) {
+                    int pos_m = blk_start + m;
+                    if (pos_m < start_pos) {
+                        val = (m == 0) ? prev0 : ((m == 1) ? prev1 : prev2);
+                    } else {
+                        val = k_raw[(size_t)(pos_m - start_pos) * 128u + (size_t)d];
+                    }
+                }
+                dst[(size_t)m * 128u + (size_t)d] = val;
+            }
+        }
+    }
+
+    int end_pos = start_pos + nt;
+    int rem = end_pos & 3;
+    int blk_start = end_pos & ~3;
+    #pragma unroll
+    for (int m = 0; m < 3; ++m) {
+        if (m < rem) {
+            int pos_m = blk_start + m;
+            if (pos_m >= start_pos) {
+                tail_inout[(size_t)m * 128u + (size_t)d] = k_raw[(size_t)(pos_m - start_pos) * 128u + (size_t)d];
+            }
+        }
+    }
+}
+
+// RMSNorm + NeoX half-RoPE in-place on QSA indexer queries `iq [nt, n_idx_h, 128]`.
+// Grid = (n_idx_h, nt, 1), Block = (128, 1, 1).
+extern "C" __global__ void qsa_prep_iq_rope_f32(
+    float* __restrict__ iq,               // [nt, n_idx_h, 128]
+    const float* __restrict__ q_norm_w,   // [128]
+    const int32_t* __restrict__ pos_ids,  // [nt]
+    int n_idx_h,
+    int rope_dim,
+    float freq_base,
+    float eps,
+    int nt
+) {
+    int h = (int)blockIdx.x;
+    int t = (int)blockIdx.y;
+    int d = (int)threadIdx.x;
+    if (h >= n_idx_h || t >= nt || d >= 128) return;
+
+    float* row = iq + ((size_t)t * (size_t)n_idx_h + (size_t)h) * 128u;
+    float v = row[d];
+    float ss = warp_reduce_sum(v * v);
+
+    __shared__ float sh_warp[4];
+    __shared__ float sh_val[128];
+    int wid = d >> 5;
+    int lane = d & 31;
+    if (lane == 0) sh_warp[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (lane < 4) ? sh_warp[lane] : 0.0f;
+        tot = warp_reduce_sum(tot);
+        if (lane == 0) sh_warp[0] = rsqrtf(tot * (1.0f / 128.0f) + eps);
+    }
+    __syncthreads();
+    sh_val[d] = v * sh_warp[0] * q_norm_w[d];
+    __syncthreads();
+
+    float pos = (float)pos_ids[t];
+    int half_r = rope_dim >> 1;
+    float out_v = sh_val[d];
+    if (d < half_r) {
+        float theta = pos * powf(freq_base, -2.0f * (float)d / (float)rope_dim);
+        float s, c;
+        sincosf(theta, &s, &c);
+        out_v = sh_val[d] * c - sh_val[d + half_r] * s;
+    } else if (d < rope_dim) {
+        int pair = d - half_r;
+        float theta = pos * powf(freq_base, -2.0f * (float)pair / (float)rope_dim);
+        float s, c;
+        sincosf(theta, &s, &c);
+        out_v = sh_val[pair] * s + sh_val[d] * c;
+    }
+    row[d] = out_v;
+}
+
+// Unweighted 4-head ReLU QSA scorer over paged BF16 `kpool_pages [num_pages, 4, 128]`.
+// Grid = (ceil(max_vis_pools / 4), nt, 1), Block = (128, 1, 1).
+extern "C" __global__ void qsa_kpool_score_f32(
+    const float* __restrict__ iq,             // [nt, n_idx_h, 128]
+    const uint16_t* __restrict__ kpool_pages, // [num_pages, 4, 128]
+    const int32_t* __restrict__ block_table,  // [max_pages]
+    float* __restrict__ scores_out,           // [nt, score_stride]
+    int score_stride,
+    int n_idx_h,
+    int start_pos,
+    int nt,
+    int num_pages
+) {
+    int t = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int p = (int)blockIdx.x * 4 + wid;
+    if (t >= nt) return;
+
+    int causal_len = start_pos + t + 1;
+    int n_vis_pools = causal_len >> 2;
+    if (p >= n_vis_pools) return;
+
+    int pg_idx = p >> 2;
+    int pool_in_pg = p & 3;
+    int phys_pg = block_table[pg_idx];
+    if (phys_pg < 0 || phys_pg >= num_pages) {
+        if (lane == 0) {
+            scores_out[(size_t)t * (size_t)score_stride + (size_t)p] = -1e30f;
+        }
+        return;
+    }
+    const uint2* kp_u2 = (const uint2*)(kpool_pages + ((size_t)phys_pg * 4u + (size_t)pool_in_pg) * 128u);
+    uint2 h4 = kp_u2[lane];
+    float k0 = __uint_as_float((h4.x & 0xffffu) << 16);
+    float k1 = __uint_as_float(h4.x & 0xffff0000u);
+    float k2 = __uint_as_float((h4.y & 0xffffu) << 16);
+    float k3 = __uint_as_float(h4.y & 0xffff0000u);
+
+    const float* iq_t = iq + (size_t)t * (size_t)n_idx_h * 128u;
+    float total_score = 0.0f;
+    for (int h = 0; h < n_idx_h; ++h) {
+        float4 q4 = ((const float4*)(iq_t + (size_t)h * 128u))[lane];
+        float dot = warp_reduce_sum(k0 * q4.x + k1 * q4.y + k2 * q4.z + k3 * q4.w);
+        if (lane == 0 && dot > 0.0f) {
+            total_score += dot;
+        }
+    }
+    if (lane == 0) {
+        scores_out[(size_t)t * (size_t)score_stride + (size_t)p] = total_score;
+    }
+}
+
+// RDNA4 gfx1201 GQA-8/12 Sparse Split-KV Flash-Decoding / Long-Context Prefill kernel (`DKQ = 256`, `page_size = 16`).
+// Attends strictly over QSA selected token indices `sel_indices [n_tokens_q, max_sel]` (`sel_counts [n_tokens_q]`),
+// cooperatively loading 16 selected FP8 KV entries per tile into 8 KB LDS across all GQA query heads sharing `kh`.
+// Grid = (num_splits, n_head_kv * n_tokens_q, 1), Block = (gqa * 32, 1, 1).
+extern "C" __global__ void __launch_bounds__(384, 2) attn_gqa_sparse_split_fp8_gfx12(
+    const float* __restrict__ q,              // [n_tokens_q, n_head, 256]
+    const uint8_t* __restrict__ k_pages,
+    const uint8_t* __restrict__ v_pages,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ sel_indices,  // [n_tokens_q, max_sel]
+    const int32_t* __restrict__ sel_counts,   // [n_tokens_q]
+    int max_sel,
+    int seq_len,
+    int n_head,
+    int n_head_kv,
+    float kq_scale,
+    int n_tokens_q,
+    int items_per_split,
+    int num_splits,
+    int num_pages,
+    float* __restrict__ partial_acc,          // [num_splits, n_tokens_q, n_head, 256]
+    float* __restrict__ partial_ml,           // [num_splits, n_tokens_q, n_head, 2]
+    float* __restrict__ out                   // [n_tokens_q, n_head, 256]
+) {
+    int split_idx = (int)blockIdx.x;
+    int combo = (int)blockIdx.y;
+    int kh = combo % n_head_kv;
+    int t = combo / n_head_kv;
+    int tid = (int)threadIdx.x;
+    int gqa = n_head / n_head_kv;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    if (wid >= gqa || t >= n_tokens_q) return;
+    int qh = kh * gqa + wid;
+    int d_base = lane * 8;
+
+    int sel_cnt = min(max_sel, sel_counts[t]);
+    int s_start = split_idx * items_per_split;
+    int s_end = min(sel_cnt, s_start + items_per_split);
+
+    if (s_start >= s_end) {
+        if (num_splits == 1) {
+            float* out_ptr = out + ((size_t)t * (size_t)n_head + (size_t)qh) * 256u + d_base;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                out_ptr[i] = 0.0f;
+            }
+        } else if (lane == 0) {
+            size_t base_idx = ((size_t)split_idx * (size_t)n_tokens_q + (size_t)t) * (size_t)n_head + (size_t)qh;
+            partial_ml[base_idx * 2u + 0u] = -1e30f;
+            partial_ml[base_idx * 2u + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    const float* q_ptr = q + ((size_t)t * (size_t)n_head + (size_t)qh) * 256u + d_base;
+    float q_reg[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        q_reg[i] = q_ptr[i];
+    }
+
+    __shared__ __align__(16) uint8_t sh_k[16 * 256];
+    __shared__ __align__(16) uint8_t sh_v[16 * 256];
+    __shared__ float sh_ksc[16];
+    __shared__ float sh_vsc[16];
+
+    int block_threads = gqa * 32;
+    const int32_t* sel_row = sel_indices + (size_t)t * (size_t)max_sel;
+
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+    float acc_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int base = s_start; base < s_end; base += 16) {
+        int tile_toks = min(16, s_end - base);
+        int load_vecs = tile_toks * 16;
+        for (int idx = tid; idx < load_vecs; idx += block_threads) {
+            int tt = idx >> 4;
+            int c16 = (idx & 15) << 4;
+            int lds_off = (tt << 8) + c16;
+            int pos = sel_row[base + tt];
+            int phys_pg = (pos >= 0 && pos < seq_len) ? block_table[pos >> 4] : -1;
+            if (phys_pg >= 0 && phys_pg < num_pages) {
+                int off_in_pg = pos & 15;
+                size_t s_idx = ((size_t)phys_pg * 16u + (size_t)off_in_pg) * (size_t)n_head_kv + (size_t)kh;
+                size_t g_off = s_idx * 256u + (size_t)c16;
+                *(uint4*)(sh_k + lds_off) = *(const uint4*)(k_pages + g_off);
+                *(uint4*)(sh_v + lds_off) = *(const uint4*)(v_pages + g_off);
+                if ((idx & 15) == 0) {
+                    sh_ksc[tt] = k_scales[s_idx];
+                    sh_vsc[tt] = v_scales[s_idx];
+                }
+            } else {
+                *(uint4*)(sh_k + lds_off) = make_uint4(0u, 0u, 0u, 0u);
+                *(uint4*)(sh_v + lds_off) = make_uint4(0u, 0u, 0u, 0u);
+                if ((idx & 15) == 0) {
+                    sh_ksc[tt] = 0.0f;
+                    sh_vsc[tt] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int j = 0; j < tile_toks; ++j) {
+            float ksc = sh_ksc[j];
+            float vsc = sh_vsc[j];
+            int j_off = (j << 8) + d_base;
+            uint64_t k8 = *(const uint64_t*)(sh_k + j_off);
+            uint64_t v8 = *(const uint64_t*)(sh_v + j_off);
+            float kf8[8], vf8[8];
+            fp8x8_e4m3_to_f32(k8, kf8);
+            fp8x8_e4m3_to_f32(v8, vf8);
+
+            float dot_part = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                dot_part += q_reg[i] * kf8[i];
+            }
+            float score = warp_reduce_sum(dot_part) * (ksc * kq_scale);
+            float m_new = fmaxf(m_run, score);
+            float alpha = expf(m_run - m_new);
+            float prob = expf(score - m_new);
+            l_run = l_run * alpha + prob;
+            m_run = m_new;
+
+            float pv = prob * vsc;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc_reg[i] = acc_reg[i] * alpha + pv * vf8[i];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (num_splits == 1) {
+        float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        float* out_ptr = out + ((size_t)t * (size_t)n_head + (size_t)qh) * 256u + d_base;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            out_ptr[i] = acc_reg[i] * inv_l;
+        }
+    } else {
+        size_t base_idx = ((size_t)split_idx * (size_t)n_tokens_q + (size_t)t) * (size_t)n_head + (size_t)qh;
+        float* p_acc = partial_acc + base_idx * 256u + d_base;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            p_acc[i] = acc_reg[i];
+        }
+        if (lane == 0) {
+            partial_ml[base_idx * 2u + 0u] = m_run;
+            partial_ml[base_idx * 2u + 1u] = l_run;
+        }
+    }
+}
+
+// Apply repetition, presence, and frequency penalties to `logits [nt, vocab_size]` over unique `(pen_ids, pen_counts)`.
+// Grid = (ceil(n_pen / 256), nt, 1), Block = (256, 1, 1).
+extern "C" __global__ void apply_token_penalties_f32(
+    float* __restrict__ logits,
+    const uint32_t* __restrict__ pen_ids,
+    const uint32_t* __restrict__ pen_counts,
+    int n_pen,
+    int vocab_size,
+    int nt,
+    float rep_penalty,
+    float pres_penalty,
+    float freq_penalty
+) {
+    int idx = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    int t = (int)blockIdx.y;
+    if (idx >= n_pen || t >= nt) return;
+
+    uint32_t tok = pen_ids[idx];
+    uint32_t cnt = pen_counts[idx];
+    if (tok >= (uint32_t)vocab_size || cnt == 0u) return;
+
+    size_t off = (size_t)t * (size_t)vocab_size + (size_t)tok;
+    float v = logits[off];
+    if (!isfinite(v) || v <= -1e29f) return;
+
+    if (rep_penalty > 0.0f && rep_penalty != 1.0f) {
+        v = (v > 0.0f) ? (v / rep_penalty) : (v * rep_penalty);
+    }
+    v -= pres_penalty + freq_penalty * (float)cnt;
+    logits[off] = v;
 }

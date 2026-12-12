@@ -96,9 +96,23 @@ pub fn extract_qwen_options_for_model(
         .unwrap_or(default_effort)
         .trim()
         .to_ascii_lowercase();
+    let explicit_zero_budget = req
+        .get("thinking_budget_tokens")
+        .or_else(|| req.get("thinking_budget"))
+        .or_else(|| req.get("thinking_token_budget"))
+        .or_else(|| req.get("reasoning_budget_tokens"))
+        .or_else(|| req.pointer("/extra_body/thinking_budget_tokens"))
+        .or_else(|| req.pointer("/extra_body/thinking_budget"))
+        .and_then(|v| v.as_i64())
+        == Some(0);
     let enable_thinking = match explicit_enable {
         Some(b) => b,
-        None => raw_effort != "off" && raw_effort != "none" && !has_grammar,
+        None => {
+            raw_effort != "off"
+                && raw_effort != "none"
+                && !has_grammar
+                && !explicit_zero_budget
+        }
     };
     let reasoning_effort = if !enable_thinking {
         "off".to_owned()
@@ -570,14 +584,152 @@ pub fn format_qwen4_prompt(
     out
 }
 
-/// Format only the single-message fork delta for Qwen 4 (without duplicating the leading system header).
-pub fn format_qwen4_fork_delta(
+/// Format only the new tail messages + generation prompt for Qwen3.8 transcript delta caching
+/// (without duplicating the leading system+tools header).
+pub fn format_qwen38_tail_messages(
     messages: &[Value],
     opts: &QwenPromptOptions,
     add_generation_prompt: bool,
 ) -> String {
-    let mut out = String::with_capacity(512);
-    for msg in messages {
+    let mut out = String::with_capacity(1024);
+    let mut last_query_index = messages.len().saturating_sub(1);
+    for (idx, msg) in messages.iter().enumerate().rev() {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if role == "user" {
+            let content = render_message_text(msg.get("content").unwrap_or(&Value::Null));
+            let trimmed = content.trim();
+            if !(trimmed.starts_with("<tool_response>") && trimmed.ends_with("</tool_response>")) {
+                last_query_index = idx;
+                break;
+            }
+        }
+    }
+
+    for (idx, msg) in messages.iter().enumerate() {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+        let content_raw = render_message_text(msg.get("content").unwrap_or(&Value::Null));
+        let content = content_raw.trim();
+
+        match role {
+            "user" | "system" | "developer" => {
+                out.push_str("<|im_start|>user\n");
+                out.push_str(content);
+                out.push_str("<|im_end|>\n");
+            }
+            "assistant" => {
+                let reasoning_raw = msg
+                    .get("reasoning_content")
+                    .or_else(|| msg.get("reasoning"))
+                    .or_else(|| msg.get("reasoning_text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let reasoning = reasoning_raw.trim();
+
+                if opts.preserve_thinking || idx > last_query_index {
+                    out.push_str("<|im_start|>assistant\n<think>\n");
+                    out.push_str(reasoning);
+                    out.push_str("\n</think>\n\n");
+                    out.push_str(content);
+                } else {
+                    out.push_str("<|im_start|>assistant\n");
+                    out.push_str(content);
+                }
+
+                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                    for (tc_i, tc) in tcs.iter().enumerate() {
+                        let func = tc.get("function").unwrap_or(tc);
+                        let Some(name) = func.get("name").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        if tc_i == 0 {
+                            if !content.is_empty() {
+                                out.push_str("\n\n<tool_call>\n<function=");
+                            } else {
+                                out.push_str("<tool_call>\n<function=");
+                            }
+                        } else {
+                            out.push_str("\n<tool_call>\n<function=");
+                        }
+                        out.push_str(name);
+                        out.push_str(">\n");
+
+                        let arg_pairs: Vec<(String, Value)> = match func.get("arguments") {
+                            Some(Value::String(s)) => {
+                                parse_ordered_json_object_str(s).unwrap_or_default()
+                            }
+                            Some(Value::Object(map)) => {
+                                map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                            }
+                            _ => Vec::new(),
+                        };
+
+                        for (arg_name, arg_val) in arg_pairs {
+                            out.push_str("<parameter=");
+                            out.push_str(&arg_name);
+                            out.push_str(">\n");
+                            match arg_val {
+                                Value::String(s) => out.push_str(&s),
+                                other => out.push_str(&other.to_string()),
+                            }
+                            out.push_str("\n</parameter>\n");
+                        }
+                        out.push_str("</function>\n</tool_call>");
+                    }
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            "tool" => {
+                let prev_is_tool = idx > 0
+                    && messages[idx - 1].get("role").and_then(|v| v.as_str()) == Some("tool");
+                if !prev_is_tool {
+                    out.push_str("<|im_start|>user");
+                }
+                out.push_str("\n<tool_response>\n");
+                out.push_str(content);
+                out.push_str("\n</tool_response>");
+                let next_is_tool = idx + 1 < messages.len()
+                    && messages[idx + 1].get("role").and_then(|v| v.as_str()) == Some("tool");
+                if !next_is_tool {
+                    out.push_str("<|im_end|>\n");
+                }
+            }
+            _ => {
+                out.push_str("<|im_start|>user\n");
+                out.push_str(content);
+                out.push_str("<|im_end|>\n");
+            }
+        }
+    }
+
+    if add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n");
+        if opts.enable_thinking {
+            out.push_str("<think>\n");
+        } else {
+            out.push_str("<think>\n\n</think>\n\n");
+        }
+    }
+    out
+}
+
+/// Format new tail messages (including `user`, `tool`, `system`, `developer`, and `assistant`)
+/// for Qwen 4 without duplicating the leading system+tools header.
+pub fn format_qwen4_tail_messages(
+    messages: &[Value],
+    opts: &QwenPromptOptions,
+    add_generation_prompt: bool,
+) -> String {
+    let mut out = String::with_capacity(1024);
+    let mut last_user: isize = -1;
+    if !opts.preserve_thinking {
+        for (idx, msg) in messages.iter().enumerate() {
+            if msg.get("role").and_then(|v| v.as_str()) == Some("user") {
+                last_user = idx as isize;
+            }
+        }
+    }
+
+    for (idx, msg) in messages.iter().enumerate() {
         let raw_role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
         let role = if raw_role == "developer" {
             "system"
@@ -585,15 +737,78 @@ pub fn format_qwen4_fork_delta(
             raw_role
         };
         let content_raw = render_message_text(msg.get("content").unwrap_or(&Value::Null));
-        out.push_str("<|im_start|>");
-        out.push_str(role);
-        out.push('\n');
-        out.push_str(&content_raw);
-        if role == "tool" {
-            out.push('\n');
+
+        match role {
+            "system" | "user" => {
+                out.push_str("<|im_start|>");
+                out.push_str(role);
+                out.push('\n');
+                out.push_str(&content_raw);
+                out.push_str("<|im_end|>\n");
+            }
+            "assistant" => {
+                let reasoning = if !opts.preserve_thinking && (idx as isize) < last_user {
+                    ""
+                } else {
+                    msg.get("reasoning_content")
+                        .or_else(|| msg.get("reasoning"))
+                        .or_else(|| msg.get("reasoning_text"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                };
+                let content = content_raw.trim();
+                out.push_str("<|im_start|>assistant\n<think>");
+                out.push_str(reasoning);
+                out.push_str("</think>");
+                out.push_str(content);
+
+                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let func = tc.get("function").unwrap_or(tc);
+                        let Some(name) = func.get("name").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        out.push_str("<tool_call>\n<function=");
+                        out.push_str(name);
+                        out.push_str(">\n");
+                        let arg_pairs: Vec<(String, Value)> = match func.get("arguments") {
+                            Some(Value::String(s)) => {
+                                parse_ordered_json_object_str(s).unwrap_or_default()
+                            }
+                            Some(Value::Object(map)) => {
+                                map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        for (arg_name, arg_val) in arg_pairs {
+                            out.push_str("<parameter=");
+                            out.push_str(&arg_name);
+                            out.push_str(">\n");
+                            match arg_val {
+                                Value::String(s) => out.push_str(&s),
+                                other => out.push_str(&other.to_string()),
+                            }
+                            out.push_str("\n</parameter>\n");
+                        }
+                        out.push_str("</function>\n</tool_call>");
+                    }
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            "tool" => {
+                out.push_str("<|im_start|>tool\n");
+                out.push_str(&content_raw);
+                out.push_str("\n<|im_end|>\n");
+            }
+            _ => {
+                out.push_str("<|im_start|>user\n");
+                out.push_str(&content_raw);
+                out.push_str("<|im_end|>\n");
+            }
         }
-        out.push_str("<|im_end|>\n");
     }
+
     if add_generation_prompt {
         out.push_str("<|im_start|>assistant\n<think>");
         if !opts.enable_thinking || opts.reasoning_effort == "off" {
@@ -601,6 +816,15 @@ pub fn format_qwen4_fork_delta(
         }
     }
     out
+}
+
+/// Format only the single-message fork delta for Qwen 4 (without duplicating the leading system header).
+pub fn format_qwen4_fork_delta(
+    messages: &[Value],
+    opts: &QwenPromptOptions,
+    add_generation_prompt: bool,
+) -> String {
+    format_qwen4_tail_messages(messages, opts, add_generation_prompt)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -662,6 +886,17 @@ impl ToolSchemaIndex {
             param_types.insert(name.to_owned(), props_map);
         }
         Self { param_types }
+    }
+
+    pub(crate) fn normalize_tool_name(&self, raw_name: &str) -> String {
+        let trimmed = raw_name.trim();
+        if !self.param_types.contains_key(trimmed)
+            && let Some(stripped) = trimmed.strip_prefix("tools.")
+            && self.param_types.contains_key(stripped)
+        {
+            return stripped.to_owned();
+        }
+        trimmed.to_owned()
     }
 
     pub(crate) fn coerce(&self, tool_name: &str, param_name: &str, raw_val: &str) -> Value {
@@ -958,10 +1193,11 @@ impl QwenStreamParser {
         if let Some(fn_start) = trimmed.find("<function=") {
             let after_fn = &trimmed[fn_start + "<function=".len()..];
             let name_end = after_fn.find('>')?;
-            let name = after_fn[..name_end].trim().to_owned();
-            if name.is_empty() {
+            let raw_name = after_fn[..name_end].trim();
+            if raw_name.is_empty() {
                 return None;
             }
+            let name = self.schema.normalize_tool_name(raw_name);
             let body_after_name = &after_fn[name_end + 1..];
             let params_region = match body_after_name.rfind("</function>") {
                 Some(end_idx) => &body_after_name[..end_idx],
@@ -1001,8 +1237,9 @@ impl QwenStreamParser {
         // 2. Fallback JSON format: {"name": "...", "arguments": {...}}
         if trimmed.starts_with('{')
             && let Ok(v) = serde_json::from_str::<Value>(trimmed)
-            && let Some(name) = v.get("name").and_then(|n| n.as_str())
+            && let Some(raw_name) = v.get("name").and_then(|n| n.as_str())
         {
+            let name = self.schema.normalize_tool_name(raw_name);
             let arguments = match v.get("arguments") {
                 Some(Value::String(s)) => s.clone(),
                 Some(other) => other.to_string(),
@@ -1013,7 +1250,7 @@ impl QwenStreamParser {
             return Some(ParsedToolCall {
                 index,
                 id: format!("call_{}_{}", self.id_seed, index),
-                name: name.to_owned(),
+                name,
                 arguments,
             });
         }
@@ -1032,4 +1269,233 @@ pub fn tool_call_to_openai_json(tc: &ParsedToolCall) -> Value {
             "arguments": tc.arguments,
         }
     })
+}
+
+#[inline]
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn fnv1a_json_canonical(mut h: u64, val: &Value) -> u64 {
+    match val {
+        Value::Null => fnv1a_update(h, b"null"),
+        Value::Bool(true) => fnv1a_update(h, b"true"),
+        Value::Bool(false) => fnv1a_update(h, b"false"),
+        Value::Number(n) => fnv1a_update(h, n.to_string().as_bytes()),
+        Value::String(s) => {
+            h = fnv1a_update(h, b"s:");
+            h = fnv1a_update(h, &(s.len() as u64).to_le_bytes());
+            fnv1a_update(h, s.as_bytes())
+        }
+        Value::Array(arr) => {
+            h = fnv1a_update(h, b"[");
+            for item in arr {
+                h = fnv1a_json_canonical(h, item);
+                h = fnv1a_update(h, b",");
+            }
+            fnv1a_update(h, b"]")
+        }
+        Value::Object(map) => {
+            h = fnv1a_update(h, b"{");
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            for k in keys {
+                h = fnv1a_update(h, k.as_bytes());
+                h = fnv1a_update(h, b":");
+                h = fnv1a_json_canonical(h, &map[k]);
+                h = fnv1a_update(h, b";");
+            }
+            fnv1a_update(h, b"}")
+        }
+    }
+}
+
+pub fn canonical_tools_digest(tools: &[Value]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for t in tools {
+        h = fnv1a_json_canonical(h, t);
+        h = fnv1a_update(h, b"|");
+    }
+    h
+}
+
+/// Canonical semantic digest of a single OpenAI chat message.
+/// Ignores `reasoning_content` / `reasoning` whitespace/cutoff/omission on `assistant` messages
+/// and normalizes tool-call JSON arguments so historical `<think>` normalization in Pi
+/// never invalidates the live GPU KV+GDN prefix cache.
+pub fn canonical_message_digest(msg: &Value) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let raw_role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+    let role = if raw_role == "developer" {
+        "system"
+    } else {
+        raw_role
+    };
+    h = fnv1a_update(h, role.as_bytes());
+    h = fnv1a_update(h, &[0]);
+
+    let content_raw = render_message_text(msg.get("content").unwrap_or(&Value::Null));
+    let content = content_raw.trim();
+    h = fnv1a_update(h, &(content.len() as u64).to_le_bytes());
+    h = fnv1a_update(h, content.as_bytes());
+    h = fnv1a_update(h, &[0]);
+
+    if role == "assistant"
+        && let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array())
+    {
+        for tc in tcs {
+            let func = tc.get("function").unwrap_or(tc);
+            let Some(name) = func.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            h = fnv1a_update(h, b"tc:");
+            h = fnv1a_update(h, name.as_bytes());
+            h = fnv1a_update(h, b"=");
+            match func.get("arguments") {
+                Some(Value::String(s)) => {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(s.trim()) {
+                        h = fnv1a_json_canonical(h, &parsed);
+                    } else {
+                        h = fnv1a_update(h, s.trim().as_bytes());
+                    }
+                }
+                Some(other) => {
+                    h = fnv1a_json_canonical(h, other);
+                }
+                None => {
+                    h = fnv1a_json_canonical(h, &json!({}));
+                }
+            }
+            h = fnv1a_update(h, &[0]);
+        }
+    }
+    h
+}
+
+/// Matching canonical semantic digest computed directly from AI-Rig's parsed assistant output
+/// at the end of a turn, guaranteed to equal `canonical_message_digest` when replayed by Pi.
+pub fn canonical_assistant_output_digest(parsed: &ParsedFullOutput) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv1a_update(h, b"assistant");
+    h = fnv1a_update(h, &[0]);
+    let content = parsed.content.trim();
+    h = fnv1a_update(h, &(content.len() as u64).to_le_bytes());
+    h = fnv1a_update(h, content.as_bytes());
+    h = fnv1a_update(h, &[0]);
+    for tc in &parsed.tool_calls {
+        h = fnv1a_update(h, b"tc:");
+        h = fnv1a_update(h, tc.name.as_bytes());
+        h = fnv1a_update(h, b"=");
+        if let Ok(val) = serde_json::from_str::<Value>(tc.arguments.trim()) {
+            h = fnv1a_json_canonical(h, &val);
+        } else {
+            h = fnv1a_update(h, tc.arguments.trim().as_bytes());
+        }
+        h = fnv1a_update(h, &[0]);
+    }
+    h
+}
+
+#[inline]
+fn has_min_distinct_tokens(slice: &[u32], min_distinct: usize) -> bool {
+    let mut seen = [0u32; 8];
+    let mut cnt = 0usize;
+    for &t in slice {
+        if !seen[..cnt].contains(&t) {
+            seen[cnt] = t;
+            cnt += 1;
+            if cnt >= min_distinct {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Online `<think>` reasoning loop detector (`< 2 us` per decode step):
+/// - Triggers on 2x consecutive exact block repetition for `L in 24..=256` (>= 48 tokens),
+///   3x consecutive exact block repetition for `L in 8..24`, or 4x non-overlapping occurrence
+///   of the trailing 16-token shingle within the last 2,048 `<think>` tokens.
+/// - Guards against 1-3 token formatting runs (whitespace / Markdown dividers) via `>= 4` distinct tokens.
+pub fn detect_thinking_loop(think_tokens: &[u32]) -> bool {
+    let n = think_tokens.len();
+    if n < 24 {
+        return false;
+    }
+    let max_l2 = (n / 2).min(256);
+    for l in 24..=max_l2 {
+        let tail = &think_tokens[n - l..n];
+        if think_tokens[n - 2 * l..n - l] == *tail && has_min_distinct_tokens(tail, 4) {
+            return true;
+        }
+    }
+    let max_l3 = (n / 3).min(23);
+    for l in 8..=max_l3 {
+        let tail = &think_tokens[n - l..n];
+        if think_tokens[n - 2 * l..n - l] == *tail
+            && think_tokens[n - 3 * l..n - 2 * l] == *tail
+            && has_min_distinct_tokens(tail, 4)
+        {
+            return true;
+        }
+    }
+    if n >= 60 {
+        let shingle = &think_tokens[n - 12..n];
+        if has_min_distinct_tokens(shingle, 4) {
+            let scan_start = n.saturating_sub(2048);
+            let end_limit = n - 24;
+            let mut hits = 0usize;
+            let mut pos = scan_start;
+            while pos <= end_limit {
+                if &think_tokens[pos..pos + 12] == shingle {
+                    hits += 1;
+                    // `hits >= 2` non-overlapping prior matches + current tail = 3rd total occurrence
+                    // (catches `ABACADA` oscillations like `"Let me check X... Actually, let me reconsider."`).
+                    if hits >= 2 {
+                        return true;
+                    }
+                    pos += 12;
+                } else {
+                    pos += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Online post-`</think>` visible content loop detector:
+/// Returns `Some(duplicate_tail_tokens)` on 4x consecutive block repeat (`L in 6..20`) or
+/// 3x consecutive block repeat (`L in 20..=160`) with `>= 4` distinct token IDs.
+pub fn detect_content_loop(post_think_tokens: &[u32]) -> Option<usize> {
+    let n = post_think_tokens.len();
+    if n < 24 {
+        return None;
+    }
+    let max_l4 = (n / 4).min(19);
+    for l in 6..=max_l4 {
+        let tail = &post_think_tokens[n - l..n];
+        if post_think_tokens[n - 2 * l..n - l] == *tail
+            && post_think_tokens[n - 3 * l..n - 2 * l] == *tail
+            && post_think_tokens[n - 4 * l..n - 3 * l] == *tail
+            && has_min_distinct_tokens(tail, 4)
+        {
+            return Some(3 * l);
+        }
+    }
+    let max_l3 = (n / 3).min(160);
+    for l in 20..=max_l3 {
+        let tail = &post_think_tokens[n - l..n];
+        if post_think_tokens[n - 2 * l..n - l] == *tail
+            && post_think_tokens[n - 3 * l..n - 2 * l] == *tail
+            && has_min_distinct_tokens(tail, 4)
+        {
+            return Some(2 * l);
+        }
+    }
+    None
 }

@@ -431,7 +431,11 @@ impl HeadOutMode {
         if has_grammar {
             Self::FullLogits
         } else if temperature > 0.0 {
-            let k = top_k.max(1);
+            let k = if top_k == 0 {
+                airig_hip::ops::TOPK_LOGITS_MAX_K
+            } else {
+                top_k
+            };
             if k <= airig_hip::ops::TOPK_LOGITS_MAX_K
                 && vocab_size <= airig_hip::ops::TOPK_LOGITS_MAX_VOCAB
             {
@@ -495,6 +499,8 @@ struct GlmScratch {
     argmax_out: DeviceBuffer<i32>,
     d_topk_ids: DeviceBuffer<i32>,
     d_topk_vals: DeviceBuffer<f32>,
+    d_pen_ids: DeviceBuffer<u32>,
+    d_pen_cnts: DeviceBuffer<u32>,
     h_top_idx: PinnedHostBuffer<i32>,
     h_top_wts: PinnedHostBuffer<f32>,
     h_cur: PinnedHostBuffer<f32>,
@@ -506,6 +512,8 @@ struct GlmScratch {
     h_topk_ids: PinnedHostBuffer<i32>,
     h_topk_vals: PinnedHostBuffer<f32>,
     h_logits: PinnedHostBuffer<f32>,
+    h_pen_ids: PinnedHostBuffer<u32>,
+    h_pen_cnts: PinnedHostBuffer<u32>,
 }
 
 impl GlmScratch {
@@ -606,6 +614,8 @@ impl GlmScratch {
             argmax_out: DeviceBuffer::alloc(max_out_logits)?,
             d_topk_ids: DeviceBuffer::alloc(max_out_logits * airig_hip::ops::TOPK_LOGITS_MAX_K)?,
             d_topk_vals: DeviceBuffer::alloc(max_out_logits * airig_hip::ops::TOPK_LOGITS_MAX_K)?,
+            d_pen_ids: DeviceBuffer::alloc(max_out_logits * 1024)?,
+            d_pen_cnts: DeviceBuffer::alloc(max_out_logits * 1024)?,
             h_top_idx: PinnedHostBuffer::alloc(max_t * hp.expert_used_count)?,
             h_top_wts: PinnedHostBuffer::alloc(max_t * hp.expert_used_count)?,
             h_cur: PinnedHostBuffer::alloc(max_t * hp.n_embd)?,
@@ -626,6 +636,8 @@ impl GlmScratch {
             h_topk_ids: PinnedHostBuffer::alloc(max_out_logits * airig_hip::ops::TOPK_LOGITS_MAX_K)?,
             h_topk_vals: PinnedHostBuffer::alloc(max_out_logits * airig_hip::ops::TOPK_LOGITS_MAX_K)?,
             h_logits: PinnedHostBuffer::alloc(max_out_logits * hp.vocab_size)?,
+            h_pen_ids: PinnedHostBuffer::alloc(max_out_logits * 1024)?,
+            h_pen_cnts: PinnedHostBuffer::alloc(max_out_logits * 1024)?,
         })
     }
 
@@ -1749,6 +1761,10 @@ impl Glm5NextEngine {
         }
     }
 
+    pub fn max_chunk_tokens(&self) -> usize {
+        self.max_chunk_tokens
+    }
+
     pub fn stats(&self) -> EngineStats {
         let free_vram_mb = self
             .hip
@@ -2278,6 +2294,7 @@ impl Glm5NextEngine {
             moe_vram_mb: moe_vram_bytes / (1024 * 1024),
             kv_state_vram_mb: kv_state_bytes / (1024 * 1024),
             mtp_enabled,
+            qsa_enabled: true,
             moe_lookups: 0,
             moe_hits: 0,
             moe_hit_rate: 1.0,
@@ -3989,12 +4006,7 @@ impl Glm5NextEngine {
         Ok(())
     }
 
-    fn eval_tail_output_head(
-        &mut self,
-        nt: usize,
-        n_out: usize,
-        head_mode: HeadOutMode,
-    ) -> Result<Vec<u32>, ModelError> {
+    fn compute_tail_output_logits(&mut self, nt: usize, n_out: usize) -> Result<(), ModelError> {
         let k = &self.kernels;
         let stream = &self.stream;
         let n_out_u = n_out as u32;
@@ -4023,6 +4035,200 @@ impl Glm5NextEngine {
                 n_out as i32,
             )?;
         }
+        Ok(())
+    }
+
+    fn apply_penalties_packed(
+        &mut self,
+        rows: &[(usize, usize, usize, f32, f32, f32)],
+        total_pen: usize,
+    ) -> Result<(), ModelError> {
+        if total_pen == 0 || rows.is_empty() {
+            return Ok(());
+        }
+        self.scratch.d_pen_ids.copy_chunk_from_host(
+            0,
+            &self.scratch.h_pen_ids.as_slice()[..total_pen],
+            &self.stream,
+        )?;
+        self.scratch.d_pen_cnts.copy_chunk_from_host(
+            0,
+            &self.scratch.h_pen_cnts.as_slice()[..total_pen],
+            &self.stream,
+        )?;
+        let vocab_sz = self.hp.vocab_size;
+        for &(row_idx, pen_off, n_pen, rep_p, pres_p, freq_p) in rows {
+            if n_pen > 0 {
+                self.kernels.apply_token_penalties(
+                    &self.stream,
+                    unsafe { self.scratch.logits.as_mut_ptr().add(row_idx * vocab_sz) },
+                    unsafe { self.scratch.d_pen_ids.as_ptr().add(pen_off) },
+                    unsafe { self.scratch.d_pen_cnts.as_ptr().add(pen_off) },
+                    n_pen as i32,
+                    vocab_sz as i32,
+                    1,
+                    rep_p,
+                    pres_p,
+                    freq_p,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_single_row_penalties(
+        &mut self,
+        row_idx: usize,
+        params: &SamplingParams,
+    ) -> Result<(), ModelError> {
+        if !params.has_penalties() {
+            return Ok(());
+        }
+        let src = if params.penalty_tokens.len() > 1024 {
+            &params.penalty_tokens[params.penalty_tokens.len() - 1024..]
+        } else {
+            &params.penalty_tokens[..]
+        };
+        let n = src.len();
+        {
+            let h_ids = self.scratch.h_pen_ids.as_mut_slice();
+            let h_cnts = self.scratch.h_pen_cnts.as_mut_slice();
+            for (i, &(tok, cnt)) in src.iter().enumerate() {
+                h_ids[i] = tok;
+                h_cnts[i] = cnt;
+            }
+        }
+        let spec = [(
+            row_idx,
+            0usize,
+            n,
+            params.repetition_penalty,
+            params.presence_penalty,
+            params.frequency_penalty,
+        )];
+        self.apply_penalties_packed(&spec, n)
+    }
+
+    fn apply_batch_prefill_penalties(
+        &mut self,
+        reqs: &[BatchPrefillReq<'_>],
+    ) -> Result<(), ModelError> {
+        let mut specs: Vec<(usize, usize, usize, f32, f32, f32)> = Vec::with_capacity(reqs.len());
+        let mut cursor = 0usize;
+        {
+            let h_ids = self.scratch.h_pen_ids.as_mut_slice();
+            let h_cnts = self.scratch.h_pen_cnts.as_mut_slice();
+            for (bi, r) in reqs.iter().enumerate() {
+                if !r.params.has_penalties() {
+                    continue;
+                }
+                let src = if r.params.penalty_tokens.len() > 1024 {
+                    &r.params.penalty_tokens[r.params.penalty_tokens.len() - 1024..]
+                } else {
+                    &r.params.penalty_tokens[..]
+                };
+                let start_c = cursor;
+                for &(tok, cnt) in src {
+                    if cursor < h_ids.len() {
+                        h_ids[cursor] = tok;
+                        h_cnts[cursor] = cnt;
+                        cursor += 1;
+                    }
+                }
+                let n_pen = cursor - start_c;
+                if n_pen > 0 {
+                    specs.push((
+                        bi,
+                        start_c,
+                        n_pen,
+                        r.params.repetition_penalty,
+                        r.params.presence_penalty,
+                        r.params.frequency_penalty,
+                    ));
+                }
+            }
+        }
+        self.apply_penalties_packed(&specs, cursor)
+    }
+
+    fn apply_swarm_penalties(
+        &mut self,
+        items: &[SwarmStepItem<'_>],
+        row_slices: &[(usize, usize)],
+        drafts_per_item: &[Vec<u32>],
+    ) -> Result<(), ModelError> {
+        let mut specs: Vec<(usize, usize, usize, f32, f32, f32)> = Vec::new();
+        let mut cursor = 0usize;
+        {
+            let h_ids = self.scratch.h_pen_ids.as_mut_slice();
+            let h_cnts = self.scratch.h_pen_cnts.as_mut_slice();
+            for (bi, item) in items.iter().enumerate() {
+                let active_params = (item.repetition_penalty > 0.0
+                    && (item.repetition_penalty - 1.0).abs() > 1e-6)
+                    || item.presence_penalty.abs() > 1e-6
+                    || item.frequency_penalty.abs() > 1e-6;
+                if !active_params {
+                    continue;
+                }
+                let (row_off, w_len) = row_slices[bi];
+                let dvec = &drafts_per_item[bi];
+                let base_src = if item.penalty_tokens.len() > 1008 {
+                    &item.penalty_tokens[item.penalty_tokens.len() - 1008..]
+                } else {
+                    item.penalty_tokens
+                };
+                for idx in 0..w_len {
+                    if base_src.is_empty() && idx == 0 {
+                        continue;
+                    }
+                    let start_c = cursor;
+                    for &(tok, cnt) in base_src {
+                        if cursor < h_ids.len() {
+                            h_ids[cursor] = tok;
+                            h_cnts[cursor] = cnt;
+                            cursor += 1;
+                        }
+                    }
+                    for &dtok in &dvec[..idx.min(dvec.len())] {
+                        let mut found = false;
+                        for p in start_c..cursor {
+                            if h_ids[p] == dtok {
+                                h_cnts[p] = h_cnts[p].saturating_add(1);
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found && cursor < h_ids.len() {
+                            h_ids[cursor] = dtok;
+                            h_cnts[cursor] = 1;
+                            cursor += 1;
+                        }
+                    }
+                    let n_pen = cursor - start_c;
+                    if n_pen > 0 {
+                        specs.push((
+                            row_off + idx,
+                            start_c,
+                            n_pen,
+                            item.repetition_penalty,
+                            item.presence_penalty,
+                            item.frequency_penalty,
+                        ));
+                    }
+                }
+            }
+        }
+        self.apply_penalties_packed(&specs, cursor)
+    }
+
+    fn extract_head_outputs(
+        &mut self,
+        n_out: usize,
+        head_mode: HeadOutMode,
+    ) -> Result<Vec<u32>, ModelError> {
+        let k = &self.kernels;
+        let stream = &self.stream;
+        let n_out_u = n_out as u32;
         match head_mode {
             HeadOutMode::FullLogits => {
                 self.scratch.logits.copy_slice_to_host(
@@ -4068,12 +4274,22 @@ impl Glm5NextEngine {
         }
     }
 
+    fn eval_tail_output_head(
+        &mut self,
+        nt: usize,
+        n_out: usize,
+        head_mode: HeadOutMode,
+    ) -> Result<Vec<u32>, ModelError> {
+        self.compute_tail_output_logits(nt, n_out)?;
+        self.extract_head_outputs(n_out, head_mode)
+    }
+
     fn forward_trunk_single(
         &mut self,
         session_id: &str,
         tokens: &[u32],
         n_out: usize,
-        head_mode: HeadOutMode,
+        head_mode: Option<HeadOutMode>,
         snap_off: Option<usize>,
         sync_mtp: bool,
     ) -> Result<Vec<u32>, ModelError> {
@@ -4083,7 +4299,12 @@ impl Glm5NextEngine {
             snap_off,
         };
         let (_, starts, total_nt) = self.forward_trunk_multi(std::slice::from_ref(&item))?;
-        let greedy = self.eval_tail_output_head(total_nt, n_out, head_mode)?;
+        let greedy = if let Some(mode) = head_mode {
+            self.eval_tail_output_head(total_nt, n_out, mode)?
+        } else {
+            self.compute_tail_output_logits(total_nt, n_out)?;
+            Vec::new()
+        };
         if sync_mtp {
             let start_pos = starts[0];
             let nt = tokens.len();
@@ -4140,8 +4361,32 @@ impl Glm5NextEngine {
         prompt_tokens: &[u32],
         reset_session: bool,
         params: &SamplingParams,
-        mut grammar: Option<&mut CompiledGrammar>,
+        grammar: Option<&mut CompiledGrammar>,
     ) -> Result<(u32, f64), ModelError> {
+        self.prefill_session_cancellable(
+            session_id,
+            prompt_tokens,
+            reset_session,
+            params,
+            grammar,
+            None,
+        )
+    }
+
+    /// Cancellable variant of [`Self::prefill_session`]: checks `cancel` before every prefill chunk
+    /// and prior to final sampling, returning [`ModelError::Cancelled`] immediately on abort.
+    pub fn prefill_session_cancellable(
+        &mut self,
+        session_id: &str,
+        prompt_tokens: &[u32],
+        reset_session: bool,
+        params: &SamplingParams,
+        mut grammar: Option<&mut CompiledGrammar>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(u32, f64), ModelError> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(ModelError::Cancelled);
+        }
         if prompt_tokens.is_empty() {
             return Err(ModelError::EmptyPrompt);
         }
@@ -4156,13 +4401,28 @@ impl Glm5NextEngine {
             params.top_k,
             grammar.is_some(),
         );
+        let has_pen = params.has_penalties();
         let t0 = Instant::now();
         let mut next_tok = 0u32;
         for (ci, chunk) in prompt_tokens.chunks(self.max_chunk_tokens).enumerate() {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(ModelError::Cancelled);
+            }
             let is_last = (ci + 1) * self.max_chunk_tokens >= prompt_tokens.len();
-            let mode = if is_last { last_mode } else { HeadOutMode::Greedy };
-            let res = self.forward_trunk_single(session_id, chunk, 1, mode, None, true)?;
+            let mode = if is_last {
+                if has_pen { None } else { Some(last_mode) }
+            } else {
+                Some(HeadOutMode::Greedy)
+            };
+            let mut res = self.forward_trunk_single(session_id, chunk, 1, mode, None, true)?;
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(ModelError::Cancelled);
+            }
             if is_last {
+                if has_pen {
+                    self.apply_single_row_penalties(0, params)?;
+                    res = self.extract_head_outputs(1, last_mode)?;
+                }
                 next_tok = match last_mode {
                     HeadOutMode::FullLogits => sample_from_logits(
                         &mut self.scratch.h_logits.as_mut_slice()[..self.hp.vocab_size],
@@ -4317,13 +4577,18 @@ impl Glm5NextEngine {
         }
 
         let mut head_mode = HeadOutMode::Greedy;
+        let mut any_pen = false;
         for r in reqs.iter() {
+            any_pen |= r.params.has_penalties();
             head_mode = head_mode.merge(HeadOutMode::for_single(
                 self.hp.vocab_size,
                 r.params.temperature,
                 r.params.top_k,
                 r.grammar.is_some(),
             ));
+        }
+        if any_pen {
+            self.apply_batch_prefill_penalties(reqs)?;
         }
 
         let greedy = match head_mode {
@@ -4374,7 +4639,11 @@ impl Glm5NextEngine {
                 match head_mode {
                     HeadOutMode::TopK(k_stride) => {
                         let k_top = k_stride.clamp(1, airig_hip::ops::TOPK_LOGITS_MAX_K);
-                        let k_item = r.params.top_k.max(1).min(k_top);
+                        let k_item = if r.params.top_k == 0 {
+                            k_top
+                        } else {
+                            r.params.top_k.min(k_top)
+                        };
                         let base = bi * k_top;
                         sample_or_verify_topk(
                             &self.scratch.h_topk_ids.as_slice()[base..base + k_item],
@@ -4535,7 +4804,18 @@ impl Glm5NextEngine {
             .collect();
         let (row_slices, _, total_nt) = self.forward_trunk_multi(&seqs)?;
         assert!(total_nt <= max_total);
-        let greedy_all = self.eval_tail_output_head(total_nt, total_nt, head_mode)?;
+        let any_pen = items.iter().any(|it| {
+            (it.repetition_penalty > 0.0 && (it.repetition_penalty - 1.0).abs() > 1e-6)
+                || it.presence_penalty.abs() > 1e-6
+                || it.frequency_penalty.abs() > 1e-6
+        });
+        let greedy_all = if any_pen {
+            self.compute_tail_output_logits(total_nt, total_nt)?;
+            self.apply_swarm_penalties(items, &row_slices, &drafts_per_item)?;
+            self.extract_head_outputs(total_nt, head_mode)?
+        } else {
+            self.eval_tail_output_head(total_nt, total_nt, head_mode)?
+        };
 
         let mut outputs = Vec::with_capacity(b_cnt);
         let vocab_sz = self.hp.vocab_size;
@@ -4553,6 +4833,11 @@ impl Glm5NextEngine {
                 temperature: item.temperature,
                 top_k: item.top_k,
                 top_p: item.top_p,
+                min_p: item.min_p,
+                presence_penalty: item.presence_penalty,
+                frequency_penalty: item.frequency_penalty,
+                repetition_penalty: item.repetition_penalty,
+                penalty_tokens: Vec::new(),
             };
             let item_needs_logits = item.grammar.is_some() || item.temperature > 0.0;
 
@@ -4567,7 +4852,11 @@ impl Glm5NextEngine {
                     match head_mode {
                         HeadOutMode::TopK(k_stride) => {
                             let k_top = k_stride.clamp(1, airig_hip::ops::TOPK_LOGITS_MAX_K);
-                            let k_item = sp.top_k.max(1).min(k_top);
+                            let k_item = if sp.top_k == 0 {
+                                k_top
+                            } else {
+                                sp.top_k.min(k_top)
+                            };
                             let base = (row_off + idx) * k_top;
                             sample_or_verify_topk(
                                 &self.scratch.h_topk_ids.as_slice()[base..base + k_item],
@@ -4758,6 +5047,31 @@ impl Glm5NextEngine {
 
         if params.max_tokens > 0 && !self.tokenizer.is_eos(next_tok) {
             generated.push(next_tok);
+            let track_pen = (params.repetition_penalty > 0.0
+                && (params.repetition_penalty - 1.0).abs() > 1e-6)
+                || params.presence_penalty.abs() > 1e-6
+                || params.frequency_penalty.abs() > 1e-6;
+            let mut pen_vec: Vec<(u32, u32)> = if track_pen {
+                let mut v = params.penalty_tokens.clone();
+                if v.is_empty() {
+                    let tail = &prompt_tokens[prompt_tokens.len().saturating_sub(512)..];
+                    for &pt in tail {
+                        if let Some(e) = v.iter_mut().find(|x| x.0 == pt) {
+                            e.1 = e.1.saturating_add(1);
+                        } else {
+                            v.push((pt, 1));
+                        }
+                    }
+                }
+                if let Some(e) = v.iter_mut().find(|x| x.0 == next_tok) {
+                    e.1 = e.1.saturating_add(1);
+                } else {
+                    v.push((next_tok, 1));
+                }
+                v
+            } else {
+                Vec::new()
+            };
             let mut done = if let Some(g) = grammar.as_deref_mut() {
                 let ok = g.advance_token(&self.vocab_bytes, next_tok);
                 !ok || g.is_finished()
@@ -4775,6 +5089,11 @@ impl Glm5NextEngine {
                     temperature: params.temperature,
                     top_k: params.top_k,
                     top_p: params.top_p,
+                    min_p: params.min_p,
+                    presence_penalty: params.presence_penalty,
+                    frequency_penalty: params.frequency_penalty,
+                    repetition_penalty: params.repetition_penalty,
+                    penalty_tokens: &pen_vec,
                     grammar: grammar.as_deref_mut(),
                 };
                 let mut step_out = self.step_swarm_batch(std::slice::from_mut(&mut item))?;
@@ -4784,6 +5103,13 @@ impl Glm5NextEngine {
                 for tok in out.emitted_tokens {
                     if generated.len() >= params.max_tokens {
                         break;
+                    }
+                    if track_pen {
+                        if let Some(e) = pen_vec.iter_mut().find(|x| x.0 == tok) {
+                            e.1 = e.1.saturating_add(1);
+                        } else {
+                            pen_vec.push((tok, 1));
+                        }
                     }
                     generated.push(tok);
                 }
@@ -4882,7 +5208,7 @@ impl Glm5NextEngine {
                             cs.think_mask.clear();
                             cs.think_mask.extend_from_slice(cmask);
                         }
-                        self.forward_trunk_single(sid, chunk, 1, HeadOutMode::Greedy, None, false)?;
+                        self.forward_trunk_single(sid, chunk, 1, Some(HeadOutMode::Greedy), None, false)?;
                     }
                 }
             }
@@ -4941,18 +5267,18 @@ impl Glm5NextEngine {
         let res = (|| -> Result<Vec<f32>, ModelError> {
             let max_c = self.max_chunk_tokens;
             if tokens.len() <= max_c {
-                self.forward_trunk_single(sid, tokens, k, HeadOutMode::FullLogits, None, false)?;
+                self.forward_trunk_single(sid, tokens, k, Some(HeadOutMode::FullLogits), None, false)?;
             } else {
                 let tail_len = max_c.max(k).min(tokens.len());
                 let prefix_end = tokens.len() - tail_len;
                 for ch in tokens[..prefix_end].chunks(max_c) {
-                    self.forward_trunk_single(sid, ch, 1, HeadOutMode::Greedy, None, false)?;
+                    self.forward_trunk_single(sid, ch, 1, Some(HeadOutMode::Greedy), None, false)?;
                 }
                 self.forward_trunk_single(
                     sid,
                     &tokens[prefix_end..],
                     k,
-                    HeadOutMode::FullLogits,
+                    Some(HeadOutMode::FullLogits),
                     None,
                     false,
                 )?;
@@ -4993,7 +5319,7 @@ impl Glm5NextEngine {
                 }
                 self.state_pool.create_session(sid, &self.stream)?;
                 for ch in seq.chunks(self.max_chunk_tokens) {
-                    self.forward_trunk_single(sid, ch, 1, HeadOutMode::Greedy, None, false)?;
+                    self.forward_trunk_single(sid, ch, 1, Some(HeadOutMode::Greedy), None, false)?;
                 }
             }
             Ok(())
@@ -5033,7 +5359,7 @@ impl Glm5NextEngine {
                 }
                 self.state_pool.create_session(sid, &self.stream)?;
                 for ch in seq.chunks(self.max_chunk_tokens) {
-                    self.forward_trunk_single(sid, ch, 1, HeadOutMode::Greedy, None, false)?;
+                    self.forward_trunk_single(sid, ch, 1, Some(HeadOutMode::Greedy), None, false)?;
                 }
             }
             Ok(())
@@ -6019,11 +6345,18 @@ fn sample_or_verify_topk(
 
     let max_v = probs[0];
     let inv_t = 1.0 / params.temperature;
-    let mut sum_p = 0.0f32;
     for p in &mut probs[..n] {
         *p = ((*p - max_v) * inv_t).exp();
-        sum_p += *p;
     }
+    let min_p = params.min_p.clamp(0.0, 1.0);
+    if min_p > 0.0 && n > 1 {
+        let mut keep = 1usize;
+        while keep < n && probs[keep] >= min_p {
+            keep += 1;
+        }
+        n = keep;
+    }
+    let sum_p: f32 = probs[..n].iter().sum();
     if sum_p <= 0.0 {
         return ids[0];
     }
@@ -6102,7 +6435,11 @@ fn verify_or_sample_from_logits(
         return sample_from_logits(logits, params, grammar, vocab);
     }
     let d = draft_tok.unwrap();
-    let k = params.top_k.max(1).min(logits.len());
+    let k = if params.top_k == 0 {
+        logits.len().min(256)
+    } else {
+        params.top_k.min(logits.len())
+    };
     let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
     let mut min_top = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
@@ -6130,6 +6467,14 @@ fn verify_or_sample_from_logits(
         .into_iter()
         .map(|(i, v)| (i, ((v - max_v) * inv_t).exp()))
         .collect();
+    let min_p = params.min_p.clamp(0.0, 1.0);
+    if min_p > 0.0 && probs.len() > 1 {
+        let mut keep = 1usize;
+        while keep < probs.len() && probs[keep].1 >= min_p {
+            keep += 1;
+        }
+        probs.truncate(keep);
+    }
     let sum_p: f32 = probs.iter().map(|&(_, p)| p).sum();
     if sum_p <= 0.0 {
         return probs[0].0;
@@ -6205,7 +6550,11 @@ fn sample_from_logits(
         return best_i as u32;
     }
 
-    let k = params.top_k.max(1).min(logits.len());
+    let k = if params.top_k == 0 {
+        logits.len().min(256)
+    } else {
+        params.top_k.min(logits.len())
+    };
     let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
     let mut min_top = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
@@ -6230,6 +6579,14 @@ fn sample_from_logits(
         .into_iter()
         .map(|(i, v)| (i, ((v - max_v) * inv_t).exp()))
         .collect();
+    let min_p = params.min_p.clamp(0.0, 1.0);
+    if min_p > 0.0 && probs.len() > 1 {
+        let mut keep = 1usize;
+        while keep < probs.len() && probs[keep].1 >= min_p {
+            keep += 1;
+        }
+        probs.truncate(keep);
+    }
     let sum_p: f32 = probs.iter().map(|&(_, p)| p).sum();
     if sum_p <= 0.0 {
         return probs[0].0 as u32;
