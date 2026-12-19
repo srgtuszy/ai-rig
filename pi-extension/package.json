@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "AI-Rig telemetry-driven subagent orchestrator, auto-released session lifecycle, prefix-invariant observation offload, and ephemeral compaction for Pi.",
   "type": "module",
-  "license": "Apache-2.0 OR MIT",
+  "license": "MIT",
   "files": [
     "extensions",
     "src",
