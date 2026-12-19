@@ -1,82 +1,66 @@
 # How AI-Rig Works End-to-End (`docs/HOW_IT_WORKS.md`)
 
-This guide walks through what actually happens inside AI-Rig from process startup through prefill, multi-agent CoW forking, continuous-batch speculative decoding, constrained JSON masking, and streaming cleanup.
+This guide walks through what happens inside AI-Rig (`v0.1.0`) from process startup through prefill, persistent Radix KV restoration, sub-millisecond CoW forking, speculative decoding, constrained JSON masking, and streaming cleanup across `deepseek41`, `qwen4exp`, and `glm5-next`.
 
 ---
 
-## 1. Startup & VRAM Packing (`bins/airig-serve/src/main.rs` → `Qwen4ExpEngine::load`)
+## 1. Startup & Architecture Dispatch (`bins/airig-serve/src/main.rs` → `EngineBackend::load`)
 
-When `./target/release/airig-serve` starts:
-
-1. **CLI & Config Parsing**: Reads `config/nodes.toml` (listen address `127.0.0.1:8091`, `default_model`, node roster, Colab circuit breaker settings) and constructs `EngineConfig::default()` (2 read-only GGUF shards, `mtp-q2_0.gguf`, `config/expert_rank_qwen4exp.bin`, `kv_pages = 8192` (`131,072` tokens), `recr_slots = 5`, `max_chunk_tokens = 2048`, `spec_k = 4`, `vram_safety_margin_mb = 680`).
-2. **Zero-Copy GGUF Mapping & Page-Cache Deduplication (`airig-gguf`)**: `GgufModelSet::open` memory-maps Shard 1 (`~55.1 GB`) and Shard 2 PLE (`~28.8 GB`) with `mmap` (`PROT_READ`), builds the tensor index, parses `Qwen4ExpHyperParams`, initializes `BpeTokenizer`, and builds `VocabBytes`. As dense trunk tensors (`4,502 MiB`) and the MTP sidecar (`947 MiB`) finish uploading to VRAM, `advise_dontneed_range` / `advise_dontneed_all` (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED` on inward-4KiB-aligned offsets) release their duplicate host page-cache folios (`~5.4 GiB` freed).
-3. **CPU Pool & Seqlock PLE Setup (`airig-cpu`)**:
-   - `PinnedPool::default_ryzen7700()` spawns 7 worker threads pinned to physical Zen 4 cores `1..=7` (leaving Core 0 for HIP dispatch/orchestration, CPU 8 for discrete GPU IRQs, and SMT CPUs 14/15 for `ColdMoeGpu::packer_pool`).
-   - `PleGatherer::from_gguf` sets `POSIX_FADV_RANDOM` on Shard 2's file descriptor (disabling Linux's `128 KiB` VFS readahead on random 90-byte misses) and initializes a 1M-slot zero-write seqlock cache (`6.0 µs` warm gather, with an inline single-core fast path when `nt == 1`).
+1. **CLI & Config Parsing**: Reads `config/nodes.toml` (`[gateway].listen = "127.0.0.1:8091"`, `default_model`, and `[[models]]` entries defining shards, `mtp_path`, `engram_path`, `expert_rank_path`, `kv_pages`, `recr_slots`, `spec_k`, and `spec_min_p`). CLI flags (`--model`, `--shard`, `--mtp`, `--engram`, `--expert-ranks`, `--kv-pages`, `--recr-slots`, `--spec-k`, `--spec-min-p`, `--no-mtp`) override the selected profile.
+2. **Architecture Auto-Detection**: Opens GGUF v3 shards zero-copy via `GgufModelSet::open` (`mmap PROT_READ`) and dispatches on `general.architecture` in `EngineBackend`:
+   - `deepseek41` → `DeepSeekV41Engine` (`DeepSeek-V4.1-Flash-1214`, `748B` total)
+   - `qwen4exp` → `Qwen4ExpEngine` (`Qwen4-35B-A3B` `100%`-VRAM or `Qwen3.8-Flash-Next`)
+   - `glm5-next` → `Glm5NextEngine` (`GLM-5.3-Flash`)
+3. **CPU Pool & Lookup Setup (`airig-cpu`)**:
+   - `PinnedPool::default_ryzen7700()` pins 7 workers to physical Zen 4 cores `1..=7` (leaving Core 0 for HIP dispatch/orchestration, CPU 8 for discrete GPU IRQs, and SMT CPUs `14, 15` for `ColdMoeGpu::packer_pool`).
+   - `PleGatherer` (`qwen4exp`) and the `MXFP8` Engram gatherer (`deepseek41`) configure `POSIX_FADV_RANDOM` + zero-write seqlock caches (`pread64` misses, inline fast path for cached tokens).
 4. **HIP Initialization & Static Allocations (`airig-hip`, `airig-scheduler`)**:
-   - `HipContext::init(0)` binds R9700 GPU 0, creates a non-blocking `HipStream`, and loads `gfx1201_ops.hsaco` (including `3 MiB` `FlashDecodeWorkspace` and `256 KiB` `TopkLogitsWorkspace`).
-   - Uploads dense weights (`4,502 MiB`).
-   - Allocates `SwarmStatePool` (`8,192` FP8 KV pages + `5` GPU `RecurrentSlot`s) and `SpecSnapBuffers` (`4` recurrent rollback snapshots) = `2,703 MiB`.
-   - Allocates `ScratchBuffers` (`max_chunk_tokens = 2048`), `ColdMoeGpu` (with `h2d_stream`, `cur_d2h_stream`, 16 event pairs, and `packer_pool` on CPUs 14/15), and `MtpDraftEngine` (`947 MiB` with compact `49.1K` draft head and fused `hc_post_combine_rmsnorm`).
-5. **Calibrated 48-Layer Hot-Expert Fill**:
-   - Queries free VRAM via `hip.info()`, reserves `vram_safety_margin_mb`, and walks `config/expert_rank_qwen4exp.bin` (`AREX` frequency/byte rank order) to upload the highest-value experts across **all 48 layers** (`11,628 / 24,576` experts = `22,285 MiB` at `8,192` KV pages), leaving `~524 MiB` free VRAM headroom, then sequentially pre-warms cold CPU experts into the Linux page cache.
-6. **Gateway Launch (`airig-router`)**:
-   - `spawn_engine_worker` moves `Qwen4ExpEngine` onto the dedicated `"airig-engine-worker"` OS thread, calls `eng.hip.bind_thread()` once, writes the initial `TelemetrySnapshot`, and starts the Tokio TCP accept loop on `127.0.0.1:8091`.
+   - `HipContext::init(0)` binds R9700 GPU 0 and loads `gfx1201_ops.hsaco` (including `ScreenedLmHead` 2-bit `iu8` WMMA kernels, FP8 FA/MLA kernels, and `TopkLogitsWorkspace`).
+   - Dense weights and draft sidecars (`MtpDraftEngine` / `DSpark`) are uploaded to VRAM and immediately deduplicated from Linux page cache via inward-4KiB-aligned `MADV_DONTNEED` + `POSIX_FADV_DONTNEED`.
+5. **Memory Tier Setup**:
+   - **`Qwen4-35B-A3B` (`100%` VRAM)**: Packs all `10,240 / 10,240` experts across `40/40` layers into VRAM (`810 MiB` free headroom), plus `14,336` FP8 + QSA KV pages (`229K` tok) and `8` recurrent slots.
+   - **`DeepSeek-V4.1-Flash-1214` (`AREX-IQ2_TIERED`)**: Packs `2,172 / 15,360` hot experts into VRAM (`19,715 MiB`, `554 MiB` free), keeps `3,718` static warm experts in DDR5 (`38.23 GiB`), allocates the per-layer 2 MiB THP pre-faulted `Dsv41DecodeTailCache` (`1,040` slots / `9.24 GiB`), and opens/builds the 4K-aligned `5:1` dual-NVMe `O_DIRECT` cold sidecar (`86.54 GiB` across `nvme0n1` + `nvme1n1`). Above `256K` (`kv_pages > 16384`), `comp_kv_fp8` overflows to `PinnedHostBuffer` UVA while `idx_k_fp8` and `raw_kv` remain in VRAM.
+   - **`Qwen3.8-Flash-Next`**: Packs `11,628–11,915 / 24,576` hot experts across all `48/48` layers using `config/expert_rank_qwen4exp.bin`, with `8,192` FP8 KV pages (`131K` tok) and `5` recurrent slots.
+6. **Gateway Thread Launch (`airig-router`)**: `spawn_engine_worker` moves `EngineBackend` onto `"airig-engine-worker"`, calls `bind_hip_thread()` once, publishes the initial `TelemetrySnapshot`, and opens `127.0.0.1:8091`.
 
 ---
 
-## 2. Request Arrival, Coalescing & Session Prep (`crates/airig-router/src/server.rs`)
+## 2. Request Arrival, Hot Swap & Prefix Caching (`crates/airig-router/src/server.rs`)
 
-When an HTTP request arrives on `:8091`:
-
-- **Non-Blocking Reads**: `GET /v1/status`, `/health`, and `/metrics` immediately read `Arc<RwLock<TelemetrySnapshot>>` and return without touching the engine thread.
-- **Chat / Fork / Release Dispatch**:
-  - `POST /v1/chat/completions` parses JSON, optionally routes to an enabled `colab_tailscale_openai` node (if `ColabCircuitBreaker::allow_burst` permits), compiles `SchemaDfa` / `CompiledGrammar` if `compact_grammar` or `response_format` is set, determines `session_id` and `ephemeral` (defaults to `true` when `session_id` is omitted), creates a `tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>`, and pushes `EngineCmd::Chat` onto the `mpsc` channel.
-- **5 ms Arrival Coalescing**:
-  - When `"airig-engine-worker"` is idle and wakes on an `EngineCmd::Chat`, it waits up to `COALESCE_WINDOW = 5 ms` (breaking early if `MAX_ACTIVE_SLOTS = 4` commands arrive) so concurrent swarm workers arriving together (e.g., from a parallel tool fan-out or barrier) enter the exact same admission pass.
-  - `EngineCmd::Fork` and `EngineCmd::Release` bypass the `5 ms` wait when idle and flush any buffered `chat_batch` before executing so strict FIFO ordering is preserved.
-- **CoW Fork, Persistent NVMe `.airs` Swap & Open-Turn ChatML Safety (`admit_chat_batch`)**:
-  - Before creating or forking sessions in a batch, all batch `session_id`s and `parent_id`s are placed in a `protected` slice passed to `sweep_idle_and_lru` so admitting worker 3 can never LRU-evict worker 0 or their shared leader. Whenever `sweep_idle_and_lru` evicts a non-ephemeral session (idle timeout or recurrent-slot pressure), `DiskSessionCache` atomically writes its `AIRS` v1 snapshot (`tokens`, packed FP8 K/V + MTP KV pages, and GPU `RecurrentSlot`) to `${AIRIG_CACHE_DIR:-~/.cache/ai-rig}/sessions/g_<geom>/<sid>.airs` and transparently restores it (`~46 ms`) on future turns or forks.
-  - Large leading `<|im_start|>system\n...<|im_end|>` prefixes (`>= 256` tokens, e.g. Pi's `6.7K` tool schema) are cached as `__syscache_<hash>__` in VRAM (`~426 µs` CoW fork) AND persisted to NVMe (`398 ms` end-to-end cold-restart TTFT vs `~5.1 s` cold prefill, with direct 1-slot load fallback when 4 active slots are already busy).
-  - If `parent_session_id` is provided and the child session doesn't exist yet (or `reset_session: true`), `state_pool.fork_session` performs a sub-ms CoW fork (refcounting KV pages + async D2D copy of GDN/Conv1d/PLE/MTP states).
-  - `build_prompt_ids` formats either the full `messages` array (new session) or the latest user turn (continuing/forked session). When `max_tokens == 0` (leader prefill-only), `add_generation_prompt = false` leaves the prefix cleanly terminated at `<|im_end|>\n`. If a continuation targets a truncated session whose last `<|im_start|>` is newer than its last `<|im_end|>`, it automatically prepends `<|im_end|>\n`.
+- **Lock-Free Observability**: `GET /v1/status`, `/health`, and `/metrics` read `Arc<RwLock<TelemetrySnapshot>>` directly without touching the GPU thread.
+- **5 ms Arrival Coalescing**: When idle, `"airig-engine-worker"` wakes on the first `EngineCmd::Chat` and coalesces up to `5 ms` (or `MAX_ACTIVE_SLOTS = 4`) so parallel swarm workers enter one batched admission pass. `Fork`, `Release`, and `SwapModel` flush pending chats first to preserve FIFO ordering.
+- **Model Hot-Swap (`EngineCmd::SwapModel`)**: Strictly drops the current `EngineBackend` first (releasing all ~32 GiB VRAM) after spilling active non-ephemeral sessions to `.airs`, then loads the target model from `config/nodes.toml`.
+- **Chat Templates & Native Tool Parsers**:
+  - `dsv41_chat.rs` renders DeepSeek-V4.1's exact `｜DSML｜` template, merges/reorders `<tool_result>` blocks, enforces effort-aware `<think>` ceilings (`minimal: 128`, `low: 256`, `medium: 640`), and parses tool calls incrementally via `Dsv41StreamParser`.
+  - `qwen_chat.rs` and `glm_chat.rs` stream `<think>` + `<tool_call>` deltas and normalize `tools.*` codemode prefixes.
+- **Client Disconnect Cancellation**: `wait_client_disconnect` aborts cancellable chunked prefill or decode immediately when the local client closes the TCP socket.
+- **Persistent Prefix Restoration**:
+  - **`deepseek41`**: Chained-hash `128`-token `.rkv` + `.swa` anchor blocks stored under `${AIRIG_CACHE_DIR:-~/.cache/ai-rig}/dsv41_radix_kv_v1` survive restarts (`1.55 s` TTFT on `16.5K` prefix / **`10,642 eff tok/s`**, `16/16` bit-identical lockstep parity).
+  - **`qwen4exp` / `glm5-next`**: Atomic `AIRS` v1/v2 snapshots under `sessions/g_<geom>/` persist `__syscache__` system prefixes and LRU-evicted sessions (`~46 ms` restore).
 
 ---
 
-## 3. Batched & Chunked Prefill (`prefill_sessions_batch` / `prefill_session`)
+## 3. Prefill Paths
 
-- **Single Session (`B = 1`)**: `prefill_session` splits `prompt_tokens` into chunks of up to `max_chunk_tokens = 2048` and runs `forward_trunk_single` per chunk:
-  - Gathers 3-gram PLE embeddings on CPU (`PleGatherer`) and copies them to GPU.
-  - Runs 48 layers: optional PLE dilated conv → pre-attn mHC → GDN recurrent step (36 layers) or Full GQA `DKQ=256` FP8 KV append + FlashAttention (12 layers) → post-combine RMSNorm → pre-FFN mHC → **3-Regime Hybrid MoE** (for `~1.9K` single-chunk prefill, Regime C runs `64×64` WMMA MoE on resident GPU experts overlapped with 16-slot `ColdMoeGpu` PCIe streaming packed by Core 0 + CPUs 14/15 and sparse CPU AVX-512 tail on CPUs 1..7).
-  - Syncs MTP KV cache across the entire chunk in **1 pass** by lending idle trunk buffers to `MtpDraftEngine::process_accepted` via `MtpKvWorkBufs` (`kv_only = true`).
-  - Evaluates the final LM head (`eval_tail_output_head`) to produce `first_tok` (applying `CompiledGrammar` logit masking if present).
-- **Coalesced Multi-Session Batch (`2 <= B <= 16`, `sum(prompt_tokens) <= 2048`)**:
-  - `prefill_sessions_batch` packs all `B` sessions' new turn tokens into one contiguous `forward_trunk_multi` pass (1 shared 48-layer weight read instead of `B` serial reads, plus Regime C domain-expert promotion across all `B` prompts when `total_nt > 64`).
-  - Syncs each session's MTP KV, gathers each session's final hidden row into a contiguous `B`-row slice of `res_hc`, runs `eval_tail_output_head(B, B, need_logits)`, and samples all `B` `first_tok` values.
-- **Post-Admission Synchronization**:
-  - Each slot pushes `first_tok` (unless `max_tokens == 0` or `first_tok == eos`), advances `CompiledGrammar` via `g.advance_token(&eng.vocab_bytes, first_tok)`, emits the initial UTF-8 delta if `is_stream == true`, and resets `slot.t_decode = Instant::now()` after all coalesced admissions finish so sibling prefill latency never skews per-slot decode speed.
+- **`Qwen4-35B-A3B` (`100%` VRAM)**: All experts reside on GPU, executing Wave32 BF16 WMMA + zero-sync `all_gpu` MoE (`2,496.0 tok/s` at `1.9K`, `2,140.6 tok/s` at `5.3K`).
+- **`DeepSeek-V4.1-Flash-1214` (`32K` Single-Sweep `BF16` Mega-Slab)**:
+  - Instead of re-streaming the `86.5 GiB` cold sidecar every `1,024` tokens, `max_slab_chunks() = 32` (`32,768` tok) sweeps all tokens across each layer once in `BF16` (`ws.x_hc`, `ws.sub_out`), overlapping `COLD_HOST_SLOTS = 3` (`start_lookahead_for_next_layer`) with `COLD_MOE_SLOTS = 2` GPU WMMA execution and `7`-core DDR5 AVX-512 compute (**`309.3–332.1 tok/s`** cold).
+  - `dsv41_store_kv_fp16` guards `nt > 256` writes on `SWA_RING_CAP = 256`, and `dsv41_radix_topk_i32` runs a 512-element shared-memory bitonic sort for deterministic KV indices.
+- **`Qwen3.8-Flash-Next` (3-Regime Hybrid MoE)**: Regime C overlaps `64×64` WMMA GPU MoE with 16-slot `ColdMoeGpu` PCIe streaming (packed by Core 0 + SMT CPUs `14, 15`) and sparse CPU AVX-512 (`Cores 1..=7`) (`1,408–1,475 tok/s`).
 
 ---
 
-## 4. Continuous-Batch Speculative Decode Loop (`step_swarm_batch`)
+## 4. Speculative Decode Loop (`step_swarm_batch`)
 
-On every iteration while `!active_slots.is_empty()`:
-
-1. **Adaptive Speculation Depth**:
-   - `1` active slot → `spec_k = default_spec_k` (`4`)
-   - `2` active slots → `spec_k = min(default_spec_k, 2)`
-   - `3–4` active slots → `spec_k = min(default_spec_k, 1)` (matching `SpecSnapBuffers::max_snaps = 4`)
-2. **Drafting Phase**:
-   - When `2..=8` slots have `k_budget == 1` and no grammar, `MtpDraftEngine::draft_step0_batch` drafts for all of them in **one batched MTP layer + `40.5K` draft head pass** and **one `stream.synchronize()`**.
-   - Otherwise, `MtpDraftEngine::draft_tokens` drafts up to `k_budget` tokens per slot (stopping on EOS, `best_prob < 0.25` at step 0, `min_p = 0.45` later, or grammar completion), followed by exact 4-gram suffix extension from the last `2,048` session tokens when greedy & unconstrained.
-3. **Unified Target Verification**:
-   - `B = 1` calls `forward_trunk_single` on `[anchor_tok, d_0..d_{k-1}]`; `B > 1` calls `forward_trunk_multi` across all `sum(1 + k_b) <= 16` tokens in one 48-layer weight read (Regime A hybrid MoE overlapping GPU resident experts with 7-core AVX-512 misses).
-   - Recurrent GDN, Conv1d, and PLE states are snapshotted at every candidate index into `SpecSnapBuffers`.
-4. **Verification, GPU Top-K Rejection Sampling, Exact Rollback & MTP Sync**:
-   - When `grammar.is_none()` and `temperature > 0` (`top_k <= 64`), `eval_tail_output_head` runs 2-stage GPU `topk_logits` (`< 1 KB` D2H instead of `5.0 MB` full-logit D2H), and `sample_or_verify_topk` combines top-1 fast acceptance (`d == ids[0]`) with exact residual rejection sampling (`u < p(d)`) after `top_p` nucleus renormalization. When a `CompiledGrammar` is active, full logits are masked via `SchemaDfa`.
-   - If `drop_cnt = k_len - a > 0` drafts were rejected, `state_pool.rollback_tail` frees rejected KV tokens and GPU D2D copies restore exact `gdn_states`, `conv_states`, and `ple_state` from `snap_idx = so + a`.
-   - `mtp_eng.process_accepted` updates MTP KV for the `a` newly accepted drafts (`anchor_tok` is already in MTP KV from step 0) and saves the target trunk's latest `res_hc` row into `slot.mtp_pending_h`.
-5. **Streaming vs Non-Streaming Emission & Cleanup**:
-   - If `slot.is_stream == true`, `emit_utf8_delta` decodes `slot.generated`, strips trailing `'\u{FFFD}'` while `!done`, and sends only new valid UTF-8 bytes as `ChatStreamEvent::Delta`, which Tokio immediately flushes as an OpenAI `chat.completion.chunk` SSE frame.
-   - If `slot.is_stream == false`, intermediate decodes and channel wakeups are skipped; `tokenizer.decode` runs once on `done`.
-   - Finished slots send `ChatStreamEvent::Finished { full_text, stats }`, immediately release KV/GDN state if `ephemeral == true`, and refresh `TelemetrySnapshot`.
+1. **Adaptive Depth**: `1` slot → `default_spec_k (4)`, `2` slots → `min(d, 2)`, `3–4` slots → `min(d, 1)`.
+2. **Drafting**:
+   - `DeepSeek-V4.1`: 100%-GPU `DSpark` (`IQ2_S`, `spec_k = 4`, `spec_min_p = 0.30`).
+   - `Qwen4Exp`: `MtpDraftEngine` (using `draft_step0_batch` when `2..=8` slots run at `k_budget == 1`), plus 4-gram suffix extension when greedy & unconstrained.
+3. **Hybrid Target Verification**:
+   - `DeepSeek-V4.1` overlaps GPU-resident experts (`2,172`) with zero-stall pure-SIMD/BMI2 weight-stationary multi-token VNNI (`vec_dot2_multi_q8_fast::<1..=5>`) on DDR5/tail-cache groups while async `O_DIRECT` finishes cold NVMe slots (`fetching_mask`).
+   - `ScreenedLmHead` screens the vocabulary with 2-bit Lloyd-Max `iu8` WMMA tiles and rescores only the Top-512 exact rows in VRAM/UVA.
+4. **Rejection Sampling, Rollback & Streaming**:
+   - 2-stage GPU `topk_logits` (`< 1 KB` D2H) drives greedy verification or exact residual rejection sampling (`sample_or_verify_topk`); `CompiledGrammar` masks invalid logits (`22.6 µs` cached) when JSON schema mode is active.
+   - Rejected drafts roll back KV pages and recurrent/DSpark state snapshots cleanly, keeping exact greedy parity with `spec_k = 0`.
+   - When `stream: true`, incremental valid UTF-8 deltas flush immediately as SSE chunks; when `stream: false`, `tokenizer.decode` runs once on completion.
+   - Ephemeral sessions auto-release KV/state immediately on exit.

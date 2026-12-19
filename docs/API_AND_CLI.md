@@ -1,244 +1,94 @@
-# AI-Rig HTTP API & CLI Reference (`docs/API_AND_CLI.md`)
+# AI-Rig Local HTTP API & CLI Reference (`docs/API_AND_CLI.md`)
 
-Default gateway bind address: `http://127.0.0.1:8091` (configured via `[gateway].listen` in `config/nodes.toml` or `airig-serve --listen`).
+Default local bind address: `http://127.0.0.1:8091` (configured via `[gateway].listen` in `config/nodes.toml` or `airig-serve --listen`).
 
 ---
 
-## 1. HTTP API Endpoints
+## 1. Local HTTP Endpoints
 
 ### `GET /v1/status` and `GET /health`
 Non-blocking read of the latest `TelemetrySnapshot` (never locks the GPU or stalls active batches).
 
-**Response (`200 OK`, `application/json`)**:
-```json
-{
-  "status": "ok",
-  "engine": "ai-rig",
-  "model": "qwen3.8-flash-next",
-  "gpu": {
-    "device": "AMD Radeon AI PRO R9700",
-    "total_vram_mb": 32624,
-    "free_vram_mb": 524,
-    "dense_vram_mb": 4502,
-    "mtp_vram_mb": 947,
-    "moe_gpu_layers": 48,
-    "moe_total_layers": 48,
-    "moe_gpu_experts": 11628,
-    "moe_total_experts": 24576,
-    "moe_vram_mb": 22285,
-    "kv_state_vram_mb": 2703,
-    "mtp_enabled": true
-  },
-  "moe": { "lookups": 0, "hits": 0, "hit_rate": 1.0 },
-  "speculative": {
-    "mtp_enabled": true,
-    "default_spec_k": 4,
-    "drafts_proposed": 0,
-    "drafts_accepted": 0,
-    "accept_rate": 0.0
-  },
-  "scheduler": {
-    "kv_pages_used": 0,
-    "kv_pages_total": 8192,
-    "kv_page_size": 16,
-    "max_context_tokens": 131072,
-    "active_sessions": 0,
-    "active_decode_slots": 0,
-    "max_active_slots": 4,
-    "cpu_pinned_workers": 7
-  },
-  "nodes": [ ... ],
-  "colab_budget": {
-    "enabled": false,
-    "max_units_per_day": 80.0,
-    "estimated_units_per_hour": 6.5,
-    "units_used_today": 0.0,
-    "idle_shutdown_min": 15
-  }
-}
-```
+Returns `status`, `engine`, `arch` (`deepseek41` / `qwen4exp` / `glm5-next`), `model`, `default_model`, `available_models` (with `id`, `aliases`, `loaded`), `swapping_to`, `gpu` (`total_vram_mb`, `free_vram_mb`, `dense_vram_mb`, `moe_vram_mb`, `mtp_vram_mb`, `kv_state_vram_mb`, `moe_gpu_experts`, `moe_total_experts`, `qsa_enabled`), `moe` (`hits`, `lookups`, `hit_rate`), `speculative` (`default_spec_k`, `drafts_proposed`, `drafts_accepted`, `accept_rate`), and `scheduler` (`kv_pages_used`, `kv_pages_total`, `kv_page_size`, `max_context_tokens`, `active_sessions`, `active_decode_slots`, `max_active_slots`, `max_recr_slots`, `cpu_pinned_workers`).
 
 ### `GET /v1/models`
-Returns an OpenAI-compatible model list containing the configured `default_model` plus aliases `default`, `architect`, and `worker`.
+Returns registered models and aliases from `config/nodes.toml` (plus `default`, `architect`, `worker`).
+
+### `POST /v1/models/load`
+Triggers an in-place GPU model hot-swap (`EngineCmd::SwapModel`) to any model ID or alias configured in `config/nodes.toml`. Drains active slots, spills non-ephemeral sessions to `.airs`, drops the old engine to free VRAM, and loads the target model.
 
 ### `GET /metrics`
-Non-blocking Prometheus text exposition (`text/plain; version=0.0.4`) exposing:
-- `airig_vram_total_mb`, `airig_vram_free_mb`
-- `airig_kv_pages_used`, `airig_kv_pages_total`
-- `airig_active_sessions`, `airig_active_decode_slots`
-- `airig_moe_gpu_experts`, `airig_moe_lookups_total`, `airig_moe_hits_total`, `airig_moe_hit_rate`
-- `airig_mtp_drafts_proposed_total`, `airig_mtp_drafts_accepted_total`, `airig_mtp_accept_rate`
-- `airig_requests_total`, `airig_tokens_generated_total`, `airig_forks_total`
-
----
+Non-blocking Prometheus text exposition (`airig_vram_*`, `airig_kv_pages_*`, `airig_active_*`, `airig_moe_*`, `airig_mtp_*`, `airig_requests_total`, `airig_tokens_generated_total`, `airig_forks_total`).
 
 ### `POST /v1/chat/completions`
-OpenAI-compatible chat completions with native AI-Rig extensions for CoW session state, constrained JSON decoding, and real-time incremental SSE streaming.
+Local HTTP/SSE chat completions endpoint supporting:
 
-**Request JSON Fields**:
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `model` | `string` | `default_model` | Target model ID (or burst node model name) |
-| `messages` | `array` | `[]` | `[{"role": "system"|"user"|"assistant", "content": "..."}]` |
-| `max_tokens` | `integer` | role-based (`256` scout, `1024` architect/leader, `512` default) | Maximum tokens to generate. Pass `0` for prefill-only leader priming (`add_generation_prompt = false`) |
-| `temperature` | `number` | `0.0` | `0.0` = greedy argmax; `> 0.0` = top-k/top-p sampling |
-| `top_k` | `integer` | `20` | Top-k sampling cutoff |
-| `top_p` | `number` | `0.95` | Nucleus sampling threshold |
-| `stream` | `boolean` | `false` | Stream live incremental UTF-8 `text/event-stream` (`data: ...\n\n` + `data: [DONE]\n\n`) |
-| `session_id` | `string` | auto (`req-N`) | Stateful KV/GDN session ID (also accepted under `extra_body.session_id`) |
-| `parent_session_id` | `string` | `null` | Auto-fork from this parent session if `session_id` does not exist or `reset_session: true` (also under `extra_body`) |
-| `reset_session` | `boolean` | `false` | Clear existing session state before prefilling (also under `extra_body`) |
-| `ephemeral` | `boolean` | `!has_explicit_sid` | Release KV/GDN state immediately upon completion (also under `extra_body`) |
-| `role` | `string` | `"default"` | Routing/token-budget hint (`scout`, `architect`, `leader`, or Colab `route_roles`, also under `extra_body`) |
-| `compact_grammar` | `boolean` | `false` | Enforce built-in `SchemaDfa::compact_v1_schema()` (`{"thought": string, "tool": string, "args": object}`) |
-| `response_format` | `object` | `null` | `{"type": "json_object"}` or `{"type": "json_schema", "json_schema": {"schema": {...}}}` |
+| `model` | `string` | `default_model` | Registered model ID or alias (auto-hot-swaps if different from loaded model) |
+| `messages` | `array` | `[]` | Chat messages (`system`, `user`, `assistant`, `tool`; preserves `reasoning_content` for DeepSeek-V4.1 prefix hits) |
+| `tools` | `array` | `[]` | Tool definitions formatted natively (`｜DSML｜` for `deepseek41`, `<tool_call>` for `qwen4exp`/`glm5-next`) |
+| `max_tokens` | `integer` | role-based | Max completion tokens (`0` = prefill-only leader priming) |
+| `temperature`, `top_k`, `top_p`, `min_p` | `number` | model defaults | Sampling parameters (`temperature = 0.0` = greedy) |
+| `presence_penalty`, `frequency_penalty`, `repetition_penalty` | `number` | `0.0 / 0.0 / 1.0` | On-GPU token penalties |
+| `reasoning_effort` / `thinking_budget_tokens` | `string` / `integer` | model default | Effort-aware `<think>` ceiling (`deepseek41`: `minimal: 128`, `low: 256`, `medium: 640`; `0` disables thinking) |
+| `stream` | `boolean` | `false` | Live incremental UTF-8 SSE (`chat.completion.chunk` + `data: [DONE]`) |
+| `session_id` / `prompt_cache_key` | `string` | auto (`req-N`) | Stateful KV/recurrent session affinity |
+| `parent_session_id`, `reset_session`, `ephemeral` | mixed | — | Sub-ms CoW fork, reset, or auto-release on completion |
+| `compact_grammar` / `response_format` | `bool` / `object` | `false` / `null` | `SchemaDfa` constrained JSON decoding (`json_object`, `json_schema`, or `compact_v1`) |
 
-**Response JSON (`stream: false`)**:
-Standard OpenAI `chat.completion` object plus `airig_stats`:
-```json
-{
-  "id": "chatcmpl-1796259400",
-  "object": "chat.completion",
-  "created": 1796259400,
-  "model": "qwen3.8-flash-next",
-  "choices": [{ "index": 0, "message": { "role": "assistant", "content": "..." }, "finish_reason": "stop" }],
-  "usage": { "prompt_tokens": 69, "completion_tokens": 256, "total_tokens": 325 },
-  "airig_stats": {
-    "session_id": "bench-solo",
-    "prefill_ms": 317.2,
-    "decode_ms": 3637.0,
-    "decode_tok_s": 70.11,
-    "total_ms": 3954.4,
-    "drafts_proposed": 244,
-    "drafts_accepted": 124,
-    "draft_accept_rate": 0.508,
-    "moe_lookups": 211680,
-    "moe_hits": 193052,
-    "moe_hit_rate": 0.912
-  }
-}
-```
-When `stream: true`, each decoded delta is flushed as `data: {"object":"chat.completion.chunk",...}\n\n`, ending with a final `"finish_reason":"stop"` chunk containing `usage` and `airig_stats`, followed by `data: [DONE]\n\n`.
-
----
+Responses include `usage` (with `prompt_tokens_details.cached_tokens`) and `airig_stats` (`prefill_ms`, `decode_ms`, `decode_tok_s`, `draft_accept_rate`, `moe_hit_rate`).
 
 ### `POST /v1/messages`
-Anthropic Messages API compatibility endpoint accepting `model`, optional top-level `system`, `messages`, `max_tokens`, and `temperature`. Executes as an ephemeral non-streaming session (`msg-N`) and returns an Anthropic `message` payload (`content: [{"type": "text", "text": "..."}]`, `usage: {"input_tokens", "output_tokens"}`).
+Alternate local messages endpoint accepting `model`, `system`, `messages`, `max_tokens`, `temperature`, and streaming/non-streaming responses.
 
----
-
-### `POST /v1/swarm/fork`
-Performs a sub-millisecond Copy-on-Write fork of KV pages + GPU GDN/Conv1d/PLE/MTP states from `parent_session_id` to `child_session_id`.
-
-**Request**:
-```json
-{
-  "parent_session_id": "bench-leader",
-  "child_session_id": "bench-w0"
-}
-```
-(`child_session_id` is optional; defaults to `fork-N`.)
-
-**Response (`200 OK`)**:
-```json
-{
-  "child_session_id": "bench-w0",
-  "fork_latency_us": 420,
-  "inherited_tokens": 299
-}
-```
-
----
-
-### `POST /v1/swarm/release`
-Releases one idle session or all idle sessions, freeing their KV page refcounts and GPU `RecurrentSlot`s, and pruning user `.airs` NVMe session snapshots (retaining `__syscache_*.airs` on `{"all": true}` so cold system-prompt prefill stays cached across releases and restarts).
-
-**Request**:
-- Release a single session: `{"session_id": "bench-leader"}`
-- Release all idle sessions: `{"all": true}`
-
-**Response (`200 OK`)**:
-```json
-{
-  "released": ["bench-leader"],
-  "released_count": 1,
-  "active_sessions": 0,
-  "kv_pages_used": 0
-}
-```
+### `POST /v1/swarm/fork` and `POST /v1/swarm/release`
+- **`fork`**: `{"parent_session_id": "...", "child_session_id": "..."}` → returns `child_session_id`, `fork_latency_us`, and `inherited_tokens`.
+- **`release`**: `{"session_id": "..."}` or `{"all": true}` → frees KV page refcounts and GPU recurrent slots, pruning user `.airs` files while retaining `__syscache_*.airs`.
 
 ---
 
 ## 2. CLI Reference
 
 ### `airig-serve` (`bins/airig-serve`)
-Main inference & HTTP gateway server.
-
 ```bash
 LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
-  ./target/release/airig-serve [OPTIONS]
+  ./target/release/airig-serve --config config/nodes.toml [OPTIONS]
 ```
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--listen <HOST:PORT>` | from `config/nodes.toml` (`127.0.0.1:8091`) | Override HTTP bind address |
-| `--config <PATH>` | `config/nodes.toml` | Path to mesh/gateway TOML configuration |
-| `--shard <PATH>` | `AIRIG_MODEL_SHARDS` or `~/.local/share/ai-rig/models/...` | Specify GGUF shard path(s) (repeatable) |
-| `--mtp <PATH>` | `AIRIG_MTP_PATH` or `~/.local/share/ai-rig/mtp/mtp-q2_0.gguf` | Specify MTP draft GGUF path |
-| `--expert-ranks <PATH>` | `AIRIG_EXPERT_RANK_PATH` or `config/expert_rank_qwen4exp.bin` | Calibrated `AREX` expert rank table path |
-| `--kv-pages <N>` | `8192` (`131,072` tokens @ `16` tok/page) | Total paged FP8 KV pages across 12 attn + 1 MTP layer |
-| `--recr-slots <N>` | `5` (`leader + 4 workers`) | Number of GPU recurrent state slots (`~108 MiB` VRAM each) |
-| `--max-gpu-moe-layers <N>` | `None` (fill all 48 layers) | Cap how many layers receive GPU-resident MoE experts |
-| `--spec-k <K>` | `4` | Default speculative MTP draft length (`0` disables MTP) |
-| `--no-mtp` | disabled | Do not load `mtp-q2_0.gguf` (`spec_k = 0`) |
-| `--calibrate-experts <OUT>` | `None` | Run the built-in 15-prompt engineering calibration corpus (`CALIBRATION_CORPUS`), write binary `AREX` expert ranks to `<OUT>`, and exit |
+| `--listen <HOST:PORT>` | `config/nodes.toml` (`127.0.0.1:8091`) | Override HTTP bind address |
+| `--config <PATH>` | `config/nodes.toml` | Path to model registry TOML |
+| `--model <ID_OR_ALIAS>` | `default_model` | Select which `[[models]]` entry loads on startup |
+| `--shard <PATH>` | from model entry / auto-discover | Explicit GGUF shard path(s) (repeatable) |
+| `--mtp <PATH>` | from model entry | MTP / `DSpark` draft sidecar GGUF path |
+| `--engram <PATH>` | from model entry | DeepSeek-V4.1 `MXFP8` Engram lookup file |
+| `--expert-ranks <PATH>` | from model entry | Calibrated `AREX` hot-expert rank table |
+| `--adapter <PATH>` | `None` | Optional LoRA adapter path |
+| `--kv-pages <N>` | model entry (`16384` `dsv41`, `14336` `qwen4`, `8192` `qwen3.8`) | Paged FP8 KV capacity (`16` tokens/page; `65536` = `1M` Pinned-UVA on `dsv41`) |
+| `--recr-slots <N>` | model entry (`1` `dsv41` `256K`, `8` `qwen4`, `5` `qwen3.8`) | Concurrent GPU recurrent/MLA slots |
+| `--max-gpu-moe-layers <N>` | `None` | Cap layers receiving GPU-resident MoE experts |
+| `--spec-k <K>` | model entry (`4`) | Default speculative draft length (`0` disables) |
+| `--spec-min-p <P>` | model entry (`0.30` `dsv41`) | Speculative draft confidence floor |
+| `--no-mtp` | disabled | Disable MTP / `DSpark` loading (`spec_k = 0`) |
+| `--calibrate-experts <OUT>` | `None` | Run built-in calibration corpus, write `AREX` ranks to `<OUT>`, and exit |
 
 **Environment Variables**:
-- `AIRIG_DATA_DIR`: Base data directory for auto-discovered `models/` and `mtp/` GGUF files (default: `$XDG_DATA_HOME/ai-rig` or `~/.local/share/ai-rig`).
-- `AIRIG_MODEL_SHARDS` / `AIRIG_MTP_PATH` / `AIRIG_EXPERT_RANK_PATH`: Explicit colon-separated shard override, MTP GGUF path, and `AREX` rank table path.
-- `AIRIG_CACHE_DIR`: Base cache directory for persistent `.airs` NVMe session/prefix snapshots (default: `$XDG_CACHE_HOME/ai-rig` or `~/.cache/ai-rig`).
-- `AIRIG_DISK_CACHE_MB`: Maximum disk budget in MiB for `sessions/` before LRU pruning (default: `16384` = `16 GiB`; `0` disables NVMe session swap).
+- `AIRIG_DATA_DIR`, `AIRIG_MODEL_SHARDS`, `AIRIG_MTP_PATH`, `AIRIG_EXPERT_RANK_PATH`: Shard/sidecar discovery overrides.
+- `AIRIG_CACHE_DIR`: Base cache dir (default `~/.cache/ai-rig`) storing `sessions/*.airs`, `dsv41_cold_v1_*.{bin,idx}`, and `dsv41_radix_kv_v1/*.{rkv,swa}`.
+- `AIRIG_RADIX_KV_DIR`: Override DeepSeek-V4.1 persistent NVMe Radix KV directory.
+- `AIRIG_DISK_CACHE_MB`: `.airs` LRU cap in MiB (default `16384`; `0` disables).
+- `AIRIG_DSV41_ORACLE`: Override path to `dsv41_oracle.json` for tests (defaults to vendored `crates/airig-gguf/tests/fixtures/dsv41_oracle.json`).
 
 ### `airig-ctl` (`bins/airig-ctl`)
-Zero-dependency CLI control client and 5-phase live benchmark harness.
-
 ```bash
-./target/release/airig-ctl [--addr 127.0.0.1:8091] <SUBCOMMAND>
+./target/release/airig-ctl [--addr 127.0.0.1:8091] <status|models|chat|fork|release|bench|repack-glm5>
 ```
+- `status`, `models`, `chat <PROMPT...>`, `fork <PARENT> <CHILD>`, `release <--all | SESSION_ID>`, `repack-glm5`, and `bench` (5-phase gated benchmark verifying placement, prefill, solo MTP decode, `SchemaDfa` JSON, `4×` CoW forks, 4-agent barrier swarm, SSE chunks, and zero-leak cleanup).
 
-| Subcommand | Description |
-| :--- | :--- |
-| `status` | `GET /v1/status` (default when no subcommand is given) |
-| `models` | `GET /v1/models` |
-| `chat <PROMPT...>` | Send an ephemeral greedy `POST /v1/chat/completions` (`max_tokens: 64`) |
-| `fork <PARENT> <CHILD>` | Call `POST /v1/swarm/fork` and print round-trip HTTP ms + JSON response |
-| `release <--all \| SESSION_ID>` | Call `POST /v1/swarm/release` for all idle sessions or one named session |
-| `bench` | Run the gated 5-phase live benchmark suite: Phase 0 status gate + warmup (`64`-tok decode + `15`-block prefill), Phase 1a `~1.9K` prefill (`> 1,400 tok/s`), Phase 1b `~5.3K` prefill, Phase 2 solo `256`-tok MTP (`> 65 tok/s`, `moe_hit >= 80%`, `accept >= 40%`), Phase 3 `compact_grammar` JSON validation, Phase 4 leader prefill (`max_tokens: 0`) + `4×` CoW forks (`< 2,000 µs`) + 4-thread `Barrier` `128`-tok swarm (`>= 95.0 agg tok/s`) + SSE stream check (`>= 4` chunks) + `release --all` leak check (`0` sessions / `0` KV pages), and Phase 5 Markdown summary table |
-
----
-
-## 3. Multi-Agent CoW Swarm Pattern (Example)
-
-```bash
-# 1. Prime a shared repo context once with max_tokens=0 (no generation, clean <|im_end|>\n boundary)
-curl -fsS http://127.0.0.1:8091/v1/chat/completions -d '{
-  "session_id": "leader-1",
-  "reset_session": true,
-  "ephemeral": false,
-  "max_tokens": 0,
-  "messages": [
-    {"role": "system", "content": "You are a concise Rust engineer."},
-    {"role": "user", "content": "Shared repository context: ..."}
-  ]
-}'
-
-# 2. Sub-ms CoW fork into parallel worker sessions
-./target/release/airig-ctl fork leader-1 worker-tests
-./target/release/airig-ctl fork leader-1 worker-audit
-
-# 3. Fire worker completions concurrently (coalesced within 5 ms -> batched prefill + batched decode)
-#    Setting ephemeral=true frees each worker slot automatically upon completion.
-
-# 4. Release the leader when the swarm finishes
-./target/release/airig-ctl release leader-1
-```
+### `airig-dsv41-quant` (`crates/airig-gguf/src/bin/airig-dsv41-quant.rs`)
+Offline DeepSeek-V4.1 tiered repacker and `AREX` tool:
+- `--dspark-compact <in.gguf> --out-file <out.gguf>`: Re-quantize `DSpark` (`Q8_0 → IQ2_S`) for 100%-VRAM fit.
+- `--blend-arex <a.bin> <b.bin> --weight <w> --out-arex <out.bin>`: Blend live coding and `imatrix` expert rankings.
+- `--shards <dir_or_list> [--imatrix <path>] --sort-experts-by-arex <ranks.bin> --rig-tiered (--dry-run | --out-dir <dir>)`: Build `AREX-IQ2_TIERED` shards with physically permuted hot→cold expert slices and post-permutation `expert_rank.bin`.
