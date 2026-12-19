@@ -592,7 +592,15 @@ fn test_mxfp4_and_mxfp8_dequant_and_quant() {
 fn test_deepseek41_joyai_tokenizer_oracle_parity() {
     use airig_gguf::{ChatMessage, format_deepseek41_chat_prompt};
 
-    let shard1 = "/path/to/models/deepseek-v4.1-flash-1214/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf";
+    let base_dir = std::env::var("AIRIG_DSV41_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            std::path::PathBuf::from(home).join("models/deepseek-v4.1-flash-1214")
+        });
+    let shard1 = base_dir.join("UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf");
     let oracle_path = std::env::var("AIRIG_DSV41_ORACLE")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -601,14 +609,14 @@ fn test_deepseek41_joyai_tokenizer_oracle_parity() {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/dsv41_oracle.json")
         });
-    if !std::path::Path::new(shard1).exists() || !oracle_path.exists() {
+    if !shard1.exists() || !oracle_path.exists() {
         eprintln!("skipping live DeepSeek-V4.1 tokenizer parity check (files absent)");
         return;
     }
 
     let oracle_txt = std::fs::read_to_string(&oracle_path).unwrap();
     let oracle: serde_json::Value = serde_json::from_str(&oracle_txt).unwrap();
-    let gguf = GgufModelSet::open(&[std::path::Path::new(shard1)]).unwrap();
+    let gguf = GgufModelSet::open(&[shard1.as_path()]).unwrap();
     let tok = BpeTokenizer::from_gguf(&gguf).unwrap();
 
     for (idx, case) in oracle["tokenize_cases"].as_array().unwrap().iter().enumerate() {
@@ -649,7 +657,14 @@ fn test_deepseek41_joyai_tokenizer_oracle_parity() {
 fn test_live_deepseek41_engram_and_dspark_metadata() {
     use airig_gguf::{DSparkHyperParams, DeepSeekV41HyperParams};
 
-    let base_dir = std::path::Path::new("/path/to/models/deepseek-v4.1-flash-1214");
+    let base_dir = std::env::var("AIRIG_DSV41_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            std::path::PathBuf::from(home).join("models/deepseek-v4.1-flash-1214")
+        });
     let shard1 = base_dir.join("UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf");
     let engram = base_dir.join("engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file");
     let dspark = base_dir.join("dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf");

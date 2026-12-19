@@ -786,7 +786,14 @@ fn test_mxfp4_and_iq2_xs_avx512_vnni_and_dsv41_engram() {
     }
 
     // 2. Live IQ2_XS, MXFP4, and Engram MXFP8 check on DeepSeek-V4.1 shards if present
-    let base_dir = std::path::Path::new("/path/to/models/deepseek-v4.1-flash-1214");
+    let base_dir = std::env::var("AIRIG_DSV41_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            std::path::PathBuf::from(home).join("models/deepseek-v4.1-flash-1214")
+        });
     let shard1 = base_dir.join("UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf");
     let engram = base_dir.join("engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file");
     if !shard1.exists() || !engram.exists() {

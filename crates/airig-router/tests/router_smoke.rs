@@ -20,15 +20,18 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn test_nodes_toml_and_colab_circuit_breaker() {
-    let cfg = SwarmConfig::load_toml(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/nodes.toml"))
-        .expect("parse config/nodes.toml");
+    let cfg = SwarmConfig::load_toml(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../config/nodes.example.toml"
+    ))
+    .expect("parse config/nodes.example.toml");
     assert_eq!(cfg.gateway.listen, "127.0.0.1:8091");
     assert_eq!(cfg.gateway.max_concurrent_prefill, 1);
     assert_eq!(
         cfg.gateway.default_model,
         "deepseek-v4.1-flash-1214-arex-iq2"
     );
-    assert_eq!(cfg.models.len(), 5);
+    assert_eq!(cfg.models.len(), 4);
     let q4 = cfg
         .find_local_model("qwen4-35b-a3b")
         .expect("resolve qwen4 alias");
@@ -58,11 +61,6 @@ fn test_nodes_toml_and_colab_circuit_breaker() {
     assert_eq!(dsv.spec_min_p, Some(0.30));
     assert_eq!(dsv.kv_pages, Some(16384));
     assert_eq!(dsv.recr_slots, Some(1));
-    let dsv_xl = cfg
-        .find_local_model("dsv41-xl")
-        .expect("resolve dsv41-xl alias");
-    assert_eq!(dsv_xl.id, "deepseek-v4.1-flash-1214-ud-q2_k_xl");
-    assert_eq!(dsv_xl.shards.len(), 6);
     assert_eq!(cfg.nodes.len(), 5);
     assert!(cfg.nodes[0].enabled);
     assert_eq!(cfg.nodes[0].id, "local-r9700-0");

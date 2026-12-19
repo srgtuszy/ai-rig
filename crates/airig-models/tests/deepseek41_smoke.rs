@@ -108,10 +108,18 @@ fn decode_pair_from_anchor(
 
 #[test]
 fn test_live_deepseek41_dspark_parity_and_fork() {
+    let base_dir = std::env::var("AIRIG_DSV41_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            PathBuf::from(home).join("models/deepseek-v4.1-flash-1214")
+        });
     let tiered_shards: Vec<PathBuf> = (1..=4)
         .map(|i| {
-            PathBuf::from(format!(
-                "/path/to/models/deepseek-v4.1-flash-1214/AREX-IQ2_TIERED/DeepSeek-V4.1-Flash-1214-AREX-{i:05}-of-00004.gguf"
+            base_dir.join(format!(
+                "AREX-IQ2_TIERED/DeepSeek-V4.1-Flash-1214-AREX-{i:05}-of-00004.gguf"
             ))
         })
         .collect();
@@ -125,8 +133,8 @@ fn test_live_deepseek41_dspark_parity_and_fork() {
             } else {
                 (1..=6)
                     .map(|i| {
-                        PathBuf::from(format!(
-                            "/path/to/models/deepseek-v4.1-flash-1214/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-{i:05}-of-00007.gguf"
+                        base_dir.join(format!(
+                            "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-{i:05}-of-00007.gguf"
                         ))
                     })
                     .collect()
@@ -135,15 +143,9 @@ fn test_live_deepseek41_dspark_parity_and_fork() {
     let using_tiered = shards
         .first()
         .is_some_and(|p| p.to_string_lossy().contains("AREX-IQ2_TIERED"));
-    let engram = PathBuf::from(
-        "/path/to/models/deepseek-v4.1-flash-1214/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
-    );
-    let compact_dspark = PathBuf::from(
-        "/path/to/models/deepseek-v4.1-flash-1214/dspark-DeepSeek-V4.1-Flash-1214-IQ2_S.gguf",
-    );
-    let q8_dspark = PathBuf::from(
-        "/path/to/models/deepseek-v4.1-flash-1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
-    );
+    let engram = base_dir.join("engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file");
+    let compact_dspark = base_dir.join("dspark-DeepSeek-V4.1-Flash-1214-IQ2_S.gguf");
+    let q8_dspark = base_dir.join("dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf");
     let dspark = std::env::var("AIRIG_MTP_PATH")
         .ok()
         .filter(|s| !s.trim().is_empty())

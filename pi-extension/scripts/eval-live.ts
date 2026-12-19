@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { loadSessionEntries, scoreSession, type SessionScore } from "./eval-session.ts";
 
 const AIRIG_ORIGIN = (process.env.AIRIG_ORIGIN ?? "http://127.0.0.1:8091").replace(/\/+$/, "");
-const PI_BIN = process.env.PI_BIN ?? "pi";
+const PI_BIN = process.env.PI_BIN ?? path.join(os.homedir(), ".pi", "agent", "bin", "pi");
 const DEFAULT_MODELS = [
 	"qwen4-35b-a3b-abliterated-q5_k_xl",
 	"qwen3.8-flash-next-abliterated-iq3_s",
@@ -163,7 +163,7 @@ function buildTasks(): TaskSpec[] {
 			prompt:
 				"Inspect `server.test.mjs` and `runtime.log` to find all configuration mismatches, fix `config.json`, and run `node --test server.test.mjs` until all assertions pass.",
 			verify: (dir, score, failedEdits) => {
-				const run = spawnSync("node", ["--test", "server.test.mjs"], {
+				const run = spawnSync(process.execPath, ["--test", "server.test.mjs"], {
 					cwd: dir,
 					encoding: "utf8",
 				});
@@ -196,7 +196,7 @@ function buildTasks(): TaskSpec[] {
 					[
 						"#!/usr/bin/env bash",
 						"set -e",
-						"node -e 'const c=JSON.parse(require(\"fs\").readFileSync(\"config/service.json\",\"utf8\")); if (c.port!==19443 || c.enabled!==true) process.exit(1);'",
+						`${process.execPath} -e 'const c=JSON.parse(require("fs").readFileSync("config/service.json","utf8")); if (c.port!==19443 || c.enabled!==true) process.exit(1);'`,
 						'echo "VERIFY_OK"',
 					].join("\n") + "\n",
 					{ mode: 0o755 },
@@ -246,7 +246,7 @@ function buildTasks(): TaskSpec[] {
 				"then edit ONLY `clamp` in `math_ops.mjs` and re-run `node --test math_ops.test.mjs` so both tests pass.",
 			].join(" "),
 			verify: (dir, score, failedEdits) => {
-				const run = spawnSync("node", ["--test", "math_ops.test.mjs"], {
+				const run = spawnSync(process.execPath, ["--test", "math_ops.test.mjs"], {
 					cwd: dir,
 					encoding: "utf8",
 				});
@@ -318,7 +318,7 @@ async function runPiHeadless(params: {
 		];
 		const childEnv: NodeJS.ProcessEnv = {
 			...process.env,
-			PATH: `/path/to/home/.pi/agent/bin:/path/to/home/.local/bin:${process.env.PATH ?? ""}`,
+			PATH: `${path.join(os.homedir(), ".pi", "agent", "bin")}:${path.join(os.homedir(), ".local", "bin")}:${process.env.PATH ?? ""}`,
 		};
 		const proc = spawn(PI_BIN, args, {
 			cwd: params.cwd,

@@ -215,7 +215,7 @@ describe("pi-ai-rig built-in agents & offload", () => {
 		const makeAsst = (id: string) => ({
 			role: "assistant" as const,
 			content: [
-				{ type: "text" as const, text: "Let me check service logs." },
+				{ type: "text" as const, text: "Let me check the service logs." },
 				{ type: "toolCall" as const, id, name: "bash", arguments: { command: "journalctl --user -u demo-srv -n 20" } },
 			],
 			api: "openai-completions" as const,

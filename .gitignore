@@ -2,6 +2,7 @@
 /backups/
 pi-extension/node_modules/
 .pi/
+config/nodes.toml
 **/__pycache__/
 *.pyc
 *.log

@@ -1,0 +1,113 @@
+# Copy to config/nodes.toml and replace /path/to/models with your local GGUF paths.
+
+[gateway]
+listen = "127.0.0.1:8091"
+max_concurrent_prefill = 1
+default_model = "deepseek-v4.1-flash-1214-arex-iq2"
+
+[[models]]
+id = "qwen4-35b-a3b-abliterated-q5_k_xl"
+aliases = ["qwen4-35b-a3b-abliterated", "qwen4-35b-a3b", "qwen4"]
+shards = [
+    "/path/to/models/qwen4-35b-a3b/Qwen4-35B-A3B-abliterated-UD-Q5_K_XL-00001-of-00002.gguf",
+    "/path/to/models/qwen4-35b-a3b/Qwen4-35B-A3B-abliterated-UD-Q5_K_XL-00002-of-00002.gguf",
+]
+expert_rank_path = "config/expert_rank_qwen4_35b.bin"
+kv_pages = 14336
+recr_slots = 8
+spec_k = 4
+
+[[models]]
+id = "qwen3.8-flash-next-abliterated-iq3_s"
+aliases = ["qwen3.8-flash-next", "qwen3.8"]
+shards = [
+    "/path/to/models/qwen3.8-flash-next/Qwen3.8-Flash-Next-IQ3_S-00001-of-00002.gguf",
+    "/path/to/models/qwen3.8-flash-next/Qwen3.8-Flash-Next-IQ3_S-00002-of-00002.gguf",
+]
+mtp_path = "/path/to/models/mtp/mtp-q2_0.gguf"
+expert_rank_path = "config/expert_rank_qwen4exp.bin"
+kv_pages = 8192
+recr_slots = 5
+spec_k = 4
+
+[[models]]
+id = "huihui-glm-5.3-flash-abliterated-iq2"
+aliases = ["glm-5.3-flash", "glm5"]
+shards = [
+    "/path/to/models/glm-5.3-flash/GLM-5.3-Flash-repacked-00001-of-00002.gguf",
+    "/path/to/models/glm-5.3-flash/GLM-5.3-Flash-repacked-00002-of-00002.gguf",
+]
+expert_rank_path = "config/expert_rank_glm5next.bin"
+kv_pages = 8192
+recr_slots = 5
+spec_k = 4
+
+[[models]]
+id = "deepseek-v4.1-flash-1214-arex-iq2"
+aliases = ["deepseek-v4.1-flash", "dsv41"]
+shards = [
+    "/path/to/models/deepseek-v4.1-flash-1214/AREX-IQ2_TIERED/DeepSeek-V4.1-Flash-1214-AREX-00001-of-00004.gguf",
+    "/path/to/models/deepseek-v4.1-flash-1214/AREX-IQ2_TIERED/DeepSeek-V4.1-Flash-1214-AREX-00002-of-00004.gguf",
+    "/path/to/models/deepseek-v4.1-flash-1214/AREX-IQ2_TIERED/DeepSeek-V4.1-Flash-1214-AREX-00003-of-00004.gguf",
+    "/path/to/models/deepseek-v4.1-flash-1214/AREX-IQ2_TIERED/DeepSeek-V4.1-Flash-1214-AREX-00004-of-00004.gguf",
+]
+mtp_path = "/path/to/models/deepseek-v4.1-flash-1214/dspark-DeepSeek-V4.1-Flash-1214-IQ2_S.gguf"
+engram_path = "/path/to/models/deepseek-v4.1-flash-1214/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file"
+expert_rank_path = "/path/to/models/deepseek-v4.1-flash-1214/AREX-IQ2_TIERED/expert_rank.bin"
+kv_pages = 16384
+recr_slots = 1
+spec_k = 4
+spec_min_p = 0.30
+
+[[nodes]]
+id = "local-r9700-0"
+enabled = true
+kind = "hip_gfx1201"
+device_id = 0
+endpoint = "local://hip/0"
+model = "deepseek-v4.1-flash-1214-arex-iq2"
+vram_gb = 32
+route_roles = ["leader", "architect", "worker"]
+
+[[nodes]]
+id = "local-r9700-1"
+enabled = false
+kind = "hip_gfx1201"
+device_id = 1
+endpoint = "local://hip/1"
+model = "qwen4-35b-a3b-abliterated-q5_k_xl"
+vram_gb = 32
+route_roles = ["worker", "architect"]
+
+[[nodes]]
+id = "lan-worker-0"
+enabled = false
+kind = "openai_http"
+device_id = 0
+endpoint = "http://192.0.2.10:8084/v1"
+model = "worker-fast"
+vram_gb = 8
+route_roles = ["worker", "scout"]
+
+[[nodes]]
+id = "lan-worker-1"
+enabled = false
+kind = "openai_http"
+device_id = 0
+endpoint = "http://192.0.2.11:8085/v1"
+model = "worker-aux"
+vram_gb = 8
+route_roles = ["batch_eval", "scout"]
+
+[[nodes]]
+id = "google-colab-ultra"
+enabled = false
+kind = "colab_tailscale_openai"
+device_id = 0
+endpoint = "http://colab-worker.example.ts.net:8000/v1"
+model = "qwen3.8-flash-burst"
+vram_gb = 80
+idle_shutdown_min = 15
+max_units_per_day = 80.0
+estimated_units_per_hour = 6.5
+route_roles = ["leader_64k_overflow", "verifier_burst"]
