@@ -4547,6 +4547,138 @@ impl Dsv41SlabWorkspace {
     }
 }
 
+struct Dsv41GpuTraceRing {
+    ev_anchor: HipEvent,
+    ev_dspark_start: HipEvent,
+    ev_dspark_end: HipEvent,
+    ev_layer_start: Vec<HipEvent>,
+    ev_attn_end: Vec<HipEvent>,
+    ev_moe_gpu_end: Vec<HipEvent>,
+    ev_head_end: HipEvent,
+    armed: bool,
+    has_dspark: bool,
+    has_layers: bool,
+    has_head: bool,
+    cpu_anchor_ns: u64,
+}
+
+impl Dsv41GpuTraceRing {
+    fn new(n_layer: usize) -> Result<Self, HipError> {
+        let mut ev_layer_start = Vec::with_capacity(n_layer);
+        let mut ev_attn_end = Vec::with_capacity(n_layer);
+        let mut ev_moe_gpu_end = Vec::with_capacity(n_layer);
+        for _ in 0..n_layer {
+            ev_layer_start.push(HipEvent::new()?);
+            ev_attn_end.push(HipEvent::new()?);
+            ev_moe_gpu_end.push(HipEvent::new()?);
+        }
+        Ok(Self {
+            ev_anchor: HipEvent::new()?,
+            ev_dspark_start: HipEvent::new()?,
+            ev_dspark_end: HipEvent::new()?,
+            ev_layer_start,
+            ev_attn_end,
+            ev_moe_gpu_end,
+            ev_head_end: HipEvent::new()?,
+            armed: false,
+            has_dspark: false,
+            has_layers: false,
+            has_head: false,
+            cpu_anchor_ns: 0,
+        })
+    }
+
+    #[inline]
+    fn arm(&mut self, stream: &HipStream) -> Result<(), HipError> {
+        self.cpu_anchor_ns = airig_trace::mono_now_ns();
+        self.ev_anchor.record(stream)?;
+        self.armed = true;
+        self.has_dspark = false;
+        self.has_layers = false;
+        self.has_head = false;
+        Ok(())
+    }
+
+    fn harvest(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let base_ns = self.cpu_anchor_ns;
+        let to_abs = |ev: &HipEvent, anchor: &HipEvent| -> Option<u64> {
+            let ms = HipEvent::elapsed_ms(anchor, ev).ok()?;
+            if ms.is_finite() && ms >= 0.0 {
+                Some(base_ns.saturating_add((ms as f64 * 1_000_000.0) as u64))
+            } else {
+                Some(base_ns)
+            }
+        };
+
+        if self.has_dspark
+            && let (Some(s), Some(e)) = (
+                to_abs(&self.ev_dspark_start, &self.ev_anchor),
+                to_abs(&self.ev_dspark_end, &self.ev_anchor),
+            )
+        {
+            airig_trace::record_span_abs(
+                airig_trace::TraceLane::GpuCompute,
+                "dspark_draft",
+                s,
+                e,
+                None,
+                0,
+                1,
+            );
+        }
+
+        let mut last_moe_end = base_ns;
+        if self.has_layers {
+            for il in 0..self.ev_layer_start.len() {
+                if let (Some(ls), Some(ae), Some(me)) = (
+                    to_abs(&self.ev_layer_start[il], &self.ev_anchor),
+                    to_abs(&self.ev_attn_end[il], &self.ev_anchor),
+                    to_abs(&self.ev_moe_gpu_end[il], &self.ev_anchor),
+                ) {
+                    airig_trace::record_span_abs(
+                        airig_trace::TraceLane::GpuCompute,
+                        "mla_swa_indexer_attn",
+                        ls,
+                        ae,
+                        Some(il as u16),
+                        0,
+                        1,
+                    );
+                    airig_trace::record_span_abs(
+                        airig_trace::TraceLane::GpuCompute,
+                        "moe_gpu_banks_shexp",
+                        ae,
+                        me,
+                        Some(il as u16),
+                        0,
+                        1,
+                    );
+                    last_moe_end = me;
+                }
+            }
+        }
+
+        if self.has_head
+            && let Some(he) = to_abs(&self.ev_head_end, &self.ev_anchor)
+            && he > last_moe_end
+        {
+            airig_trace::record_span_abs(
+                airig_trace::TraceLane::GpuCompute,
+                "lm_head_screen_rescore",
+                last_moe_end,
+                he,
+                None,
+                0,
+                1,
+            );
+        }
+    }
+}
+
 pub struct DeepSeekV41Engine {
     ple_gatherer: Option<Arc<PleGatherer>>,
     engram_prefetch_tx: Option<SyncSender<Vec<u32>>>,
@@ -4559,6 +4691,7 @@ pub struct DeepSeekV41Engine {
     pub stream: HipStream,
     d2h_ev: HipEvent,
     probe_ev: HipEvent,
+    trace_ring: Dsv41GpuTraceRing,
     router_prefetch_enabled: bool,
     kernels: HipKernels,
     state_pool: Dsv41SessionPool,
@@ -5717,6 +5850,11 @@ impl DSparkDraftEngine {
                         (self.oasd_min_p, self.oasd_min_p * 0.65)
                     };
                     if p_top1 < step_thr || cum_prob < cum_thr {
+                        let pruned = (k_req.saturating_sub(s)) as u64;
+                        airig_trace::with_active_collector(|c| {
+                            c.speculative.drafts_pruned_oasd =
+                                c.speculative.drafts_pruned_oasd.saturating_add(pruned);
+                        });
                         break;
                     }
                 }
@@ -5728,6 +5866,11 @@ impl DSparkDraftEngine {
                 break;
             }
             drafts.push(tok);
+        }
+        if drafts.len() >= 5 {
+            airig_trace::with_active_collector(|c| {
+                c.speculative.d5_unlocked = c.speculative.d5_unlocked.saturating_add(1);
+            });
         }
         Ok(drafts)
     }
@@ -5782,6 +5925,42 @@ impl DeepSeekV41Engine {
             0.0
         };
         s
+    }
+
+    pub fn quant_attestation(&self) -> airig_trace::QuantIntegrityAttestation {
+        let mut bank_a = 0usize;
+        let mut bank_b = 0usize;
+        for l in &self.layers {
+            if let Some(ref hb) = l.gpu_moe_hot
+                && hb.gate.qt == QuantType::MXFP4
+            {
+                bank_a += hb.n_slots;
+            }
+            if let Some(ref gm) = l.gpu_moe {
+                bank_b += gm.slot_to_exp.len();
+            }
+        }
+        let dense_q8_intact = self
+            .layers
+            .first()
+            .is_some_and(|l| l.q_b.qt == QuantType::Q8_0)
+            || self.stats.dense_vram_mb >= 7000;
+        let free_vram_mb = self
+            .hip
+            .info()
+            .map(|i| i.free_vram_bytes / (1024 * 1024))
+            .unwrap_or(self.stats.free_vram_mb);
+        airig_trace::QuantIntegrityAttestation {
+            arch: "deepseek41".to_owned(),
+            dense_vram_mb: self.stats.dense_vram_mb,
+            dense_q8_intact,
+            bank_a_mxfp4_experts: bank_a,
+            bank_b_gpu_experts: bank_b,
+            total_moe_experts: self.stats.moe_total_experts,
+            screened_head_top512: self.screened_head.is_some(),
+            free_vram_mb,
+            vm_swap_kb: airig_trace::sysfs::read_self_vm_swap_kb(),
+        }
     }
 
     pub fn load(mut cfg: EngineConfig) -> Result<Self, ModelError> {
@@ -6785,6 +6964,7 @@ impl DeepSeekV41Engine {
             draft_accept_rate: 0.0,
         };
 
+        let trace_ring = Dsv41GpuTraceRing::new(hp.n_layer)?;
         let identity_vocab = (0..vocab_size as u32).collect();
         Ok(Self {
             ple_gatherer,
@@ -6798,6 +6978,7 @@ impl DeepSeekV41Engine {
             stream,
             d2h_ev,
             probe_ev,
+            trace_ring,
             router_prefetch_enabled,
             kernels,
             state_pool,
@@ -6908,7 +7089,16 @@ impl DeepSeekV41Engine {
             }
         }
 
+        let gpu_layer_trace = airig_trace::layer_trace_enabled();
+        if gpu_layer_trace && !self.trace_ring.armed {
+            self.trace_ring.arm(stream)?;
+        }
+
         for il in 0..self.hp.n_layer {
+            airig_trace::set_current_step_and_layer(None, Some(il as u16));
+            if gpu_layer_trace && self.trace_ring.armed {
+                self.trace_ring.ev_layer_start[il].record(stream)?;
+            }
             let (freq_base, yarn_scale, orig_ctx, beta_fast, beta_slow) =
                 self.hp.layer_rope_params(il);
             let clamp_exp = *self.hp.swiglu_clamp_exp.get(il).unwrap_or(&10.0);
@@ -7723,6 +7913,9 @@ impl DeepSeekV41Engine {
                     || total_gpu_moe_il < self.hp.n_expert
                     || self.calib_stats.is_some();
                 let dual_write_h_cur = need_h_cur_d2h && nt <= REGIME_B_MAX_T;
+                if gpu_layer_trace && self.trace_ring.armed {
+                    self.trace_ring.ev_attn_end[il].record(stream)?;
+                }
                 {
                     let layer = &self.layers[il];
                     k.rmsnorm_noweight(
@@ -7803,6 +7996,9 @@ impl DeepSeekV41Engine {
                     clamp_exp,
                     clamp_sh,
                 )?;
+                if gpu_layer_trace && self.trace_ring.armed {
+                    self.trace_ring.ev_moe_gpu_end[il].record(stream)?;
+                }
 
                 k.mhc_post_combine(
                     stream,
@@ -7818,6 +8014,10 @@ impl DeepSeekV41Engine {
             use_a = !use_a;
             has_prev = true;
         }
+        if gpu_layer_trace && self.trace_ring.armed {
+            self.trace_ring.has_layers = true;
+        }
+        airig_trace::set_current_step_and_layer(None, None);
 
         // Collapse final 4-stream hidden state with lagged `hc_pre_ffn` + `output_norm` into `work0`
         let final_hc = if use_a {
@@ -8125,7 +8325,15 @@ impl DeepSeekV41Engine {
                     } else {
                         None
                     };
-                    if let Err(e) = d2h_ev.synchronize() {
+                    let sync_res = {
+                        let _sync_sp = airig_trace::SpanGuard::enter(
+                            airig_trace::TraceLane::HostCore0,
+                            "d2h_sync_stall",
+                            Some(il as u16),
+                        );
+                        d2h_ev.synchronize()
+                    };
+                    if let Err(e) = sync_res {
                         if let Some(pio) = prestaged_io.take()
                             && pio.has_nvme_io
                         {
@@ -8215,6 +8423,8 @@ impl DeepSeekV41Engine {
                         let mut n_unique_misses = 0usize;
                         let mut true_miss_count = 0usize;
 
+                        let mut bank_a_hits = 0u64;
+                        let mut bank_b_hits = 0u64;
                         {
                             let h_u32 = scratch.h_moe_xfer.as_slice();
                             let h_top_idx = unsafe {
@@ -8226,6 +8436,10 @@ impl DeepSeekV41Engine {
                                     let comb_slot = gm.combined_e2s_host[ex];
                                     if comb_slot < 0 {
                                         true_miss_count += 1;
+                                    } else if comb_slot == i32::MAX {
+                                        bank_a_hits += 1;
+                                    } else {
+                                        bank_b_hits += 1;
                                     }
                                     if tok_hits[ex] == 0 {
                                         if n_unique_active < unique_active.len() {
@@ -8258,6 +8472,12 @@ impl DeepSeekV41Engine {
 
                         *stat_lookups += topk_len as u64;
                         *stat_hits += topk_len.saturating_sub(true_miss_count) as u64;
+                        airig_trace::with_active_collector(|c| {
+                            if il < c.layers.len() {
+                                c.layers[il].vram_bank_a_hits += bank_a_hits;
+                                c.layers[il].vram_bank_b_hits += bank_b_hits;
+                            }
+                        });
 
                         if true_miss_count > 0 {
                             run_regime_b_dual_engine_missed(
@@ -9463,6 +9683,12 @@ impl DeepSeekV41Engine {
         }
         let mut ws = self.slab_ws.take().unwrap();
 
+        let mut _slab_span = airig_trace::SpanGuard::enter(
+            airig_trace::TraceLane::GpuCompute,
+            "dsv41_mega_slab_prefill",
+            None,
+        );
+        _slab_span.add_work(0, total_nt as u32);
         let res = self.run_trunk_slab_inner(
             &mut ws,
             recr_slot,
@@ -11218,12 +11444,19 @@ impl DeepSeekV41Engine {
                     self.dspark.is_some(),
                     &self.cpu_pool,
                 ) {
-                    p_hit = self.state_pool.restore_from_radix_pools(
-                        session_id,
-                        prompt_tokens,
-                        &pools,
-                        &self.stream,
-                    )?;
+                    p_hit = {
+                        let _rk_sp = airig_trace::SpanGuard::enter(
+                            airig_trace::TraceLane::GatewaySched,
+                            "radix_kv_restore",
+                            None,
+                        );
+                        self.state_pool.restore_from_radix_pools(
+                            session_id,
+                            prompt_tokens,
+                            &pools,
+                            &self.stream,
+                        )?
+                    };
                     hit_blocks = pools.n_blocks;
                     hit_has_dspark = pools.has_dspark;
                     self.last_radix_disk_hit_tokens = p_hit;
@@ -11671,6 +11904,11 @@ impl DeepSeekV41Engine {
             return Ok(all_out);
         }
 
+        let gpu_layer_trace = airig_trace::layer_trace_enabled();
+        if gpu_layer_trace {
+            self.trace_ring.arm(&self.stream)?;
+        }
+
         let per_slot_cap = (max_total / b_cnt).max(1);
         let mut drafts_per_item: Vec<Vec<u32>> = Vec::with_capacity(b_cnt);
         let mut tokens_per_item: Vec<Vec<u32>> = Vec::with_capacity(b_cnt);
@@ -11715,7 +11953,10 @@ impl DeepSeekV41Engine {
                 && sess.dspark_inj_len == pos0
             {
                 let dspark = self.dspark.as_mut().unwrap();
-                dspark.draft_tokens(
+                if gpu_layer_trace && self.trace_ring.armed && !self.trace_ring.has_dspark {
+                    self.trace_ring.ev_dspark_start.record(&self.stream)?;
+                }
+                let drafted = dspark.draft_tokens(
                     &item.session_id,
                     item.anchor_tok,
                     pos0,
@@ -11733,7 +11974,12 @@ impl DeepSeekV41Engine {
                     &self.kernels,
                     &self.d2h_ev,
                     &self.stream,
-                )?
+                )?;
+                if gpu_layer_trace && self.trace_ring.armed && !self.trace_ring.has_dspark {
+                    self.trace_ring.ev_dspark_end.record(&self.stream)?;
+                    self.trace_ring.has_dspark = true;
+                }
+                drafted
             } else {
                 Vec::new()
             };
@@ -11785,6 +12031,10 @@ impl DeepSeekV41Engine {
             head_mode,
             &pen_specs,
         )?;
+        if gpu_layer_trace && self.trace_ring.armed {
+            self.trace_ring.ev_head_end.record(&self.stream)?;
+            self.trace_ring.has_head = true;
+        }
 
         let mut outputs = Vec::with_capacity(b_cnt);
         for (bi, item) in items.iter_mut().enumerate() {
@@ -11927,6 +12177,14 @@ impl DeepSeekV41Engine {
 
             self.stats.drafts_proposed += k_len as u64;
             self.stats.drafts_accepted += a as u64;
+            airig_trace::with_active_collector(|c| {
+                c.speculative.decode_steps = c.speculative.decode_steps.saturating_add(1);
+                c.speculative.drafts_proposed += k_len as u64;
+                c.speculative.drafts_accepted += a as u64;
+                for p_i in 0..a.min(5) {
+                    c.speculative.accepted_by_pos[p_i] += 1;
+                }
+            });
 
             outputs.push(SwarmStepOutput {
                 emitted_tokens: emitted,
@@ -11936,7 +12194,17 @@ impl DeepSeekV41Engine {
                 finished,
             });
         }
-        self.stream.synchronize()?;
+        {
+            let _sync_sp = airig_trace::SpanGuard::enter(
+                airig_trace::TraceLane::HostCore0,
+                "step_end_sync",
+                None,
+            );
+            self.stream.synchronize()?;
+        }
+        if gpu_layer_trace {
+            self.trace_ring.harvest();
+        }
         Ok(outputs)
     }
 
@@ -13207,6 +13475,18 @@ fn sort_and_start_cold_read_batch(
         )
     });
     q1_jobs.sort_unstable_by_key(|j| j.abs_off);
+    if airig_trace::trace_enabled() {
+        let b0: u64 = q0_jobs.iter().map(|j| j.len as u64).sum();
+        let b1: u64 = q1_jobs.iter().map(|j| j.len as u64).sum();
+        airig_trace::with_active_collector(|c| {
+            if let Some(il) = c.cur_layer
+                && (il as usize) < c.layers.len()
+            {
+                c.layers[il as usize].nvme0_bytes += b0;
+                c.layers[il as usize].nvme1_bytes += b1;
+            }
+        });
+    }
     direct_io.start_batch(q0_jobs, q1_jobs)
 }
 
@@ -14243,6 +14523,33 @@ fn run_regime_b_dual_engine_missed(
         }
 
         if !gpu_pci_exps.is_empty() {
+            if airig_trace::trace_enabled() {
+                let mut gtt_p = 0u64;
+                let mut ddr_p = 0u64;
+                let mut promos = 0u64;
+                for &(ex, ts, _, vic) in &gpu_pci_exps {
+                    let hits = tok_hits.get(ex).copied().unwrap_or(1).max(1) as u64;
+                    if ts.is_some() {
+                        gtt_p += hits;
+                    } else {
+                        ddr_p += hits;
+                    }
+                    if vic.is_some() {
+                        promos += 1;
+                    }
+                }
+                let p_bytes_total = (gpu_pci_exps.len() * raw_eb) as u64;
+                airig_trace::with_active_collector(|c| {
+                    if il < c.layers.len() {
+                        c.layers[il].gtt_tail_pcie_hits += gtt_p;
+                        c.layers[il].ddr5_pcie_hits += ddr_p;
+                        c.layers[il].classlru_promotions += promos;
+                    }
+                });
+                let _ = p_bytes_total;
+            }
+            let p_bytes_total = (gpu_pci_exps.len() * raw_eb) as u64;
+            let pci_t0 = airig_trace::mono_now_ns();
             let pci_plain: Vec<(usize, Option<usize>, bool)> = gpu_pci_exps
                 .iter()
                 .map(|&(ex, ts, zc, _)| (ex, ts, zc))
@@ -14259,6 +14566,22 @@ fn run_regime_b_dual_engine_missed(
                 d_eb,
                 false,
             )?;
+            if airig_trace::trace_enabled() {
+                let enq_ns = airig_trace::mono_now_ns().saturating_sub(pci_t0);
+                // Async h2d_stream PCIe 4.0 x16 DMA window (~24.7 GB/s measured pinned H2D on R9700)
+                let est_dma_ns = enq_ns.max(((p_bytes_total as f64) / 24.7) as u64);
+                airig_trace::with_active_collector(|c| {
+                    c.push_span_abs(
+                        airig_trace::TraceLane::PcieSdma,
+                        "regime_b_pcie_h2d",
+                        pci_t0,
+                        pci_t0 + est_dma_ns,
+                        Some(il as u16),
+                        p_bytes_total,
+                        gpu_pci_exps.len() as u32,
+                    );
+                });
+            }
             enqueue_regime_b_split_join_compute_and_promo(
                 k,
                 stream,
@@ -14282,6 +14605,37 @@ fn run_regime_b_dual_engine_missed(
     let any_cpu_miss = unique_misses
         .iter()
         .any(|&ex| ex >= e2s_len || cpu_e2s[ex] < 0);
+    if airig_trace::trace_enabled() {
+        let mut gtt_c = 0u64;
+        let mut ddr_c = 0u64;
+        let mut nvme_c = 0u64;
+        for &ex in unique_misses {
+            if ex < e2s_len && cpu_e2s[ex] >= 0 {
+                continue;
+            }
+            let hits = tok_hits.get(ex).copied().unwrap_or(1).max(1) as u64;
+            let is_fetching = ex < 512 && ((fetching_mask[ex >> 6] >> (ex & 63)) & 1) != 0;
+            if is_fetching {
+                nvme_c += hits;
+            } else if cold_moe
+                .tail_cache
+                .as_ref()
+                .and_then(|tc| tc.peek_slot(il, ex))
+                .is_some()
+            {
+                gtt_c += hits;
+            } else {
+                ddr_c += hits;
+            }
+        }
+        airig_trace::with_active_collector(|c| {
+            if il < c.layers.len() {
+                c.layers[il].gtt_tail_cpu_hits += gtt_c;
+                c.layers[il].ddr5_cpu_hits += ddr_c;
+                c.layers[il].nvme_cold_misses += nvme_c;
+            }
+        });
+    }
     if !any_cpu_miss {
         if has_io {
             cold_moe.direct_io.wait_batch()?;

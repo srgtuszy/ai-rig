@@ -1,0 +1,72 @@
+#!/usr/bin/env node
+// Fast CLI entrypoint for AI-Rig 3-Layer Code Intelligence, HSACO Resource/ISA Inspection, and Knowledge Search.
+// Usage:
+//   node --experimental-strip-types scripts/airig-tools.mjs inspect-hsaco [--filter moe_wmma] [--disasm <kernel>] [--fresh]
+//   node --experimental-strip-types scripts/airig-tools.mjs bridge-kernel <query>
+//   node --experimental-strip-types scripts/airig-tools.mjs symbols <query> [--file <substr>]
+//   node --experimental-strip-types scripts/airig-tools.mjs outline <relFile>
+//   node --experimental-strip-types scripts/airig-tools.mjs search-knowledge <query...>
+
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { bridgeHipKernels, extractFileSymbols, searchSymbols } from "../autopilot/src/intel/code_intel.ts";
+import { inspectHsaco } from "../autopilot/src/intel/hsaco.ts";
+import { searchRigKnowledge } from "../autopilot/src/intel/knowledge.ts";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function getFlagValue(args, flag) {
+	const idx = args.indexOf(flag);
+	if (idx >= 0 && idx + 1 < args.length) return args[idx + 1];
+	const pref = `${flag}=`;
+	const eq = args.find((a) => a.startsWith(pref));
+	return eq ? eq.slice(pref.length) : undefined;
+}
+
+const [cmd, ...rest] = process.argv.slice(2);
+
+if (cmd === "inspect-hsaco") {
+	const filter = getFlagValue(rest, "--filter");
+	const disasmKernel = getFlagValue(rest, "--disasm");
+	const compileFresh = rest.includes("--fresh");
+	const report = inspectHsaco({
+		repoRoot: REPO_ROOT,
+		filter,
+		disasmKernel,
+		compileFresh,
+	});
+	console.log(
+		JSON.stringify(
+			{
+				hsacoPath: report.hsacoPath,
+				totalKernels: report.totalKernels,
+				maxLdsLimitBytes: report.maxLdsLimitBytes,
+				ldsViolationCount: report.ldsViolations.length,
+				spillViolationCount: report.spillViolations.length,
+				ldsViolations: report.ldsViolations,
+				spillViolations: report.spillViolations,
+				matchingKernels: report.kernels.slice(0, 40),
+				disasm: report.disasm,
+			},
+			null,
+			2,
+		),
+	);
+} else if (cmd === "bridge-kernel") {
+	const q = rest.join(" ");
+	console.log(JSON.stringify(bridgeHipKernels(REPO_ROOT, q), null, 2));
+} else if (cmd === "symbols") {
+	const fileFilter = getFlagValue(rest, "--file");
+	const positional = rest.filter((a, i) => a !== "--file" && (i === 0 || rest[i - 1] !== "--file") && !a.startsWith("--file="));
+	console.log(JSON.stringify(searchSymbols(REPO_ROOT, positional.join(" "), { fileFilter }), null, 2));
+} else if (cmd === "outline") {
+	const relFile = rest[0] ?? "";
+	console.log(JSON.stringify(extractFileSymbols(REPO_ROOT, relFile), null, 2));
+} else if (cmd === "search-knowledge") {
+	console.log(JSON.stringify(searchRigKnowledge(REPO_ROOT, rest.join(" ")), null, 2));
+} else {
+	console.error(
+		"Usage: node --experimental-strip-types scripts/airig-tools.mjs <inspect-hsaco|bridge-kernel|symbols|outline|search-knowledge> [args...]",
+	);
+	process.exit(1);
+}

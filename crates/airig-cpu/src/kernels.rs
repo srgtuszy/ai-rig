@@ -3551,6 +3551,7 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
             });
         };
 
+        let gu_exp_bytes = (gate_exp_bytes + up_exp_bytes) as u64;
         if let (Some(fmask), Some(wc)) = (fetching_mask, wait_cold.as_deref_mut()) {
             sc.ready_gis.clear();
             sc.cold_gis.clear();
@@ -3564,21 +3565,87 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
                 }
             }
             if sc.ready_gis.is_empty() {
-                wc();
+                {
+                    let _sp = airig_trace::SpanGuard::enter(
+                        airig_trace::TraceLane::NvmeIo,
+                        "cpu_moe_wait_cold_nvme",
+                        None,
+                    );
+                    wc();
+                }
+                let mut sp = airig_trace::SpanGuard::enter(
+                    airig_trace::TraceLane::CpuAvx512,
+                    "cpu_moe_phase1b_cold",
+                    None,
+                );
+                sp.add_work((n_groups as u64) * gu_exp_bytes, n_groups as u32);
                 run_phase1_subset(0, n_groups);
             } else if sc.cold_gis.is_empty() {
-                run_phase1_subset(0, n_groups);
+                {
+                    let mut sp = airig_trace::SpanGuard::enter(
+                        airig_trace::TraceLane::CpuAvx512,
+                        "cpu_moe_phase1a_ready",
+                        None,
+                    );
+                    sp.add_work((n_groups as u64) * gu_exp_bytes, n_groups as u32);
+                    run_phase1_subset(0, n_groups);
+                }
+                let _sp = airig_trace::SpanGuard::enter(
+                    airig_trace::TraceLane::NvmeIo,
+                    "cpu_moe_wait_cold_nvme",
+                    None,
+                );
                 wc();
             } else {
                 // Phase 1a: compute ready DDR5/tail-cache groups while O_DIRECT finishes cold slots.
-                run_phase1_subset(sc.ready_gis.as_ptr() as usize, sc.ready_gis.len());
-                wc();
+                {
+                    let mut sp = airig_trace::SpanGuard::enter(
+                        airig_trace::TraceLane::CpuAvx512,
+                        "cpu_moe_phase1a_ready",
+                        None,
+                    );
+                    sp.add_work(
+                        (sc.ready_gis.len() as u64) * gu_exp_bytes,
+                        sc.ready_gis.len() as u32,
+                    );
+                    run_phase1_subset(sc.ready_gis.as_ptr() as usize, sc.ready_gis.len());
+                }
+                {
+                    let _sp = airig_trace::SpanGuard::enter(
+                        airig_trace::TraceLane::NvmeIo,
+                        "cpu_moe_wait_cold_nvme",
+                        None,
+                    );
+                    wc();
+                }
                 // Phase 1b: compute newly arrived cold groups.
+                let mut sp = airig_trace::SpanGuard::enter(
+                    airig_trace::TraceLane::CpuAvx512,
+                    "cpu_moe_phase1b_cold",
+                    None,
+                );
+                sp.add_work(
+                    (sc.cold_gis.len() as u64) * gu_exp_bytes,
+                    sc.cold_gis.len() as u32,
+                );
                 run_phase1_subset(sc.cold_gis.as_ptr() as usize, sc.cold_gis.len());
             }
         } else {
+            let mut sp = airig_trace::SpanGuard::enter(
+                airig_trace::TraceLane::CpuAvx512,
+                "cpu_moe_phase1a_ready",
+                None,
+            );
+            sp.add_work((n_groups as u64) * gu_exp_bytes, n_groups as u32);
             run_phase1_subset(0, n_groups);
         }
+
+        let mut _down_span = airig_trace::SpanGuard::enter(
+            airig_trace::TraceLane::CpuAvx512,
+            "cpu_moe_down",
+            None,
+        );
+        _down_span.add_work((n_groups as u64) * (down_exp_bytes as u64), n_groups as u32);
 
         // Quantize missed hidden vectors
         let h_blocks = n_ff / 32;

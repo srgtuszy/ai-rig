@@ -21,6 +21,7 @@ name = "airig-cpu"
 version = "0.1.0"
 dependencies = [
  "airig-gguf",
+ "airig-trace",
  "half",
  "libc",
  "thiserror",
@@ -100,6 +101,7 @@ dependencies = [
  "airig-grammar",
  "airig-hip",
  "airig-scheduler",
+ "airig-trace",
  "libc",
  "serde",
  "serde_json",
@@ -116,6 +118,7 @@ dependencies = [
  "airig-hip",
  "airig-models",
  "airig-scheduler",
+ "airig-trace",
  "serde",
  "serde_json",
  "sha2",
@@ -129,6 +132,7 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "airig-hip",
+ "airig-trace",
  "thiserror",
 ]
 
@@ -139,6 +143,16 @@ dependencies = [
  "airig-models",
  "airig-router",
  "tokio",
+]
+
+[[package]]
+name = "airig-trace"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

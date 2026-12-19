@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/airig-trace",
     "crates/airig-gguf",
     "crates/airig-cpu",
     "crates/airig-hip",
@@ -20,6 +21,7 @@ license = "MIT"
 authors = ["AI-Rig Contributors"]
 
 [workspace.dependencies]
+airig-trace = { path = "crates/airig-trace" }
 airig-gguf = { path = "crates/airig-gguf" }
 airig-cpu = { path = "crates/airig-cpu" }
 airig-hip = { path = "crates/airig-hip" }

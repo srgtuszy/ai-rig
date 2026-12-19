@@ -1,0 +1,29 @@
+{
+  "name": "airig-autopilot",
+  "version": "0.1.0",
+  "description": "AI-Rig Control Plane (:8092), Realtime Trajectory Dashboard Host, Advisory Model Scout, and Pi SDK Goal-Directed Self-Improving Loop.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start": "node --experimental-strip-types src/cli.ts serve",
+    "loop:once": "node --experimental-strip-types src/cli.ts run-once",
+    "loop:mock": "node --experimental-strip-types src/cli.ts run-once --mock-gpu",
+    "scout": "node --experimental-strip-types src/cli.ts scout",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "^1.7.0",
+    "@earendil-works/pi-ai": "^1.7.0",
+    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "typebox": "1.3.27"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.19",
+    "typescript": "^6.0.3"
+  }
+}

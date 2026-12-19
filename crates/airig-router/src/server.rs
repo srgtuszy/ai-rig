@@ -30,7 +30,7 @@ use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, mpsc as tokio_mpsc, oneshot};
+use tokio::sync::{Mutex, broadcast, mpsc as tokio_mpsc, oneshot};
 
 const MAX_ACTIVE_SLOTS: usize = 4;
 const COALESCE_WINDOW: Duration = Duration::from_millis(5);
@@ -219,6 +219,7 @@ pub struct TelemetrySnapshot {
     pub active_decode_slots: usize,
     pub cpu_pinned_workers: usize,
     pub default_spec_k: usize,
+    pub quant: airig_trace::QuantIntegrityAttestation,
 }
 
 impl TelemetrySnapshot {
@@ -244,6 +245,7 @@ impl TelemetrySnapshot {
             active_decode_slots,
             cpu_pinned_workers: eng.cpu_workers(),
             default_spec_k: eng.default_spec_k(),
+            quant: eng.quant_attestation(),
         }
     }
 }
@@ -282,6 +284,7 @@ enum ChatStreamEvent {
         total_prompt_tokens: usize,
         cached_tokens: usize,
         stopped_by_eos: bool,
+        trajectory_id: Option<String>,
     },
     Error(String),
 }
@@ -367,6 +370,7 @@ enum EngineCmd {
         session_id: String,
         parent_id: Option<String>,
         adapter_spec: Option<String>,
+        trace_tag: String,
         reset: bool,
         ephemeral: bool,
         is_stream: bool,
@@ -403,6 +407,8 @@ pub struct RouterState {
     pub session_counter: AtomicU64,
     cmd_tx: mpsc::Sender<EngineCmd>,
     pub telemetry: Arc<RwLock<TelemetrySnapshot>>,
+    pub trace_store: Arc<airig_trace::TrajectoryStore>,
+    pub sse_tx: broadcast::Sender<String>,
 }
 
 pub struct RouterHandle {
@@ -410,10 +416,38 @@ pub struct RouterHandle {
     pub state: Arc<RouterState>,
 }
 
+fn emit_sse_packet(sse_tx: &broadcast::Sender<String>, event_name: &str, payload: &Value) {
+    if sse_tx.receiver_count() > 0 {
+        let msg = format!("event: {event_name}\ndata: {payload}\n\n");
+        let _ = sse_tx.send(msg);
+    }
+}
+
+fn spawn_hw_sampler_task(
+    trace_store: Arc<airig_trace::TrajectoryStore>,
+    sse_tx: broadcast::Sender<String>,
+) {
+    tokio::spawn(async move {
+        let mut sampler = airig_trace::SysfsSampler::new();
+        let _ = sampler.sample();
+        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            interval.tick().await;
+            let sample = sampler.sample();
+            if let Ok(val) = serde_json::to_value(&sample) {
+                emit_sse_packet(&sse_tx, "hw_sample", &val);
+            }
+            trace_store.push_hw_sample(sample);
+        }
+    });
+}
+
 fn spawn_engine_worker(
     engine: EngineBackend,
     init_model_id: String,
     init_engine_cfg: EngineConfig,
+    trace_store: Arc<airig_trace::TrajectoryStore>,
+    sse_tx: broadcast::Sender<String>,
 ) -> (mpsc::Sender<EngineCmd>, Arc<RwLock<TelemetrySnapshot>>) {
     let init_stats = engine.stats();
     let init_snap = TelemetrySnapshot::from_engine(&engine, &init_model_id, None, init_stats, 0);
@@ -424,7 +458,15 @@ fn spawn_engine_worker(
     std::thread::Builder::new()
         .name("airig-engine-worker".into())
         .spawn(move || {
-            engine_worker_loop(engine, init_model_id, init_engine_cfg, rx, telem_worker)
+            engine_worker_loop(
+                engine,
+                init_model_id,
+                init_engine_cfg,
+                rx,
+                telem_worker,
+                trace_store,
+                sse_tx,
+            )
         })
         .expect("failed to spawn airig-engine-worker");
 
@@ -554,8 +596,83 @@ struct ActiveDecodeSlot {
     drafts_accepted: usize,
     moe_lookups_start: u64,
     moe_hits_start: u64,
+    traj: Option<airig_trace::TrajectoryCollector>,
+    cpu_cores_start: Vec<airig_trace::CoreUtilization>,
+    step_idx: u32,
     cancel: Arc<AtomicBool>,
     event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
+}
+
+fn finalize_slot_trajectory(
+    eng: &EngineBackend,
+    mut slot_traj: Option<airig_trace::TrajectoryCollector>,
+    cpu_cores_start: &[airig_trace::CoreUtilization],
+    stats: &GenerationStats,
+    total_prompt_tokens: usize,
+    cached_tokens: usize,
+    session_id: &str,
+    trace_store: &airig_trace::TrajectoryStore,
+    sse_tx: &broadcast::Sender<String>,
+) -> Option<String> {
+    let mut col = slot_traj.take()?;
+    if col.level == airig_trace::TraceLevel::Off {
+        return None;
+    }
+    col.prompt_tokens = total_prompt_tokens;
+    col.cached_tokens = cached_tokens;
+    col.generated_tokens = stats.generated_tokens;
+    col.prefill_ms = stats.prefill_ms;
+    col.decode_ms = stats.decode_ms;
+    col.quant = eng.quant_attestation();
+
+    let cores_end = eng.snapshot_cpu_cores();
+    let mut core_deltas = Vec::with_capacity(cores_end.len());
+    for (idx, end_c) in cores_end.iter().enumerate() {
+        let st = cpu_cores_start.get(idx);
+        core_deltas.push(airig_trace::CoreUtilization {
+            core_id: end_c.core_id,
+            busy_ns: end_c.busy_ns.saturating_sub(st.map_or(0, |x| x.busy_ns)),
+            spin_idle_ns: end_c
+                .spin_idle_ns
+                .saturating_sub(st.map_or(0, |x| x.spin_idle_ns)),
+            barrier_skew_ns: end_c
+                .barrier_skew_ns
+                .saturating_sub(st.map_or(0, |x| x.barrier_skew_ns)),
+            parked_ns: end_c
+                .parked_ns
+                .saturating_sub(st.map_or(0, |x| x.parked_ns)),
+            items_done: end_c
+                .items_done
+                .saturating_sub(st.map_or(0, |x| x.items_done)),
+            est_bytes_read: 0,
+        });
+    }
+    col.cores = core_deltas;
+
+    let rec = airig_trace::analyze_trajectory(col);
+    let tid = rec.summary.id.clone();
+    if let Ok(sum_val) = serde_json::to_value(&rec.summary) {
+        emit_sse_packet(sse_tx, "trajectory_complete", &sum_val);
+    }
+    let ev = trace_store.push_event(
+        "request_complete",
+        Some(session_id.to_owned()),
+        json!({
+            "trajectory_id": tid,
+            "tag": rec.summary.tag,
+            "prompt_tokens": total_prompt_tokens,
+            "cached_tokens": cached_tokens,
+            "generated_tokens": stats.generated_tokens,
+            "prefill_tok_s": rec.summary.prefill_tok_s,
+            "decode_tok_s": rec.summary.decode_tok_s,
+            "top_bottleneck": rec.summary.top_bottleneck,
+        }),
+    );
+    if let Ok(ev_val) = serde_json::to_value(&ev) {
+        emit_sse_packet(sse_tx, "engine_event", &ev_val);
+    }
+    trace_store.record_trajectory(rec);
+    Some(tid)
 }
 
 fn record_completed_transcript(
@@ -1328,6 +1445,7 @@ fn handle_release_cmd(
 struct PendingChat {
     session_id: String,
     parent_id: Option<String>,
+    trace_tag: String,
     reset: bool,
     ephemeral: bool,
     is_stream: bool,
@@ -1342,6 +1460,7 @@ struct PendingChat {
 
 struct PreparedChat {
     session_id: String,
+    trace_tag: String,
     ephemeral: bool,
     is_stream: bool,
     keep_special_tokens: bool,
@@ -1360,6 +1479,8 @@ struct PreparedChat {
     t_start: Instant,
     moe_lookups_start: u64,
     moe_hits_start: u64,
+    traj: Option<airig_trace::TrajectoryCollector>,
+    cpu_cores_start: Vec<airig_trace::CoreUtilization>,
     cancel: Arc<AtomicBool>,
     event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
 }
@@ -1428,6 +1549,8 @@ fn admit_chat_batch(
     eng: &mut EngineBackend,
     cur_loaded_model: &str,
     telem: &Arc<RwLock<TelemetrySnapshot>>,
+    trace_store: &airig_trace::TrajectoryStore,
+    sse_tx: &broadcast::Sender<String>,
     disk_cache: &DiskSessionCache,
     last_used: &mut HashMap<String, Instant>,
     forked_sessions: &mut HashSet<String>,
@@ -1792,8 +1915,26 @@ fn admit_chat_batch(
             continue;
         }
 
+        let cpu_cores_start = if airig_trace::trace_enabled() {
+            eng.snapshot_cpu_cores()
+        } else {
+            Vec::new()
+        };
+        let traj = if airig_trace::trace_enabled() {
+            Some(airig_trace::TrajectoryCollector::new(
+                airig_trace::next_trajectory_id(&c.trace_tag),
+                c.trace_tag.clone(),
+                cur_loaded_model.to_owned(),
+                eng.arch_name().to_owned(),
+                eng.block_count(),
+            ))
+        } else {
+            None
+        };
+
         prepared.push(PreparedChat {
             session_id: c.session_id,
+            trace_tag: c.trace_tag,
             ephemeral: c.ephemeral,
             is_stream: c.is_stream,
             keep_special_tokens,
@@ -1812,6 +1953,8 @@ fn admit_chat_batch(
             t_start,
             moe_lookups_start,
             moe_hits_start,
+            traj,
+            cpu_cores_start,
             cancel: c.cancel,
             event_tx: c.event_tx,
         });
@@ -1895,14 +2038,17 @@ fn admit_chat_batch(
                 );
                 continue;
             }
-            match eng.prefill_session_cancellable(
+            let prev_col = airig_trace::swap_active_collector(p.traj.take());
+            let pf_res = eng.prefill_session_cancellable(
                 &p.session_id,
                 &p.prompt_ids,
                 p.actual_reset,
                 &p.sampling,
                 p.grammar.as_mut(),
                 Some(&p.cancel),
-            ) {
+            );
+            p.traj = airig_trace::swap_active_collector(prev_col);
+            match pf_res {
                 Ok((first_tok, prefill_ms)) => {
                     p.cached_tokens += eng.last_radix_disk_hit_tokens();
                     if is_request_cancelled(&p.cancel, &p.event_tx) {
@@ -1956,6 +2102,7 @@ fn admit_chat_batch(
             usize::MAX
         };
 
+        let _ = prep.trace_tag;
         let mut slot = ActiveDecodeSlot {
             session_id: prep.session_id,
             ephemeral: prep.ephemeral,
@@ -1983,6 +2130,9 @@ fn admit_chat_batch(
             drafts_accepted: 0,
             moe_lookups_start: prep.moe_lookups_start,
             moe_hits_start: prep.moe_hits_start,
+            traj: prep.traj,
+            cpu_cores_start: prep.cpu_cores_start,
+            step_idx: 0,
             cancel: prep.cancel,
             event_tx: prep.event_tx,
         };
@@ -1990,12 +2140,24 @@ fn admit_chat_batch(
         if slot.sampling.max_tokens == 0 || eng.tokenizer().is_eos(first_tok) {
             record_completed_transcript(eng, transcript_tracker, &slot, "");
             let stats = finish_slot_stats(eng, &slot);
+            let tid = finalize_slot_trajectory(
+                eng,
+                slot.traj.take(),
+                &slot.cpu_cores_start,
+                &stats,
+                slot.total_prompt_tokens,
+                slot.cached_tokens,
+                &slot.session_id,
+                trace_store,
+                sse_tx,
+            );
             let _ = slot.event_tx.send(ChatStreamEvent::Finished {
                 full_text: String::new(),
                 stats,
                 total_prompt_tokens: slot.total_prompt_tokens,
                 cached_tokens: slot.cached_tokens,
                 stopped_by_eos: eng.tokenizer().is_eos(first_tok),
+                trajectory_id: tid,
             });
             if slot.ephemeral {
                 eng.release_session(&slot.session_id);
@@ -2023,12 +2185,24 @@ fn admit_chat_batch(
         if done {
             record_completed_transcript(eng, transcript_tracker, &slot, &decoded);
             let stats = finish_slot_stats(eng, &slot);
+            let tid = finalize_slot_trajectory(
+                eng,
+                slot.traj.take(),
+                &slot.cpu_cores_start,
+                &stats,
+                slot.total_prompt_tokens,
+                slot.cached_tokens,
+                &slot.session_id,
+                trace_store,
+                sse_tx,
+            );
             let _ = slot.event_tx.send(ChatStreamEvent::Finished {
                 full_text: decoded,
                 stats,
                 total_prompt_tokens: slot.total_prompt_tokens,
                 cached_tokens: slot.cached_tokens,
                 stopped_by_eos: grammar_done,
+                trajectory_id: tid,
             });
             if slot.ephemeral {
                 eng.release_session(&slot.session_id);
@@ -2060,6 +2234,8 @@ fn engine_worker_loop(
     init_engine_cfg: EngineConfig,
     rx: mpsc::Receiver<EngineCmd>,
     telem: Arc<RwLock<TelemetrySnapshot>>,
+    trace_store: Arc<airig_trace::TrajectoryStore>,
+    sse_tx: broadcast::Sender<String>,
 ) {
     let _ = init_eng.bind_hip_thread();
     let mut disk_cache = DiskSessionCache::from_engine(&init_eng);
@@ -2138,6 +2314,8 @@ fn engine_worker_loop(
                                 eng,
                                 &cur_loaded_model,
                                 &telem,
+                                &trace_store,
+                                &sse_tx,
                                 &disk_cache,
                                 &mut last_used,
                                 &mut forked_sessions,
@@ -2273,6 +2451,8 @@ fn engine_worker_loop(
                             eng,
                             &cur_loaded_model,
                             &telem,
+                            &trace_store,
+                            &sse_tx,
                             &disk_cache,
                             &mut last_used,
                             &mut forked_sessions,
@@ -2292,6 +2472,16 @@ fn engine_worker_loop(
                         &parent_id,
                         &child_id,
                     );
+                    if let Ok((ref cid, fus, inh)) = res {
+                        let ev = trace_store.push_event(
+                            "cow_fork",
+                            Some(cid.clone()),
+                            json!({"parent_id": parent_id, "fork_latency_us": fus, "inherited_tokens": inh}),
+                        );
+                        if let Ok(v) = serde_json::to_value(&ev) {
+                            emit_sse_packet(&sse_tx, "engine_event", &v);
+                        }
+                    }
                     state_mutated = true;
                     let _ = reply.send(res);
                 }
@@ -2313,6 +2503,8 @@ fn engine_worker_loop(
                             eng,
                             &cur_loaded_model,
                             &telem,
+                            &trace_store,
+                            &sse_tx,
                             &disk_cache,
                             &mut last_used,
                             &mut forked_sessions,
@@ -2338,6 +2530,7 @@ fn engine_worker_loop(
                     session_id,
                     parent_id,
                     adapter_spec,
+                    trace_tag,
                     reset,
                     ephemeral,
                     is_stream,
@@ -2357,6 +2550,7 @@ fn engine_worker_loop(
                             session_id,
                             parent_id,
                             adapter_spec,
+                            trace_tag,
                             reset,
                             ephemeral,
                             is_stream,
@@ -2382,6 +2576,7 @@ fn engine_worker_loop(
                             session_id,
                             parent_id,
                             adapter_spec,
+                            trace_tag,
                             reset,
                             ephemeral,
                             is_stream,
@@ -2445,6 +2640,7 @@ fn engine_worker_loop(
                             session_id,
                             parent_id,
                             adapter_spec,
+                            trace_tag,
                             reset,
                             ephemeral,
                             is_stream,
@@ -2461,6 +2657,7 @@ fn engine_worker_loop(
                     chat_batch.push(PendingChat {
                         session_id,
                         parent_id,
+                        trace_tag,
                         reset,
                         ephemeral,
                         is_stream,
@@ -2482,10 +2679,13 @@ fn engine_worker_loop(
             continue;
         };
         if !chat_batch.is_empty() {
+            trace_store.mark_request_activity();
             admit_chat_batch(
                 eng,
                 &cur_loaded_model,
                 &telem,
+                &trace_store,
+                &sse_tx,
                 &disk_cache,
                 &mut last_used,
                 &mut forked_sessions,
@@ -2570,6 +2770,18 @@ fn engine_worker_loop(
             _ => d.min(1),
         };
 
+        let step_traj = active_slots
+            .first_mut()
+            .and_then(|s| {
+                let st_idx = s.step_idx;
+                s.step_idx = s.step_idx.saturating_add(1);
+                let mut t = s.traj.take();
+                if let Some(ref mut col) = t {
+                    col.cur_step = Some(st_idx);
+                }
+                t
+            });
+        let prev_col = airig_trace::swap_active_collector(step_traj);
         let step_res = {
             let mut items: Vec<SwarmStepItem<'_>> = active_slots
                 .iter_mut()
@@ -2591,6 +2803,10 @@ fn engine_worker_loop(
                 .collect();
             eng.step_swarm_batch(&mut items)
         };
+        let returned_traj = airig_trace::swap_active_collector(prev_col);
+        if let Some(first_slot) = active_slots.first_mut() {
+            first_slot.traj = returned_traj;
+        }
 
         match step_res {
             Ok(outputs) => {
@@ -2705,7 +2921,7 @@ fn engine_worker_loop(
                 }
 
                 for (idx, finished_opt) in completed_indices.iter().rev() {
-                    let slot = active_slots.remove(*idx);
+                    let mut slot = active_slots.remove(*idx);
                     match finished_opt {
                         Some((full_text, stopped_by_eos)) => {
                             record_completed_transcript(
@@ -2715,12 +2931,24 @@ fn engine_worker_loop(
                                 full_text,
                             );
                             let stats = finish_slot_stats(eng, &slot);
+                            let tid = finalize_slot_trajectory(
+                                eng,
+                                slot.traj.take(),
+                                &slot.cpu_cores_start,
+                                &stats,
+                                slot.total_prompt_tokens,
+                                slot.cached_tokens,
+                                &slot.session_id,
+                                &trace_store,
+                                &sse_tx,
+                            );
                             let _ = slot.event_tx.send(ChatStreamEvent::Finished {
                                 full_text: full_text.clone(),
                                 stats,
                                 total_prompt_tokens: slot.total_prompt_tokens,
                                 cached_tokens: slot.cached_tokens,
                                 stopped_by_eos: *stopped_by_eos,
+                                trajectory_id: tid,
                             });
                             if slot.ephemeral {
                                 eng.release_session(&slot.session_id);
@@ -2809,7 +3037,16 @@ pub async fn serve_with_base_config(
     let listener = TcpListener::bind(&config.gateway.listen).await?;
     let colab = ColabCircuitBreaker::from_config(&config);
     let (init_model_id, init_engine_cfg) = resolve_initial_model_id(&config, &base_engine_cfg);
-    let (cmd_tx, telemetry) = spawn_engine_worker(engine, init_model_id, init_engine_cfg);
+    let trace_store = Arc::new(airig_trace::TrajectoryStore::default());
+    let (sse_tx, _) = broadcast::channel(512);
+    spawn_hw_sampler_task(Arc::clone(&trace_store), sse_tx.clone());
+    let (cmd_tx, telemetry) = spawn_engine_worker(
+        engine,
+        init_model_id,
+        init_engine_cfg,
+        Arc::clone(&trace_store),
+        sse_tx.clone(),
+    );
     let state = Arc::new(RouterState {
         config,
         base_engine_cfg,
@@ -2819,6 +3056,8 @@ pub async fn serve_with_base_config(
         session_counter: AtomicU64::new(1),
         cmd_tx,
         telemetry,
+        trace_store,
+        sse_tx,
     });
 
     loop {
@@ -2841,7 +3080,16 @@ pub async fn start_background(
     let local_addr = listener.local_addr()?;
     let colab = ColabCircuitBreaker::from_config(&config);
     let (init_model_id, init_engine_cfg) = resolve_initial_model_id(&config, &base_engine_cfg);
-    let (cmd_tx, telemetry) = spawn_engine_worker(engine, init_model_id, init_engine_cfg);
+    let trace_store = Arc::new(airig_trace::TrajectoryStore::default());
+    let (sse_tx, _) = broadcast::channel(512);
+    spawn_hw_sampler_task(Arc::clone(&trace_store), sse_tx.clone());
+    let (cmd_tx, telemetry) = spawn_engine_worker(
+        engine,
+        init_model_id,
+        init_engine_cfg,
+        Arc::clone(&trace_store),
+        sse_tx.clone(),
+    );
     let state = Arc::new(RouterState {
         config,
         base_engine_cfg,
@@ -2851,6 +3099,8 @@ pub async fn start_background(
         session_counter: AtomicU64::new(1),
         cmd_tx,
         telemetry,
+        trace_store,
+        sse_tx,
     });
     let st_loop = Arc::clone(&state);
     let join = tokio::spawn(async move {
@@ -2939,7 +3189,7 @@ async fn write_http_response<W: AsyncWrite + Unpin>(
     body: &[u8],
 ) -> std::io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Airig-Trace-Tag\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -2947,12 +3197,27 @@ async fn write_http_response<W: AsyncWrite + Unpin>(
     stream.flush().await
 }
 
+fn parse_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
 async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io::Result<()> {
     let Some((method, path, headers, body)) = read_http_request(&mut stream).await? else {
         return Ok(());
     };
+    if method == "OPTIONS" {
+        return write_http_response(&mut stream, "204 No Content", "text/plain", b"").await;
+    }
+    let (route_path, query_str) = path.split_once('?').unwrap_or((path.as_str(), ""));
 
-    match (method.as_str(), path.as_str()) {
+    match (method.as_str(), route_path) {
         ("GET", "/v1/status") | ("GET", "/health") => {
             let snap = state.telemetry.read().unwrap().clone();
             let est = &snap.estats;
@@ -3025,6 +3290,9 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
                 "nodes": state.config.nodes,
             });
             val["colab_budget"] = json!(*state.colab_breaker.lock().await);
+            val["quant_integrity"] = json!(snap.quant);
+            val["trace_level"] = json!(airig_trace::trace_level().as_str());
+            val["last_request_ms"] = json!(state.trace_store.last_request_ms());
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -3331,6 +3599,155 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
                 }
             }
         }
+        ("GET", "/v1/trace/config") => {
+            let resp = json!({
+                "level": airig_trace::trace_level().as_str(),
+                "trajectory_dir": state.trace_store.dir().display().to_string(),
+            });
+            write_http_response(&mut stream, "200 OK", "application/json", resp.to_string().as_bytes()).await?;
+        }
+        ("POST", "/v1/trace/config") => {
+            let req: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            if let Some(lv) = req.get("level").and_then(|v| v.as_str()) {
+                airig_trace::set_trace_level(airig_trace::TraceLevel::from_str_loose(lv));
+            }
+            let cur = airig_trace::trace_level().as_str();
+            let ev = state.trace_store.push_event("trace_level_changed", None, json!({"level": cur}));
+            if let Ok(ev_val) = serde_json::to_value(&ev) {
+                emit_sse_packet(&state.sse_tx, "engine_event", &ev_val);
+            }
+            let resp = json!({ "status": "ok", "level": cur });
+            write_http_response(&mut stream, "200 OK", "application/json", resp.to_string().as_bytes()).await?;
+        }
+        ("GET", "/v1/telemetry/recent") => {
+            let hw_limit = parse_query_param(query_str, "hw_limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(240)
+                .min(1800);
+            let after_seq = parse_query_param(query_str, "after_seq")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let resp = json!({
+                "trace_level": airig_trace::trace_level().as_str(),
+                "last_request_ms": state.trace_store.last_request_ms(),
+                "hw_samples": state.trace_store.recent_hw_samples(hw_limit),
+                "events": state.trace_store.recent_events_since(after_seq, 120),
+            });
+            write_http_response(&mut stream, "200 OK", "application/json", resp.to_string().as_bytes()).await?;
+        }
+        ("GET", "/v1/telemetry/stream") => {
+            let mut rx = state.sse_tx.subscribe();
+            let (mut rd, mut wr) = stream.split();
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\n\r\n";
+            wr.write_all(hdr.as_bytes()).await?;
+            if let Some(hw) = state.trace_store.latest_hw_sample()
+                && let Ok(v) = serde_json::to_value(&hw)
+            {
+                wr.write_all(format!("event: hw_sample\ndata: {v}\n\n").as_bytes()).await?;
+            }
+            wr.flush().await?;
+            let disconnect = wait_client_disconnect(&mut rd);
+            tokio::pin!(disconnect);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut disconnect => break,
+                    msg = rx.recv() => match msg {
+                        Ok(pkt) => {
+                            if wr.write_all(pkt.as_bytes()).await.is_err() || wr.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+        ("GET", "/v1/workload/shapes") => {
+            let limit = parse_query_param(query_str, "limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 500);
+            let summary = state.trace_store.summarize_workload_shapes(limit);
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                summary.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", "/v1/trajectories") => {
+            let limit = parse_query_param(query_str, "limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(40)
+                .clamp(1, 200);
+            let tag = parse_query_param(query_str, "tag");
+            let list = state.trace_store.list_summaries(limit, tag);
+            let resp = json!({ "trajectories": list });
+            write_http_response(&mut stream, "200 OK", "application/json", resp.to_string().as_bytes()).await?;
+        }
+        ("GET", "/v1/trajectories/compare") => {
+            let a = parse_query_param(query_str, "a").unwrap_or("");
+            let b = parse_query_param(query_str, "b").unwrap_or("");
+            if let Some(diff) = state.trace_store.compare(a, b) {
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    serde_json::to_vec(&diff).unwrap().as_slice(),
+                )
+                .await?;
+            } else {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"error":"trajectory_not_found"}"#,
+                )
+                .await?;
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/trajectories/") => {
+            let rest = &p["/v1/trajectories/".len()..];
+            if let Some(id) = rest.strip_suffix("/perfetto") {
+                if let Some(rec) = state.trace_store.get_trajectory(id) {
+                    let pf = airig_trace::to_perfetto_json(&rec);
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        pf.to_string().as_bytes(),
+                    )
+                    .await?;
+                } else {
+                    write_http_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json",
+                        br#"{"error":"trajectory_not_found"}"#,
+                    )
+                    .await?;
+                }
+            } else if let Some(rec) = state.trace_store.get_trajectory(rest) {
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    serde_json::to_vec(&rec).unwrap().as_slice(),
+                )
+                .await?;
+            } else {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"error":"trajectory_not_found"}"#,
+                )
+                .await?;
+            }
+        }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(&mut stream, state, &headers, &body).await?
         }
@@ -3375,9 +3792,14 @@ fn build_grammar_from_openai(req: &Value) -> Result<Option<CompiledGrammar>, Str
     }
 }
 
-fn airig_stats_json(session_id: &str, stats: &GenerationStats) -> Value {
+fn airig_stats_json(
+    session_id: &str,
+    stats: &GenerationStats,
+    trajectory_id: Option<&str>,
+) -> Value {
     json!({
         "session_id": session_id,
+        "trajectory_id": trajectory_id,
         "prefill_ms": stats.prefill_ms,
         "decode_ms": stats.decode_ms,
         "decode_tok_s": stats.decode_tok_s,
@@ -3750,6 +4172,14 @@ async fn handle_chat_completions(
                 .and_then(|m| m.split_once('+').map(|(_, a)| a.to_owned()))
         });
 
+    let trace_tag = req
+        .get("trajectory_tag")
+        .or_else(|| req.pointer("/extra_body/trajectory_tag"))
+        .and_then(|v| v.as_str())
+        .or_else(|| headers.get("x-airig-trace-tag").map(|s| s.as_str()))
+        .unwrap_or("live")
+        .to_owned();
+
     let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
@@ -3759,6 +4189,7 @@ async fn handle_chat_completions(
             session_id: session_id.clone(),
             parent_id,
             adapter_spec,
+            trace_tag,
             reset,
             ephemeral,
             is_stream,
@@ -3870,6 +4301,7 @@ async fn handle_chat_completions(
                     total_prompt_tokens,
                     cached_tokens,
                     stopped_by_eos,
+                    trajectory_id,
                     ..
                 } => {
                     state
@@ -3935,7 +4367,7 @@ async fn handle_chat_completions(
                                 "cached_tokens": cached_tokens
                             }
                         },
-                        "airig_stats": airig_stats_json(&session_id, &stats)
+                        "airig_stats": airig_stats_json(&session_id, &stats, trajectory_id.as_deref())
                     });
                     wr.write_all(format!("data: {chunk_end}\n\ndata: [DONE]\n\n").as_bytes())
                         .await?;
@@ -3995,6 +4427,7 @@ async fn handle_chat_completions(
                     total_prompt_tokens,
                     cached_tokens,
                     stopped_by_eos,
+                    trajectory_id,
                 } => {
                     state
                         .metrics
@@ -4066,7 +4499,7 @@ async fn handle_chat_completions(
                                 "cached_tokens": cached_tokens
                             }
                         },
-                        "airig_stats": airig_stats_json(&session_id, &stats)
+                        "airig_stats": airig_stats_json(&session_id, &stats, trajectory_id.as_deref())
                     });
                     return write_http_response(
                         &mut wr,
@@ -4182,6 +4615,7 @@ async fn handle_anthropic_messages(
             session_id: sid,
             parent_id: None,
             adapter_spec,
+            trace_tag: "messages".to_owned(),
             reset: true,
             ephemeral: true,
             is_stream: false,

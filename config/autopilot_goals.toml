@@ -1,0 +1,124 @@
+# AI-Rig Autonomous Self-Improving Loop — Goal Contract & Sandbox Policy
+# Consumed by `autopilot/` and displayed/edited via the Control Plane Dashboard (:8092).
+# NOTE: This file is on the Autopilot immutable denylist — the LLM agent cannot edit its own goals or gates.
+
+active_profile = "max_speed_preserve_quant"
+
+[schedule]
+enabled = true
+window_start_local = "01:00"
+window_cutoff_local = "05:30"   # Stop admitting new optimization iterations so prod is warm by 06:00
+window_end_local = "06:00"
+model_scout_local = "05:45"     # Suggestion-only advisory scan (zero GPU load, zero downloads)
+min_idle_minutes = 15           # Defer if :8091 had active user traffic within the last 15 minutes
+max_iterations_per_night = 6
+max_consecutive_failures = 3
+
+[promotion]
+mode = "auto_promote"           # Automatically hot-swap live airig-serve when all gates pass & benchmark beats baseline
+staging_branch = "autopilot/staging"
+min_primary_improvement_pct = 1.5
+max_secondary_regression_pct = 1.0
+measured_trials = 3
+warmup_trials = 1
+require_live_chat_probe = true
+
+[invariants]
+# Strongest-Quant Preservation Floor (strictly enforced; never trade precision for speed)
+target_model = "deepseek-v4.1-flash-1214-harex-q8"
+require_q8_dense_trunk = true
+min_dense_vram_mb = 7500
+min_bank_a_mxfp4_experts = 380  # Increasing Bank A MXFP4 count at >= baseline speed is rewarded as a Pareto win
+require_screened_lm_head_exact_top512 = true
+require_greedy_spec_parity = true
+max_ppl_delta = 0.01            # Held-out Agg PPL must stay <= baseline + 0.01
+require_rust_codegen_pass = true
+
+# Silicon & Runtime Health Floor
+min_free_vram_mb = 512
+max_vm_swap_kb = 0
+max_fork_latency_us = 2000
+require_zero_kv_leak_on_release = true
+require_zero_compiler_warnings = true
+max_static_lds_bytes = 16384
+max_scratch_spill_bytes = 0
+max_gpu_edge_temp_c = 95
+max_gpu_vram_temp_c = 92
+
+[sandbox]
+no_builtin_bash = true
+cargo_offline_locked = true
+max_files_changed = 4
+max_lines_changed = 300
+max_turns_per_phase = 18
+max_compile_retries = 4
+
+writable_globs = [
+    "crates/airig-models/src/**",
+    "crates/airig-cpu/src/**",
+    "crates/airig-hip/src/**",
+    "crates/airig-hip/kernels/**",
+    "crates/airig-scheduler/src/**",
+    "crates/airig-router/src/**",
+    "crates/airig-grammar/src/**",
+    "crates/airig-trace/src/**",
+]
+
+immutable_denylist = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "**/Cargo.toml",
+    "**/build.rs",
+    "crates/*/tests/**",
+    "bins/**",
+    "autopilot/**",
+    "dashboard/**",
+    "sys/**",
+    "config/**",
+    "scripts/**",
+    "knowledge/experiments.jsonl",
+    ".pi/**",
+    ".git/**",
+]
+
+forbidden_diff_patterns = [
+    "std::process::Command",
+    "tokio::process::Command",
+    "TcpStream::connect",
+    "UdpSocket::bind",
+    "remove_dir_all",
+    "libc::system",
+    "libc::exec",
+    "AIRIG_DISABLE_HAREX",
+]
+
+[profiles.max_speed_preserve_quant]
+description = "Maximize both cold/warm decode tok/s and 32K/Radix prefill tok/s while preserving 100% Q8_0 dense trunk and >= 380 MXFP4 Bank A experts."
+decode_weight = 0.55
+prefill_weight = 0.35
+mxfp4_headroom_weight = 0.10
+
+[profiles.decode_focus]
+description = "Prioritize single-stream and tool-calling (DSML) decode tok/s via MoE overlap, io_uring, Zen 4 VNNI, PCIe split-join, and HIP decode kernels."
+decode_weight = 0.80
+prefill_weight = 0.15
+mxfp4_headroom_weight = 0.05
+
+[profiles.prefill_ttft_focus]
+description = "Prioritize 32K BF16 Mega-Slab prefill tok/s and Radix KV / .airs TTFT latency."
+decode_weight = 0.20
+prefill_weight = 0.75
+mxfp4_headroom_weight = 0.05
+
+[profiles.expand_mxfp4_headroom]
+description = "Reclaim scratch/workspace VRAM without losing speed so more native MXFP4 experts pin permanently in H-AREX Bank A."
+decode_weight = 0.35
+prefill_weight = 0.20
+mxfp4_headroom_weight = 0.45
+
+[model_scout]
+enabled = true
+advisory_only = true            # Hard-locked in code: never downloads, quantizes, or modifies nodes.toml
+allowed_api_hosts = ["huggingface.co", "api.github.com"]
+watched_orgs = ["deepseek-ai", "Qwen", "THUDM", "zai-org", "moonshotai", "MiniMaxAI", "unsloth"]
+min_coding_focus = true

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 airig-gguf.workspace = true
+airig-trace.workspace = true
 half.workspace = true
 libc.workspace = true
 thiserror.workspace = true

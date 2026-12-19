@@ -1549,6 +1549,20 @@ impl Qwen4ExpEngine {
         s
     }
 
+    pub fn quant_attestation(&self) -> airig_trace::QuantIntegrityAttestation {
+        airig_trace::QuantIntegrityAttestation {
+            arch: "qwen4exp".to_owned(),
+            dense_vram_mb: self.stats.dense_vram_mb,
+            dense_q8_intact: true,
+            bank_a_mxfp4_experts: 0,
+            bank_b_gpu_experts: self.stats.moe_gpu_experts,
+            total_moe_experts: self.stats.moe_total_experts,
+            screened_head_top512: self.screened_head.is_some(),
+            free_vram_mb: self.stats.free_vram_mb,
+            vm_swap_kb: airig_trace::sysfs::read_self_vm_swap_kb(),
+        }
+    }
+
     /// Execute one single-session chunk (`<= max_chunk_tokens`), compute output for the trailing
     /// `n_out` rows (always `1` during prefill), leave post-trunk `res_hc` live in `scratch.res_hc`.
     /// Also advances MTP KV (`process_accepted`) when `sync_mtp` is true.
@@ -4702,6 +4716,12 @@ impl Qwen4ExpEngine {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
             return Err(ModelError::Cancelled);
         }
+        let mut _prefill_span = airig_trace::SpanGuard::enter(
+            airig_trace::TraceLane::GpuCompute,
+            "qwen4_prefill_forward",
+            None,
+        );
+        _prefill_span.add_work(0, prompt_tokens.len() as u32);
         if prompt_tokens.is_empty() && self.state_pool.get_session(session_id).is_none() {
             return Err(ModelError::EmptyPrompt);
         }
@@ -5815,6 +5835,12 @@ impl Qwen4ExpEngine {
             return Ok(Vec::new());
         }
         self.bind_host_thread_for_nt(b_cnt)?;
+        let mut _step_span = airig_trace::SpanGuard::enter(
+            airig_trace::TraceLane::GpuCompute,
+            "qwen4_step_decode",
+            None,
+        );
+        _step_span.add_work(0, b_cnt as u32);
 
         let eos = self.tokenizer.eos_token_id;
         let max_total = self.scratch.max_out_logits; // 16

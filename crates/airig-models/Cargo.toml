@@ -10,6 +10,7 @@ airig-gguf.workspace = true
 airig-grammar.workspace = true
 airig-hip.workspace = true
 airig-scheduler.workspace = true
+airig-trace.workspace = true
 libc.workspace = true
 serde.workspace = true
 thiserror.workspace = true

@@ -597,6 +597,11 @@ impl MlaSwarmStatePool {
         stream: &HipStream,
     ) -> Result<u64, RadixKvError> {
         let t0 = Instant::now();
+        let _fork_span = airig_trace::SpanGuard::enter(
+            airig_trace::TraceLane::GatewaySched,
+            "cow_fork",
+            None,
+        );
         let (parent_tokens, parent_pages, parent_mtp_pages, parent_mtp_len, parent_recr) = {
             let p = self
                 .sessions

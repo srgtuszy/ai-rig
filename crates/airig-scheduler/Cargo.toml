@@ -7,4 +7,5 @@ license.workspace = true
 [dependencies]
 ahash.workspace = true
 airig-hip.workspace = true
+airig-trace.workspace = true
 thiserror.workspace = true

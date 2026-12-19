@@ -134,7 +134,10 @@ Do **not** break these empirically proven RDNA4 (`gfx1201`) + Zen 4 (`Ryzen 7 77
 | Paged FP8 KV cache (GQA & MLA/KDA/KPool), CoW `fork_session`, `.airs` NVMe swap, rollback | `crates/airig-scheduler/src/{radix_kv,mla_kv,batch}.rs` |
 | `EngineBackend`, `DeepSeekV41Engine`, `Qwen4ExpEngine` + `MtpDraftEngine`, `Glm5NextEngine`, `ScreenedLmHead` | `crates/airig-models/src/{backend,deepseek41,qwen4exp,glm5next,mtp,common}.rs` |
 | MoE surgery, exact-FP8 healing, GGUF quant tooling | `crates/airig-forge/src/` |
-| Local HTTP/SSE server, coalescing batcher, `｜DSML｜`/Qwen/GLM parsers, `TelemetrySnapshot` | `crates/airig-router/src/{server,dsv41_chat,qwen_chat,glm_chat,config}.rs` |
+| Local HTTP/SSE server, coalescing batcher, `｜DSML｜`/Qwen/GLM parsers, `TelemetrySnapshot`, `/v1/trajectories*` | `crates/airig-router/src/{server,dsv41_chat,qwen_chat,glm_chat,config}.rs` |
+| 6-lane `CLOCK_MONOTONIC_RAW` trajectory profiler, `SOL%` analyzer, bottleneck classifier, `SysfsSampler` | `crates/airig-trace/src/{lib,analyzer,sysfs,store}.rs` |
+| `:8092` Control Plane, Realtime Dashboard, Pi SDK self-improving loop, HSACO & Rust↔HIP intel, Model Scout | `autopilot/src/*.ts`, `autopilot/src/intel/*.ts`, `dashboard/{index.html,styles.css,app.js}`, `config/autopilot_goals.toml` |
+| RDNA4/Zen4/H-AREX silicon playbooks, official ISA audits, `experiments.jsonl`, CLI tools | `knowledge/{*.md,experiments.jsonl}`, `.pi/skills/ai-rig-engineering/SKILL.md`, `scripts/airig-tools.mjs` |
 | Server flags & expert calibration corpus | `bins/airig-serve/src/main.rs` |
 | CLI subcommands, `repack-glm5`, & 5-phase live benchmark | `bins/airig-ctl/src/main.rs` |
 | Pi coding agent extension (`context_trash`, `loop_guard`, `subagent`, `offload`) | `pi-extension/{extensions/index.ts,src/*.ts,test/harness.test.ts}` |

@@ -1,0 +1,240 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { BenchTrialMetrics } from "./gates.ts";
+import { type AutopilotGoalsConfig, loadGoalsConfig } from "./goals.ts";
+import type { ExperimentRecord } from "./intel/knowledge.ts";
+import { type AutopilotEvent, type AutopilotPhase, runAutopilotIteration } from "./loop.ts";
+import { runAdvisoryModelScoutScan } from "./model_scout.ts";
+
+function parseHhMmToMinutes(hhmm: string): number {
+	const [hStr, mStr] = hhmm.split(":");
+	const h = Number(hStr);
+	const m = Number(mStr);
+	if (!Number.isFinite(h) || !Number.isFinite(m)) return 0;
+	return Math.max(0, Math.min(1439, h * 60 + m));
+}
+
+/**
+ * Checks whether local minutes-since-midnight falls inside `[startMin, endMin)`,
+ * handling wrap-around windows (e.g. `23:30` -> `05:30`) as well as same-day windows (`01:00` -> `05:30`).
+ */
+export function isWithinLocalWindow(now: Date, startHhMm: string, endHhMm: string): boolean {
+	const cur = now.getHours() * 60 + now.getMinutes();
+	const start = parseHhMmToMinutes(startHhMm);
+	const end = parseHhMmToMinutes(endHhMm);
+	if (start === end) return false;
+	if (start < end) {
+		return cur >= start && cur < end;
+	}
+	return cur >= start || cur < end;
+}
+
+export function writeNightlyReport(
+	repoRoot: string,
+	dateKey: string,
+	records: ExperimentRecord[],
+): string {
+	const dir = path.join(repoRoot, "knowledge", "nightly_reports");
+	fs.mkdirSync(dir, { recursive: true });
+	const outPath = path.join(dir, `${dateKey}.md`);
+
+	const promoted = records.filter((r) => r.verdict === "PROMOTED" || r.verdict === "STAGED");
+	const lines: string[] = [
+		`# AI-Rig Nightly Self-Improvement Digest — ${dateKey}`,
+		"",
+		`- **Total Experiments Run**: ${records.length}`,
+		`- **Promoted / Staged**: ${promoted.length}`,
+		`- **Rejected by Gates**: ${records.length - promoted.length}`,
+		"",
+		"## Experiment Summary",
+		"",
+		"| ID | Category | Verdict | Hypothesis | Lesson |",
+		"| :--- | :--- | :--- | :--- | :--- |",
+	];
+	for (const r of records) {
+		lines.push(
+			`| \`${r.id}\` | \`${r.category}\` | **${r.verdict}** | ${r.hypothesis.replaceAll("|", "\\|")} | ${r.lesson.replaceAll("|", "\\|").slice(0, 180)} |`,
+		);
+	}
+	lines.push("");
+	fs.writeFileSync(outPath, lines.join("\n"), "utf8");
+	return outPath;
+}
+
+export class NightlyAutopilotScheduler {
+	private repoRoot: string;
+	private airigBaseUrl: string;
+	private onEvent: (ev: AutopilotEvent) => void;
+	private timer: NodeJS.Timeout | null = null;
+	private running = false;
+	private abortController: AbortController | null = null;
+	private phase: AutopilotPhase = "IDLE";
+	private recentLogs: string[] = [];
+
+	private currentNightKey = "";
+	private iterationsTonight = 0;
+	private consecutiveFailuresTonight = 0;
+	private recordsTonight: ExperimentRecord[] = [];
+	private cachedBaselineTonight: { arch: string; metrics: BenchTrialMetrics } | null = null;
+	private lastScoutDateKey = "";
+
+	constructor(params: {
+		repoRoot: string;
+		airigBaseUrl?: string;
+		onEvent?: (ev: AutopilotEvent) => void;
+	}) {
+		this.repoRoot = params.repoRoot;
+		this.airigBaseUrl = (params.airigBaseUrl ?? "http://127.0.0.1:8091").replace(/\/+$/, "");
+		this.onEvent = (ev) => {
+			if (ev.phase) this.phase = ev.phase;
+			if (ev.message) {
+				this.recentLogs.push(ev.message);
+				if (this.recentLogs.length > 250) this.recentLogs.shift();
+			}
+			params.onEvent?.(ev);
+		};
+	}
+
+	public getState() {
+		return {
+			running: this.running,
+			phase: this.phase,
+			iterationsTonight: this.iterationsTonight,
+			consecutiveFailuresTonight: this.consecutiveFailuresTonight,
+			recentLogs: this.recentLogs,
+		};
+	}
+
+	public start(): void {
+		if (this.timer) return;
+		this.timer = setInterval(() => {
+			this.tick().catch((err) => {
+				this.onEvent({ message: `[scheduler] Tick error: ${err instanceof Error ? err.message : String(err)}` });
+			});
+		}, 60_000);
+		this.timer.unref();
+	}
+
+	public stop(): void {
+		if (this.timer) {
+			clearInterval(this.timer);
+			this.timer = null;
+		}
+		this.abortActiveRun();
+	}
+
+	public abortActiveRun(): void {
+		if (this.abortController) {
+			this.abortController.abort();
+			this.onEvent({ phase: "ABORTED", message: "[scheduler] Abort signal sent to active run." });
+		}
+	}
+
+	public async triggerManualIteration(options?: { mockGpu?: boolean }): Promise<void> {
+		if (this.running) {
+			throw new Error("An Autopilot iteration is already in progress");
+		}
+		const goals = loadGoalsConfig(this.repoRoot);
+		await this.executeSingleIteration(goals, Boolean(options?.mockGpu));
+	}
+
+	private async checkServerIdleForNightly(goals: AutopilotGoalsConfig): Promise<boolean> {
+		try {
+			const res = await fetch(`${this.airigBaseUrl}/v1/status`, { signal: AbortSignal.timeout(3_000) });
+			if (!res.ok) return false;
+			const st = (await res.json()) as any;
+			const activeDecode = Number(st?.scheduler?.active_decode_slots ?? 0);
+			if (activeDecode > 0) return false;
+			const lastReqMs = Number(st?.last_request_ms ?? 0);
+			if (lastReqMs > 0) {
+				const idleMs = Date.now() - lastReqMs;
+				if (idleMs < goals.schedule.minIdleMinutes * 60_000) {
+					return false;
+				}
+			}
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	private async executeSingleIteration(goals: AutopilotGoalsConfig, mockGpu: boolean): Promise<void> {
+		this.running = true;
+		this.abortController = new AbortController();
+		try {
+			const out = await runAutopilotIteration({
+				repoRoot: this.repoRoot,
+				airigBaseUrl: this.airigBaseUrl,
+				goals,
+				cachedBaseline: this.cachedBaselineTonight,
+				mockGpu,
+				abortSignal: this.abortController.signal,
+				onEvent: this.onEvent,
+			});
+			if (out.nextBaseline) {
+				this.cachedBaselineTonight = out.nextBaseline;
+			}
+			if (out.record) {
+				this.recordsTonight.push(out.record);
+				if (out.promoted) {
+					this.consecutiveFailuresTonight = 0;
+				} else {
+					this.consecutiveFailuresTonight += 1;
+				}
+			}
+		} finally {
+			this.running = false;
+			this.abortController = null;
+			this.phase = "IDLE";
+		}
+	}
+
+	private async tick(): Promise<void> {
+		if (this.running) return;
+		const now = new Date();
+		const dateKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+		const goals = loadGoalsConfig(this.repoRoot);
+
+		if (this.currentNightKey !== dateKey) {
+			if (this.currentNightKey && this.recordsTonight.length > 0) {
+				writeNightlyReport(this.repoRoot, this.currentNightKey, this.recordsTonight);
+			}
+			this.currentNightKey = dateKey;
+			this.iterationsTonight = 0;
+			this.consecutiveFailuresTonight = 0;
+			this.recordsTonight = [];
+			this.cachedBaselineTonight = null;
+		}
+
+		// Daily 05:45 Advisory Model Scout scan (suggestion-only, zero GPU needed)
+		if (
+			goals.modelScout.enabled &&
+			this.lastScoutDateKey !== dateKey &&
+			isWithinLocalWindow(now, goals.schedule.modelScoutLocal, goals.schedule.windowEndLocal)
+		) {
+			this.lastScoutDateKey = dateKey;
+			this.onEvent({ message: `[scout] Running daily advisory Model Watch scan (${dateKey})...` });
+			await runAdvisoryModelScoutScan(this.repoRoot, goals.modelScout.watchedOrgs).catch(() => {});
+			if (this.recordsTonight.length > 0) {
+				const reportPath = writeNightlyReport(this.repoRoot, dateKey, this.recordsTonight);
+				this.onEvent({ message: `[scheduler] Wrote morning digest to ${reportPath}` });
+			}
+		}
+
+		if (!goals.schedule.enabled) return;
+		if (!isWithinLocalWindow(now, goals.schedule.windowStartLocal, goals.schedule.windowCutoffLocal)) {
+			return;
+		}
+		if (this.iterationsTonight >= goals.schedule.maxIterationsPerNight) return;
+		if (this.consecutiveFailuresTonight >= goals.schedule.maxConsecutiveFailures) return;
+
+		const isIdle = await this.checkServerIdleForNightly(goals);
+		if (!isIdle) return;
+
+		this.iterationsTonight += 1;
+		this.onEvent({
+			message: `[scheduler] Nightly window active & :8091 idle >= ${goals.schedule.minIdleMinutes}m — launching iteration ${this.iterationsTonight}/${goals.schedule.maxIterationsPerNight}`,
+		});
+		await this.executeSingleIteration(goals, false);
+	}
+}

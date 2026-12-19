@@ -31,7 +31,7 @@ fn test_nodes_toml_and_colab_circuit_breaker() {
         cfg.gateway.default_model,
         "deepseek-v4.1-flash-1214-arex-iq2"
     );
-    assert_eq!(cfg.models.len(), 4);
+    assert_eq!(cfg.models.len(), 5);
     let q4 = cfg
         .find_local_model("qwen4-35b-a3b")
         .expect("resolve qwen4 alias");

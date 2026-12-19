@@ -1,8 +1,14 @@
 /target/
 /backups/
+/.airig-lab/
 pi-extension/node_modules/
-.pi/
+autopilot/node_modules/
+.pi/*
+!.pi/skills/
+!.pi/skills/**
 config/nodes.toml
+knowledge/goals_override.json
+knowledge/model_watch.json
 **/__pycache__/
 *.pyc
 *.log

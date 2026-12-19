@@ -1791,6 +1791,20 @@ impl Glm5NextEngine {
         s
     }
 
+    pub fn quant_attestation(&self) -> airig_trace::QuantIntegrityAttestation {
+        airig_trace::QuantIntegrityAttestation {
+            arch: "glm5-next".to_owned(),
+            dense_vram_mb: self.stats.dense_vram_mb,
+            dense_q8_intact: true,
+            bank_a_mxfp4_experts: 0,
+            bank_b_gpu_experts: self.stats.moe_gpu_experts,
+            total_moe_experts: self.stats.moe_total_experts,
+            screened_head_top512: false,
+            free_vram_mb: self.stats.free_vram_mb,
+            vm_swap_kb: airig_trace::sysfs::read_self_vm_swap_kb(),
+        }
+    }
+
     pub fn load(mut cfg: EngineConfig) -> Result<Self, ModelError> {
         let gguf = GgufModelSet::open(&cfg.model_shards)?;
         let hp = Glm5NextHyperParams::from_gguf(&gguf)?;
@@ -4387,6 +4401,12 @@ impl Glm5NextEngine {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
             return Err(ModelError::Cancelled);
         }
+        let mut _prefill_span = airig_trace::SpanGuard::enter(
+            airig_trace::TraceLane::GpuCompute,
+            "glm5_prefill_forward",
+            None,
+        );
+        _prefill_span.add_work(0, prompt_tokens.len() as u32);
         if prompt_tokens.is_empty() {
             return Err(ModelError::EmptyPrompt);
         }
@@ -4680,6 +4700,12 @@ impl Glm5NextEngine {
             return Ok(Vec::new());
         }
         self.hip.bind_thread()?;
+        let mut _step_span = airig_trace::SpanGuard::enter(
+            airig_trace::TraceLane::GpuCompute,
+            "glm5_step_decode",
+            None,
+        );
+        _step_span.add_work(0, b_cnt as u32);
 
         let max_total = self.scratch.max_out_logits;
         let per_slot_cap = (max_total / b_cnt).max(1);

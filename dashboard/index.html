@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI-Rig Silicon &amp; Trajectory Control Plane</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <div>
+        <h1>AI-Rig Trajectory &amp; Autopilot Console</h1>
+        <div class="subtitle" id="sub-banner">RDNA 4 gfx1201 · Zen 4 AVX-512 · Dual-NVMe io_uring · Pi SDK DeepSeek-V4.1</div>
+      </div>
+    </div>
+    <div class="top-badges">
+      <span class="badge" id="badge-engine">Engine :8091 ...</span>
+      <span class="badge" id="badge-quant">Quant Floor ...</span>
+      <span class="badge" id="badge-swap">VmSwap 0 KiB</span>
+      <label class="trace-ctl">
+        Trace:
+        <select id="select-trace-level">
+          <option value="off">off (0%)</option>
+          <option value="step_summary">step_summary (&lt;0.3%)</option>
+          <option value="layer_timeline">layer_timeline (6-lane)</option>
+          <option value="full_detailed">full_detailed</option>
+        </select>
+      </label>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="overview">1. Live Silicon &amp; Model</button>
+    <button class="tab" data-tab="trajectories">2. 6-Lane Trajectories &amp; Diff</button>
+    <button class="tab" data-tab="autopilot">3. Nightly Autopilot &amp; Goals</button>
+    <button class="tab" data-tab="events">4. Live Event Stream</button>
+    <button class="tab" data-tab="models">5. Model Watch (Advisory)</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: LIVE SILICON & MODEL -->
+    <section class="tab-panel active" id="tab-overview">
+      <div class="grid-3">
+        <div class="card">
+          <div class="card-hdr">
+            <h2>Radeon AI PRO R9700 (gfx1201)</h2>
+            <span class="mono" id="gpu-clocks">0 MHz</span>
+          </div>
+          <div class="kpi-row">
+            <div class="kpi"><span class="lbl">GFX Busy</span><span class="val" id="gpu-busy">0%</span></div>
+            <div class="kpi"><span class="lbl">Power</span><span class="val" id="gpu-power">0 W</span></div>
+            <div class="kpi"><span class="lbl">Edge / VRAM</span><span class="val" id="gpu-temp">0 / 0 °C</span></div>
+            <div class="kpi"><span class="lbl">GTT Tail</span><span class="val" id="gpu-gtt">0 MiB</span></div>
+          </div>
+          <div class="bar-label">32 GiB VRAM Allocation Breakdown</div>
+          <div class="stacked-bar" id="vram-bar"></div>
+          <div class="legend-row" id="vram-legend"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <h2>Ryzen 7 7700 (16T Zen 4 Topology)</h2>
+            <span class="mono" id="ddr5-stat">DDR5 -- / -- GiB</span>
+          </div>
+          <div class="core-grid" id="core-grid"></div>
+          <div class="bar-label">Dual-NVMe Cold Sidecar &amp; Radix I/O</div>
+          <div id="nvme-list" class="nvme-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <h2>Active Engine &amp; Workload Shapes</h2>
+            <span class="mono" id="active-model-id">--</span>
+          </div>
+          <div class="kpi-row">
+            <div class="kpi"><span class="lbl">KV Pages</span><span class="val" id="kv-usage">0 / 0</span></div>
+            <div class="kpi"><span class="lbl">MoE VRAM Hit</span><span class="val" id="moe-hit">--%</span></div>
+            <div class="kpi"><span class="lbl">DSpark Accept</span><span class="val" id="spec-accept">--%</span></div>
+            <div class="kpi"><span class="lbl">Decode Slots</span><span class="val" id="decode-slots">0 / 4</span></div>
+          </div>
+          <div class="bar-label">Rolling 60s GPU % &amp; NVMe Read MB/s</div>
+          <canvas id="spark-canvas" width="420" height="105"></canvas>
+          <div class="workload-box" id="workload-shapes">Daytime workload capture: waiting for samples...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: TRAJECTORY INSPECTOR & DIFF -->
+    <section class="tab-panel" id="tab-trajectories">
+      <div class="toolbar card">
+        <label>Trajectory:
+          <select id="traj-select"></select>
+        </label>
+        <label>Compare Baseline (A):
+          <select id="traj-diff-base"><option value="">(none)</option></select>
+        </label>
+        <button class="btn" id="btn-refresh-traj">Refresh</button>
+        <button class="btn" id="btn-perfetto">Export Perfetto JSON</button>
+        <span class="mono" id="traj-headline">Select a trajectory to inspect 6-lane timeline &amp; SOL%</span>
+      </div>
+
+      <div id="diff-banner" class="card hidden"></div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <h2>6-Lane Unified Clock Waterfall (Drag to Pan · Wheel to Zoom · Double-Click Reset)</h2>
+          <span class="mono" id="waterfall-hover">Hover any span for microsecond &amp; byte attribution</span>
+        </div>
+        <canvas id="waterfall-canvas" width="1280" height="270"></canvas>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-hdr">
+            <h2>Component Attribution &amp; Speed-of-Light (SOL%)</h2>
+          </div>
+          <table class="data-table" id="comp-table">
+            <thead>
+              <tr>
+                <th>Lane</th>
+                <th>Active (ms)</th>
+                <th>Overlapped</th>
+                <th>Exposed Crit</th>
+                <th>Idle %</th>
+                <th>BW (GB/s)</th>
+                <th>SOL %</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+          <h3>Automated Bottleneck Classifier</h3>
+          <div id="bottleneck-list" class="finding-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <h2>40-Layer 5-Tier MoE &amp; Stall Heatmap (L00..L39)</h2>
+            <span class="mono" id="layer-detail-lbl">Click/hover a layer cell</span>
+          </div>
+          <canvas id="layer-canvas" width="600" height="190"></canvas>
+          <h3>Zen 4 PinnedPool Per-Core Busy vs Barrier Skew</h3>
+          <div id="core-skew-bars" class="skew-bars"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: AUTOPILOT & GOALS -->
+    <section class="tab-panel" id="tab-autopilot">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-hdr">
+            <h2>Goal Contract &amp; Nightly Sleep Schedule</h2>
+            <span class="badge" id="autopilot-phase-badge">IDLE</span>
+          </div>
+          <div class="form-grid">
+            <label>Active Goal Profile
+              <select id="goal-profile-select">
+                <option value="max_speed_preserve_quant">max_speed_preserve_quant (Default)</option>
+                <option value="decode_focus">decode_focus</option>
+                <option value="prefill_ttft_focus">prefill_ttft_focus</option>
+                <option value="expand_mxfp4_headroom">expand_mxfp4_headroom (Pareto Quality+Speed)</option>
+              </select>
+            </label>
+            <label>Promotion Policy
+              <select id="goal-promo-mode">
+                <option value="auto_promote">auto_promote (Hot-swap + auto-rollback)</option>
+                <option value="staging_branch">staging_branch (Commit only)</option>
+              </select>
+            </label>
+            <label>Nightly Window Start (Local)
+              <input type="text" id="goal-win-start" value="01:00" />
+            </label>
+            <label>Admission Cutoff / End
+              <input type="text" id="goal-win-cutoff" value="05:30" />
+            </label>
+            <label>Nightly Schedule Enabled
+              <select id="goal-sched-enabled">
+                <option value="true">Enabled (Every Night + 15m Idle Guard)</option>
+                <option value="false">Paused (Manual Trigger Only)</option>
+              </select>
+            </label>
+            <div class="btn-group">
+              <button class="btn primary" id="btn-save-goals">Save Contract</button>
+            </div>
+          </div>
+          <div class="action-bar">
+            <button class="btn primary" id="btn-run-once">Run 1 Live Iteration Now</button>
+            <button class="btn" id="btn-run-mock">Run Zero-GPU Mock Gauntlet</button>
+            <button class="btn warn" id="btn-abort-loop">Abort Active Run</button>
+            <button class="btn danger" id="btn-rollback-prod">Rollback to last_known_good</button>
+          </div>
+          <div class="mono lineage-box" id="binary-lineage">Binary lineage: checking...</div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <h2>Live Pi SDK (DeepSeek-V4.1) Engineering Stream</h2>
+            <span class="mono" id="autopilot-iter-lbl">No active run</span>
+          </div>
+          <pre class="console-box" id="autopilot-log">Waiting for nightly window or manual trigger...</pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <h2>Compounding Experiment Memory Ledger (knowledge/experiments.jsonl)</h2>
+        </div>
+        <table class="data-table" id="exp-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Category / Stage</th>
+              <th>Hypothesis</th>
+              <th>Verdict</th>
+              <th>Key Metrics / Lesson</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 4: LIVE EVENTS -->
+    <section class="tab-panel" id="tab-events">
+      <div class="card">
+        <div class="card-hdr">
+          <h2>Realtime Engine, Silicon &amp; Autopilot Event Stream</h2>
+          <button class="btn" id="btn-clear-events">Clear View</button>
+        </div>
+        <div id="event-feed" class="event-feed"></div>
+      </div>
+    </section>
+
+    <!-- TAB 5: MODEL WATCH -->
+    <section class="tab-panel" id="tab-models">
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2>Frontier Model Watch — Suggestion-Only Advisory Feed</h2>
+            <div class="subtitle">Air-gapped structured metadata scanner · Zero auto-downloads · Zero auto-swaps</div>
+          </div>
+          <div>
+            <span class="mono" id="scout-last-scan">Never scanned</span>
+            <button class="btn primary" id="btn-scan-models">Scan Watched Orgs Now</button>
+          </div>
+        </div>
+        <div id="model-cards" class="model-grid"></div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -160,6 +160,22 @@ impl EngineBackend {
         }
     }
 
+    pub fn quant_attestation(&self) -> airig_trace::QuantIntegrityAttestation {
+        match self {
+            Self::Qwen4Exp(e) => e.quant_attestation(),
+            Self::Glm5Next(e) => e.quant_attestation(),
+            Self::DeepSeekV41(e) => e.quant_attestation(),
+        }
+    }
+
+    pub fn snapshot_cpu_cores(&self) -> Vec<airig_trace::CoreUtilization> {
+        match self {
+            Self::Qwen4Exp(e) => e.cpu_pool.snapshot_core_counters(),
+            Self::Glm5Next(e) => e.cpu_pool.snapshot_core_counters(),
+            Self::DeepSeekV41(e) => e.cpu_pool.snapshot_core_counters(),
+        }
+    }
+
     pub fn bind_hip_thread(&self) -> Result<(), ModelError> {
         match self {
             Self::Qwen4Exp(e) => e.hip.bind_thread().map_err(ModelError::from),

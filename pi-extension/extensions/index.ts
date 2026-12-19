@@ -31,6 +31,7 @@ import {
 import { ToolLoopGuard } from "../src/loop_guard.ts";
 import { processLargeObservation, shouldInspectToolForOffload } from "../src/offload.ts";
 import { readWorkingState, registerWorkingStateTool } from "../src/state_ledger.ts";
+import { registerAiRigIntelTools } from "../src/rig_intel_tools.ts";
 import { registerAiRigSubagentTool, type SubagentDetails } from "../src/subagent.ts";
 import {
 	completeOneShotSummary,
@@ -855,10 +856,11 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// 8. Register Working State Ledger + Telemetry-Driven Swarm Tools
+	// 8. Register Working State Ledger + AI-Rig Engineering Intel + Telemetry-Driven Swarm Tools
 	if (!isSubagent) {
 		registerWorkingStateTool(pi);
 	}
+	registerAiRigIntelTools(pi);
 	if (!isSubagent || process.env.PI_AIRIG_ALLOW_NESTED_SUBAGENTS === "1") {
 		registerAiRigSubagentTool(pi, BUILTIN_AGENTS_DIR);
 	}

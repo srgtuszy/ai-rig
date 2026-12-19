@@ -205,7 +205,10 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 *(Need to launch a single GGUF directly or repack `GLM-5.3-Flash` / `DeepSeek-V4.1` shards? See [docs/API_AND_CLI.md](docs/API_AND_CLI.md).)*
 
 ### 5. Pi Coding Agent Integration
-[`pi-extension/`](pi-extension/README.md) connects the [Pi](https://pi.dev) coding agent directly to `ai-rig` with prefix-safe context management, streaming thinking/tool calls, hot model switching (`/airig-model`), live VRAM/KV telemetry (`/airig-status`), and optional multi-agent helpers (`subagent`, `delegate_recon`, `delegate_research`, `run_isolated`).
+[`pi-extension/`](pi-extension/README.md) connects the [Pi](https://pi.dev) coding agent directly to `ai-rig` with prefix-safe context management, streaming thinking/tool calls, hot model switching (`/airig-model`), live VRAM/KV telemetry (`/airig-status`), 3-layer Rust↔HIP↔HSACO code intelligence (`inspect_trajectories`, `inspect_hsaco`, `code_intel`, `search_rig_knowledge`), and optional multi-agent helpers (`subagent`, `delegate_recon`, `delegate_research`, `run_isolated`).
+
+### 6. Realtime Trajectory Dashboard (`:8092`) & Nightly Self-Improving Loop
+[`autopilot/`](docs/SELF_IMPROVING_LOOP.md) and [`dashboard/`](dashboard/index.html) host an always-on silicon & 6-lane trajectory console (`ai-rig-dashboard.service` on port `8092`) plus a sandboxed nightly self-improving loop (`01:00–06:00` local) driven by local `DeepSeek-V4.1` via the Pi SDK — profiling `SOL%` bottlenecks, authoring optimizations in isolated git worktrees, verifying `N=3` hardware benchmarks and `Q8_0` + `MXFP4` quant preservation floors under an exclusive GPU-0 lease, and atomically hot-swapping `airig-serve` with instant `last_known_good` auto-rollback.
 
 ---
 
@@ -221,9 +224,13 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 | `crates/airig-grammar/` | Byte-level JSON Schema → DFA compiler & cached vocab bitmask |
 | `crates/airig-scheduler/` | Paged FP8 GQA/MLA KV pools, CoW forks, and `.airs` NVMe swap |
 | `crates/airig-models/` | `DeepSeekV41Engine`, `Qwen4ExpEngine` + `MtpDraftEngine`, `Glm5NextEngine` + `GlmMtpEngine` |
-| `crates/airig-router/` | Dedicated GPU worker, continuous batching, DSML/Qwen/GLM chat & stream parsers |
+| `crates/airig-router/` | Dedicated GPU worker, continuous batching, DSML/Qwen/GLM chat & stream parsers, trajectory SSE API |
+| `crates/airig-trace/` | Unified-clock 6-lane trajectory profiler, `SOL%` analyzer, 9-class bottleneck detector, Perfetto exporter |
 | `crates/airig-forge/` | MoE surgery, exact-FP8 healing, and GGUF quantization tooling |
-| `config/` | `nodes.toml` model registry + calibrated `AREX` expert rank tables |
+| `autopilot/` | Always-on `:8092` Control Plane, Pi SDK 3-phase self-improving loop, HSACO/code intelligence, Model Scout |
+| `dashboard/` | Zero-build realtime silicon, 6-lane Canvas waterfall, 40-layer heatmap & Autopilot web console |
+| `knowledge/` | Cross-referenced RDNA4/Zen4/H-AREX silicon playbooks and value-ranked `experiments.jsonl` memory |
+| `config/` | `nodes.toml` model registry, `autopilot_goals.toml` goal contract, and calibrated `AREX` rank tables |
 | `pi-extension/` | Pi coding agent extension & telemetry-aware subagent helpers |
 | `scripts/` | Resumable Path 1 / Option A `DeepSeek-V4.1` fetch & `AREX` repacking pipeline |
 | `sys/` | Host kernel/GPU tuning scripts and systemd units |
@@ -234,6 +241,7 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 | [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) | End-to-end walkthrough of prefill, batched decode, speculative rollback, and SSE |
 | [docs/API_AND_CLI.md](docs/API_AND_CLI.md) | Every HTTP endpoint, server flag, CLI subcommand, and model repacker option |
 | [docs/OPERATIONS_AND_TUNING.md](docs/OPERATIONS_AND_TUNING.md) | Kernel tuning, `AREX` calibration, `nodes.toml`, and `rocprofv3` |
+| [docs/SELF_IMPROVING_LOOP.md](docs/SELF_IMPROVING_LOOP.md) | 6-lane trajectory profiler, `:8092` dashboard, sandboxed Pi SDK nightly loop & quant gates |
 | [FEATURE_CHECKLIST.md](FEATURE_CHECKLIST.md) | What is verified vs. experimental vs. planned |
 | [AGENTS.md](AGENTS.md) | Build environment, kernel invariants, and regression gates for contributors |
 
