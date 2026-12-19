@@ -59,10 +59,12 @@ pub struct LocalModelConfig {
     pub aliases: Vec<String>,
     pub shards: Vec<String>,
     pub mtp_path: Option<String>,
+    pub engram_path: Option<String>,
     pub expert_rank_path: Option<String>,
     pub kv_pages: Option<usize>,
     pub recr_slots: Option<usize>,
     pub spec_k: Option<usize>,
+    pub spec_min_p: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -165,6 +167,10 @@ impl SwarmConfig {
                         let s = unquote(val);
                         m.mtp_path = if s.is_empty() { None } else { Some(s) };
                     }
+                    "engram_path" => {
+                        let s = unquote(val);
+                        m.engram_path = if s.is_empty() { None } else { Some(s) };
+                    }
                     "expert_rank_path" => {
                         let s = unquote(val);
                         m.expert_rank_path = if s.is_empty() { None } else { Some(s) };
@@ -182,6 +188,13 @@ impl SwarmConfig {
                     "spec_k" => {
                         if let Ok(n) = val.parse() {
                             m.spec_k = Some(n);
+                        }
+                    }
+                    "spec_min_p" => {
+                        if let Ok(p) = val.parse::<f32>()
+                            && p.is_finite()
+                        {
+                            m.spec_min_p = Some(p);
                         }
                     }
                     _ => {}

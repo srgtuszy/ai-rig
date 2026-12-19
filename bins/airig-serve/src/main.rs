@@ -14,12 +14,14 @@ async fn main() {
         .ok()
         .is_some_and(|s| !s.trim().is_empty());
     let mut explicit_mtp = std::env::var("AIRIG_MTP_PATH").is_ok();
+    let mut explicit_engram = std::env::var("AIRIG_ENGRAM_PATH").is_ok();
     let mut explicit_ranks = std::env::var("AIRIG_EXPERT_RANK_PATH")
         .ok()
         .is_some_and(|s| !s.trim().is_empty());
     let mut explicit_kv_pages = false;
     let mut explicit_recr_slots = false;
     let mut explicit_spec_k = false;
+    let mut explicit_spec_min_p = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -66,6 +68,12 @@ async fn main() {
                 explicit_spec_k = true;
                 i += 2;
             }
+            "--spec-min-p" if i + 1 < args.len() => {
+                let p: f32 = args[i + 1].parse().expect("invalid --spec-min-p");
+                eng_cfg.spec_min_p = p;
+                explicit_spec_min_p = true;
+                i += 2;
+            }
             "--calibrate-experts" if i + 1 < args.len() => {
                 calibrate_out = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -88,6 +96,16 @@ async fn main() {
                 explicit_mtp = true;
                 i += 2;
             }
+            "--engram" if i + 1 < args.len() => {
+                let s = args[i + 1].trim();
+                eng_cfg.engram_path = if s.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(s))
+                };
+                explicit_engram = true;
+                i += 2;
+            }
             "--expert-ranks" if i + 1 < args.len() => {
                 eng_cfg.expert_rank_path = Some(PathBuf::from(&args[i + 1]));
                 explicit_ranks = true;
@@ -106,13 +124,15 @@ async fn main() {
                        --config <PATH>              Swarm TOML config path (default: config/nodes.toml)\n\
                        --model <ID>                 Initial local model ID/alias from [[models]] in config\n\
                        --shard <PATH>               GGUF shard path (repeatable; overrides AIRIG_MODEL_SHARDS)\n\
-                       --mtp <PATH>                 MTP draft GGUF path (overrides AIRIG_MTP_PATH)\n\
+                       --mtp <PATH>                 MTP/DSpark draft GGUF path (overrides AIRIG_MTP_PATH)\n\
+                       --engram <PATH>              Engram GGUF table path (overrides AIRIG_ENGRAM_PATH)\n\
                        --expert-ranks <PATH>        Calibrated AREX expert rank table path\n\
                        --adapter <PATH>             Startup .airw weight pack adapter path\n\
                        --kv-pages <N>               Paged FP8 KV pool pages (16 tok/page; default: 8192 = 131K)\n\
                        --recr-slots <N>             Recurrent GDN/Conv/PLE slot count (default: 5)\n\
                        --max-gpu-moe-layers <N>     Cap resident GPU MoE layer count\n\
                        --spec-k <K>                 Speculative draft length (default: 4; 0 disables MTP)\n\
+                       --spec-min-p <P>             Speculative draft confidence threshold (default model-specific)\n\
                        --no-mtp                     Disable Multi-Token Prediction drafting\n\
                        --calibrate-experts <OUT>    Run offline AREX expert calibration and write binary table"
                 );
@@ -155,6 +175,9 @@ async fn main() {
             if let Some(ref mut mp) = m.mtp_path {
                 *mp = resolve_rel(mp);
             }
+            if let Some(ref mut ep) = m.engram_path {
+                *ep = resolve_rel(ep);
+            }
             if let Some(ref mut rp) = m.expert_rank_path {
                 *rp = resolve_rel(rp);
             }
@@ -178,13 +201,18 @@ async fn main() {
             .cloned()
     {
         let cli_mtp = eng_cfg.mtp_path.clone();
+        let cli_engram = eng_cfg.engram_path.clone();
         let cli_ranks = eng_cfg.expert_rank_path.clone();
         let cli_kv = eng_cfg.kv_pages;
         let cli_recr = eng_cfg.recr_slots;
         let cli_spec_k = eng_cfg.spec_k;
+        let cli_spec_min_p = eng_cfg.spec_min_p;
         eng_cfg = airig_router::build_engine_config_for_model(&base_eng_cfg, &reg);
         if explicit_mtp {
             eng_cfg.mtp_path = cli_mtp;
+        }
+        if explicit_engram {
+            eng_cfg.engram_path = cli_engram;
         }
         if explicit_ranks {
             eng_cfg.expert_rank_path = cli_ranks;
@@ -197,6 +225,9 @@ async fn main() {
         }
         if explicit_spec_k {
             eng_cfg.spec_k = cli_spec_k;
+        }
+        if explicit_spec_min_p {
+            eng_cfg.spec_min_p = cli_spec_min_p;
         }
         base_eng_cfg.model_shards = eng_cfg.model_shards.clone();
     }
@@ -249,6 +280,8 @@ async fn main() {
         let t_cal = std::time::Instant::now();
         let corpus = if engine.is_glm5() {
             GLM5_CALIBRATION_CORPUS
+        } else if engine.is_deepseek41() {
+            DSV41_CALIBRATION_CORPUS
         } else if engine.is_qwen4() {
             QWEN4_CALIBRATION_CORPUS
         } else {
@@ -304,4 +337,19 @@ const QWEN4_CALIBRATION_CORPUS: &[&str] = &[
     "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWrite an async Tokio TCP frame codec in Rust returning `Result<Option<Frame>, io::Error>` and an iterative expression parser with `#[test]` cases.<|im_end|>\n<|im_start|>assistant\n<think>Implement length-prefixed framing plus a byte-scanning lexer.</think>```rust\nuse std::io;\n#[derive(Debug, PartialEq, Eq)]\npub enum Frame { Ping, Data(Vec<u8>) }\npub fn decode_frame(buf: &mut Vec<u8>) -> Result<Option<Frame>, io::Error> {\n    if buf.len() < 4 { return Ok(None); }\n    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;\n    if buf.len() < 4 + len { return Ok(None); }\n    let payload = buf[4..4 + len].to_vec();\n    buf.drain(..4 + len);\n    Ok(Some(Frame::Data(payload)))\n}\n```<|im_end|>\n",
     "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nDerive the closed-form solution for ridge regression `(X^T X + lambda I)^{-1} X^T y`, prove strict positive definiteness for `lambda > 0`, and summarize AMD RDNA4 wave32 compute shader optimization.<|im_end|>\n<|im_start|>assistant\n<think>Show v^T (X^T X + lambda I) v = ||Xv||_2^2 + lambda ||v||_2^2 > 0 for v != 0, then cover wave32 subgroup reductions and XOR-swizzled LDS tiles.</think>For any nonzero vector `v`, `v^T (X^T X + lambda I) v = ||Xv||_2^2 + lambda ||v||_2^2 >= lambda ||v||_2^2 > 0`, proving strict positive definiteness. On RDNA4 wave32, prefer `__shfl_xor` subgroup reductions, XOR-swizzled LDS tiles (`col ^ (row & 31)`) to avoid 32-bank conflicts, and 128-bit `float4` coalesced loads.<|im_end|>\n",
     "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read file contents\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}}\n{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute shell command\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}\n{\"type\":\"function\",\"function\":{\"name\":\"subagent\",\"description\":\"Delegate tasks to scout, analyst, reviewer, or worker subagents\",\"parameters\":{\"type\":\"object\",\"properties\":{\"agent\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"tasks\":{\"type\":\"array\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nYou are Pi running on AI-Rig (http://127.0.0.1:8091, 131K context).<|im_end|>\n<|im_start|>user\nInspect Cargo.toml and dispatch 2 parallel scout subagents to map the router and HIP kernels.<|im_end|>\n<|im_start|>assistant\n<think>Read Cargo.toml and fan out two parallel scout subagents.</think><tool_call>\n<function=read>\n<parameter=path>\nCargo.toml\n</parameter>\n<parameter=offset>\n1\n</parameter>\n<parameter=limit>\n40\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=subagent>\n<parameter=tasks>\n[{\"agent\":\"scout\",\"task\":\"Inspect crates/airig-router/src/server.rs\"},{\"agent\":\"scout\",\"task\":\"Inspect crates/airig-hip/kernels/gfx1201_ops.hip\"}]\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n[workspace]\nresolver = \"2\"\n<|im_end|>\n<|im_start|>tool\nParallel: 2/2 succeeded (slots=4)\n<|im_end|>\n<|im_start|>assistant\n<think>Synthesize a concise technical summary from both tool results.</think>Here is the architecture summary across `airig-router` and `airig-hip`.<|im_end|>\n",
+];
+
+const DSV41_CALIBRATION_CORPUS: &[&str] = &[
+    "<｜begin▁of▁sentence｜><｜User｜>Implement a generic Rust ring buffer `RingBuf<T, const N: usize>` with `push`, `pop`, `len`, and iterator support without heap allocation.<｜Assistant｜></think>```rust\npub struct RingBuf<T, const N: usize> {\n    buf: [Option<T>; N],\n    head: usize,\n    len: usize,\n}\nimpl<T, const N: usize> RingBuf<T, const N: usize> {\n    pub fn new() -> Self { Self { buf: std::array::from_fn(|_| None), head: 0, len: 0 } }\n    pub fn push(&mut self, val: T) -> Option<T> {\n        if N == 0 { return Some(val); }\n        let tail = (self.head + self.len) % N;\n        if self.len == N {\n            let evicted = self.buf[self.head].replace(val);\n            self.head = (self.head + 1) % N;\n            evicted\n        } else {\n            self.buf[tail] = Some(val);\n            self.len += 1;\n            None\n        }\n    }\n    pub fn pop(&mut self) -> Option<T> {\n        if self.len == 0 { return None; }\n        let val = self.buf[self.head].take();\n        self.head = (self.head + 1) % N;\n        self.len -= 1;\n        val\n    }\n}\n```<｜end▁of▁sentence｜>",
+    "<｜begin▁of▁sentence｜><｜User｜>Write an async Tokio length-prefixed TCP frame codec in Rust returning `Result<Option<Frame>, io::Error>` plus retry with exponential backoff.<｜Assistant｜><think>Decode 4-byte big-endian frame lengths from a growing byte buffer and handle partial reads cleanly.</think>```rust\nuse std::io;\n#[derive(Debug, PartialEq, Eq)]\npub enum Frame { Heartbeat, Payload(Vec<u8>) }\npub fn try_decode_frame(buf: &mut Vec<u8>) -> Result<Option<Frame>, io::Error> {\n    if buf.len() < 4 { return Ok(None); }\n    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;\n    if len > 16 * 1024 * 1024 { return Err(io::Error::new(io::ErrorKind::InvalidData, \"frame too large\")); }\n    if buf.len() < 4 + len { return Ok(None); }\n    if len == 0 { buf.drain(..4); return Ok(Some(Frame::Heartbeat)); }\n    let body = buf[4..4 + len].to_vec();\n    buf.drain(..4 + len);\n    Ok(Some(Frame::Payload(body)))\n}\n```<｜end▁of▁sentence｜>",
+    "<｜begin▁of▁sentence｜><｜User｜>Implement a sharded thread-safe Rust symbol interner mapping `&str` to compact `u32` IDs with `RwLock`, `HashMap`, and `Vec<Box<str>>`.<｜Assistant｜></think>```rust\nuse std::collections::HashMap;\nuse std::sync::RwLock;\n#[derive(Default)]\npub struct Interner {\n    inner: RwLock<(HashMap<String, u32>, Vec<Box<str>>)>,\n}\nimpl Interner {\n    pub fn intern(&self, s: &str) -> u32 {\n        if let Some(&id) = self.inner.read().unwrap().0.get(s) { return id; }\n        let mut g = self.inner.write().unwrap();\n        if let Some(&id) = g.0.get(s) { return id; }\n        let id = g.1.len() as u32;\n        g.1.push(s.into());\n        g.0.insert(s.to_owned(), id);\n        id\n    }\n    pub fn resolve(&self, id: u32) -> Option<String> {\n        self.inner.read().unwrap().1.get(id as usize).map(|s| s.to_string())\n    }\n}\n```<｜end▁of▁sentence｜>",
+    "<｜begin▁of▁sentence｜><｜User｜>Write a Rust iterative arithmetic lexer and recursive-descent parser using enums, slices, `Result<i64, ParseErr>`, and unit tests.<｜Assistant｜><think>Scan numbers and operators into a token slice, then parse term and factor precedence.</think>```rust\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub enum Tok { Num(i64), Plus, Minus, Star, Slash }\npub fn tokenize(src: &str) -> Result<Vec<Tok>, &'static str> {\n    let mut out = Vec::new();\n    let mut iter = src.bytes().peekable();\n    while let Some(&b) = iter.peek() {\n        match b {\n            b' ' | b'\\t' | b'\\n' => { iter.next(); }\n            b'0'..=b'9' => {\n                let mut v = 0i64;\n                while let Some(&d) = iter.peek().filter(|c| c.is_ascii_digit()) {\n                    v = v.saturating_mul(10).saturating_add((d - b'0') as i64);\n                    iter.next();\n                }\n                out.push(Tok::Num(v));\n            }\n            b'+' => { iter.next(); out.push(Tok::Plus); }\n            b'-' => { iter.next(); out.push(Tok::Minus); }\n            b'*' => { iter.next(); out.push(Tok::Star); }\n            b'/' => { iter.next(); out.push(Tok::Slash); }\n            _ => return Err(\"unexpected token\"),\n        }\n    }\n    Ok(out)\n}\n```<｜end▁of▁sentence｜>",
+    "<｜begin▁of▁sentence｜><｜User｜>Explain the design of a lock-free MPMC bounded ring buffer in C++20 with `alignas(64)` slot padding and `memory_order_acquire`/`release`.<｜Assistant｜><think>Each slot stores a monotonic atomic sequence counter matching producer enqueue and consumer dequeue turns.</think>```cpp\n#include <atomic>\n#include <cstddef>\n#include <vector>\ntemplate <typename T>\nclass BoundedMpmc {\n  struct Slot { alignas(64) std::atomic<size_t> seq; T val; };\n  alignas(64) std::atomic<size_t> head_{0};\n  alignas(64) std::atomic<size_t> tail_{0};\n  std::vector<Slot> ring_;\n  size_t mask_;\npublic:\n  explicit BoundedMpmc(size_t cap_pow2) : ring_(cap_pow2), mask_(cap_pow2 - 1) {\n    for (size_t i = 0; i < cap_pow2; ++i) ring_[i].seq.store(i, std::memory_order_relaxed);\n  }\n};\n```<｜end▁of▁sentence｜>",
+    "<｜begin▁of▁sentence｜><｜User｜>Write an async Python FastAPI + PostgreSQL webhook dispatcher using `SELECT ... FOR UPDATE SKIP LOCKED`, exponential backoff, and idempotency keys.<｜Assistant｜><think>Query pending outbox rows safely across multiple worker replicas without row lock contention.</think>```python\nimport asyncio, random\nasync def poll_outbox(pool, limit: int = 64):\n    async with pool.acquire() as conn:\n        async with conn.transaction():\n            rows = await conn.fetch(\n                \"\"\"\n                SELECT id, endpoint, payload, attempt, idempotency_key\n                FROM webhook_outbox\n                WHERE status = 'pending' AND next_attempt_at <= now()\n                ORDER BY next_attempt_at\n                LIMIT $1 FOR UPDATE SKIP LOCKED\n                \"\"\",\n                limit,\n            )\n            return [dict(r) for r in rows]\n```<｜end▁of▁sentence｜>",
+    "<｜begin▁of▁sentence｜><｜User｜>Write a TypeScript compiler API transformer converting discriminated union switch statements into exhaustive handler maps while preserving strict generic types.<｜Assistant｜></think>```ts\nimport ts from \"typescript\";\nexport type HandlerMap<U extends { kind: string }, R> = {\n  [K in U[\"kind\"]]: (item: Extract<U, { kind: K }>) => R;\n};\nexport function dispatch<U extends { kind: string }, R>(item: U, map: HandlerMap<U, R>): R {\n  return map[item.kind as U[\"kind\"]](item as Extract<U, { kind: U[\"kind\"] }>);\n}\nexport function hasDefaultExport(sf: ts.SourceFile): boolean {\n  return sf.statements.some((st) => ts.canHaveModifiers(st) && !!ts.getModifiers(st)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword));\n}\n```<｜end▁of▁sentence｜>",
+    "<｜begin▁of▁sentence｜><｜User｜>Implement a Go context-aware bounded worker pool with `errgroup` semantics, ordered result slices, and graceful drain on `SIGTERM`.<｜Assistant｜></think>```go\npackage worker\nimport (\n\t\"context\"\n\t\"sync\"\n)\nfunc MapPar[T any, R any](ctx context.Context, workers int, items []T, fn func(context.Context, T) (R, error)) ([]R, error) {\n\tctx, cancel := context.WithCancel(ctx)\n\tdefer cancel()\n\tout := make([]R, len(items))\n\tch := make(chan int, len(items))\n\tfor i := range items { ch <- i }\n\tclose(ch)\n\tvar wg sync.WaitGroup\n\tvar once sync.Once\n\tvar firstErr error\n\tfor w := 0; w < workers; w++ {\n\t\twg.Add(1)\n\t\tgo func() {\n\t\t\tdefer wg.Done()\n\t\t\tfor idx := range ch {\n\t\t\t\tif ctx.Err() != nil { return }\n\t\t\t\tres, err := fn(ctx, items[idx])\n\t\t\t\tif err != nil { once.Do(func() { firstErr = err; cancel() }); return }\n\t\t\t\tout[idx] = res\n\t\t\t}\n\t\t}()\n\t}\n\twg.Wait()\n\treturn out, firstErr\n}\n```<｜end▁of▁sentence｜>",
+    "<｜begin▁of▁sentence｜><｜User｜>Write SQLite window-function queries computing 7-day rolling retention cohorts and p95 latency per HTTP route.<｜Assistant｜></think>```sql\nWITH cohorts AS (\n  SELECT user_id, date(min(created_at)) AS cohort_day FROM events GROUP BY user_id\n),\nranked AS (\n  SELECT route, latency_ms,\n         row_number() OVER (PARTITION BY route ORDER BY latency_ms) AS rn,\n         count(*) OVER (PARTITION BY route) AS cnt\n  FROM request_logs\n)\nSELECT route, max(latency_ms) AS p95_ms\nFROM ranked WHERE rn = CAST((cnt * 95 + 99) / 100 AS INTEGER)\nGROUP BY route;\n```<｜end▁of▁sentence｜>",
+    "<｜begin▁of▁sentence｜><｜User｜>Summarize AMD RDNA4 wave32 shader optimization (LDS XOR swizzling, `__shfl_xor`, `uint4` loads) and Linux eBPF XDP verifier bounds checks.<｜Assistant｜><think>Connect GPU LDS bank avoidance with XDP packet pointer bounds verification cleanly.</think>On RDNA4 (`gfx1201`), XOR-swizzle shared-memory tile columns (`col ^ (row & 31)`) to eliminate 32-bank conflicts, use `warp_reduce_sum` via `__shfl_xor`, and coalesce 128-bit `float4`/`uint4` global loads. In Linux XDP eBPF programs, always reload `data`/`data_end` after `bpf_xdp_adjust_head` and compare `(void *)(hdr + 1) <= data_end` on a zero-extended offset before dereferencing.<｜end▁of▁sentence｜>",
+    "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 25 (range 1-100, the higher the value, the more thorough the reasoning)\n\n# Tools\nYou may call `read_file` and `run_command` to inspect a Rust repository.<｜User｜>Check `Cargo.toml` dependencies and outline how `airig-gguf` and `airig-models` split responsibility.<｜Assistant｜><think>Call read_file on Cargo.toml first.</think><tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\",\"start_line\":1,\"end_line\":60}}</tool_call><｜end▁of▁sentence｜>",
+    "<｜begin▁of▁sentence｜><｜User｜>Explain Raft `ReadIndex` linearizable reads vs lease reads under asymmetric network partitions, and how a B+tree write-ahead log recovers committed pages.<｜Assistant｜><think>Contrast heartbeat quorum confirmation against bounded clock drift, then cover redo/undo WAL recovery phases.</think>`ReadIndex` records `commitIndex` from the leader and exchanges a heartbeat round with a majority to prove it has not been deposed before waiting for `lastApplied >= readIndex` and serving reads without clock-skew assumptions. A B+tree WAL replays committed LSN records from the last checkpoint forward (Analysis → Redo → Undo) to restore dirty pages deterministically.<｜end▁of▁sentence｜>",
 ];

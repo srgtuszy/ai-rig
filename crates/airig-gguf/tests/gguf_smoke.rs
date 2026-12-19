@@ -507,3 +507,195 @@ fn test_imatrix_quant_encoders_and_streaming_writer_roundtrip() {
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_mxfp4_and_mxfp8_dequant_and_quant() {
+    use airig_gguf::{ChatMessage, format_deepseek41_chat_prompt};
+
+    // MXFP4: e = 127 => e8m0_to_fp32_half = 0.5; nibbles split-half j in 0..16 (lo), j+16 (hi)
+    let mut blk4 = [0u8; 17];
+    blk4[0] = 127;
+    // j=0: lo=7 (+12 -> 6.0), hi=15 (-12 -> -6.0); j=1: lo=1 (+1 -> 0.5), hi=9 (-1 -> -0.5)
+    blk4[1] = 0xF7;
+    blk4[2] = 0x91;
+    let mut out4 = [0.0f32; 32];
+    quant::dequantize_row(QuantType::MXFP4, &blk4, &mut out4);
+    assert_eq!(out4[0], 6.0);
+    assert_eq!(out4[16], -6.0);
+    assert_eq!(out4[1], 0.5);
+    assert_eq!(out4[17], -0.5);
+    assert_eq!(out4[2], 0.0);
+
+    // Edge scales e=0 (2^-128) and e=1 (2^-127)
+    let mut blk4_sub = [0u8; 17];
+    blk4_sub[0] = 0;
+    blk4_sub[1] = 0x02; // nibble 2 => K=2
+    let mut out4_sub = [0.0f32; 32];
+    quant::dequantize_row(QuantType::MXFP4, &blk4_sub, &mut out4_sub);
+    assert_eq!(out4_sub[0], f32::from_bits(0x0020_0000) * 2.0);
+    blk4_sub[0] = 1;
+    quant::dequantize_row(QuantType::MXFP4, &blk4_sub, &mut out4_sub);
+    assert_eq!(out4_sub[0], f32::from_bits(0x0040_0000) * 2.0);
+
+    // MXFP4 imatrix quantization round-trip cosine similarity check
+    let cols = 256usize;
+    let src: Vec<f32> = (0..cols)
+        .map(|i| (((i * 73 % 199) as f32) - 99.0) * 0.03)
+        .collect();
+    let imat: Vec<f32> = (0..cols).map(|i| 0.5 + (i % 7) as f32).collect();
+    let mut q4 = vec![0u8; QuantType::MXFP4.row_bytes(cols)];
+    quant::quantize_row_with_imatrix(QuantType::MXFP4, &src, Some(&imat), &mut q4).unwrap();
+    let mut dec4 = vec![0.0f32; cols];
+    quant::dequantize_row(QuantType::MXFP4, &q4, &mut dec4);
+    let mut dot = 0.0f64;
+    let mut n1 = 0.0f64;
+    let mut n2 = 0.0f64;
+    for (&a, &b) in src.iter().zip(dec4.iter()) {
+        dot += (a * b) as f64;
+        n1 += (a * a) as f64;
+        n2 += (b * b) as f64;
+    }
+    let cos = dot / (n1.sqrt() * n2.sqrt());
+    assert!(cos > 0.985, "MXFP4 round-trip cosine too low: {cos}");
+
+    // MXFP8: e = 127 (scale=1.0), E4M3FN byte 0x38 = 1.0, 0xBC = -1.5, 0x01 = subnormal 2^-9
+    let mut blk8 = [0u8; 33];
+    blk8[0] = 127;
+    blk8[1] = 0x38; // exp=7, mant=0 => 1.0
+    blk8[2] = 0xBC; // sign=1, exp=7, mant=4 => -1.5
+    blk8[3] = 0x01; // exp=0, mant=1 => 1/512
+    blk8[4] = 0x7E; // exp=15, mant=6 => 448.0
+    let mut out8 = [0.0f32; 32];
+    quant::dequantize_row(QuantType::MXFP8, &blk8, &mut out8);
+    assert_eq!(out8[0], 1.0);
+    assert_eq!(out8[1], -1.5);
+    assert!((out8[2] - (1.0 / 512.0)).abs() < 1e-12);
+    assert_eq!(out8[3], 448.0);
+    assert_eq!(out8[4], 0.0);
+
+    // Prompt template sanity check
+    let msgs = vec![ChatMessage {
+        role: "user".into(),
+        content: "Write add".into(),
+    }];
+    assert_eq!(
+        format_deepseek41_chat_prompt(&msgs, true, false, 75),
+        "<｜begin▁of▁sentence｜><｜User｜>Write add<｜Assistant｜></think>"
+    );
+    assert_eq!(
+        format_deepseek41_chat_prompt(&msgs, true, true, 75),
+        "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Write add<｜Assistant｜><think>"
+    );
+}
+
+#[test]
+fn test_deepseek41_joyai_tokenizer_oracle_parity() {
+    use airig_gguf::{ChatMessage, format_deepseek41_chat_prompt};
+
+    let shard1 = "/path/to/models/deepseek-v4.1-flash-1214/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf";
+    let oracle_path = std::env::var("AIRIG_DSV41_ORACLE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/dsv41_oracle.json")
+        });
+    if !std::path::Path::new(shard1).exists() || !oracle_path.exists() {
+        eprintln!("skipping live DeepSeek-V4.1 tokenizer parity check (files absent)");
+        return;
+    }
+
+    let oracle_txt = std::fs::read_to_string(&oracle_path).unwrap();
+    let oracle: serde_json::Value = serde_json::from_str(&oracle_txt).unwrap();
+    let gguf = GgufModelSet::open(&[std::path::Path::new(shard1)]).unwrap();
+    let tok = BpeTokenizer::from_gguf(&gguf).unwrap();
+
+    for (idx, case) in oracle["tokenize_cases"].as_array().unwrap().iter().enumerate() {
+        let text = case["text"].as_str().unwrap();
+        let expected: Vec<u32> = case["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        let got = tok.encode(text, true);
+        assert_eq!(got, expected, "tokenize_cases[{idx}] mismatch for {text:?}");
+    }
+
+    let user_prompt = oracle["greedy_chat"]["user_prompt"].as_str().unwrap();
+    let msgs = vec![ChatMessage {
+        role: "user".into(),
+        content: user_prompt.to_string(),
+    }];
+
+    for (key, thinking) in [
+        ("prompt_thinking_False", false),
+        ("prompt_thinking_True", true),
+    ] {
+        let prompt = format_deepseek41_chat_prompt(&msgs, true, thinking, 75);
+        assert_eq!(prompt, oracle[key]["prompt"].as_str().unwrap());
+        let expected: Vec<u32> = oracle[key]["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(tok.encode(&prompt, true), expected, "{key} token mismatch");
+    }
+}
+
+#[test]
+fn test_live_deepseek41_engram_and_dspark_metadata() {
+    use airig_gguf::{DSparkHyperParams, DeepSeekV41HyperParams};
+
+    let base_dir = std::path::Path::new("/path/to/models/deepseek-v4.1-flash-1214");
+    let shard1 = base_dir.join("UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf");
+    let engram = base_dir.join("engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file");
+    let dspark = base_dir.join("dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf");
+    if !shard1.exists() || !engram.exists() || !dspark.exists() {
+        eprintln!("skipping live DeepSeek-V4.1 metadata check (files absent)");
+        return;
+    }
+
+    let mut shard_paths = Vec::new();
+    for s in 1..=6 {
+        shard_paths.push(base_dir.join(format!(
+            "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-{s:05}-of-00007.gguf"
+        )));
+    }
+    shard_paths.push(engram);
+
+    let trunk = GgufModelSet::open(&shard_paths).unwrap();
+    assert_eq!(trunk.total_tensors(), 1043);
+    let hp = DeepSeekV41HyperParams::from_gguf(&trunk).unwrap();
+    assert_eq!(hp.n_layer, 40);
+    assert_eq!(hp.n_embd, 5120);
+    assert_eq!(hp.n_expert, 384);
+    assert_eq!(hp.n_expert_used, 6);
+    assert_eq!(hp.kv_source_layers, vec![2, 8, 14, 20]);
+    assert_eq!(hp.index_source_layers, vec![2, 8, 14, 20, 24, 28, 32, 36]);
+    assert_eq!(hp.ple_layers, vec![1, 14]);
+    assert_eq!(hp.ple_layer_multipliers.len(), 8);
+    assert_eq!(hp.ple_head_offsets.len(), 48);
+    assert_eq!(hp.engram_token_map.len(), 129280);
+    assert_eq!(hp.kv_src_of_layer[19], 14);
+    assert_eq!(hp.kv_src_of_layer[39], 20);
+    assert_eq!(hp.topk_src_of_layer[39], Some(36));
+
+    let ple_t = trunk.req_tensor("per_layer_token_embd.weight").unwrap();
+    assert_eq!(ple_t.desc.quant, QuantType::MXFP8);
+    assert_eq!(ple_t.desc.ne0(), 256);
+    assert_eq!(ple_t.desc.rows_total(), 768_022_850);
+
+    let dspark_set = GgufModelSet::open(&[dspark]).unwrap();
+    let dhp = DSparkHyperParams::from_gguf(&dspark_set, &hp).unwrap();
+    assert_eq!(dhp.n_layer, 3);
+    assert_eq!(dhp.block_size, 5);
+    assert_eq!(dhp.target_layers, vec![37, 38, 39]);
+    assert_eq!(dhp.n_expert, 128);
+    assert_eq!(dhp.n_expert_used, 3);
+    assert_eq!(dhp.markov_rank, 256);
+    assert!(dhp.has_confidence_head);
+    assert!(dhp.sample_from_anchor);
+}

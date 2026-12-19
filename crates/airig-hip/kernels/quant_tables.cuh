@@ -371,3 +371,26 @@ static const __device__ uint64_t D_IQ2XXS_GRID[256] = {
     0x2b1908192b080808, 0x2b19082b19081919, 0x2b19190808080808, 0x2b191908082b082b, 0x2b19190819081908, 0x2b19191919190819, 0x2b192b082b080819, 0x2b192b19082b0808,
     0x2b2b08080808082b, 0x2b2b080819190808, 0x2b2b08082b081919, 0x2b2b081908082b19, 0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808, 0x2b2b2b1908081908,
 };
+
+static const __device__ int8_t D_KVALUES_MXFP4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12,
+};
+
+__device__ __forceinline__ float mxfp4_val(uint32_t nib) {
+    const uint64_t tbl_lo = 0x0c08060403020100ull;
+    const uint64_t tbl_hi = 0xf4f8fafcfdfeff00ull;
+    uint64_t w = (nib < 8u) ? tbl_lo : tbl_hi;
+    int8_t sv = (int8_t)((w >> ((nib & 7u) * 8u)) & 0xffu);
+    return (float)sv;
+}
+
+__device__ __forceinline__ float e8m0_to_fp32_half_dev(uint8_t x) {
+    uint32_t bits = (x < 2u) ? (0x00200000u << (uint32_t)x) : (((uint32_t)x - 1u) << 23u);
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float e8m0_to_fp32_dev(uint8_t x) {
+    uint32_t bits = (x == 0xffu) ? 0x7fc00000u : ((x == 0u) ? 0x00400000u : ((uint32_t)x << 23u));
+    return __uint_as_float(bits);
+}

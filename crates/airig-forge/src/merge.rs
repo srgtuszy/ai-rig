@@ -35,14 +35,15 @@ fn target_merge_quant(src_qt: QuantType) -> QuantType {
         | QuantType::Q4_K
         | QuantType::IQ2_S
         | QuantType::IQ3_S
-        | QuantType::IQ4_NL => src_qt,
+        | QuantType::IQ4_NL
+        | QuantType::MXFP4 => src_qt,
         // Upgrade exotic sub-3-bit/K quants without direct encoders cleanly to IQ3_S or Q4_K on merged layers
         QuantType::IQ2_XXS | QuantType::IQ2_XS | QuantType::IQ1_S | QuantType::Q2_K => {
             QuantType::IQ2_S
         }
         QuantType::IQ3_XXS | QuantType::Q3_K => QuantType::IQ3_S,
         QuantType::IQ4_XS => QuantType::Q4_K,
-        QuantType::Q5_1 | QuantType::Q5_K | QuantType::Q6_K => QuantType::Q8_0,
+        QuantType::Q5_1 | QuantType::Q5_K | QuantType::Q6_K | QuantType::MXFP8 => QuantType::Q8_0,
     }
 }
 

@@ -2,11 +2,133 @@ use crate::pool::PinnedPool;
 use airig_gguf::{
     QuantType, quant,
     tables::{
-        IQ2S_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS, KVALUES_IQ4NL,
+        IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS,
+        KVALUES_IQ4NL, KVALUES_MXFP4,
     },
 };
 use half::{bf16, f16};
 use std::cell::RefCell;
+
+/// Issue asynchronous `MADV_WILLNEED` read-ahead on the OS pages spanning `bytes`.
+fn advise_willneed_slice(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        const PAGE_SIZE: usize = 4096;
+        let start = bytes.as_ptr() as usize;
+        let end = start.saturating_add(bytes.len());
+        let aligned_start = start & !(PAGE_SIZE - 1);
+        let span = ((end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)).saturating_sub(aligned_start);
+        if span > 0 {
+            let _ = libc::madvise(
+                aligned_start as *mut libc::c_void,
+                span,
+                libc::MADV_WILLNEED,
+            );
+        }
+    }
+}
+
+/// Return `true` when every 4 KiB OS page spanning `bytes` is resident in host RAM (`mincore`).
+pub fn is_page_resident(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const PAGE_SIZE: usize = 4096;
+        let start = bytes.as_ptr() as usize;
+        let end = start.saturating_add(bytes.len());
+        let aligned_start = start & !(PAGE_SIZE - 1);
+        let aligned_end = (end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let span = aligned_end.saturating_sub(aligned_start);
+        let n_pages = span / PAGE_SIZE;
+        if n_pages == 0 {
+            return true;
+        }
+        let mut stack_buf = [0u8; 2048];
+        let mut heap_buf;
+        let vec_buf: &mut [u8] = if n_pages <= stack_buf.len() {
+            &mut stack_buf[..n_pages]
+        } else {
+            heap_buf = vec![0u8; n_pages];
+            &mut heap_buf
+        };
+        let rc = unsafe {
+            libc::mincore(
+                aligned_start as *mut libc::c_void,
+                span,
+                vec_buf.as_mut_ptr() as *mut libc::c_uchar,
+            )
+        };
+        if rc != 0 {
+            return true;
+        }
+        vec_buf.iter().all(|&b| (b & 1) != 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bytes;
+        true
+    }
+}
+
+/// Fast 1-page `mincore` probe on the midpoint of `bytes` to test OS page-cache residency in O(1).
+#[inline]
+fn is_slice_midpoint_resident(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const PAGE_SIZE: usize = 4096;
+        let mid = bytes.as_ptr() as usize + (bytes.len() / 2);
+        let page = mid & !(PAGE_SIZE - 1);
+        let mut vec_byte = 0u8;
+        let rc = unsafe {
+            libc::mincore(
+                page as *mut libc::c_void,
+                PAGE_SIZE,
+                (&mut vec_byte as *mut u8) as *mut libc::c_uchar,
+            )
+        };
+        rc != 0 || (vec_byte & 1) != 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bytes;
+        true
+    }
+}
+
+/// Return `true` when all three expert weight slices (`gate`, `up`, `down`) for `exp` are resident in RAM.
+pub fn is_expert_slices_resident(
+    w_gate: &[u8],
+    w_up: &[u8],
+    w_down: &[u8],
+    exp: usize,
+    gate_exp_bytes: usize,
+    up_exp_bytes: usize,
+    down_exp_bytes: usize,
+) -> bool {
+    let g_off = exp * gate_exp_bytes;
+    let u_off = exp * up_exp_bytes;
+    let d_off = exp * down_exp_bytes;
+    let Some(g) = w_gate.get(g_off..g_off + gate_exp_bytes) else {
+        return false;
+    };
+    let Some(u) = w_up.get(u_off..u_off + up_exp_bytes) else {
+        return false;
+    };
+    let Some(d) = w_down.get(d_off..d_off + down_exp_bytes) else {
+        return false;
+    };
+    is_slice_midpoint_resident(g)
+        && is_slice_midpoint_resident(u)
+        && is_slice_midpoint_resident(d)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CpuCapabilities {
@@ -268,6 +390,21 @@ pub fn vec_dot_q8_ref(qt: QuantType, w_row: &[u8], act: &[BlockQ8F]) -> f32 {
             }
             sum
         }
+        QuantType::MXFP4 => {
+            let mut sum = 0.0f32;
+            for (blk, a) in w_row.chunks_exact(17).zip(act.iter()) {
+                let d_w = quant::e8m0_to_fp32_half(blk[0]);
+                let qs = &blk[1..17];
+                let mut isum = 0i32;
+                for j in 0..16 {
+                    let w0 = KVALUES_MXFP4[(qs[j] & 0x0f) as usize] as i32;
+                    let w1 = KVALUES_MXFP4[(qs[j] >> 4) as usize] as i32;
+                    isum += w0 * (a.qs[j] as i32) + w1 * (a.qs[j + 16] as i32);
+                }
+                sum += d_w * a.d * (isum as f32);
+            }
+            sum
+        }
         QuantType::IQ4_XS => {
             let mut sum = 0.0f32;
             for (bidx, blk) in w_row.chunks_exact(136).enumerate() {
@@ -424,6 +561,45 @@ pub fn vec_dot_q8_ref(qt: QuantType, w_row: &[u8], act: &[BlockQ8F]) -> f32 {
             }
             sum
         }
+        QuantType::IQ2_XS => {
+            let mut sum = 0.0f32;
+            for (bidx, blk) in w_row.chunks_exact(74).enumerate() {
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let qs = &blk[2..66];
+                let scales = &blk[66..74];
+                for ib32 in 0..8 {
+                    let db = [
+                        d * (0.5 + ((scales[ib32] & 0x0f) as f32)) * 0.25,
+                        d * (0.5 + ((scales[ib32] >> 4) as f32)) * 0.25,
+                    ];
+                    let a = &act[bidx * 8 + ib32];
+                    let mut isum0 = 0i32;
+                    let mut isum1 = 0i32;
+                    for l in 0..4 {
+                        let q16 = u16::from_le_bytes(
+                            qs[(4 * ib32 + l) * 2..(4 * ib32 + l) * 2 + 2]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let grid = IQ2XS_GRID[(q16 & 511) as usize].to_le_bytes();
+                        let signs = KSIGNS_IQ2XS[(q16 >> 9) as usize];
+                        let mut partial = 0i32;
+                        for j in 0..8 {
+                            let aj = a.qs[l * 8 + j] as i32;
+                            let sj = if (signs & KMASK_IQ2XS[j]) != 0 { -aj } else { aj };
+                            partial += (grid[j] as i32) * sj;
+                        }
+                        if l < 2 {
+                            isum0 += partial;
+                        } else {
+                            isum1 += partial;
+                        }
+                    }
+                    sum += a.d * (db[0] * (isum0 as f32) + db[1] * (isum1 as f32));
+                }
+            }
+            sum
+        }
         _ => {
             // Stack-allocated block-by-block evaluation without heap allocation.
             let bs = qt.block_size();
@@ -463,17 +639,23 @@ pub fn vec_dot(qt: QuantType, w_row: &[u8], x: &[f32]) -> f32 {
     vec_dot_f32_ref(qt, w_row, x)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx512_vnni_bmi2() -> bool {
+    std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vl")
+        && std::is_x86_feature_detected!("avx512vnni")
+        && std::is_x86_feature_detected!("avx512vbmi")
+        && std::is_x86_feature_detected!("fma")
+        && std::is_x86_feature_detected!("bmi2")
+}
+
 /// Fast Q8-quantized VNNI dot product for hot MoE inference.
 pub fn vec_dot_q8_fast(qt: QuantType, w_row: &[u8], act: &[BlockQ8F]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("avx512vl")
-            && std::is_x86_feature_detected!("avx512vnni")
-            && std::is_x86_feature_detected!("avx512vbmi")
-            && std::is_x86_feature_detected!("fma")
-        {
+        if has_avx512_vnni_bmi2() {
             return unsafe { vec_dot_q8_avx512_vnni(qt, w_row, act) };
         }
     }
@@ -484,13 +666,7 @@ pub fn vec_dot_q8_fast(qt: QuantType, w_row: &[u8], act: &[BlockQ8F]) -> f32 {
 pub fn vec_dot2_q8_fast(qt: QuantType, w_row0: &[u8], w_row1: &[u8], act: &[BlockQ8F]) -> (f32, f32) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("avx512vl")
-            && std::is_x86_feature_detected!("avx512vnni")
-            && std::is_x86_feature_detected!("avx512vbmi")
-            && std::is_x86_feature_detected!("fma")
-        {
+        if has_avx512_vnni_bmi2() {
             return unsafe { vec_dot2_q8_avx512_vnni(qt, w_row0, w_row1, act) };
         }
     }
@@ -498,6 +674,28 @@ pub fn vec_dot2_q8_fast(qt: QuantType, w_row0: &[u8], w_row1: &[u8], act: &[Bloc
         vec_dot_q8_ref(qt, w_row0, act),
         vec_dot_q8_ref(qt, w_row1, act),
     )
+}
+
+/// Weight-stationary dual-row Q8-quantized VNNI dot product evaluating `P` token activations
+/// against a single unpacked pair of weight rows `(w_row0, w_row1)`.
+pub fn vec_dot2_multi_q8_fast<const P: usize>(
+    qt: QuantType,
+    w_row0: &[u8],
+    w_row1: &[u8],
+    acts: [&[BlockQ8F]; P],
+) -> [(f32, f32); P] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_vnni_bmi2() {
+            return unsafe { vec_dot2_multi_q8_avx512_vnni::<P>(qt, w_row0, w_row1, acts) };
+        }
+    }
+    std::array::from_fn(|t| {
+        (
+            vec_dot_q8_ref(qt, w_row0, acts[t]),
+            vec_dot_q8_ref(qt, w_row1, acts[t]),
+        )
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -723,8 +921,363 @@ const IQ4NL_U8_LUT: AlignedLut64 = {
     AlignedLut64(arr)
 };
 
+const MXFP4_U8_LUT: AlignedLut64 = {
+    let mut arr = [0u8; 64];
+    let mut i = 0usize;
+    while i < 16 {
+        arr[i] = ((KVALUES_MXFP4[i] as i32) + 128) as u8;
+        i += 1;
+    }
+    AlignedLut64(arr)
+};
+
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,fma")]
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+unsafe fn hsum_ps_512_pair_exact(v: std::arch::x86_64::__m512) -> f32 {
+    use std::arch::x86_64::*;
+    let vi = _mm512_castps_si512(v);
+    let lo = _mm256_castsi256_ps(_mm512_castsi512_si256(vi));
+    let hi = _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(vi));
+    unsafe { hsum_ps_256(_mm256_add_ps(lo, hi)) }
+}
+
+/// Pure-SIMD 8x u64 LUT gather via vector load pipes (zero stack stores / store-forwarding stalls).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pack_u64x8_from_lut(
+    lut: *const u64,
+    i0: usize,
+    i1: usize,
+    i2: usize,
+    i3: usize,
+    i4: usize,
+    i5: usize,
+    i6: usize,
+    i7: usize,
+) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::*;
+    unsafe {
+        let v0 = _mm_loadl_epi64(lut.add(i0) as *const __m128i);
+        let v1 = _mm_loadl_epi64(lut.add(i1) as *const __m128i);
+        let v2 = _mm_loadl_epi64(lut.add(i2) as *const __m128i);
+        let v3 = _mm_loadl_epi64(lut.add(i3) as *const __m128i);
+        let v4 = _mm_loadl_epi64(lut.add(i4) as *const __m128i);
+        let v5 = _mm_loadl_epi64(lut.add(i5) as *const __m128i);
+        let v6 = _mm_loadl_epi64(lut.add(i6) as *const __m128i);
+        let v7 = _mm_loadl_epi64(lut.add(i7) as *const __m128i);
+        let lo = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_unpacklo_epi64(v0, v1)),
+            _mm_unpacklo_epi64(v2, v3),
+        );
+        let hi = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_unpacklo_epi64(v4, v5)),
+            _mm_unpacklo_epi64(v6, v7),
+        );
+        _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+    }
+}
+
+/// Pure-register 16x u32 LUT gather (zero stack stores / store-forwarding stalls).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+unsafe fn pack_u32x16_from_lut(lut: *const u32, idx: [usize; 16]) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::*;
+    unsafe {
+        let q0 = _mm_setr_epi32(
+            *lut.add(idx[0]) as i32,
+            *lut.add(idx[1]) as i32,
+            *lut.add(idx[2]) as i32,
+            *lut.add(idx[3]) as i32,
+        );
+        let q1 = _mm_setr_epi32(
+            *lut.add(idx[4]) as i32,
+            *lut.add(idx[5]) as i32,
+            *lut.add(idx[6]) as i32,
+            *lut.add(idx[7]) as i32,
+        );
+        let q2 = _mm_setr_epi32(
+            *lut.add(idx[8]) as i32,
+            *lut.add(idx[9]) as i32,
+            *lut.add(idx[10]) as i32,
+            *lut.add(idx[11]) as i32,
+        );
+        let q3 = _mm_setr_epi32(
+            *lut.add(idx[12]) as i32,
+            *lut.add(idx[13]) as i32,
+            *lut.add(idx[14]) as i32,
+            *lut.add(idx[15]) as i32,
+        );
+        let lo = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(q0), q1);
+        let hi = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(q2), q3);
+        _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+    }
+}
+
+/// Branchless BMI2 + SWAR odd-parity sign mask matching `KSIGNS_IQ2XS[x]` for 8 packed 7-bit fields.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+#[inline]
+unsafe fn ksigns_pair_from_aux28_bmi2(aux0: u32, aux1: u32) -> u64 {
+    let packed56 = ((aux0 & 0x0fff_ffff) as u64) | (((aux1 & 0x0fff_ffff) as u64) << 28);
+    let lo7 = std::arch::x86_64::_pdep_u64(packed56, 0x7f7f_7f7f_7f7f_7f7f);
+    let mut p = lo7 ^ (lo7 >> 4);
+    p ^= p >> 2;
+    p ^= p >> 1;
+    lo7 | ((p & 0x0101_0101_0101_0101) << 7)
+}
+
+/// Branchless SWAR sign mask for an `IQ2_XS` sub-block pair (`8` consecutive `u16`s).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn ksigns_pair_from_iq2xs_u64(q_lo64: u64, q_hi64: u64) -> u64 {
+    let e0 = (q_lo64 >> 9) & 0x007f_007f_007f_007f;
+    let e0_2 = (e0 | (e0 >> 8)) & 0x0000_7f7f_0000_7f7f;
+    let lo32 = ((e0_2 | (e0_2 >> 16)) & 0x7f7f_7f7f) as u32;
+
+    let e1 = (q_hi64 >> 9) & 0x007f_007f_007f_007f;
+    let e1_2 = (e1 | (e1 >> 8)) & 0x0000_7f7f_0000_7f7f;
+    let hi32 = ((e1_2 | (e1_2 >> 16)) & 0x7f7f_7f7f) as u32;
+
+    let lo7 = (lo32 as u64) | ((hi32 as u64) << 32);
+    let mut p = lo7 ^ (lo7 >> 4);
+    p ^= p >> 2;
+    p ^= p >> 1;
+    lo7 | ((p & 0x0101_0101_0101_0101) << 7)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+unsafe fn load_act_pair_512(act: &[BlockQ8F], idx0: usize) -> (std::arch::x86_64::__m512i, f32, f32) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let a0 = act.get_unchecked(idx0);
+        let a1 = act.get_unchecked(idx0 + 1);
+        let lo = _mm256_loadu_si256(a0.qs.as_ptr() as *const __m256i);
+        let hi = _mm256_loadu_si256(a1.qs.as_ptr() as *const __m256i);
+        (
+            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi),
+            a0.d,
+            a1.d,
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma")]
+#[inline]
+unsafe fn vnni_accum_pair_1sc(
+    w512: std::arch::x86_64::__m512i,
+    a512: std::arch::x86_64::__m512i,
+    sign_mask: u64,
+    zero512: std::arch::x86_64::__m512i,
+    s0: f32,
+    s1: f32,
+    facc: std::arch::x86_64::__m512,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let as512 = _mm512_mask_sub_epi8(a512, sign_mask, zero512, a512);
+    let acc = _mm512_dpbusd_epi32(zero512, w512, as512);
+    let vsc = _mm512_mask_blend_ps(0xff00, _mm512_set1_ps(s0), _mm512_set1_ps(s1));
+    _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), vsc, facc)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn vnni_accum_pair_2sc(
+    w512: std::arch::x86_64::__m512i,
+    a512: std::arch::x86_64::__m512i,
+    sign_mask: u64,
+    zero512: std::arch::x86_64::__m512i,
+    s00: f32,
+    s10: f32,
+    s01: f32,
+    s11: f32,
+    facc: std::arch::x86_64::__m512,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let as512 = _mm512_mask_sub_epi8(a512, sign_mask, zero512, a512);
+    let acc = _mm512_dpbusd_epi32(zero512, w512, as512);
+    let v0 = _mm512_mask_blend_ps(0x00f0, _mm512_set1_ps(s00), _mm512_set1_ps(s10));
+    let v1 = _mm512_mask_blend_ps(0xf000, _mm512_set1_ps(s01), _mm512_set1_ps(s11));
+    let vsc = _mm512_mask_blend_ps(0xff00, v0, v1);
+    _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), vsc, facc)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,fma,bmi2")]
+#[inline]
+unsafe fn unpack_iq3s_pair(
+    qs: &[u8],
+    qh: &[u8],
+    signs: &[u8],
+    scales: &[u8],
+    d: f32,
+    ib: usize,
+) -> (std::arch::x86_64::__m512i, u64, f32, f32) {
+    let qh0 = qh[ib * 2] as usize;
+    let qh1 = qh[ib * 2 + 1] as usize;
+    let qs0 = &qs[ib * 16..ib * 16 + 8];
+    let qs1 = &qs[ib * 16 + 8..ib * 16 + 16];
+    let idx = [
+        (qs0[0] as usize) | ((qh0 << 8) & 256),
+        (qs0[1] as usize) | ((qh0 << 7) & 256),
+        (qs0[2] as usize) | ((qh0 << 6) & 256),
+        (qs0[3] as usize) | ((qh0 << 5) & 256),
+        (qs0[4] as usize) | ((qh0 << 4) & 256),
+        (qs0[5] as usize) | ((qh0 << 3) & 256),
+        (qs0[6] as usize) | ((qh0 << 2) & 256),
+        (qs0[7] as usize) | ((qh0 << 1) & 256),
+        (qs1[0] as usize) | ((qh1 << 8) & 256),
+        (qs1[1] as usize) | ((qh1 << 7) & 256),
+        (qs1[2] as usize) | ((qh1 << 6) & 256),
+        (qs1[3] as usize) | ((qh1 << 5) & 256),
+        (qs1[4] as usize) | ((qh1 << 4) & 256),
+        (qs1[5] as usize) | ((qh1 << 3) & 256),
+        (qs1[6] as usize) | ((qh1 << 2) & 256),
+        (qs1[7] as usize) | ((qh1 << 1) & 256),
+    ];
+    let w512 = unsafe { pack_u32x16_from_lut(IQ3S_GRID.as_ptr(), idx) };
+    let mask = u64::from_le_bytes(signs[ib * 8..ib * 8 + 8].try_into().unwrap());
+    let db0 = d * (1 + 2 * (scales[ib] & 0x0f) as i32) as f32;
+    let db1 = d * (1 + 2 * (scales[ib] >> 4) as i32) as f32;
+    (w512, mask, db0, db1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,fma,bmi2")]
+#[inline]
+unsafe fn unpack_iq3xxs_pair(
+    qs: &[u8],
+    sas: &[u8],
+    d: f32,
+    ib0: usize,
+) -> (std::arch::x86_64::__m512i, u64, f32, f32) {
+    let ib1 = ib0 + 1;
+    let aux0 = u32::from_le_bytes(sas[4 * ib0..4 * ib0 + 4].try_into().unwrap());
+    let aux1 = u32::from_le_bytes(sas[4 * ib1..4 * ib1 + 4].try_into().unwrap());
+    let q = &qs[ib0 * 8..ib0 * 8 + 16];
+    let idx = [
+        q[0] as usize, q[1] as usize, q[2] as usize, q[3] as usize,
+        q[4] as usize, q[5] as usize, q[6] as usize, q[7] as usize,
+        q[8] as usize, q[9] as usize, q[10] as usize, q[11] as usize,
+        q[12] as usize, q[13] as usize, q[14] as usize, q[15] as usize,
+    ];
+    let w512 = unsafe { pack_u32x16_from_lut(IQ3XXS_GRID.as_ptr(), idx) };
+    let mask = unsafe { ksigns_pair_from_aux28_bmi2(aux0, aux1) };
+    let db0 = d * (0.5 + ((aux0 >> 28) as f32)) * 0.5;
+    let db1 = d * (0.5 + ((aux1 >> 28) as f32)) * 0.5;
+    (w512, mask, db0, db1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,fma,bmi2")]
+#[inline]
+unsafe fn unpack_iq2s_pair(
+    qs: &[u8],
+    sg: &[u8],
+    qh: &[u8],
+    sc: &[u8],
+    d: f32,
+    ib0: usize,
+) -> (std::arch::x86_64::__m512i, u64, f32, f32, f32, f32) {
+    let ib1 = ib0 + 1;
+    let qh0 = qh[ib0] as usize;
+    let qh1 = qh[ib1] as usize;
+    let w512 = unsafe {
+        pack_u64x8_from_lut(
+            IQ2S_GRID.as_ptr(),
+            (qs[ib0 * 4] as usize) | ((qh0 << 8) & 0x300),
+            (qs[ib0 * 4 + 1] as usize) | ((qh0 << 6) & 0x300),
+            (qs[ib0 * 4 + 2] as usize) | ((qh0 << 4) & 0x300),
+            (qs[ib0 * 4 + 3] as usize) | ((qh0 << 2) & 0x300),
+            (qs[ib1 * 4] as usize) | ((qh1 << 8) & 0x300),
+            (qs[ib1 * 4 + 1] as usize) | ((qh1 << 6) & 0x300),
+            (qs[ib1 * 4 + 2] as usize) | ((qh1 << 4) & 0x300),
+            (qs[ib1 * 4 + 3] as usize) | ((qh1 << 2) & 0x300),
+        )
+    };
+    let mask = u64::from_le_bytes(sg[ib0 * 4..ib0 * 4 + 8].try_into().unwrap());
+    let s00 = d * (0.5 + ((sc[ib0] & 0x0f) as f32)) * 0.25;
+    let s10 = d * (0.5 + ((sc[ib0] >> 4) as f32)) * 0.25;
+    let s01 = d * (0.5 + ((sc[ib1] & 0x0f) as f32)) * 0.25;
+    let s11 = d * (0.5 + ((sc[ib1] >> 4) as f32)) * 0.25;
+    (w512, mask, s00, s10, s01, s11)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,fma,bmi2")]
+#[inline]
+unsafe fn unpack_iq2xxs_pair(
+    qs: &[u8],
+    d: f32,
+    ib0: usize,
+) -> (std::arch::x86_64::__m512i, u64, f32, f32) {
+    let ib1 = ib0 + 1;
+    let aux0_0 = u32::from_le_bytes(qs[ib0 * 8..ib0 * 8 + 4].try_into().unwrap());
+    let aux1_0 = u32::from_le_bytes(qs[ib0 * 8 + 4..ib0 * 8 + 8].try_into().unwrap());
+    let aux0_1 = u32::from_le_bytes(qs[ib1 * 8..ib1 * 8 + 4].try_into().unwrap());
+    let aux1_1 = u32::from_le_bytes(qs[ib1 * 8 + 4..ib1 * 8 + 8].try_into().unwrap());
+    let w512 = unsafe {
+        pack_u64x8_from_lut(
+            IQ2XXS_GRID.as_ptr(),
+            (aux0_0 & 0xff) as usize,
+            ((aux0_0 >> 8) & 0xff) as usize,
+            ((aux0_0 >> 16) & 0xff) as usize,
+            (aux0_0 >> 24) as usize,
+            (aux0_1 & 0xff) as usize,
+            ((aux0_1 >> 8) & 0xff) as usize,
+            ((aux0_1 >> 16) & 0xff) as usize,
+            (aux0_1 >> 24) as usize,
+        )
+    };
+    let mask = unsafe { ksigns_pair_from_aux28_bmi2(aux1_0, aux1_1) };
+    let db0 = d * (0.5 + ((aux1_0 >> 28) as f32)) * 0.25;
+    let db1 = d * (0.5 + ((aux1_1 >> 28) as f32)) * 0.25;
+    (w512, mask, db0, db1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,fma,bmi2")]
+#[inline]
+unsafe fn unpack_iq2xs_pair(
+    qs: &[u8],
+    sc: &[u8],
+    d: f32,
+    ib0: usize,
+) -> (std::arch::x86_64::__m512i, u64, f32, f32, f32, f32) {
+    let ib1 = ib0 + 1;
+    let q_lo = u64::from_le_bytes(qs[ib0 * 8..ib0 * 8 + 8].try_into().unwrap());
+    let q_hi = u64::from_le_bytes(qs[ib1 * 8..ib1 * 8 + 8].try_into().unwrap());
+    let w512 = unsafe {
+        pack_u64x8_from_lut(
+            IQ2XS_GRID.as_ptr(),
+            (q_lo & 511) as usize,
+            ((q_lo >> 16) & 511) as usize,
+            ((q_lo >> 32) & 511) as usize,
+            ((q_lo >> 48) & 511) as usize,
+            (q_hi & 511) as usize,
+            ((q_hi >> 16) & 511) as usize,
+            ((q_hi >> 32) & 511) as usize,
+            ((q_hi >> 48) & 511) as usize,
+        )
+    };
+    let mask = ksigns_pair_from_iq2xs_u64(q_lo, q_hi);
+    let s00 = d * (0.5 + ((sc[ib0] & 0x0f) as f32)) * 0.25;
+    let s10 = d * (0.5 + ((sc[ib0] >> 4) as f32)) * 0.25;
+    let s01 = d * (0.5 + ((sc[ib1] & 0x0f) as f32)) * 0.25;
+    let s11 = d * (0.5 + ((sc[ib1] >> 4) as f32)) * 0.25;
+    (w512, mask, s00, s10, s01, s11)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,fma,bmi2")]
 unsafe fn vec_dot_q8_avx512_vnni(qt: QuantType, w_row: &[u8], act: &[BlockQ8F]) -> f32 {
     use std::arch::x86_64::*;
     let cols = act.len() * 32;
@@ -810,6 +1363,48 @@ unsafe fn vec_dot_q8_avx512_vnni(qt: QuantType, w_row: &[u8], act: &[BlockQ8F]) 
             }
             sum
         }
+        QuantType::MXFP4 => {
+            let lut = unsafe { _mm512_load_si512(MXFP4_U8_LUT.0.as_ptr() as *const __m512i) };
+            let mask_0f = _mm512_set1_epi8(0x0f);
+            let mut sum = 0.0f32;
+            for (w_pair, a_pair) in w_row.chunks_exact(34).zip(act.chunks_exact(2)) {
+                let d_w0 = quant::e8m0_to_fp32_half(w_pair[0]);
+                let d_w1 = quant::e8m0_to_fp32_half(w_pair[17]);
+                let a0 = &a_pair[0];
+                let a1 = &a_pair[1];
+                let q16_0 = unsafe { _mm_loadu_si128(w_pair.as_ptr().add(1) as *const __m128i) };
+                let q16_1 = unsafe { _mm_loadu_si128(w_pair.as_ptr().add(18) as *const __m128i) };
+                let q256_0 = _mm256_set_m128i(_mm_srli_epi16(q16_0, 4), q16_0);
+                let q256_1 = _mm256_set_m128i(_mm_srli_epi16(q16_1, 4), q16_1);
+                let nibs = _mm512_and_si512(
+                    _mm512_inserti64x4::<1>(_mm512_castsi256_si512(q256_0), q256_1),
+                    mask_0f,
+                );
+                let w_u = _mm512_permutexvar_epi8(nibs, lut);
+                let a256_0 = unsafe { _mm256_loadu_si256(a0.qs.as_ptr() as *const __m256i) };
+                let a256_1 = unsafe { _mm256_loadu_si256(a1.qs.as_ptr() as *const __m256i) };
+                let a_512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a256_0), a256_1);
+                let acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u, a_512);
+                let dot0 = unsafe { hsum_epi32_256(_mm512_castsi512_si256(acc)) };
+                let dot1 = unsafe { hsum_epi32_256(_mm512_extracti64x4_epi64::<1>(acc)) };
+                sum += d_w0 * a0.d * ((dot0 - 128 * a0.sum) as f32)
+                    + d_w1 * a1.d * ((dot1 - 128 * a1.sum) as f32);
+            }
+            if (act.len() & 1) == 1 {
+                let blk = &w_row[(act.len() - 1) * 17..];
+                let a = &act[act.len() - 1];
+                let d_w = quant::e8m0_to_fp32_half(blk[0]);
+                let q16 = unsafe { _mm_loadu_si128(blk.as_ptr().add(1) as *const __m128i) };
+                let q256 = _mm256_set_m128i(_mm_srli_epi16(q16, 4), q16);
+                let nibs = _mm512_and_si512(_mm512_castsi256_si512(q256), mask_0f);
+                let w_u = _mm512_permutexvar_epi8(nibs, lut);
+                let a256 = unsafe { _mm256_loadu_si256(a.qs.as_ptr() as *const __m256i) };
+                let acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u, _mm512_castsi256_si512(a256));
+                let raw_dot = unsafe { hsum_epi32_256(_mm512_castsi512_si256(acc)) };
+                sum += d_w * a.d * ((raw_dot - 128 * a.sum) as f32);
+            }
+            sum
+        }
         QuantType::Q2_0 => {
             let mask3 = _mm512_set1_epi8(0x03);
             let mut sum = 0.0f32;
@@ -873,242 +1468,110 @@ unsafe fn vec_dot_q8_avx512_vnni(qt: QuantType, w_row: &[u8], act: &[BlockQ8F]) 
             sum
         }
         QuantType::IQ3_S => {
-            let zero256 = _mm256_setzero_si256();
-            let mut facc0 = _mm256_setzero_ps();
-            let mut facc1 = _mm256_setzero_ps();
+            let zero512 = _mm512_setzero_si512();
+            let mut facc = _mm512_setzero_ps();
             for (bidx, blk) in w_row.chunks_exact(110).enumerate() {
                 let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
-                let qs_all = &blk[2..66];
-                let qh_all = &blk[66..74];
-                let signs_all = &blk[74..106];
+                let qs = &blk[2..66];
+                let qh = &blk[66..74];
+                let signs = &blk[74..106];
                 let scales = &blk[106..110];
                 for ib in 0..4 {
-                    let db0 = d * (1 + 2 * (scales[ib] & 0x0f) as i32) as f32;
-                    let db1 = d * (1 + 2 * (scales[ib] >> 4) as i32) as f32;
-                    let qh = &qh_all[ib * 2..ib * 2 + 2];
-
-                    let a0 = &act[bidx * 8 + ib * 2];
-                    let qs0 = &qs_all[ib * 16..ib * 16 + 8];
-                    let signs0 = &signs_all[ib * 8..ib * 8 + 4];
-                    let qh_b0 = qh[0] as usize;
-                    let mut grid0 = [0u32; 8];
-                    for l in 0..4 {
-                        grid0[2 * l] = IQ3S_GRID[(qs0[2 * l] as usize) | ((qh_b0 << (8 - 2 * l)) & 256)];
-                        grid0[2 * l + 1] = IQ3S_GRID[(qs0[2 * l + 1] as usize) | ((qh_b0 << (7 - 2 * l)) & 256)];
-                    }
-                    let mask0 = u32::from_le_bytes(signs0.try_into().unwrap());
-                    let w256_0 = unsafe { _mm256_loadu_si256(grid0.as_ptr() as *const __m256i) };
-                    let a256_0 = unsafe { _mm256_loadu_si256(a0.qs.as_ptr() as *const __m256i) };
-                    let as0 = _mm256_mask_sub_epi8(a256_0, mask0, zero256, a256_0);
-
-                    let a1 = &act[bidx * 8 + ib * 2 + 1];
-                    let qs1 = &qs_all[ib * 16 + 8..ib * 16 + 16];
-                    let signs1 = &signs_all[ib * 8 + 4..ib * 8 + 8];
-                    let qh_b1 = qh[1] as usize;
-                    let mut grid1 = [0u32; 8];
-                    for l in 0..4 {
-                        grid1[2 * l] = IQ3S_GRID[(qs1[2 * l] as usize) | ((qh_b1 << (8 - 2 * l)) & 256)];
-                        grid1[2 * l + 1] = IQ3S_GRID[(qs1[2 * l + 1] as usize) | ((qh_b1 << (7 - 2 * l)) & 256)];
-                    }
-                    let mask1 = u32::from_le_bytes(signs1.try_into().unwrap());
-                    let w256_1 = unsafe { _mm256_loadu_si256(grid1.as_ptr() as *const __m256i) };
-                    let a256_1 = unsafe { _mm256_loadu_si256(a1.qs.as_ptr() as *const __m256i) };
-                    let as1 = _mm256_mask_sub_epi8(a256_1, mask1, zero256, a256_1);
-
-                    let w512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(w256_0), w256_1);
-                    let a512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(as0), as1);
-                    let acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512, a512);
-                    facc0 = _mm256_fmadd_ps(
-                        _mm256_cvtepi32_ps(_mm512_castsi512_si256(acc)),
-                        _mm256_set1_ps(db0 * a0.d),
-                        facc0,
-                    );
-                    facc1 = _mm256_fmadd_ps(
-                        _mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc)),
-                        _mm256_set1_ps(db1 * a1.d),
-                        facc1,
-                    );
+                    let (w512, mask, db0, db1) = unsafe { unpack_iq3s_pair(qs, qh, signs, scales, d, ib) };
+                    let (a512, a0d, a1d) = unsafe { load_act_pair_512(act, bidx * 8 + ib * 2) };
+                    facc = unsafe { vnni_accum_pair_1sc(w512, a512, mask, zero512, db0 * a0d, db1 * a1d, facc) };
                 }
             }
-            unsafe { hsum_ps_256(_mm256_add_ps(facc0, facc1)) }
+            unsafe { hsum_ps_512_pair_exact(facc) }
         }
         QuantType::IQ3_XXS => {
-            let zero256 = _mm256_setzero_si256();
-            let mut facc0 = _mm256_setzero_ps();
-            let mut facc1 = _mm256_setzero_ps();
+            let zero512 = _mm512_setzero_si512();
+            let mut facc = _mm512_setzero_ps();
             for (bidx, blk) in w_row.chunks_exact(98).enumerate() {
                 let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
                 let qs = &blk[2..66];
                 let sas = &blk[66..98];
                 for pair in 0..4 {
                     let ib0 = pair * 2;
-                    let ib1 = ib0 + 1;
-
-                    let aux0 = u32::from_le_bytes(sas[4 * ib0..4 * ib0 + 4].try_into().unwrap());
-                    let db0 = d * (0.5 + ((aux0 >> 28) as f32)) * 0.5;
-                    let a0 = &act[bidx * 8 + ib0];
-                    let q0 = &qs[ib0 * 8..ib0 * 8 + 8];
-                    let mut grid0 = [0u32; 8];
-                    let mut sb0 = [0u8; 4];
-                    for l in 0..4 {
-                        sb0[l] = KSIGNS_IQ2XS[((aux0 >> (7 * l)) & 127) as usize];
-                        grid0[2 * l] = IQ3XXS_GRID[q0[2 * l] as usize];
-                        grid0[2 * l + 1] = IQ3XXS_GRID[q0[2 * l + 1] as usize];
-                    }
-                    let mask0 = u32::from_le_bytes(sb0);
-                    let w256_0 = unsafe { _mm256_loadu_si256(grid0.as_ptr() as *const __m256i) };
-                    let a256_0 = unsafe { _mm256_loadu_si256(a0.qs.as_ptr() as *const __m256i) };
-                    let as0 = _mm256_mask_sub_epi8(a256_0, mask0, zero256, a256_0);
-
-                    let aux1 = u32::from_le_bytes(sas[4 * ib1..4 * ib1 + 4].try_into().unwrap());
-                    let db1 = d * (0.5 + ((aux1 >> 28) as f32)) * 0.5;
-                    let a1 = &act[bidx * 8 + ib1];
-                    let q1 = &qs[ib1 * 8..ib1 * 8 + 8];
-                    let mut grid1 = [0u32; 8];
-                    let mut sb1 = [0u8; 4];
-                    for l in 0..4 {
-                        sb1[l] = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
-                        grid1[2 * l] = IQ3XXS_GRID[q1[2 * l] as usize];
-                        grid1[2 * l + 1] = IQ3XXS_GRID[q1[2 * l + 1] as usize];
-                    }
-                    let mask1 = u32::from_le_bytes(sb1);
-                    let w256_1 = unsafe { _mm256_loadu_si256(grid1.as_ptr() as *const __m256i) };
-                    let a256_1 = unsafe { _mm256_loadu_si256(a1.qs.as_ptr() as *const __m256i) };
-                    let as1 = _mm256_mask_sub_epi8(a256_1, mask1, zero256, a256_1);
-
-                    let w512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(w256_0), w256_1);
-                    let a512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(as0), as1);
-                    let acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512, a512);
-                    facc0 = _mm256_fmadd_ps(
-                        _mm256_cvtepi32_ps(_mm512_castsi512_si256(acc)),
-                        _mm256_set1_ps(db0 * a0.d),
-                        facc0,
-                    );
-                    facc1 = _mm256_fmadd_ps(
-                        _mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc)),
-                        _mm256_set1_ps(db1 * a1.d),
-                        facc1,
-                    );
+                    let (w512, mask, db0, db1) = unsafe { unpack_iq3xxs_pair(qs, sas, d, ib0) };
+                    let (a512, a0d, a1d) = unsafe { load_act_pair_512(act, bidx * 8 + ib0) };
+                    facc = unsafe { vnni_accum_pair_1sc(w512, a512, mask, zero512, db0 * a0d, db1 * a1d, facc) };
                 }
             }
-            unsafe { hsum_ps_256(_mm256_add_ps(facc0, facc1)) }
+            unsafe { hsum_ps_512_pair_exact(facc) }
         }
         QuantType::IQ2_S => {
-            let zero256 = _mm256_setzero_si256();
-            let mut facc0 = _mm256_setzero_ps();
-            let mut facc1 = _mm256_setzero_ps();
+            let zero512 = _mm512_setzero_si512();
+            let mut facc = _mm512_setzero_ps();
             for (bidx, blk) in w_row.chunks_exact(82).enumerate() {
                 let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
                 let qs = &blk[2..34];
-                let signs_all = &blk[34..66];
+                let sg = &blk[34..66];
                 let qh = &blk[66..74];
-                let scales = &blk[74..82];
+                let sc = &blk[74..82];
                 for pair in 0..4 {
                     let ib0 = pair * 2;
-                    let ib1 = ib0 + 1;
-
-                    let db0_0 = d * (0.5 + ((scales[ib0] & 0x0f) as f32)) * 0.25;
-                    let db1_0 = d * (0.5 + ((scales[ib0] >> 4) as f32)) * 0.25;
-                    let a0 = &act[bidx * 8 + ib0];
-                    let qs_s0 = &qs[ib0 * 4..ib0 * 4 + 4];
-                    let sg_s0 = &signs_all[ib0 * 4..ib0 * 4 + 4];
-                    let mut grid64_0 = [0u64; 4];
-                    for l in 0..4 {
-                        let idx = (qs_s0[l] as usize)
-                            | (((qh[ib0] as usize) << (8 - 2 * l)) & 0x300);
-                        grid64_0[l] = IQ2S_GRID[idx];
-                    }
-                    let mask0 = u32::from_le_bytes(sg_s0.try_into().unwrap());
-                    let w256_0 = unsafe { _mm256_loadu_si256(grid64_0.as_ptr() as *const __m256i) };
-                    let a256_0 = unsafe { _mm256_loadu_si256(a0.qs.as_ptr() as *const __m256i) };
-                    let as0 = _mm256_mask_sub_epi8(a256_0, mask0, zero256, a256_0);
-
-                    let db0_1 = d * (0.5 + ((scales[ib1] & 0x0f) as f32)) * 0.25;
-                    let db1_1 = d * (0.5 + ((scales[ib1] >> 4) as f32)) * 0.25;
-                    let a1 = &act[bidx * 8 + ib1];
-                    let qs_s1 = &qs[ib1 * 4..ib1 * 4 + 4];
-                    let sg_s1 = &signs_all[ib1 * 4..ib1 * 4 + 4];
-                    let mut grid64_1 = [0u64; 4];
-                    for l in 0..4 {
-                        let idx = (qs_s1[l] as usize)
-                            | (((qh[ib1] as usize) << (8 - 2 * l)) & 0x300);
-                        grid64_1[l] = IQ2S_GRID[idx];
-                    }
-                    let mask1 = u32::from_le_bytes(sg_s1.try_into().unwrap());
-                    let w256_1 = unsafe { _mm256_loadu_si256(grid64_1.as_ptr() as *const __m256i) };
-                    let a256_1 = unsafe { _mm256_loadu_si256(a1.qs.as_ptr() as *const __m256i) };
-                    let as1 = _mm256_mask_sub_epi8(a256_1, mask1, zero256, a256_1);
-
-                    let w512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(w256_0), w256_1);
-                    let a512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(as0), as1);
-                    let acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512, a512);
-                    let vsc0 = _mm256_setr_m128(_mm_set1_ps(a0.d * db0_0), _mm_set1_ps(a0.d * db1_0));
-                    let vsc1 = _mm256_setr_m128(_mm_set1_ps(a1.d * db0_1), _mm_set1_ps(a1.d * db1_1));
-                    facc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(acc)), vsc0, facc0);
-                    facc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc)), vsc1, facc1);
+                    let (w512, mask, s00, s10, s01, s11) = unsafe { unpack_iq2s_pair(qs, sg, qh, sc, d, ib0) };
+                    let (a512, a0d, a1d) = unsafe { load_act_pair_512(act, bidx * 8 + ib0) };
+                    facc = unsafe {
+                        vnni_accum_pair_2sc(
+                            w512,
+                            a512,
+                            mask,
+                            zero512,
+                            a0d * s00,
+                            a0d * s10,
+                            a1d * s01,
+                            a1d * s11,
+                            facc,
+                        )
+                    };
                 }
             }
-            unsafe { hsum_ps_256(_mm256_add_ps(facc0, facc1)) }
+            unsafe { hsum_ps_512_pair_exact(facc) }
         }
         QuantType::IQ2_XXS => {
-            let zero256 = _mm256_setzero_si256();
-            let mut facc0 = _mm256_setzero_ps();
-            let mut facc1 = _mm256_setzero_ps();
+            let zero512 = _mm512_setzero_si512();
+            let mut facc = _mm512_setzero_ps();
             for (bidx, blk) in w_row.chunks_exact(66).enumerate() {
                 let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
                 let qs = &blk[2..66];
                 for pair in 0..4 {
                     let ib0 = pair * 2;
-                    let ib1 = ib0 + 1;
-
-                    let aux0_0 = u32::from_le_bytes(qs[ib0 * 8..ib0 * 8 + 4].try_into().unwrap());
-                    let aux1_0 = u32::from_le_bytes(qs[ib0 * 8 + 4..ib0 * 8 + 8].try_into().unwrap());
-                    let db0 = d * (0.5 + ((aux1_0 >> 28) as f32)) * 0.25;
-                    let aux8_0 = aux0_0.to_le_bytes();
-                    let mut grid64_0 = [0u64; 4];
-                    let mut sb0 = [0u8; 4];
-                    for l in 0..4 {
-                        grid64_0[l] = IQ2XXS_GRID[aux8_0[l] as usize];
-                        sb0[l] = KSIGNS_IQ2XS[((aux1_0 >> (7 * l)) & 127) as usize];
-                    }
-                    let mask0 = u32::from_le_bytes(sb0);
-                    let a0 = &act[bidx * 8 + ib0];
-                    let w256_0 = unsafe { _mm256_loadu_si256(grid64_0.as_ptr() as *const __m256i) };
-                    let a256_0 = unsafe { _mm256_loadu_si256(a0.qs.as_ptr() as *const __m256i) };
-                    let as0 = _mm256_mask_sub_epi8(a256_0, mask0, zero256, a256_0);
-
-                    let aux0_1 = u32::from_le_bytes(qs[ib1 * 8..ib1 * 8 + 4].try_into().unwrap());
-                    let aux1_1 = u32::from_le_bytes(qs[ib1 * 8 + 4..ib1 * 8 + 8].try_into().unwrap());
-                    let db1 = d * (0.5 + ((aux1_1 >> 28) as f32)) * 0.25;
-                    let aux8_1 = aux0_1.to_le_bytes();
-                    let mut grid64_1 = [0u64; 4];
-                    let mut sb1 = [0u8; 4];
-                    for l in 0..4 {
-                        grid64_1[l] = IQ2XXS_GRID[aux8_1[l] as usize];
-                        sb1[l] = KSIGNS_IQ2XS[((aux1_1 >> (7 * l)) & 127) as usize];
-                    }
-                    let mask1 = u32::from_le_bytes(sb1);
-                    let a1 = &act[bidx * 8 + ib1];
-                    let w256_1 = unsafe { _mm256_loadu_si256(grid64_1.as_ptr() as *const __m256i) };
-                    let a256_1 = unsafe { _mm256_loadu_si256(a1.qs.as_ptr() as *const __m256i) };
-                    let as1 = _mm256_mask_sub_epi8(a256_1, mask1, zero256, a256_1);
-
-                    let w512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(w256_0), w256_1);
-                    let a512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(as0), as1);
-                    let acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512, a512);
-                    facc0 = _mm256_fmadd_ps(
-                        _mm256_cvtepi32_ps(_mm512_castsi512_si256(acc)),
-                        _mm256_set1_ps(db0 * a0.d),
-                        facc0,
-                    );
-                    facc1 = _mm256_fmadd_ps(
-                        _mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc)),
-                        _mm256_set1_ps(db1 * a1.d),
-                        facc1,
-                    );
+                    let (w512, mask, db0, db1) = unsafe { unpack_iq2xxs_pair(qs, d, ib0) };
+                    let (a512, a0d, a1d) = unsafe { load_act_pair_512(act, bidx * 8 + ib0) };
+                    facc = unsafe { vnni_accum_pair_1sc(w512, a512, mask, zero512, db0 * a0d, db1 * a1d, facc) };
                 }
             }
-            unsafe { hsum_ps_256(_mm256_add_ps(facc0, facc1)) }
+            unsafe { hsum_ps_512_pair_exact(facc) }
+        }
+        QuantType::IQ2_XS => {
+            let zero512 = _mm512_setzero_si512();
+            let mut facc = _mm512_setzero_ps();
+            for (bidx, blk) in w_row.chunks_exact(74).enumerate() {
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let qs = &blk[2..66];
+                let sc = &blk[66..74];
+                for pair in 0..4 {
+                    let ib0 = pair * 2;
+                    let (w512, mask, s00, s10, s01, s11) = unsafe { unpack_iq2xs_pair(qs, sc, d, ib0) };
+                    let (a512, a0d, a1d) = unsafe { load_act_pair_512(act, bidx * 8 + ib0) };
+                    facc = unsafe {
+                        vnni_accum_pair_2sc(
+                            w512,
+                            a512,
+                            mask,
+                            zero512,
+                            s00 * a0d,
+                            s10 * a0d,
+                            s01 * a1d,
+                            s11 * a1d,
+                            facc,
+                        )
+                    };
+                }
+            }
+            unsafe { hsum_ps_512_pair_exact(facc) }
         }
         QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K => {
             let bs = 256usize;
@@ -1144,7 +1607,7 @@ unsafe fn vec_dot_q8_avx512_vnni(qt: QuantType, w_row: &[u8], act: &[BlockQ8F]) 
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,fma,bmi2")]
 unsafe fn vec_dot2_q8_avx512_vnni(
     qt: QuantType,
     w_row0: &[u8],
@@ -1240,6 +1703,99 @@ unsafe fn vec_dot2_q8_avx512_vnni(
                 for (blk, dst_sum) in [(&w_row0[off..], &mut sum0), (&w_row1[off..], &mut sum1)] {
                     let d_w = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
                     let q16 = unsafe { _mm_loadu_si128(blk.as_ptr().add(2) as *const __m128i) };
+                    let q256 = _mm256_set_m128i(_mm_srli_epi16(q16, 4), q16);
+                    let nibs = _mm512_and_si512(_mm512_castsi256_si512(q256), mask_0f);
+                    let w_u = _mm512_permutexvar_epi8(nibs, lut);
+                    let acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u, a_512);
+                    let raw_dot = unsafe { hsum_epi32_256(_mm512_castsi512_si256(acc)) };
+                    *dst_sum += d_w * a.d * ((raw_dot - 128 * a.sum) as f32);
+                }
+            }
+            (sum0, sum1)
+        }
+        QuantType::MXFP4 => {
+            let lut = unsafe { _mm512_load_si512(MXFP4_U8_LUT.0.as_ptr() as *const __m512i) };
+            let mask_0f = _mm512_set1_epi8(0x0f);
+            let mut facc0_a = _mm256_setzero_ps();
+            let mut facc0_b = _mm256_setzero_ps();
+            let mut facc1_a = _mm256_setzero_ps();
+            let mut facc1_b = _mm256_setzero_ps();
+            let mut bias0 = 0.0f32;
+            let mut bias1 = 0.0f32;
+            for ((wp0, wp1), a_pair) in w_row0
+                .chunks_exact(34)
+                .zip(w_row1.chunks_exact(34))
+                .zip(act.chunks_exact(2))
+            {
+                let a0 = &a_pair[0];
+                let a1 = &a_pair[1];
+                let a256_0 = unsafe { _mm256_loadu_si256(a0.qs.as_ptr() as *const __m256i) };
+                let a256_1 = unsafe { _mm256_loadu_si256(a1.qs.as_ptr() as *const __m256i) };
+                let a_512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a256_0), a256_1);
+
+                let d0_0 = quant::e8m0_to_fp32_half(wp0[0]);
+                let d0_1 = quant::e8m0_to_fp32_half(wp0[17]);
+                let q16_0a = unsafe { _mm_loadu_si128(wp0.as_ptr().add(1) as *const __m128i) };
+                let q16_0b = unsafe { _mm_loadu_si128(wp0.as_ptr().add(18) as *const __m128i) };
+                let q256_0a = _mm256_set_m128i(_mm_srli_epi16(q16_0a, 4), q16_0a);
+                let q256_0b = _mm256_set_m128i(_mm_srli_epi16(q16_0b, 4), q16_0b);
+                let nibs0 = _mm512_and_si512(
+                    _mm512_inserti64x4::<1>(_mm512_castsi256_si512(q256_0a), q256_0b),
+                    mask_0f,
+                );
+                let w_u0 = _mm512_permutexvar_epi8(nibs0, lut);
+                let acc0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u0, a_512);
+
+                let d1_0 = quant::e8m0_to_fp32_half(wp1[0]);
+                let d1_1 = quant::e8m0_to_fp32_half(wp1[17]);
+                let q16_1a = unsafe { _mm_loadu_si128(wp1.as_ptr().add(1) as *const __m128i) };
+                let q16_1b = unsafe { _mm_loadu_si128(wp1.as_ptr().add(18) as *const __m128i) };
+                let q256_1a = _mm256_set_m128i(_mm_srli_epi16(q16_1a, 4), q16_1a);
+                let q256_1b = _mm256_set_m128i(_mm_srli_epi16(q16_1b, 4), q16_1b);
+                let nibs1 = _mm512_and_si512(
+                    _mm512_inserti64x4::<1>(_mm512_castsi256_si512(q256_1a), q256_1b),
+                    mask_0f,
+                );
+                let w_u1 = _mm512_permutexvar_epi8(nibs1, lut);
+                let acc1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u1, a_512);
+
+                let s0_0 = d0_0 * a0.d;
+                let s0_1 = d0_1 * a1.d;
+                let s1_0 = d1_0 * a0.d;
+                let s1_1 = d1_1 * a1.d;
+                facc0_a = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm512_castsi512_si256(acc0)),
+                    _mm256_set1_ps(s0_0),
+                    facc0_a,
+                );
+                facc0_b = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc0)),
+                    _mm256_set1_ps(s0_1),
+                    facc0_b,
+                );
+                facc1_a = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm512_castsi512_si256(acc1)),
+                    _mm256_set1_ps(s1_0),
+                    facc1_a,
+                );
+                facc1_b = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc1)),
+                    _mm256_set1_ps(s1_1),
+                    facc1_b,
+                );
+                bias0 += s0_0 * ((128 * a0.sum) as f32) + s0_1 * ((128 * a1.sum) as f32);
+                bias1 += s1_0 * ((128 * a0.sum) as f32) + s1_1 * ((128 * a1.sum) as f32);
+            }
+            let mut sum0 = unsafe { hsum_ps_256(_mm256_add_ps(facc0_a, facc0_b)) } - bias0;
+            let mut sum1 = unsafe { hsum_ps_256(_mm256_add_ps(facc1_a, facc1_b)) } - bias1;
+            if (act.len() & 1) == 1 {
+                let off = (act.len() - 1) * 17;
+                let a = &act[act.len() - 1];
+                let a256 = unsafe { _mm256_loadu_si256(a.qs.as_ptr() as *const __m256i) };
+                let a_512 = _mm512_castsi256_si512(a256);
+                for (blk, dst_sum) in [(&w_row0[off..], &mut sum0), (&w_row1[off..], &mut sum1)] {
+                    let d_w = quant::e8m0_to_fp32_half(blk[0]);
+                    let q16 = unsafe { _mm_loadu_si128(blk.as_ptr().add(1) as *const __m128i) };
                     let q256 = _mm256_set_m128i(_mm_srli_epi16(q16, 4), q16);
                     let nibs = _mm512_and_si512(_mm512_castsi256_si512(q256), mask_0f);
                     let w_u = _mm512_permutexvar_epi8(nibs, lut);
@@ -1423,12 +1979,37 @@ unsafe fn vec_dot2_q8_avx512_vnni(
             let sum1 = unsafe { hsum_ps_256(_mm256_add_ps(facc1_a, facc1_b)) } - bias1;
             (sum0, sum1)
         }
+        QuantType::IQ3_S | QuantType::IQ3_XXS | QuantType::IQ2_S | QuantType::IQ2_XXS | QuantType::IQ2_XS => {
+            unsafe { vec_dot2_multi_q8_avx512_vnni::<1>(qt, w_row0, w_row1, [act])[0] }
+        }
+        _ => (
+            unsafe { vec_dot_q8_avx512_vnni(qt, w_row0, act) },
+            unsafe { vec_dot_q8_avx512_vnni(qt, w_row1, act) },
+        ),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,fma,bmi2")]
+unsafe fn vec_dot2_multi_q8_avx512_vnni<const P: usize>(
+    qt: QuantType,
+    w_row0: &[u8],
+    w_row1: &[u8],
+    acts: [&[BlockQ8F]; P],
+) -> [(f32, f32); P] {
+    use std::arch::x86_64::*;
+    if P == 0 {
+        return [(0.0, 0.0); P];
+    }
+    let cols = acts[0].len() * 32;
+    debug_assert_eq!(w_row0.len(), qt.row_bytes(cols));
+    debug_assert_eq!(w_row1.len(), qt.row_bytes(cols));
+
+    match qt {
         QuantType::IQ3_S => {
-            let zero256 = _mm256_setzero_si256();
-            let mut facc0_a = _mm256_setzero_ps();
-            let mut facc1_a = _mm256_setzero_ps();
-            let mut facc0_b = _mm256_setzero_ps();
-            let mut facc1_b = _mm256_setzero_ps();
+            let zero512 = _mm512_setzero_si512();
+            let mut facc_a = [_mm512_setzero_ps(); P];
+            let mut facc_b = [_mm512_setzero_ps(); P];
             for (bidx, (blk0, blk1)) in w_row0
                 .chunks_exact(110)
                 .zip(w_row1.chunks_exact(110))
@@ -1437,89 +2018,48 @@ unsafe fn vec_dot2_q8_avx512_vnni(
                 let d_a = f16::from_le_bytes([blk0[0], blk0[1]]).to_f32();
                 let qs_a = &blk0[2..66];
                 let qh_a = &blk0[66..74];
-                let signs_a = &blk0[74..106];
-                let scales_a = &blk0[106..110];
+                let sg_a = &blk0[74..106];
+                let sc_a = &blk0[106..110];
 
                 let d_b = f16::from_le_bytes([blk1[0], blk1[1]]).to_f32();
                 let qs_b = &blk1[2..66];
                 let qh_b = &blk1[66..74];
-                let signs_b = &blk1[74..106];
-                let scales_b = &blk1[106..110];
+                let sg_b = &blk1[74..106];
+                let sc_b = &blk1[106..110];
 
                 for ib in 0..4 {
-                    let a0 = &act[bidx * 8 + ib * 2];
-                    let a1 = &act[bidx * 8 + ib * 2 + 1];
-                    let a256_0 = unsafe { _mm256_loadu_si256(a0.qs.as_ptr() as *const __m256i) };
-                    let a256_1 = unsafe { _mm256_loadu_si256(a1.qs.as_ptr() as *const __m256i) };
-
-                    let qh0_a = qh_a[ib * 2] as usize;
-                    let qh1_a = qh_a[ib * 2 + 1] as usize;
-                    let qsa0 = &qs_a[ib * 16..ib * 16 + 8];
-                    let qsa1 = &qs_a[ib * 16 + 8..ib * 16 + 16];
-                    let mut g0a = [0u32; 8];
-                    let mut g1a = [0u32; 8];
-                    for l in 0..4 {
-                        g0a[2 * l] = IQ3S_GRID[(qsa0[2 * l] as usize) | ((qh0_a << (8 - 2 * l)) & 256)];
-                        g0a[2 * l + 1] = IQ3S_GRID[(qsa0[2 * l + 1] as usize) | ((qh0_a << (7 - 2 * l)) & 256)];
-                        g1a[2 * l] = IQ3S_GRID[(qsa1[2 * l] as usize) | ((qh1_a << (8 - 2 * l)) & 256)];
-                        g1a[2 * l + 1] = IQ3S_GRID[(qsa1[2 * l + 1] as usize) | ((qh1_a << (7 - 2 * l)) & 256)];
+                    let act_idx0 = bidx * 8 + ib * 2;
+                    let mut a512_arr = [zero512; P];
+                    let mut ad0 = [0.0f32; P];
+                    let mut ad1 = [0.0f32; P];
+                    for t in 0..P {
+                        let (a, d0, d1) = unsafe { load_act_pair_512(acts[t], act_idx0) };
+                        a512_arr[t] = a;
+                        ad0[t] = d0;
+                        ad1[t] = d1;
                     }
-                    let m0a = u32::from_le_bytes(signs_a[ib * 8..ib * 8 + 4].try_into().unwrap());
-                    let m1a = u32::from_le_bytes(signs_a[ib * 8 + 4..ib * 8 + 8].try_into().unwrap());
-                    let w512_a = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(unsafe { _mm256_loadu_si256(g0a.as_ptr() as *const __m256i) }),
-                        unsafe { _mm256_loadu_si256(g1a.as_ptr() as *const __m256i) },
-                    );
-                    let a512_a = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(_mm256_mask_sub_epi8(a256_0, m0a, zero256, a256_0)),
-                        _mm256_mask_sub_epi8(a256_1, m1a, zero256, a256_1),
-                    );
-                    let acc_a = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512_a, a512_a);
-                    let db0_a = d_a * (1 + 2 * (scales_a[ib] & 0x0f) as i32) as f32;
-                    let db1_a = d_a * (1 + 2 * (scales_a[ib] >> 4) as i32) as f32;
-                    facc0_a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(acc_a)), _mm256_set1_ps(db0_a * a0.d), facc0_a);
-                    facc1_a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc_a)), _mm256_set1_ps(db1_a * a1.d), facc1_a);
-
-                    let qh0_b = qh_b[ib * 2] as usize;
-                    let qh1_b = qh_b[ib * 2 + 1] as usize;
-                    let qsb0 = &qs_b[ib * 16..ib * 16 + 8];
-                    let qsb1 = &qs_b[ib * 16 + 8..ib * 16 + 16];
-                    let mut g0b = [0u32; 8];
-                    let mut g1b = [0u32; 8];
-                    for l in 0..4 {
-                        g0b[2 * l] = IQ3S_GRID[(qsb0[2 * l] as usize) | ((qh0_b << (8 - 2 * l)) & 256)];
-                        g0b[2 * l + 1] = IQ3S_GRID[(qsb0[2 * l + 1] as usize) | ((qh0_b << (7 - 2 * l)) & 256)];
-                        g1b[2 * l] = IQ3S_GRID[(qsb1[2 * l] as usize) | ((qh1_b << (8 - 2 * l)) & 256)];
-                        g1b[2 * l + 1] = IQ3S_GRID[(qsb1[2 * l + 1] as usize) | ((qh1_b << (7 - 2 * l)) & 256)];
+                    let (w512_a, ma, db0_a, db1_a) = unsafe { unpack_iq3s_pair(qs_a, qh_a, sg_a, sc_a, d_a, ib) };
+                    for t in 0..P {
+                        facc_a[t] = unsafe {
+                            vnni_accum_pair_1sc(w512_a, a512_arr[t], ma, zero512, db0_a * ad0[t], db1_a * ad1[t], facc_a[t])
+                        };
                     }
-                    let m0b = u32::from_le_bytes(signs_b[ib * 8..ib * 8 + 4].try_into().unwrap());
-                    let m1b = u32::from_le_bytes(signs_b[ib * 8 + 4..ib * 8 + 8].try_into().unwrap());
-                    let w512_b = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(unsafe { _mm256_loadu_si256(g0b.as_ptr() as *const __m256i) }),
-                        unsafe { _mm256_loadu_si256(g1b.as_ptr() as *const __m256i) },
-                    );
-                    let a512_b = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(_mm256_mask_sub_epi8(a256_0, m0b, zero256, a256_0)),
-                        _mm256_mask_sub_epi8(a256_1, m1b, zero256, a256_1),
-                    );
-                    let acc_b = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512_b, a512_b);
-                    let db0_b = d_b * (1 + 2 * (scales_b[ib] & 0x0f) as i32) as f32;
-                    let db1_b = d_b * (1 + 2 * (scales_b[ib] >> 4) as i32) as f32;
-                    facc0_b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(acc_b)), _mm256_set1_ps(db0_b * a0.d), facc0_b);
-                    facc1_b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc_b)), _mm256_set1_ps(db1_b * a1.d), facc1_b);
+                    let (w512_b, mb, db0_b, db1_b) = unsafe { unpack_iq3s_pair(qs_b, qh_b, sg_b, sc_b, d_b, ib) };
+                    for t in 0..P {
+                        facc_b[t] = unsafe {
+                            vnni_accum_pair_1sc(w512_b, a512_arr[t], mb, zero512, db0_b * ad0[t], db1_b * ad1[t], facc_b[t])
+                        };
+                    }
                 }
             }
-            (
-                unsafe { hsum_ps_256(_mm256_add_ps(facc0_a, facc1_a)) },
-                unsafe { hsum_ps_256(_mm256_add_ps(facc0_b, facc1_b)) },
-            )
+            std::array::from_fn(|t| unsafe {
+                (hsum_ps_512_pair_exact(facc_a[t]), hsum_ps_512_pair_exact(facc_b[t]))
+            })
         }
         QuantType::IQ3_XXS => {
-            let zero256 = _mm256_setzero_si256();
-            let mut facc0_a = _mm256_setzero_ps();
-            let mut facc1_a = _mm256_setzero_ps();
-            let mut facc0_b = _mm256_setzero_ps();
-            let mut facc1_b = _mm256_setzero_ps();
+            let zero512 = _mm512_setzero_si512();
+            let mut facc_a = [_mm512_setzero_ps(); P];
+            let mut facc_b = [_mm512_setzero_ps(); P];
             for (bidx, (blk0, blk1)) in w_row0
                 .chunks_exact(98)
                 .zip(w_row1.chunks_exact(98))
@@ -1535,84 +2075,38 @@ unsafe fn vec_dot2_q8_avx512_vnni(
 
                 for pair in 0..4 {
                     let ib0 = pair * 2;
-                    let ib1 = ib0 + 1;
-                    let a0 = &act[bidx * 8 + ib0];
-                    let a1 = &act[bidx * 8 + ib1];
-                    let a256_0 = unsafe { _mm256_loadu_si256(a0.qs.as_ptr() as *const __m256i) };
-                    let a256_1 = unsafe { _mm256_loadu_si256(a1.qs.as_ptr() as *const __m256i) };
-
-                    let aux0a = u32::from_le_bytes(sas_a[4 * ib0..4 * ib0 + 4].try_into().unwrap());
-                    let aux1a = u32::from_le_bytes(sas_a[4 * ib1..4 * ib1 + 4].try_into().unwrap());
-                    let q0a = &qs_a[ib0 * 8..ib0 * 8 + 8];
-                    let q1a = &qs_a[ib1 * 8..ib1 * 8 + 8];
-                    let mut g0a = [0u32; 8];
-                    let mut g1a = [0u32; 8];
-                    let mut s0a = [0u8; 4];
-                    let mut s1a = [0u8; 4];
-                    for l in 0..4 {
-                        s0a[l] = KSIGNS_IQ2XS[((aux0a >> (7 * l)) & 127) as usize];
-                        s1a[l] = KSIGNS_IQ2XS[((aux1a >> (7 * l)) & 127) as usize];
-                        g0a[2 * l] = IQ3XXS_GRID[q0a[2 * l] as usize];
-                        g0a[2 * l + 1] = IQ3XXS_GRID[q0a[2 * l + 1] as usize];
-                        g1a[2 * l] = IQ3XXS_GRID[q1a[2 * l] as usize];
-                        g1a[2 * l + 1] = IQ3XXS_GRID[q1a[2 * l + 1] as usize];
+                    let act_idx0 = bidx * 8 + ib0;
+                    let mut a512_arr = [zero512; P];
+                    let mut ad0 = [0.0f32; P];
+                    let mut ad1 = [0.0f32; P];
+                    for t in 0..P {
+                        let (a, d0, d1) = unsafe { load_act_pair_512(acts[t], act_idx0) };
+                        a512_arr[t] = a;
+                        ad0[t] = d0;
+                        ad1[t] = d1;
                     }
-                    let w512_a = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(unsafe { _mm256_loadu_si256(g0a.as_ptr() as *const __m256i) }),
-                        unsafe { _mm256_loadu_si256(g1a.as_ptr() as *const __m256i) },
-                    );
-                    let a512_a = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(_mm256_mask_sub_epi8(a256_0, u32::from_le_bytes(s0a), zero256, a256_0)),
-                        _mm256_mask_sub_epi8(a256_1, u32::from_le_bytes(s1a), zero256, a256_1),
-                    );
-                    let acc_a = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512_a, a512_a);
-                    let db0_a = d_a * (0.5 + ((aux0a >> 28) as f32)) * 0.5;
-                    let db1_a = d_a * (0.5 + ((aux1a >> 28) as f32)) * 0.5;
-                    facc0_a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(acc_a)), _mm256_set1_ps(db0_a * a0.d), facc0_a);
-                    facc1_a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc_a)), _mm256_set1_ps(db1_a * a1.d), facc1_a);
-
-                    let aux0b = u32::from_le_bytes(sas_b[4 * ib0..4 * ib0 + 4].try_into().unwrap());
-                    let aux1b = u32::from_le_bytes(sas_b[4 * ib1..4 * ib1 + 4].try_into().unwrap());
-                    let q0b = &qs_b[ib0 * 8..ib0 * 8 + 8];
-                    let q1b = &qs_b[ib1 * 8..ib1 * 8 + 8];
-                    let mut g0b = [0u32; 8];
-                    let mut g1b = [0u32; 8];
-                    let mut s0b = [0u8; 4];
-                    let mut s1b = [0u8; 4];
-                    for l in 0..4 {
-                        s0b[l] = KSIGNS_IQ2XS[((aux0b >> (7 * l)) & 127) as usize];
-                        s1b[l] = KSIGNS_IQ2XS[((aux1b >> (7 * l)) & 127) as usize];
-                        g0b[2 * l] = IQ3XXS_GRID[q0b[2 * l] as usize];
-                        g0b[2 * l + 1] = IQ3XXS_GRID[q0b[2 * l + 1] as usize];
-                        g1b[2 * l] = IQ3XXS_GRID[q1b[2 * l] as usize];
-                        g1b[2 * l + 1] = IQ3XXS_GRID[q1b[2 * l + 1] as usize];
+                    let (w512_a, ma, db0_a, db1_a) = unsafe { unpack_iq3xxs_pair(qs_a, sas_a, d_a, ib0) };
+                    for t in 0..P {
+                        facc_a[t] = unsafe {
+                            vnni_accum_pair_1sc(w512_a, a512_arr[t], ma, zero512, db0_a * ad0[t], db1_a * ad1[t], facc_a[t])
+                        };
                     }
-                    let w512_b = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(unsafe { _mm256_loadu_si256(g0b.as_ptr() as *const __m256i) }),
-                        unsafe { _mm256_loadu_si256(g1b.as_ptr() as *const __m256i) },
-                    );
-                    let a512_b = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(_mm256_mask_sub_epi8(a256_0, u32::from_le_bytes(s0b), zero256, a256_0)),
-                        _mm256_mask_sub_epi8(a256_1, u32::from_le_bytes(s1b), zero256, a256_1),
-                    );
-                    let acc_b = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512_b, a512_b);
-                    let db0_b = d_b * (0.5 + ((aux0b >> 28) as f32)) * 0.5;
-                    let db1_b = d_b * (0.5 + ((aux1b >> 28) as f32)) * 0.5;
-                    facc0_b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(acc_b)), _mm256_set1_ps(db0_b * a0.d), facc0_b);
-                    facc1_b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc_b)), _mm256_set1_ps(db1_b * a1.d), facc1_b);
+                    let (w512_b, mb, db0_b, db1_b) = unsafe { unpack_iq3xxs_pair(qs_b, sas_b, d_b, ib0) };
+                    for t in 0..P {
+                        facc_b[t] = unsafe {
+                            vnni_accum_pair_1sc(w512_b, a512_arr[t], mb, zero512, db0_b * ad0[t], db1_b * ad1[t], facc_b[t])
+                        };
+                    }
                 }
             }
-            (
-                unsafe { hsum_ps_256(_mm256_add_ps(facc0_a, facc1_a)) },
-                unsafe { hsum_ps_256(_mm256_add_ps(facc0_b, facc1_b)) },
-            )
+            std::array::from_fn(|t| unsafe {
+                (hsum_ps_512_pair_exact(facc_a[t]), hsum_ps_512_pair_exact(facc_b[t]))
+            })
         }
         QuantType::IQ2_S => {
-            let zero256 = _mm256_setzero_si256();
-            let mut facc0_a = _mm256_setzero_ps();
-            let mut facc1_a = _mm256_setzero_ps();
-            let mut facc0_b = _mm256_setzero_ps();
-            let mut facc1_b = _mm256_setzero_ps();
+            let zero512 = _mm512_setzero_si512();
+            let mut facc_a = [_mm512_setzero_ps(); P];
+            let mut facc_b = [_mm512_setzero_ps(); P];
             for (bidx, (blk0, blk1)) in w_row0
                 .chunks_exact(82)
                 .zip(w_row1.chunks_exact(82))
@@ -1632,76 +2126,60 @@ unsafe fn vec_dot2_q8_avx512_vnni(
 
                 for pair in 0..4 {
                     let ib0 = pair * 2;
-                    let ib1 = ib0 + 1;
-                    let a0 = &act[bidx * 8 + ib0];
-                    let a1 = &act[bidx * 8 + ib1];
-                    let a256_0 = unsafe { _mm256_loadu_si256(a0.qs.as_ptr() as *const __m256i) };
-                    let a256_1 = unsafe { _mm256_loadu_si256(a1.qs.as_ptr() as *const __m256i) };
-
-                    let mut g0a = [0u64; 4];
-                    let mut g1a = [0u64; 4];
-                    for l in 0..4 {
-                        g0a[l] = IQ2S_GRID[(qs_a[ib0 * 4 + l] as usize) | (((qh_a[ib0] as usize) << (8 - 2 * l)) & 0x300)];
-                        g1a[l] = IQ2S_GRID[(qs_a[ib1 * 4 + l] as usize) | (((qh_a[ib1] as usize) << (8 - 2 * l)) & 0x300)];
+                    let act_idx0 = bidx * 8 + ib0;
+                    let mut a512_arr = [zero512; P];
+                    let mut ad0 = [0.0f32; P];
+                    let mut ad1 = [0.0f32; P];
+                    for t in 0..P {
+                        let (a, d0, d1) = unsafe { load_act_pair_512(acts[t], act_idx0) };
+                        a512_arr[t] = a;
+                        ad0[t] = d0;
+                        ad1[t] = d1;
                     }
-                    let m0a = u32::from_le_bytes(sg_a[ib0 * 4..ib0 * 4 + 4].try_into().unwrap());
-                    let m1a = u32::from_le_bytes(sg_a[ib1 * 4..ib1 * 4 + 4].try_into().unwrap());
-                    let w512_a = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(unsafe { _mm256_loadu_si256(g0a.as_ptr() as *const __m256i) }),
-                        unsafe { _mm256_loadu_si256(g1a.as_ptr() as *const __m256i) },
-                    );
-                    let a512_a = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(_mm256_mask_sub_epi8(a256_0, m0a, zero256, a256_0)),
-                        _mm256_mask_sub_epi8(a256_1, m1a, zero256, a256_1),
-                    );
-                    let acc_a = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512_a, a512_a);
-                    let s00_a = a0.d * (d_a * (0.5 + ((sc_a[ib0] & 0x0f) as f32)) * 0.25);
-                    let s10_a = a0.d * (d_a * (0.5 + ((sc_a[ib0] >> 4) as f32)) * 0.25);
-                    let s01_a = a1.d * (d_a * (0.5 + ((sc_a[ib1] & 0x0f) as f32)) * 0.25);
-                    let s11_a = a1.d * (d_a * (0.5 + ((sc_a[ib1] >> 4) as f32)) * 0.25);
-                    let vsc0_a = _mm256_setr_m128(_mm_set1_ps(s00_a), _mm_set1_ps(s10_a));
-                    let vsc1_a = _mm256_setr_m128(_mm_set1_ps(s01_a), _mm_set1_ps(s11_a));
-                    facc0_a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(acc_a)), vsc0_a, facc0_a);
-                    facc1_a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc_a)), vsc1_a, facc1_a);
-
-                    let mut g0b = [0u64; 4];
-                    let mut g1b = [0u64; 4];
-                    for l in 0..4 {
-                        g0b[l] = IQ2S_GRID[(qs_b[ib0 * 4 + l] as usize) | (((qh_b[ib0] as usize) << (8 - 2 * l)) & 0x300)];
-                        g1b[l] = IQ2S_GRID[(qs_b[ib1 * 4 + l] as usize) | (((qh_b[ib1] as usize) << (8 - 2 * l)) & 0x300)];
+                    let (w512_a, ma, s00_a, s10_a, s01_a, s11_a) =
+                        unsafe { unpack_iq2s_pair(qs_a, sg_a, qh_a, sc_a, d_a, ib0) };
+                    for t in 0..P {
+                        facc_a[t] = unsafe {
+                            vnni_accum_pair_2sc(
+                                w512_a,
+                                a512_arr[t],
+                                ma,
+                                zero512,
+                                ad0[t] * s00_a,
+                                ad0[t] * s10_a,
+                                ad1[t] * s01_a,
+                                ad1[t] * s11_a,
+                                facc_a[t],
+                            )
+                        };
                     }
-                    let m0b = u32::from_le_bytes(sg_b[ib0 * 4..ib0 * 4 + 4].try_into().unwrap());
-                    let m1b = u32::from_le_bytes(sg_b[ib1 * 4..ib1 * 4 + 4].try_into().unwrap());
-                    let w512_b = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(unsafe { _mm256_loadu_si256(g0b.as_ptr() as *const __m256i) }),
-                        unsafe { _mm256_loadu_si256(g1b.as_ptr() as *const __m256i) },
-                    );
-                    let a512_b = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(_mm256_mask_sub_epi8(a256_0, m0b, zero256, a256_0)),
-                        _mm256_mask_sub_epi8(a256_1, m1b, zero256, a256_1),
-                    );
-                    let acc_b = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512_b, a512_b);
-                    let s00_b = a0.d * (d_b * (0.5 + ((sc_b[ib0] & 0x0f) as f32)) * 0.25);
-                    let s10_b = a0.d * (d_b * (0.5 + ((sc_b[ib0] >> 4) as f32)) * 0.25);
-                    let s01_b = a1.d * (d_b * (0.5 + ((sc_b[ib1] & 0x0f) as f32)) * 0.25);
-                    let s11_b = a1.d * (d_b * (0.5 + ((sc_b[ib1] >> 4) as f32)) * 0.25);
-                    let vsc0_b = _mm256_setr_m128(_mm_set1_ps(s00_b), _mm_set1_ps(s10_b));
-                    let vsc1_b = _mm256_setr_m128(_mm_set1_ps(s01_b), _mm_set1_ps(s11_b));
-                    facc0_b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(acc_b)), vsc0_b, facc0_b);
-                    facc1_b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc_b)), vsc1_b, facc1_b);
+                    let (w512_b, mb, s00_b, s10_b, s01_b, s11_b) =
+                        unsafe { unpack_iq2s_pair(qs_b, sg_b, qh_b, sc_b, d_b, ib0) };
+                    for t in 0..P {
+                        facc_b[t] = unsafe {
+                            vnni_accum_pair_2sc(
+                                w512_b,
+                                a512_arr[t],
+                                mb,
+                                zero512,
+                                ad0[t] * s00_b,
+                                ad0[t] * s10_b,
+                                ad1[t] * s01_b,
+                                ad1[t] * s11_b,
+                                facc_b[t],
+                            )
+                        };
+                    }
                 }
             }
-            (
-                unsafe { hsum_ps_256(_mm256_add_ps(facc0_a, facc1_a)) },
-                unsafe { hsum_ps_256(_mm256_add_ps(facc0_b, facc1_b)) },
-            )
+            std::array::from_fn(|t| unsafe {
+                (hsum_ps_512_pair_exact(facc_a[t]), hsum_ps_512_pair_exact(facc_b[t]))
+            })
         }
         QuantType::IQ2_XXS => {
-            let zero256 = _mm256_setzero_si256();
-            let mut facc0_a = _mm256_setzero_ps();
-            let mut facc1_a = _mm256_setzero_ps();
-            let mut facc0_b = _mm256_setzero_ps();
-            let mut facc1_b = _mm256_setzero_ps();
+            let zero512 = _mm512_setzero_si512();
+            let mut facc_a = [_mm512_setzero_ps(); P];
+            let mut facc_b = [_mm512_setzero_ps(); P];
             for (bidx, (blk0, blk1)) in w_row0
                 .chunks_exact(66)
                 .zip(w_row1.chunks_exact(66))
@@ -1714,86 +2192,103 @@ unsafe fn vec_dot2_q8_avx512_vnni(
 
                 for pair in 0..4 {
                     let ib0 = pair * 2;
-                    let ib1 = ib0 + 1;
-                    let a0 = &act[bidx * 8 + ib0];
-                    let a1 = &act[bidx * 8 + ib1];
-                    let a256_0 = unsafe { _mm256_loadu_si256(a0.qs.as_ptr() as *const __m256i) };
-                    let a256_1 = unsafe { _mm256_loadu_si256(a1.qs.as_ptr() as *const __m256i) };
-
-                    let aux0_0a = u32::from_le_bytes(qs_a[ib0 * 8..ib0 * 8 + 4].try_into().unwrap());
-                    let aux1_0a = u32::from_le_bytes(qs_a[ib0 * 8 + 4..ib0 * 8 + 8].try_into().unwrap());
-                    let aux0_1a = u32::from_le_bytes(qs_a[ib1 * 8..ib1 * 8 + 4].try_into().unwrap());
-                    let aux1_1a = u32::from_le_bytes(qs_a[ib1 * 8 + 4..ib1 * 8 + 8].try_into().unwrap());
-                    let aux8_0a = aux0_0a.to_le_bytes();
-                    let aux8_1a = aux0_1a.to_le_bytes();
-                    let mut g0a = [0u64; 4];
-                    let mut g1a = [0u64; 4];
-                    let mut sb0a = [0u8; 4];
-                    let mut sb1a = [0u8; 4];
-                    for l in 0..4 {
-                        g0a[l] = IQ2XXS_GRID[aux8_0a[l] as usize];
-                        g1a[l] = IQ2XXS_GRID[aux8_1a[l] as usize];
-                        sb0a[l] = KSIGNS_IQ2XS[((aux1_0a >> (7 * l)) & 127) as usize];
-                        sb1a[l] = KSIGNS_IQ2XS[((aux1_1a >> (7 * l)) & 127) as usize];
+                    let act_idx0 = bidx * 8 + ib0;
+                    let mut a512_arr = [zero512; P];
+                    let mut ad0 = [0.0f32; P];
+                    let mut ad1 = [0.0f32; P];
+                    for t in 0..P {
+                        let (a, d0, d1) = unsafe { load_act_pair_512(acts[t], act_idx0) };
+                        a512_arr[t] = a;
+                        ad0[t] = d0;
+                        ad1[t] = d1;
                     }
-                    let m0a = u32::from_le_bytes(sb0a);
-                    let m1a = u32::from_le_bytes(sb1a);
-                    let w512_a = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(unsafe { _mm256_loadu_si256(g0a.as_ptr() as *const __m256i) }),
-                        unsafe { _mm256_loadu_si256(g1a.as_ptr() as *const __m256i) },
-                    );
-                    let a512_a = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(_mm256_mask_sub_epi8(a256_0, m0a, zero256, a256_0)),
-                        _mm256_mask_sub_epi8(a256_1, m1a, zero256, a256_1),
-                    );
-                    let acc_a = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512_a, a512_a);
-                    let db0_a = d_a * (0.5 + ((aux1_0a >> 28) as f32)) * 0.25;
-                    let db1_a = d_a * (0.5 + ((aux1_1a >> 28) as f32)) * 0.25;
-                    facc0_a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(acc_a)), _mm256_set1_ps(db0_a * a0.d), facc0_a);
-                    facc1_a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc_a)), _mm256_set1_ps(db1_a * a1.d), facc1_a);
-
-                    let aux0_0b = u32::from_le_bytes(qs_b[ib0 * 8..ib0 * 8 + 4].try_into().unwrap());
-                    let aux1_0b = u32::from_le_bytes(qs_b[ib0 * 8 + 4..ib0 * 8 + 8].try_into().unwrap());
-                    let aux0_1b = u32::from_le_bytes(qs_b[ib1 * 8..ib1 * 8 + 4].try_into().unwrap());
-                    let aux1_1b = u32::from_le_bytes(qs_b[ib1 * 8 + 4..ib1 * 8 + 8].try_into().unwrap());
-                    let aux8_0b = aux0_0b.to_le_bytes();
-                    let aux8_1b = aux0_1b.to_le_bytes();
-                    let mut g0b = [0u64; 4];
-                    let mut g1b = [0u64; 4];
-                    let mut sb0b = [0u8; 4];
-                    let mut sb1b = [0u8; 4];
-                    for l in 0..4 {
-                        g0b[l] = IQ2XXS_GRID[aux8_0b[l] as usize];
-                        g1b[l] = IQ2XXS_GRID[aux8_1b[l] as usize];
-                        sb0b[l] = KSIGNS_IQ2XS[((aux1_0b >> (7 * l)) & 127) as usize];
-                        sb1b[l] = KSIGNS_IQ2XS[((aux1_1b >> (7 * l)) & 127) as usize];
+                    let (w512_a, ma, db0_a, db1_a) = unsafe { unpack_iq2xxs_pair(qs_a, d_a, ib0) };
+                    for t in 0..P {
+                        facc_a[t] = unsafe {
+                            vnni_accum_pair_1sc(w512_a, a512_arr[t], ma, zero512, db0_a * ad0[t], db1_a * ad1[t], facc_a[t])
+                        };
                     }
-                    let m0b = u32::from_le_bytes(sb0b);
-                    let m1b = u32::from_le_bytes(sb1b);
-                    let w512_b = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(unsafe { _mm256_loadu_si256(g0b.as_ptr() as *const __m256i) }),
-                        unsafe { _mm256_loadu_si256(g1b.as_ptr() as *const __m256i) },
-                    );
-                    let a512_b = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(_mm256_mask_sub_epi8(a256_0, m0b, zero256, a256_0)),
-                        _mm256_mask_sub_epi8(a256_1, m1b, zero256, a256_1),
-                    );
-                    let acc_b = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w512_b, a512_b);
-                    let db0_b = d_b * (0.5 + ((aux1_0b >> 28) as f32)) * 0.25;
-                    let db1_b = d_b * (0.5 + ((aux1_1b >> 28) as f32)) * 0.25;
-                    facc0_b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(acc_b)), _mm256_set1_ps(db0_b * a0.d), facc0_b);
-                    facc1_b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_extracti64x4_epi64::<1>(acc_b)), _mm256_set1_ps(db1_b * a1.d), facc1_b);
+                    let (w512_b, mb, db0_b, db1_b) = unsafe { unpack_iq2xxs_pair(qs_b, d_b, ib0) };
+                    for t in 0..P {
+                        facc_b[t] = unsafe {
+                            vnni_accum_pair_1sc(w512_b, a512_arr[t], mb, zero512, db0_b * ad0[t], db1_b * ad1[t], facc_b[t])
+                        };
+                    }
                 }
             }
-            (
-                unsafe { hsum_ps_256(_mm256_add_ps(facc0_a, facc1_a)) },
-                unsafe { hsum_ps_256(_mm256_add_ps(facc0_b, facc1_b)) },
-            )
+            std::array::from_fn(|t| unsafe {
+                (hsum_ps_512_pair_exact(facc_a[t]), hsum_ps_512_pair_exact(facc_b[t]))
+            })
         }
-        _ => (
-            unsafe { vec_dot_q8_avx512_vnni(qt, w_row0, act) },
-            unsafe { vec_dot_q8_avx512_vnni(qt, w_row1, act) },
-        ),
+        QuantType::IQ2_XS => {
+            let zero512 = _mm512_setzero_si512();
+            let mut facc_a = [_mm512_setzero_ps(); P];
+            let mut facc_b = [_mm512_setzero_ps(); P];
+            for (bidx, (blk0, blk1)) in w_row0
+                .chunks_exact(74)
+                .zip(w_row1.chunks_exact(74))
+                .enumerate()
+            {
+                let d_a = f16::from_le_bytes([blk0[0], blk0[1]]).to_f32();
+                let qs_a = &blk0[2..66];
+                let sc_a = &blk0[66..74];
+                let d_b = f16::from_le_bytes([blk1[0], blk1[1]]).to_f32();
+                let qs_b = &blk1[2..66];
+                let sc_b = &blk1[66..74];
+
+                for pair in 0..4 {
+                    let ib0 = pair * 2;
+                    let act_idx0 = bidx * 8 + ib0;
+                    let mut a512_arr = [zero512; P];
+                    let mut ad0 = [0.0f32; P];
+                    let mut ad1 = [0.0f32; P];
+                    for t in 0..P {
+                        let (a, d0, d1) = unsafe { load_act_pair_512(acts[t], act_idx0) };
+                        a512_arr[t] = a;
+                        ad0[t] = d0;
+                        ad1[t] = d1;
+                    }
+                    let (w512_a, ma, s00_a, s10_a, s01_a, s11_a) =
+                        unsafe { unpack_iq2xs_pair(qs_a, sc_a, d_a, ib0) };
+                    for t in 0..P {
+                        facc_a[t] = unsafe {
+                            vnni_accum_pair_2sc(
+                                w512_a,
+                                a512_arr[t],
+                                ma,
+                                zero512,
+                                s00_a * ad0[t],
+                                s10_a * ad0[t],
+                                s01_a * ad1[t],
+                                s11_a * ad1[t],
+                                facc_a[t],
+                            )
+                        };
+                    }
+                    let (w512_b, mb, s00_b, s10_b, s01_b, s11_b) =
+                        unsafe { unpack_iq2xs_pair(qs_b, sc_b, d_b, ib0) };
+                    for t in 0..P {
+                        facc_b[t] = unsafe {
+                            vnni_accum_pair_2sc(
+                                w512_b,
+                                a512_arr[t],
+                                mb,
+                                zero512,
+                                s00_b * ad0[t],
+                                s10_b * ad0[t],
+                                s01_b * ad1[t],
+                                s11_b * ad1[t],
+                                facc_b[t],
+                            )
+                        };
+                    }
+                }
+            }
+            std::array::from_fn(|t| unsafe {
+                (hsum_ps_512_pair_exact(facc_a[t]), hsum_ps_512_pair_exact(facc_b[t]))
+            })
+        }
+        _ => std::array::from_fn(|t| unsafe { vec_dot2_q8_avx512_vnni(qt, w_row0, w_row1, acts[t]) }),
     }
 }
 
@@ -2252,6 +2747,8 @@ struct MissScratch {
     hiddens: Vec<f32>,
     h_q8_all: Vec<BlockQ8F>,
     pair_outs: Vec<f32>,
+    ready_gis: Vec<usize>,
+    cold_gis: Vec<usize>,
 }
 
 thread_local! {
@@ -2355,10 +2852,20 @@ pub struct ColdExpertPackRef<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub struct ColdExpertAosRef<'a> {
+    pub packed: &'a [u8],
+    pub slot_stride: usize,
+    pub exp_to_cold: &'a [i32],
+}
+
+#[derive(Clone, Copy)]
 struct ColdPackPtrs {
     gate_addr: usize,
     up_addr: usize,
     down_addr: usize,
+    gate_stride: usize,
+    up_stride: usize,
+    down_stride: usize,
     e2c_addr: usize,
     e2c_len: usize,
 }
@@ -2442,7 +2949,7 @@ pub fn moe_ffn_cpu_missed_ext(
     pre_x_q8: Option<&[BlockQ8F]>,
     cold_pack: Option<ColdExpertPackRef<'_>>,
 ) -> usize {
-    moe_ffn_cpu_missed_ext_impl::<false>(
+    moe_ffn_cpu_missed_ext_clamped(
         x_all,
         expert_ids_all,
         expert_weights_all,
@@ -2488,18 +2995,227 @@ pub fn moe_ffn_cpu_missed_ext_clamped(
     cold_pack: Option<ColdExpertPackRef<'_>>,
     swiglu_limit: f32,
 ) -> usize {
+    let gate_exp_bytes = n_ff * qt_gate.row_bytes(n_embd);
+    let up_exp_bytes = n_ff * qt_up.row_bytes(n_embd);
+    let down_exp_bytes = n_embd * qt_down.row_bytes(n_ff);
+    let cp_ptrs = cold_pack.map(|cp| ColdPackPtrs {
+        gate_addr: cp.gate.as_ptr() as usize,
+        up_addr: cp.up.as_ptr() as usize,
+        down_addr: cp.down.as_ptr() as usize,
+        gate_stride: gate_exp_bytes,
+        up_stride: up_exp_bytes,
+        down_stride: down_exp_bytes,
+        e2c_addr: cp.exp_to_cold.as_ptr() as usize,
+        e2c_len: cp.exp_to_cold.len(),
+    });
     if swiglu_limit > 0.0 {
         moe_ffn_cpu_missed_ext_impl::<true>(
             x_all, expert_ids_all, expert_weights_all, exp_to_gpu_slot, nt, top_k,
             qt_gate, w_gate, qt_up, w_up, qt_down, w_down, n_embd, n_ff, pool, out_all,
-            pre_x_q8, cold_pack, swiglu_limit,
+            pre_x_q8, cp_ptrs, swiglu_limit, None, None,
         )
     } else {
         moe_ffn_cpu_missed_ext_impl::<false>(
             x_all, expert_ids_all, expert_weights_all, exp_to_gpu_slot, nt, top_k,
             qt_gate, w_gate, qt_up, w_up, qt_down, w_down, n_embd, n_ff, pool, out_all,
-            pre_x_q8, cold_pack, 0.0,
+            pre_x_q8, cp_ptrs, 0.0, None, None,
         )
+    }
+}
+
+/// Variant accepting AoS-packed cold experts (`[gate || up || down]` per slot at `slot_stride`)
+/// alongside warm DDR5 `mmap` experts (`exp_to_cold[exp] < 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ffn_cpu_missed_aos_clamped(
+    x_all: &[f32],
+    expert_ids_all: &[i32],
+    expert_weights_all: &[f32],
+    exp_to_gpu_slot: &[i32],
+    nt: usize,
+    top_k: usize,
+    qt_gate: QuantType,
+    w_gate: &[u8],
+    qt_up: QuantType,
+    w_up: &[u8],
+    qt_down: QuantType,
+    w_down: &[u8],
+    n_embd: usize,
+    n_ff: usize,
+    pool: &PinnedPool,
+    out_all: &mut [f32],
+    pre_x_q8: Option<&[BlockQ8F]>,
+    cold_aos: Option<ColdExpertAosRef<'_>>,
+    swiglu_limit: f32,
+) -> usize {
+    moe_ffn_cpu_missed_aos_clamped_async_cold(
+        x_all, expert_ids_all, expert_weights_all, exp_to_gpu_slot, nt, top_k,
+        qt_gate, w_gate, qt_up, w_up, qt_down, w_down, n_embd, n_ff, pool, out_all,
+        pre_x_q8, cold_aos, swiglu_limit, None, || {},
+    )
+}
+
+/// AoS-packed variant that overlaps ready experts' Phase 1 (`Gate + Up`) compute with in-flight
+/// `O_DIRECT` tail reads flagged in `fetching_mask`, invoking `wait_cold` before Phase 1b.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ffn_cpu_missed_aos_clamped_async_cold<F>(
+    x_all: &[f32],
+    expert_ids_all: &[i32],
+    expert_weights_all: &[f32],
+    exp_to_gpu_slot: &[i32],
+    nt: usize,
+    top_k: usize,
+    qt_gate: QuantType,
+    w_gate: &[u8],
+    qt_up: QuantType,
+    w_up: &[u8],
+    qt_down: QuantType,
+    w_down: &[u8],
+    n_embd: usize,
+    n_ff: usize,
+    pool: &PinnedPool,
+    out_all: &mut [f32],
+    pre_x_q8: Option<&[BlockQ8F]>,
+    cold_aos: Option<ColdExpertAosRef<'_>>,
+    swiglu_limit: f32,
+    fetching_mask: Option<&[u64]>,
+    mut wait_cold: F,
+) -> usize
+where
+    F: FnMut(),
+{
+    let gate_exp_bytes = n_ff * qt_gate.row_bytes(n_embd);
+    let up_exp_bytes = n_ff * qt_up.row_bytes(n_embd);
+    let down_exp_bytes = n_embd * qt_down.row_bytes(n_ff);
+    let cp_ptrs = cold_aos.map(|ca| {
+        assert!(
+            ca.slot_stride >= gate_exp_bytes + up_exp_bytes + down_exp_bytes,
+            "AoS slot_stride={} < exp_bytes={}",
+            ca.slot_stride,
+            gate_exp_bytes + up_exp_bytes + down_exp_bytes
+        );
+        let gate_addr = ca.packed.as_ptr() as usize;
+        let up_addr = gate_addr + gate_exp_bytes;
+        let down_addr = up_addr + up_exp_bytes;
+        ColdPackPtrs {
+            gate_addr,
+            up_addr,
+            down_addr,
+            gate_stride: ca.slot_stride,
+            up_stride: ca.slot_stride,
+            down_stride: ca.slot_stride,
+            e2c_addr: ca.exp_to_cold.as_ptr() as usize,
+            e2c_len: ca.exp_to_cold.len(),
+        }
+    });
+    let wc_opt: Option<&mut dyn FnMut()> = fetching_mask.map(|_| &mut wait_cold as &mut dyn FnMut());
+    if swiglu_limit > 0.0 {
+        moe_ffn_cpu_missed_ext_impl::<true>(
+            x_all, expert_ids_all, expert_weights_all, exp_to_gpu_slot, nt, top_k,
+            qt_gate, w_gate, qt_up, w_up, qt_down, w_down, n_embd, n_ff, pool, out_all,
+            pre_x_q8, cp_ptrs, swiglu_limit, fetching_mask, wc_opt,
+        )
+    } else {
+        moe_ffn_cpu_missed_ext_impl::<false>(
+            x_all, expert_ids_all, expert_weights_all, exp_to_gpu_slot, nt, top_k,
+            qt_gate, w_gate, qt_up, w_up, qt_down, w_down, n_embd, n_ff, pool, out_all,
+            pre_x_q8, cp_ptrs, 0.0, fetching_mask, wc_opt,
+        )
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_gu_range<const P: usize, const CLAMPED: bool>(
+    qt_gate: QuantType,
+    qt_up: QuantType,
+    g_exp: &[u8],
+    u_exp: &[u8],
+    grb: usize,
+    urb: usize,
+    r_start: usize,
+    r_end: usize,
+    xq_all: &[BlockQ8F],
+    x_blocks: usize,
+    x_idxs: [usize; P],
+    p_base: usize,
+    h_ptr: *mut f32,
+    n_ff: usize,
+    swiglu_limit: f32,
+) {
+    let acts: [&[BlockQ8F]; P] = std::array::from_fn(|t| {
+        let xi = x_idxs[t];
+        &xq_all[xi * x_blocks..(xi + 1) * x_blocks]
+    });
+    if qt_gate == qt_up {
+        for r in r_start..r_end {
+            let gr = &g_exp[r * grb..(r + 1) * grb];
+            let ur = &u_exp[r * urb..(r + 1) * urb];
+            let res = vec_dot2_multi_q8_fast::<P>(qt_gate, gr, ur, acts);
+            for (t, &(g, u)) in res.iter().enumerate() {
+                unsafe {
+                    *h_ptr.add((p_base + t) * n_ff + r) =
+                        eval_swiglu_ct::<CLAMPED>(g, u, swiglu_limit);
+                }
+            }
+        }
+    } else {
+        for r in r_start..r_end {
+            let gr = &g_exp[r * grb..(r + 1) * grb];
+            let ur = &u_exp[r * urb..(r + 1) * urb];
+            for (t, &act) in acts.iter().enumerate() {
+                let g = vec_dot_q8_fast(qt_gate, gr, act);
+                let u = vec_dot_q8_fast(qt_up, ur, act);
+                unsafe {
+                    *h_ptr.add((p_base + t) * n_ff + r) =
+                        eval_swiglu_ct::<CLAMPED>(g, u, swiglu_limit);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_down_chunk<const P: usize>(
+    qt_down: QuantType,
+    d_exp: &[u8],
+    drb: usize,
+    r_start: usize,
+    r_end: usize,
+    local_acc: &mut [f32],
+    nt_active: usize,
+    hq_all: &[BlockQ8F],
+    h_blocks: usize,
+    p_base: usize,
+    tcs: [usize; P],
+    wts: [f32; P],
+) {
+    let hqs: [&[BlockQ8F]; P] = std::array::from_fn(|t| {
+        let p = p_base + t;
+        &hq_all[p * h_blocks..(p + 1) * h_blocks]
+    });
+    let mut r = r_start;
+    while r + 1 < r_end {
+        let d_row0 = &d_exp[r * drb..(r + 1) * drb];
+        let d_row1 = &d_exp[(r + 1) * drb..(r + 2) * drb];
+        let res = vec_dot2_multi_q8_fast::<P>(qt_down, d_row0, d_row1, hqs);
+        let (acc_row0, acc_row1) = local_acc
+            [(r - r_start) * nt_active..(r + 2 - r_start) * nt_active]
+            .split_at_mut(nt_active);
+        for (t, &(v0, v1)) in res.iter().enumerate() {
+            let tc = tcs[t];
+            let wt = wts[t];
+            acc_row0[tc] += wt * v0;
+            acc_row1[tc] += wt * v1;
+        }
+        r += 2;
+    }
+    if r < r_end {
+        let d_row = &d_exp[r * drb..(r + 1) * drb];
+        let acc_row = &mut local_acc[(r - r_start) * nt_active..(r - r_start + 1) * nt_active];
+        for (t, &hq) in hqs.iter().enumerate() {
+            acc_row[tcs[t]] += wts[t] * vec_dot_q8_fast(qt_down, d_row, hq);
+        }
     }
 }
 
@@ -2522,8 +3238,10 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
     pool: &PinnedPool,
     out_all: &mut [f32],
     pre_x_q8: Option<&[BlockQ8F]>,
-    cold_pack: Option<ColdExpertPackRef<'_>>,
+    cp_ptrs: Option<ColdPackPtrs>,
     swiglu_limit: f32,
+    fetching_mask: Option<&[u64]>,
+    mut wait_cold: Option<&mut dyn FnMut()>,
 ) -> usize {
     assert_eq!(x_all.len(), nt * n_embd);
     assert_eq!(out_all.len(), nt * n_embd);
@@ -2531,6 +3249,9 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
     assert_eq!(expert_weights_all.len(), nt * top_k);
 
     if nt == 0 || top_k == 0 {
+        if let Some(wc) = wait_cold.as_deref_mut() {
+            wc();
+        }
         out_all.fill(0.0);
         return 0;
     }
@@ -2564,11 +3285,72 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
         }
 
         if missed_count == 0 {
+            if let Some(wc) = wait_cold.as_deref_mut() {
+                wc();
+            }
             out_all.fill(0.0);
             return 0;
         }
 
+        let grb = qt_gate.row_bytes(n_embd);
+        let urb = qt_up.row_bytes(n_embd);
+        let drb = qt_down.row_bytes(n_ff);
+        let gate_exp_bytes = n_ff * grb;
+        let up_exp_bytes = n_ff * urb;
+        let down_exp_bytes = n_embd * drb;
+
         sc.unique_exps.sort_unstable();
+        if cp_ptrs.is_none()
+            && w_gate.len() >= 512 * 1024 * 1024
+            && (1..=32).contains(&sc.unique_exps.len())
+        {
+            // Order warm (DDR5-resident) missed experts before cold (NVMe) experts and trigger
+            // bounded asynchronous MADV_WILLNEED DMA for up to 4 cold experts behind x_q8/Phase 1.
+            let mut warm_count = 0usize;
+            if sc.unique_exps.len() > 1 {
+                for i in 0..sc.unique_exps.len() {
+                    let exp = sc.unique_exps[i];
+                    if is_expert_slices_resident(
+                        w_gate,
+                        w_up,
+                        w_down,
+                        exp,
+                        gate_exp_bytes,
+                        up_exp_bytes,
+                        down_exp_bytes,
+                    ) {
+                        if i != warm_count {
+                            sc.unique_exps[warm_count..=i].rotate_right(1);
+                        }
+                        warm_count += 1;
+                    }
+                }
+            } else if is_expert_slices_resident(
+                w_gate,
+                w_up,
+                w_down,
+                sc.unique_exps[0],
+                gate_exp_bytes,
+                up_exp_bytes,
+                down_exp_bytes,
+            ) {
+                warm_count = 1;
+            }
+            for &exp in sc.unique_exps[warm_count..].iter().take(8) {
+                let g_off = exp * gate_exp_bytes;
+                let u_off = exp * up_exp_bytes;
+                let d_off = exp * down_exp_bytes;
+                if let Some(g) = w_gate.get(g_off..g_off + gate_exp_bytes) {
+                    advise_willneed_slice(g);
+                }
+                if let Some(u) = w_up.get(u_off..u_off + up_exp_bytes) {
+                    advise_willneed_slice(u);
+                }
+                if let Some(d) = w_down.get(d_off..d_off + down_exp_bytes) {
+                    advise_willneed_slice(d);
+                }
+            }
+        }
         let n_groups = sc.unique_exps.len();
         sc.exp_to_group.resize(n_experts, 0);
         sc.group_ranges.clear();
@@ -2640,21 +3422,6 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
             (sc.x_q8.as_ptr() as usize, nt_active, false)
         };
 
-        let grb = qt_gate.row_bytes(n_embd);
-        let urb = qt_up.row_bytes(n_embd);
-        let drb = qt_down.row_bytes(n_ff);
-        let gate_exp_bytes = n_ff * grb;
-        let up_exp_bytes = n_ff * urb;
-        let down_exp_bytes = n_embd * drb;
-
-        let cp_ptrs = cold_pack.map(|cp| ColdPackPtrs {
-            gate_addr: cp.gate.as_ptr() as usize,
-            up_addr: cp.up.as_ptr() as usize,
-            down_addr: cp.down.as_ptr() as usize,
-            e2c_addr: cp.exp_to_cold.as_ptr() as usize,
-            e2c_len: cp.exp_to_cold.len(),
-        });
-
         let need_h = missed_count * n_ff;
         if sc.hiddens.len() < need_h {
             sc.hiddens.resize(need_h, 0.0);
@@ -2668,19 +3435,31 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
         let pair_addr = sc.flat_pairs.as_ptr() as usize;
         let atok_addr = sc.active_toks.as_ptr() as usize;
 
-        // Phase 1: Gate + Up + SiLU (balanced row tiles using dual-row VNNI when qt_gate == qt_up)
+        // Phase 1: Gate + Up + SiLU (weight-stationary multi-token dual-row VNNI + optional Phase 1a/1b cold-fetch overlap)
         let target_tiles = if pool.num_workers() >= 12 { 64usize } else { 32usize };
-        if n_groups <= target_tiles {
-            let gu_tiles = (target_tiles / n_groups.max(1)).clamp(2, 16);
+        let run_phase1_subset = |subset_addr: usize, subset_len: usize| {
+            if subset_len == 0 {
+                return;
+            }
+            let gu_tiles = if subset_len <= target_tiles {
+                (target_tiles / subset_len).clamp(2, 16)
+            } else {
+                1
+            };
             let gu_chunk = n_ff.div_ceil(gu_tiles);
-            pool.dispatch(n_groups * gu_tiles, |task| {
-                let gi = task / gu_tiles;
+            pool.dispatch(subset_len * gu_tiles, |task| {
+                let si = task / gu_tiles;
                 let tile = task % gu_tiles;
                 let r_start = tile * gu_chunk;
                 let r_end = (r_start + gu_chunk).min(n_ff);
                 if r_start >= r_end {
                     return;
                 }
+                let gi = if subset_addr == 0 {
+                    si
+                } else {
+                    unsafe { *(subset_addr as *const usize).add(si) }
+                };
                 let exp = unsafe { *(exp_addr as *const usize).add(gi) };
                 let (start, end) = unsafe { *(range_addr as *const (usize, usize)).add(gi) };
                 let pairs = unsafe { std::slice::from_raw_parts(pair_addr as *const (usize, f32), missed_count) };
@@ -2691,8 +3470,8 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
                 {
                     unsafe {
                         (
-                            std::slice::from_raw_parts((cp.gate_addr as *const u8).add(ci * gate_exp_bytes), gate_exp_bytes),
-                            std::slice::from_raw_parts((cp.up_addr as *const u8).add(ci * up_exp_bytes), up_exp_bytes),
+                            std::slice::from_raw_parts((cp.gate_addr as *const u8).add(ci * cp.gate_stride), gate_exp_bytes),
+                            std::slice::from_raw_parts((cp.up_addr as *const u8).add(ci * cp.up_stride), up_exp_bytes),
                         )
                     }
                 } else {
@@ -2704,74 +3483,89 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
                     }
                 };
 
-                for r in r_start..r_end {
-                    let gr = &g_exp[r * grb..(r + 1) * grb];
-                    let ur = &u_exp[r * urb..(r + 1) * urb];
-                    for p in start..end {
-                        let tc = pairs[p].0;
-                        let x_idx = if sparse_pre { atoks[tc] } else { tc };
-                        let xq = &xq_all[x_idx * x_blocks..(x_idx + 1) * x_blocks];
-                        let (g, u) = if qt_gate == qt_up {
-                            vec_dot2_q8_fast(qt_gate, gr, ur, xq)
-                        } else {
-                            (
-                                vec_dot_q8_fast(qt_gate, gr, xq),
-                                vec_dot_q8_fast(qt_up, ur, xq),
-                            )
-                        };
-                        unsafe {
-                            *((h_addr as *mut f32).add(p * n_ff + r)) =
-                                eval_swiglu_ct::<CLAMPED>(g, u, swiglu_limit)
-                        };
-                    }
-                }
-            });
-        } else {
-            pool.dispatch(n_groups, |gi| {
-                let exp = unsafe { *(exp_addr as *const usize).add(gi) };
-                let (start, end) = unsafe { *(range_addr as *const (usize, usize)).add(gi) };
-                let pairs = unsafe { std::slice::from_raw_parts(pair_addr as *const (usize, f32), missed_count) };
-                let atoks = unsafe { std::slice::from_raw_parts(atok_addr as *const usize, nt_active) };
-                let xq_all = unsafe { std::slice::from_raw_parts(xq_addr as *const BlockQ8F, xq_toks_len * x_blocks) };
-                let (g_exp, u_exp) = if let Some(cp) = cp_ptrs
-                    && let Some(ci) = unsafe { cp.lookup_cold_idx(exp) }
-                {
-                    unsafe {
-                        (
-                            std::slice::from_raw_parts((cp.gate_addr as *const u8).add(ci * gate_exp_bytes), gate_exp_bytes),
-                            std::slice::from_raw_parts((cp.up_addr as *const u8).add(ci * up_exp_bytes), up_exp_bytes),
-                        )
-                    }
-                } else {
-                    unsafe {
-                        (
-                            std::slice::from_raw_parts((g_addr as *const u8).add(exp * gate_exp_bytes), gate_exp_bytes),
-                            std::slice::from_raw_parts((u_addr as *const u8).add(exp * up_exp_bytes), up_exp_bytes),
-                        )
-                    }
+                let get_xi = |p: usize| -> usize {
+                    let tc = pairs[p].0;
+                    if sparse_pre { atoks[tc] } else { tc }
                 };
-                for r in 0..n_ff {
-                    let gr = &g_exp[r * grb..(r + 1) * grb];
-                    let ur = &u_exp[r * urb..(r + 1) * urb];
-                    for p in start..end {
-                        let tc = pairs[p].0;
-                        let x_idx = if sparse_pre { atoks[tc] } else { tc };
-                        let xq = &xq_all[x_idx * x_blocks..(x_idx + 1) * x_blocks];
-                        let (g, u) = if qt_gate == qt_up {
-                            vec_dot2_q8_fast(qt_gate, gr, ur, xq)
-                        } else {
-                            (
-                                vec_dot_q8_fast(qt_gate, gr, xq),
-                                vec_dot_q8_fast(qt_up, ur, xq),
-                            )
-                        };
-                        unsafe {
-                            *((h_addr as *mut f32).add(p * n_ff + r)) =
-                                eval_swiglu_ct::<CLAMPED>(g, u, swiglu_limit)
-                        };
+                let h_ptr = h_addr as *mut f32;
+                let mut off = start;
+                while end - off > 5 {
+                    let x_idxs = [get_xi(off), get_xi(off + 1), get_xi(off + 2), get_xi(off + 3)];
+                    unsafe {
+                        eval_gu_range::<4, CLAMPED>(
+                            qt_gate, qt_up, g_exp, u_exp, grb, urb, r_start, r_end,
+                            xq_all, x_blocks, x_idxs, off, h_ptr, n_ff, swiglu_limit,
+                        );
                     }
+                    off += 4;
+                }
+                match end - off {
+                    1 => unsafe {
+                        eval_gu_range::<1, CLAMPED>(
+                            qt_gate, qt_up, g_exp, u_exp, grb, urb, r_start, r_end,
+                            xq_all, x_blocks, [get_xi(off)], off, h_ptr, n_ff, swiglu_limit,
+                        );
+                    },
+                    2 => unsafe {
+                        eval_gu_range::<2, CLAMPED>(
+                            qt_gate, qt_up, g_exp, u_exp, grb, urb, r_start, r_end,
+                            xq_all, x_blocks, [get_xi(off), get_xi(off + 1)], off, h_ptr, n_ff, swiglu_limit,
+                        );
+                    },
+                    3 => unsafe {
+                        eval_gu_range::<3, CLAMPED>(
+                            qt_gate, qt_up, g_exp, u_exp, grb, urb, r_start, r_end,
+                            xq_all, x_blocks, [get_xi(off), get_xi(off + 1), get_xi(off + 2)], off, h_ptr, n_ff, swiglu_limit,
+                        );
+                    },
+                    4 => unsafe {
+                        eval_gu_range::<4, CLAMPED>(
+                            qt_gate, qt_up, g_exp, u_exp, grb, urb, r_start, r_end,
+                            xq_all, x_blocks,
+                            [get_xi(off), get_xi(off + 1), get_xi(off + 2), get_xi(off + 3)],
+                            off, h_ptr, n_ff, swiglu_limit,
+                        );
+                    },
+                    5 => unsafe {
+                        eval_gu_range::<5, CLAMPED>(
+                            qt_gate, qt_up, g_exp, u_exp, grb, urb, r_start, r_end,
+                            xq_all, x_blocks,
+                            [get_xi(off), get_xi(off + 1), get_xi(off + 2), get_xi(off + 3), get_xi(off + 4)],
+                            off, h_ptr, n_ff, swiglu_limit,
+                        );
+                    },
+                    _ => {}
                 }
             });
+        };
+
+        if let (Some(fmask), Some(wc)) = (fetching_mask, wait_cold.as_deref_mut()) {
+            sc.ready_gis.clear();
+            sc.cold_gis.clear();
+            for (gi, &exp) in sc.unique_exps.iter().enumerate() {
+                let w = exp >> 6;
+                let is_fetching = w < fmask.len() && (fmask[w] & (1u64 << (exp & 63))) != 0;
+                if is_fetching {
+                    sc.cold_gis.push(gi);
+                } else {
+                    sc.ready_gis.push(gi);
+                }
+            }
+            if sc.ready_gis.is_empty() {
+                wc();
+                run_phase1_subset(0, n_groups);
+            } else if sc.cold_gis.is_empty() {
+                run_phase1_subset(0, n_groups);
+                wc();
+            } else {
+                // Phase 1a: compute ready DDR5/tail-cache groups while O_DIRECT finishes cold slots.
+                run_phase1_subset(sc.ready_gis.as_ptr() as usize, sc.ready_gis.len());
+                wc();
+                // Phase 1b: compute newly arrived cold groups.
+                run_phase1_subset(sc.cold_gis.as_ptr() as usize, sc.cold_gis.len());
+            }
+        } else {
+            run_phase1_subset(0, n_groups);
         }
 
         // Quantize missed hidden vectors
@@ -2834,35 +3628,84 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
                             && let Some(ci) = unsafe { cp.lookup_cold_idx(exp) }
                         {
                             unsafe {
-                                std::slice::from_raw_parts((cp.down_addr as *const u8).add(ci * down_exp_bytes), down_exp_bytes)
+                                std::slice::from_raw_parts((cp.down_addr as *const u8).add(ci * cp.down_stride), down_exp_bytes)
                             }
                         } else {
                             unsafe {
                                 std::slice::from_raw_parts((d_addr as *const u8).add(exp * down_exp_bytes), down_exp_bytes)
                             }
                         };
-                        let mut r = r_start;
-                        while r + 1 < r_end {
-                            let d_row0 = &d_exp[r * drb..(r + 1) * drb];
-                            let d_row1 = &d_exp[(r + 1) * drb..(r + 2) * drb];
-                            let (acc_row0, acc_row1) = local_acc[(r - r_start) * nt_active..(r + 2 - r_start) * nt_active].split_at_mut(nt_active);
-                            for p in start..end {
-                                let (tc, wt) = pairs[p];
-                                let hq = &hq_all[p * h_blocks..(p + 1) * h_blocks];
-                                let (v0, v1) = vec_dot2_q8_fast(qt_down, d_row0, d_row1, hq);
-                                acc_row0[tc] += wt * v0;
-                                acc_row1[tc] += wt * v1;
+                        let mut off = start;
+                        while end - off > 5 {
+                            let (tc0, wt0) = pairs[off];
+                            let (tc1, wt1) = pairs[off + 1];
+                            let (tc2, wt2) = pairs[off + 2];
+                            let (tc3, wt3) = pairs[off + 3];
+                            unsafe {
+                                eval_down_chunk::<4>(
+                                    qt_down, d_exp, drb, r_start, r_end, &mut local_acc, nt_active,
+                                    hq_all, h_blocks, off, [tc0, tc1, tc2, tc3], [wt0, wt1, wt2, wt3],
+                                );
                             }
-                            r += 2;
+                            off += 4;
                         }
-                        if r < r_end {
-                            let d_row = &d_exp[r * drb..(r + 1) * drb];
-                            let acc_row = &mut local_acc[(r - r_start) * nt_active..(r - r_start + 1) * nt_active];
-                            for p in start..end {
-                                let (tc, wt) = pairs[p];
-                                let hq = &hq_all[p * h_blocks..(p + 1) * h_blocks];
-                                acc_row[tc] += wt * vec_dot_q8_fast(qt_down, d_row, hq);
+                        match end - off {
+                            1 => {
+                                let (tc0, wt0) = pairs[off];
+                                unsafe {
+                                    eval_down_chunk::<1>(
+                                        qt_down, d_exp, drb, r_start, r_end, &mut local_acc, nt_active,
+                                        hq_all, h_blocks, off, [tc0], [wt0],
+                                    );
+                                }
                             }
+                            2 => {
+                                let (tc0, wt0) = pairs[off];
+                                let (tc1, wt1) = pairs[off + 1];
+                                unsafe {
+                                    eval_down_chunk::<2>(
+                                        qt_down, d_exp, drb, r_start, r_end, &mut local_acc, nt_active,
+                                        hq_all, h_blocks, off, [tc0, tc1], [wt0, wt1],
+                                    );
+                                }
+                            }
+                            3 => {
+                                let (tc0, wt0) = pairs[off];
+                                let (tc1, wt1) = pairs[off + 1];
+                                let (tc2, wt2) = pairs[off + 2];
+                                unsafe {
+                                    eval_down_chunk::<3>(
+                                        qt_down, d_exp, drb, r_start, r_end, &mut local_acc, nt_active,
+                                        hq_all, h_blocks, off, [tc0, tc1, tc2], [wt0, wt1, wt2],
+                                    );
+                                }
+                            }
+                            4 => {
+                                let (tc0, wt0) = pairs[off];
+                                let (tc1, wt1) = pairs[off + 1];
+                                let (tc2, wt2) = pairs[off + 2];
+                                let (tc3, wt3) = pairs[off + 3];
+                                unsafe {
+                                    eval_down_chunk::<4>(
+                                        qt_down, d_exp, drb, r_start, r_end, &mut local_acc, nt_active,
+                                        hq_all, h_blocks, off, [tc0, tc1, tc2, tc3], [wt0, wt1, wt2, wt3],
+                                    );
+                                }
+                            }
+                            5 => {
+                                let (tc0, wt0) = pairs[off];
+                                let (tc1, wt1) = pairs[off + 1];
+                                let (tc2, wt2) = pairs[off + 2];
+                                let (tc3, wt3) = pairs[off + 3];
+                                let (tc4, wt4) = pairs[off + 4];
+                                unsafe {
+                                    eval_down_chunk::<5>(
+                                        qt_down, d_exp, drb, r_start, r_end, &mut local_acc, nt_active,
+                                        hq_all, h_blocks, off, [tc0, tc1, tc2, tc3, tc4], [wt0, wt1, wt2, wt3, wt4],
+                                    );
+                                }
+                            }
+                            _ => {}
                         }
                     }
 
@@ -2895,7 +3738,7 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
                     && let Some(ci) = unsafe { cp.lookup_cold_idx(exp) }
                 {
                     unsafe {
-                        std::slice::from_raw_parts((cp.down_addr as *const u8).add(ci * down_exp_bytes), down_exp_bytes)
+                        std::slice::from_raw_parts((cp.down_addr as *const u8).add(ci * cp.down_stride), down_exp_bytes)
                     }
                 } else {
                     unsafe {

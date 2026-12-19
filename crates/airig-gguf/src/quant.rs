@@ -1,6 +1,6 @@
 use crate::tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS,
-    KSIGNS_IQ2XS, KVALUES_IQ4NL,
+    KSIGNS_IQ2XS, KVALUES_IQ4NL, KVALUES_MXFP4,
 };
 use half::{bf16, f16};
 use std::sync::OnceLock;
@@ -28,7 +28,9 @@ pub enum QuantType {
     IQ2_S = 22,
     IQ4_XS = 23,
     BF16 = 30,
+    MXFP4 = 39,
     Q2_0 = 42,
+    MXFP8 = 43,
 }
 
 impl QuantType {
@@ -53,7 +55,9 @@ impl QuantType {
             22 => Some(Self::IQ2_S),
             23 => Some(Self::IQ4_XS),
             30 => Some(Self::BF16),
+            39 => Some(Self::MXFP4),
             42 => Some(Self::Q2_0),
+            43 => Some(Self::MXFP8),
             _ => None,
         }
     }
@@ -61,7 +65,12 @@ impl QuantType {
     pub const fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q4_0 | Self::Q5_1 | Self::Q8_0 | Self::IQ4_NL => 32,
+            Self::Q4_0
+            | Self::Q5_1
+            | Self::Q8_0
+            | Self::IQ4_NL
+            | Self::MXFP4
+            | Self::MXFP8 => 32,
             Self::Q2_0 => 64,
             Self::Q2_K
             | Self::Q3_K
@@ -96,6 +105,8 @@ impl QuantType {
             Self::IQ1_S => 50,
             Self::IQ2_S => 82,
             Self::IQ4_XS => 136,
+            Self::MXFP4 => 17,
+            Self::MXFP8 => 33,
         }
     }
 
@@ -174,7 +185,68 @@ pub fn dequantize_row(qt: QuantType, src: &[u8], out: &mut [f32]) {
         QuantType::IQ1_S => dequant_iq1_s(src, out),
         QuantType::IQ4_NL => dequant_iq4_nl(src, out),
         QuantType::IQ4_XS => dequant_iq4_xs(src, out),
+        QuantType::MXFP4 => dequant_mxfp4(src, out),
+        QuantType::MXFP8 => dequant_mxfp8(src, out),
     }
+}
+
+/// Halved OCP E8M0 scale used by `QuantType::MXFP4` (matches `ggml_e8m0_to_fp32_half`).
+#[inline]
+pub fn e8m0_to_fp32_half(x: u8) -> f32 {
+    let bits = if x < 2 {
+        0x0020_0000u32 << (x as u32)
+    } else {
+        ((x as u32) - 1) << 23
+    };
+    f32::from_bits(bits)
+}
+
+/// OCP E8M0 scale (`2^(e-127)`) used by `QuantType::MXFP8` (matches `ggml_e8m0_to_fp32`).
+#[inline]
+pub fn e8m0_to_fp32(x: u8) -> f32 {
+    let bits = match x {
+        0xFF => 0x7FC0_0000u32,
+        0 => 0x0040_0000u32,
+        e => (e as u32) << 23,
+    };
+    f32::from_bits(bits)
+}
+
+const OFP8_E4M3_F32_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let v = i as u32;
+        let sign = (v & 0x80) << 24;
+        let exp = (v >> 3) & 0x0F;
+        let mant = v & 0x07;
+        let bits = if exp == 15 && mant == 7 {
+            sign | 0x7FC0_0000
+        } else if exp == 0 {
+            if mant == 0 {
+                sign
+            } else {
+                let mut m = mant;
+                let mut shift = 0u32;
+                while (m & 8) == 0 {
+                    m <<= 1;
+                    shift += 1;
+                }
+                sign | ((121 - shift) << 23) | ((m & 7) << 20)
+            }
+        } else {
+            sign | ((exp + 120) << 23) | (mant << 20)
+        };
+        lut[i] = f32::from_bits(bits);
+        i += 1;
+    }
+    lut
+};
+
+/// Convert an OFP8 E4M3FN byte to `f32`.
+#[inline]
+pub fn ofp8_e4m3_to_f32(v: u8) -> f32 {
+    OFP8_E4M3_F32_LUT[v as usize]
 }
 
 fn dequant_q4_0(src: &[u8], out: &mut [f32]) {
@@ -605,6 +677,27 @@ fn dequant_iq4_xs(src: &[u8], out: &mut [f32]) {
     }
 }
 
+fn dequant_mxfp4(src: &[u8], out: &mut [f32]) {
+    for (blk, y) in src.chunks_exact(17).zip(out.chunks_exact_mut(32)) {
+        let d = e8m0_to_fp32_half(blk[0]);
+        let qs = &blk[1..17];
+        for j in 0..16 {
+            y[j] = d * (KVALUES_MXFP4[(qs[j] & 0x0f) as usize] as f32);
+            y[j + 16] = d * (KVALUES_MXFP4[(qs[j] >> 4) as usize] as f32);
+        }
+    }
+}
+
+fn dequant_mxfp8(src: &[u8], out: &mut [f32]) {
+    for (blk, y) in src.chunks_exact(33).zip(out.chunks_exact_mut(32)) {
+        let d = e8m0_to_fp32(blk[0]);
+        let qs = &blk[1..33];
+        for j in 0..32 {
+            y[j] = d * ofp8_e4m3_to_f32(qs[j]);
+        }
+    }
+}
+
 /// Quantize `src` (multiple of 64) into `Q2_0` (`18 B / 64` weights: f16 `d` + 16B packed `{-1, 0, +1, +2}`).
 pub fn quantize_row_q2_0(src: &[f32], out: &mut [u8]) {
     assert_eq!(src.len() % 64, 0);
@@ -742,34 +835,49 @@ fn iq2s_lut() -> &'static Iq2sLut {
 
 /// Quantize `src` (multiple of 256) into `IQ2_S` (`82 B / 256` weights).
 pub fn quantize_row_iq2_s(src: &[f32], out: &mut [u8]) {
+    quantize_row_iq2_s_imatrix(src, None, out);
+}
+
+/// Quantize `src` (multiple of 256) into `IQ2_S` (`82 B / 256` weights) with optional per-element `imatrix` importance weights.
+pub fn quantize_row_iq2_s_imatrix(src: &[f32], imatrix: Option<&[f32]>, out: &mut [u8]) {
     assert_eq!(src.len() % 256, 0);
     assert_eq!(out.len(), (src.len() / 256) * 82);
+    if let Some(im) = imatrix {
+        assert_eq!(im.len(), src.len());
+    }
     let lut = iq2s_lut();
 
-    for (x, blk) in src.chunks_exact(256).zip(out.chunks_exact_mut(82)) {
+    for (sbi, (x, blk)) in src.chunks_exact(256).zip(out.chunks_exact_mut(82)).enumerate() {
+        let mut wts = [1.0f32; 256];
+        if let Some(im) = imatrix {
+            for i in 0..256 {
+                wts[i] = im[sbi * 256 + i].max(1e-8);
+            }
+        }
         let mut abs_x = [0.0f32; 256];
         let mut signs = [0u8; 32];
         let mut half_max = [0.0f32; 16];
-        let mut half_sum_x2 = [0.0f32; 16];
+        let mut half_wx2 = [0.0f32; 16];
         let mut global_max = 0.0f32;
 
         for l in 0..32 {
             let mut sg = 0u8;
             let mut hmax = half_max[l / 2];
-            let mut hx2 = half_sum_x2[l / 2];
+            let mut hwx2 = half_wx2[l / 2];
             for j in 0..8 {
-                let v = x[l * 8 + j];
+                let idx = l * 8 + j;
+                let v = x[idx];
                 if v < 0.0 {
                     sg |= 1u8 << j;
                 }
                 let av = v.abs();
-                abs_x[l * 8 + j] = av;
+                abs_x[idx] = av;
                 hmax = hmax.max(av);
-                hx2 += av * av;
+                hwx2 += wts[idx] * av * av;
             }
             signs[l] = sg;
             half_max[l / 2] = hmax;
-            half_sum_x2[l / 2] = hx2;
+            half_wx2[l / 2] = hwx2;
             global_max = global_max.max(hmax);
         }
 
@@ -786,8 +894,8 @@ pub fn quantize_row_iq2_s(src: &[f32], out: &mut [u8]) {
             if d <= 1e-12 {
                 return (f16::ZERO, scs, gidxs, 0.0);
             }
-            let mut sum_xy = 0.0f32;
-            let mut sum_y2 = 0.0f32;
+            let mut sum_wxy = 0.0f32;
+            let mut sum_wy2 = 0.0f32;
 
             for h in 0..16 {
                 let sc_est = ((half_max[h] / (d * 0.25 * 43.0)) - 0.5).clamp(0.0, 15.0) as usize;
@@ -798,11 +906,13 @@ pub fn quantize_row_iq2_s(src: &[f32], out: &mut [u8]) {
                 let mut best_g0 = 0u16;
                 let mut best_g1 = 0u16;
                 let mut best_err = f32::INFINITY;
-                let mut best_xy_u = 0.0f32;
-                let mut best_y2_u = 0.0f32;
+                let mut best_wxy_u = 0.0f32;
+                let mut best_wy2_u = 0.0f32;
 
                 let ax0 = &abs_x[h * 16..h * 16 + 8];
                 let ax1 = &abs_x[h * 16 + 8..h * 16 + 16];
+                let wt0 = &wts[h * 16..h * 16 + 8];
+                let wt1 = &wts[h * 16 + 8..h * 16 + 16];
 
                 for sc in sc_lo..=sc_hi {
                     let scale_unit = (0.5 + (sc as f32)) * 0.25;
@@ -837,29 +947,39 @@ pub fn quantize_row_iq2_s(src: &[f32], out: &mut [u8]) {
                     let gb0 = &lut.grid_bytes[g0 as usize];
                     let gb1 = &lut.grid_bytes[g1 as usize];
 
-                    let mut dot = 0.0f32;
-                    for j in 0..8 {
-                        dot += ax0[j] * gb0[j] + ax1[j] * gb1[j];
-                    }
-                    let g2 = lut.grid_norm2[g0 as usize] + lut.grid_norm2[g1 as usize];
-                    let err = half_sum_x2[h] - 2.0 * dl * dot + dl * dl * g2;
+                    let (wdot, wg2) = if imatrix.is_some() {
+                        let mut wd = 0.0f32;
+                        let mut wg = 0.0f32;
+                        for j in 0..8 {
+                            wd += wt0[j] * ax0[j] * gb0[j] + wt1[j] * ax1[j] * gb1[j];
+                            wg += wt0[j] * gb0[j] * gb0[j] + wt1[j] * gb1[j] * gb1[j];
+                        }
+                        (wd, wg)
+                    } else {
+                        let mut dot = 0.0f32;
+                        for j in 0..8 {
+                            dot += ax0[j] * gb0[j] + ax1[j] * gb1[j];
+                        }
+                        (dot, lut.grid_norm2[g0 as usize] + lut.grid_norm2[g1 as usize])
+                    };
+                    let err = half_wx2[h] - 2.0 * dl * wdot + dl * dl * wg2;
                     if err < best_err {
                         best_err = err;
                         best_sc = sc as u8;
                         best_g0 = g0;
                         best_g1 = g1;
-                        best_xy_u = scale_unit * dot;
-                        best_y2_u = scale_unit * scale_unit * g2;
+                        best_wxy_u = scale_unit * wdot;
+                        best_wy2_u = scale_unit * scale_unit * wg2;
                     }
                 }
                 scs[h] = best_sc;
                 gidxs[h * 2] = best_g0;
                 gidxs[h * 2 + 1] = best_g1;
-                sum_xy += best_xy_u;
-                sum_y2 += best_y2_u;
+                sum_wxy += best_wxy_u;
+                sum_wy2 += best_wy2_u;
             }
-            let d_opt = if sum_y2 > 0.0 {
-                (sum_xy / sum_y2).max(1e-12)
+            let d_opt = if sum_wy2 > 0.0 {
+                (sum_wxy / sum_wy2).max(1e-12)
             } else {
                 d
             };
@@ -1027,6 +1147,93 @@ pub fn quantize_row_q4_0_imatrix(src: &[f32], imatrix: Option<&[f32]>, out: &mut
 }
 
 /// Quantize `src` (multiple of 32) into `IQ4_NL` (`18 B / 32` weights) with optional `imatrix` importance weights.
+#[inline]
+fn nearest_mxfp4_nibble(scaled: f32) -> usize {
+    let a = scaled.abs();
+    let mag_idx = if a < 0.5 {
+        0
+    } else if a < 1.5 {
+        1
+    } else if a < 2.5 {
+        2
+    } else if a < 3.5 {
+        3
+    } else if a < 5.0 {
+        4
+    } else if a < 7.0 {
+        5
+    } else if a < 10.0 {
+        6
+    } else {
+        7
+    };
+    if mag_idx == 0 {
+        0
+    } else if scaled < 0.0 {
+        mag_idx | 8
+    } else {
+        mag_idx
+    }
+}
+
+/// Quantize `src` (multiple of 32) into `MXFP4` (`17 B / 32` weights: u8 E8M0 scale + 16B split-half nibbles),
+/// picking the power-of-2 block exponent that minimizes optional importance-weighted MSE.
+pub fn quantize_row_mxfp4_imatrix(src: &[f32], imatrix: Option<&[f32]>, out: &mut [u8]) {
+    assert_eq!(src.len() % 32, 0);
+    assert_eq!(out.len(), (src.len() / 32) * 17);
+    if let Some(im) = imatrix {
+        assert_eq!(im.len(), src.len());
+    }
+
+    for (bi, (x, blk)) in src.chunks_exact(32).zip(out.chunks_exact_mut(17)).enumerate() {
+        let mut max_abs = 0.0f32;
+        for &v in x {
+            max_abs = max_abs.max(v.abs());
+        }
+        if max_abs == 0.0 {
+            blk.fill(0);
+            continue;
+        }
+
+        // Scale d = 2^(e - 128) maps nibbles of magnitude <= 12 to <= 12 * d.
+        let ideal_exp = ((max_abs / 12.0).log2().ceil() as i32 + 128).clamp(0, 254);
+        let lo_exp = (ideal_exp - 3).max(0);
+        let hi_exp = (ideal_exp + 1).min(254);
+
+        let mut best_e = ideal_exp as u8;
+        let mut best_err = f64::INFINITY;
+        let mut best_q = [0u8; 32];
+        let im_blk = imatrix.map(|im| &im[bi * 32..bi * 32 + 32]);
+
+        for e in lo_exp..=hi_exp {
+            let d = e8m0_to_fp32_half(e as u8);
+            if d == 0.0 || !d.is_finite() {
+                continue;
+            }
+            let inv_d = 1.0 / d;
+            let mut err = 0.0f64;
+            let mut cand_q = [0u8; 32];
+            for i in 0..32 {
+                let idx = nearest_mxfp4_nibble(x[i] * inv_d);
+                cand_q[i] = idx as u8;
+                let diff = (x[i] - d * (KVALUES_MXFP4[idx] as f32)) as f64;
+                let w = im_blk.map_or(1.0f64, |im| (im[i].max(1e-8)) as f64);
+                err += w * diff * diff;
+            }
+            if err < best_err {
+                best_err = err;
+                best_e = e as u8;
+                best_q = cand_q;
+            }
+        }
+
+        blk[0] = best_e;
+        for j in 0..16 {
+            blk[1 + j] = (best_q[j] & 0x0F) | ((best_q[j + 16] & 0x0F) << 4);
+        }
+    }
+}
+
 pub fn quantize_row_iq4_nl_imatrix(src: &[f32], imatrix: Option<&[f32]>, out: &mut [u8]) {
     assert_eq!(src.len() % 32, 0);
     assert_eq!(out.len(), (src.len() / 32) * 18);
@@ -1476,12 +1683,13 @@ pub fn quantize_row_with_imatrix(
         QuantType::Q2_0 => quantize_row_q2_0(src, out),
         QuantType::Q4_K => quantize_row_q4_k_imatrix(src, imatrix, out),
         QuantType::IQ2_XXS => quantize_row_iq2_xxs_imatrix(src, imatrix, out),
-        QuantType::IQ2_S => quantize_row_iq2_s(src, out),
+        QuantType::IQ2_S => quantize_row_iq2_s_imatrix(src, imatrix, out),
         QuantType::IQ3_S => quantize_row_iq3_s_imatrix(src, imatrix, out),
         QuantType::IQ4_NL => quantize_row_iq4_nl_imatrix(src, imatrix, out),
+        QuantType::MXFP4 => quantize_row_mxfp4_imatrix(src, imatrix, out),
         other => {
             return Err(format!(
-                "direct re-encoding into {:?} is unsupported; choose IQ3_S, IQ4_NL, Q4_K, Q8_0, IQ2_S, IQ2_XXS, Q2_0, BF16, F16, or F32",
+                "direct re-encoding into {:?} is unsupported; choose MXFP4, IQ3_S, IQ4_NL, Q4_K, Q8_0, IQ2_S, IQ2_XXS, Q2_0, BF16, F16, or F32",
                 other
             ));
         }

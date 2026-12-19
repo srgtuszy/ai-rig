@@ -466,6 +466,27 @@ impl GgufFile {
         }
     }
 
+    /// Hint `MADV_RANDOM` and `POSIX_FADV_RANDOM` on this shard so sparse expert/Engram faults
+    /// do not trigger speculative 128 KiB VFS readahead that evicts warm DDR5 pages.
+    pub fn advise_random_all(&self) {
+        if self.mmap.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = libc::madvise(
+                self.mmap.as_ptr() as *mut libc::c_void,
+                self.mmap.len(),
+                libc::MADV_RANDOM,
+            );
+            let _ = libc::posix_fadvise(
+                self.file.as_raw_fd(),
+                0,
+                0,
+                libc::POSIX_FADV_RANDOM,
+            );
+        }
+    }
+
     pub fn tensor(&self, name: &str) -> Option<&TensorDesc> {
         self.tensor_index.get(name).map(|&i| &self.tensors[i])
     }
@@ -559,6 +580,13 @@ impl GgufModelSet {
 
     pub fn total_tensors(&self) -> usize {
         self.lookup.len()
+    }
+
+    /// Hint `MADV_RANDOM` and `POSIX_FADV_RANDOM` across every shard once warmup completes.
+    pub fn advise_random_all(&self) {
+        for shard in &self.shards {
+            shard.advise_random_all();
+        }
     }
 }
 

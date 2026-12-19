@@ -57,6 +57,7 @@ fn parse_quant(s: &str) -> Result<QuantType, String> {
         "IQ2_S" => Ok(QuantType::IQ2_S),
         "IQ3_S" => Ok(QuantType::IQ3_S),
         "IQ4_NL" => Ok(QuantType::IQ4_NL),
+        "MXFP4" => Ok(QuantType::MXFP4),
         other => Err(format!("unsupported quant '{other}'")),
     }
 }

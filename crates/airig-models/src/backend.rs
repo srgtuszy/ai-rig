@@ -1,4 +1,5 @@
 use crate::common::{ModelError, ReapLayerProfile};
+use crate::deepseek41::{DeepSeekV41Checkpoint, DeepSeekV41Engine};
 use crate::glm5next::Glm5NextEngine;
 use crate::qwen4exp::{
     BatchPrefillReq, EngineConfig, EngineStats, GenerationStats, Qwen4ExpEngine, SamplingParams,
@@ -12,11 +13,19 @@ use std::path::Path;
 pub enum EngineCheckpoint {
     Qwen4Exp(airig_scheduler::RecurrentCheckpoint),
     Glm5Next(airig_scheduler::MlaRecurrentCheckpoint),
+    DeepSeekV41(DeepSeekV41Checkpoint),
 }
 
 pub enum EngineBackend {
     Qwen4Exp(Box<Qwen4ExpEngine>),
     Glm5Next(Box<Glm5NextEngine>),
+    DeepSeekV41(Box<DeepSeekV41Engine>),
+}
+
+impl From<DeepSeekV41Engine> for EngineBackend {
+    fn from(engine: DeepSeekV41Engine) -> Self {
+        Self::DeepSeekV41(Box::new(engine))
+    }
 }
 
 impl From<Qwen4ExpEngine> for EngineBackend {
@@ -46,9 +55,16 @@ impl EngineBackend {
             .unwrap_or("qwen4exp");
         if matches!(arch, "glm5-next" | "glm5_next" | "glm_moe_dsa" | "glm5_dsa") {
             Ok(Self::Glm5Next(Box::new(Glm5NextEngine::load(cfg)?)))
+        } else if arch == "deepseek41" {
+            Ok(Self::DeepSeekV41(Box::new(DeepSeekV41Engine::load(cfg)?)))
         } else {
             Ok(Self::Qwen4Exp(Box::new(Qwen4ExpEngine::load(cfg)?)))
         }
+    }
+
+    #[inline]
+    pub fn is_deepseek41(&self) -> bool {
+        matches!(self, Self::DeepSeekV41(_))
     }
 
     #[inline]
@@ -68,6 +84,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => &e.hp.architecture,
             Self::Glm5Next(e) => &e.hp.architecture,
+            Self::DeepSeekV41(_) => "deepseek41",
         }
     }
 
@@ -75,6 +92,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => &e.tokenizer,
             Self::Glm5Next(e) => &e.tokenizer,
+            Self::DeepSeekV41(e) => &e.tokenizer,
         }
     }
 
@@ -82,6 +100,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => &e.vocab_bytes,
             Self::Glm5Next(e) => &e.vocab_bytes,
+            Self::DeepSeekV41(e) => &e.vocab_bytes,
         }
     }
 
@@ -89,6 +108,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.cpu_pool.num_workers(),
             Self::Glm5Next(e) => e.cpu_pool.num_workers(),
+            Self::DeepSeekV41(e) => e.cpu_pool.num_workers(),
         }
     }
 
@@ -96,6 +116,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.hp.vocab_size,
             Self::Glm5Next(e) => e.hp.vocab_size,
+            Self::DeepSeekV41(e) => e.vocab_size,
         }
     }
 
@@ -103,6 +124,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.hp.block_count,
             Self::Glm5Next(e) => e.hp.block_count,
+            Self::DeepSeekV41(e) => e.hp.n_layer,
         }
     }
 
@@ -110,6 +132,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.default_spec_k(),
             Self::Glm5Next(e) => e.default_spec_k(),
+            Self::DeepSeekV41(e) => e.default_spec_k(),
         }
     }
 
@@ -117,6 +140,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.max_chunk_tokens(),
             Self::Glm5Next(e) => e.max_chunk_tokens(),
+            Self::DeepSeekV41(e) => e.max_chunk_tokens(),
         }
     }
 
@@ -124,6 +148,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.stats(),
             Self::Glm5Next(e) => e.stats(),
+            Self::DeepSeekV41(e) => e.stats(),
         }
     }
 
@@ -131,6 +156,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.stats_cached(),
             Self::Glm5Next(e) => e.stats_cached(),
+            Self::DeepSeekV41(e) => e.stats_cached(),
         }
     }
 
@@ -138,6 +164,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.hip.bind_thread().map_err(ModelError::from),
             Self::Glm5Next(e) => e.hip.bind_thread().map_err(ModelError::from),
+            Self::DeepSeekV41(e) => e.hip.bind_thread().map_err(ModelError::from),
         }
     }
 
@@ -188,6 +215,14 @@ impl EngineBackend {
                     (conv_b as u64) ^ e.lora.active_hash64(),
                 ]
             }
+            Self::DeepSeekV41(e) => [
+                (e.vocab_size as u64) ^ (((e.hp.n_layer * e.hp.n_expert) as u64) << 32),
+                (e.hp.n_layer as u64) ^ 0x6473_7634_31_u64,
+                16u64,
+                e.hp.kv_source_layers.len() as u64,
+                e.total_pages() as u64,
+                e.lora.active_hash64(),
+            ],
         }
     }
 
@@ -195,6 +230,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.state_pool.used_pages(),
             Self::Glm5Next(e) => e.state_pool.used_pages(),
+            Self::DeepSeekV41(e) => e.used_pages(),
         }
     }
 
@@ -202,6 +238,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.state_pool.num_pages,
             Self::Glm5Next(e) => e.state_pool.num_pages,
+            Self::DeepSeekV41(e) => e.total_pages(),
         }
     }
 
@@ -209,6 +246,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.state_pool.min_free_pages(),
             Self::Glm5Next(e) => e.state_pool.min_free_pages(),
+            Self::DeepSeekV41(e) => e.min_free_pages(),
         }
     }
 
@@ -216,6 +254,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.state_pool.active_sessions(),
             Self::Glm5Next(e) => e.state_pool.active_sessions(),
+            Self::DeepSeekV41(e) => e.active_sessions(),
         }
     }
 
@@ -223,6 +262,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.state_pool.free_recr_slots(),
             Self::Glm5Next(e) => e.state_pool.free_recr_slots(),
+            Self::DeepSeekV41(e) => e.free_recr_slots(),
         }
     }
 
@@ -230,6 +270,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.state_pool.recr_slots.len(),
             Self::Glm5Next(e) => e.state_pool.recr_slots.len(),
+            Self::DeepSeekV41(e) => e.max_recr_slots(),
         }
     }
 
@@ -245,6 +286,9 @@ impl EngineBackend {
                 .capture_checkpoint(session_id, &e.stream)
                 .map(EngineCheckpoint::Glm5Next)
                 .map_err(ModelError::from),
+            Self::DeepSeekV41(e) => e
+                .capture_checkpoint(session_id)
+                .map(EngineCheckpoint::DeepSeekV41),
         }
     }
 
@@ -262,6 +306,9 @@ impl EngineBackend {
                 .state_pool
                 .restore_checkpoint(session_id, c, &e.stream)
                 .map_err(ModelError::from),
+            (Self::DeepSeekV41(e), EngineCheckpoint::DeepSeekV41(c)) => {
+                e.restore_checkpoint(session_id, c)
+            }
             _ => Err(ModelError::Format(
                 "EngineCheckpoint variant mismatch".to_owned(),
             )),
@@ -272,6 +319,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.state_pool.session_ids(),
             Self::Glm5Next(e) => e.state_pool.session_ids(),
+            Self::DeepSeekV41(e) => e.session_ids(),
         }
     }
 
@@ -279,6 +327,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.state_pool.get_session(id).map(|s| s.tokens.as_slice()),
             Self::Glm5Next(e) => e.state_pool.get_session(id).map(|s| s.tokens.as_slice()),
+            Self::DeepSeekV41(e) => e.session_tokens(id),
         }
     }
 
@@ -292,6 +341,7 @@ impl EngineBackend {
                 .state_pool
                 .fork_session(parent_id, child_id, &e.stream)
                 .map_err(ModelError::from),
+            Self::DeepSeekV41(e) => e.fork_session(parent_id, child_id),
         }
     }
 
@@ -299,6 +349,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.state_pool.release_session(id),
             Self::Glm5Next(e) => e.state_pool.release_session(id),
+            Self::DeepSeekV41(e) => e.release_session(id),
         }
     }
 
@@ -314,6 +365,7 @@ impl EngineBackend {
                 .save_session_to_file(session_id, path, &e.stream)
                 .map(|_| ())
                 .map_err(ModelError::from),
+            Self::DeepSeekV41(e) => e.save_session_to_file(session_id, path),
         }
     }
 
@@ -329,6 +381,7 @@ impl EngineBackend {
                 .load_session_from_file(session_id, path, &e.stream)
                 .map(|_| ())
                 .map_err(ModelError::from),
+            Self::DeepSeekV41(e) => e.load_session_from_file(session_id, path),
         }
     }
 
@@ -376,6 +429,14 @@ impl EngineBackend {
                 grammar,
                 cancel,
             ),
+            Self::DeepSeekV41(e) => e.prefill_session_cancellable(
+                session_id,
+                prompt_tokens,
+                reset_session,
+                params,
+                grammar,
+                cancel,
+            ),
         }
     }
 
@@ -386,6 +447,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.prefill_sessions_batch(reqs),
             Self::Glm5Next(e) => e.prefill_sessions_batch(reqs),
+            Self::DeepSeekV41(e) => e.prefill_sessions_batch(reqs),
         }
     }
 
@@ -396,6 +458,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.step_swarm_batch(items),
             Self::Glm5Next(e) => e.step_swarm_batch(items),
+            Self::DeepSeekV41(e) => e.step_swarm_batch(items),
         }
     }
 
@@ -414,6 +477,9 @@ impl EngineBackend {
             Self::Glm5Next(e) => {
                 e.generate(session_id, prompt_tokens, reset_session, params, grammar)
             }
+            Self::DeepSeekV41(e) => {
+                e.generate(session_id, prompt_tokens, reset_session, params, grammar)
+            }
         }
     }
 
@@ -425,6 +491,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.save_calibrated_expert_ranks(out_path, corpus),
             Self::Glm5Next(e) => e.save_calibrated_expert_ranks(out_path, corpus),
+            Self::DeepSeekV41(e) => e.save_calibrated_expert_ranks(out_path, corpus),
         }
     }
 
@@ -436,6 +503,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.profile_reap_saliency(domain_corpus, think_corpus),
             Self::Glm5Next(e) => e.profile_reap_saliency(domain_corpus, think_corpus),
+            Self::DeepSeekV41(e) => e.profile_reap_saliency(domain_corpus, think_corpus),
         }
     }
 
@@ -443,6 +511,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.compact_to_orig(),
             Self::Glm5Next(e) => e.compact_to_orig(),
+            Self::DeepSeekV41(e) => e.compact_to_orig(),
         }
     }
 
@@ -454,6 +523,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.eval_tail_logits(tokens, n_out),
             Self::Glm5Next(e) => e.eval_tail_logits(tokens, n_out),
+            Self::DeepSeekV41(e) => e.eval_tail_logits(tokens, n_out),
         }
     }
 
@@ -461,6 +531,14 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.lora.active_hash64(),
             Self::Glm5Next(e) => e.lora.active_hash64(),
+            Self::DeepSeekV41(e) => e.lora.active_hash64(),
+        }
+    }
+
+    pub fn last_radix_disk_hit_tokens(&self) -> usize {
+        match self {
+            Self::DeepSeekV41(e) => e.last_radix_disk_hit_tokens(),
+            Self::Qwen4Exp(_) | Self::Glm5Next(_) => 0,
         }
     }
 
@@ -468,6 +546,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.lora.active().map(|a| a.name.as_str()),
             Self::Glm5Next(e) => e.lora.active().map(|a| a.name.as_str()),
+            Self::DeepSeekV41(e) => e.lora.active().map(|a| a.name.as_str()),
         }
     }
 
@@ -475,6 +554,7 @@ impl EngineBackend {
         match self {
             Self::Qwen4Exp(e) => e.lora.clear_active(),
             Self::Glm5Next(e) => e.lora.clear_active(),
+            Self::DeepSeekV41(e) => e.lora.clear_active(),
         }
     }
 
@@ -492,6 +572,12 @@ impl EngineBackend {
                 let a = e
                     .lora
                     .load_and_activate(key, path, e.hp.trunk_block_count, &e.stream)?;
+                Ok(a.hash64)
+            }
+            Self::DeepSeekV41(e) => {
+                let a = e
+                    .lora
+                    .load_and_activate(key, path, e.hp.n_layer, &e.stream)?;
                 Ok(a.hash64)
             }
         }

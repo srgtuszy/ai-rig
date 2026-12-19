@@ -1,4 +1,8 @@
 use crate::config::{ColabCircuitBreaker, LocalModelConfig, SwarmConfig};
+use crate::dsv41_chat::{
+    Dsv41PromptOptions, Dsv41StreamParser, extract_dsv41_options, format_dsv41_fork_delta,
+    format_dsv41_prompt, format_dsv41_prompt_opens_think, format_dsv41_tail_messages,
+};
 use crate::glm_chat::{
     GlmPromptOptions, GlmStreamParser, append_glm5_generation_prompt, extract_glm_options,
     format_glm5_fork_delta, format_glm5_prompt, format_glm5_tail_messages,
@@ -205,6 +209,7 @@ pub struct TelemetrySnapshot {
     pub arch_name: String,
     pub is_glm5: bool,
     pub is_qwen4: bool,
+    pub is_deepseek41: bool,
     pub swapping_to: Option<String>,
     pub estats: EngineStats,
     pub kv_pages_used: usize,
@@ -229,6 +234,7 @@ impl TelemetrySnapshot {
             arch_name: eng.arch_name().to_owned(),
             is_glm5: eng.is_glm5(),
             is_qwen4: eng.is_qwen4(),
+            is_deepseek41: eng.is_deepseek41(),
             swapping_to,
             estats,
             kv_pages_used: eng.used_pages(),
@@ -248,6 +254,7 @@ pub fn build_engine_config_for_model(base: &EngineConfig, m: &LocalModelConfig) 
         cfg.model_shards = m.shards.iter().map(PathBuf::from).collect();
     }
     cfg.mtp_path = m.mtp_path.as_ref().map(PathBuf::from);
+    cfg.engram_path = m.engram_path.as_ref().map(PathBuf::from);
     cfg.expert_rank_path = m.expert_rank_path.as_ref().map(PathBuf::from);
     if let Some(kv) = m.kv_pages {
         cfg.kv_pages = kv;
@@ -260,6 +267,9 @@ pub fn build_engine_config_for_model(base: &EngineConfig, m: &LocalModelConfig) 
     {
         cfg.spec_k = sk;
         cfg.enable_mtp = sk > 0;
+    }
+    if let Some(smp) = m.spec_min_p {
+        cfg.spec_min_p = smp;
     }
     cfg
 }
@@ -285,6 +295,10 @@ enum PromptInput {
     RichGlm {
         messages: Vec<Value>,
         opts: GlmPromptOptions,
+    },
+    RichDsv41 {
+        messages: Vec<Value>,
+        opts: Dsv41PromptOptions,
     },
 }
 
@@ -442,9 +456,16 @@ pub struct TrackedTranscript {
     pub repeat_streak: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamParserKind {
+    Qwen,
+    Glm,
+    Dsv41,
+}
+
 #[derive(Clone)]
 struct TranscriptTurnMeta {
-    is_glm5: bool,
+    parser_kind: StreamParserKind,
     prompt_opens_think: bool,
     tools: Vec<Value>,
     tools_hash: u64,
@@ -556,7 +577,7 @@ fn record_completed_transcript(
         return;
     }
     let parsed = ActiveStreamParser::parse_full(
-        meta.is_glm5,
+        meta.parser_kind,
         full_text,
         meta.prompt_opens_think,
         &meta.tools,
@@ -762,9 +783,36 @@ fn build_prompt_ids_and_cache(
             _ => false,
         }
     };
+    let session_open_turn_dsv41 = |sess_tokens: &[u32]| -> bool {
+        let asst = tok.token_id("<｜Assistant｜>");
+        let eos = tok.token_id("<｜end▁of▁sentence｜>");
+        let last_asst = asst.and_then(|id| sess_tokens.iter().rposition(|&t| t == id));
+        let last_eos = eos.and_then(|id| sess_tokens.iter().rposition(|&t| t == id));
+        match (last_asst, last_eos) {
+            (Some(a), Some(e)) => a > e,
+            (Some(_), None) => true,
+            _ => false,
+        }
+    };
 
     match prompt {
         PromptInput::Legacy(messages) => {
+            if eng.is_deepseek41() {
+                let full_formatted =
+                    airig_gguf::format_deepseek41_chat_prompt(messages, add_gen, true, 50);
+                let full_ids = tok.encode(&full_formatted, true);
+                if !reset
+                    && let Some(sess_tokens) = eng.session_tokens(session_id)
+                    && !sess_tokens.is_empty()
+                    && full_ids.len() > sess_tokens.len()
+                    && full_ids.starts_with(sess_tokens)
+                {
+                    let cached = sess_tokens.len();
+                    return (full_ids[cached..].to_vec(), full_ids.len(), cached, false);
+                }
+                let total = full_ids.len();
+                return (full_ids, total, 0, true);
+            }
             if eng.is_glm5() {
                 let msgs_val: Vec<Value> = messages
                     .iter()
@@ -1036,6 +1084,76 @@ fn build_prompt_ids_and_cache(
             let total = full_ids.len();
             (full_ids, total, 0, true)
         }
+        PromptInput::RichDsv41 { messages, opts } => {
+            let full_formatted = format_dsv41_prompt(messages, opts, add_gen);
+            let full_ids = tok.encode(&full_formatted, true);
+            if !reset
+                && let Some(sess_tokens) = eng.session_tokens(session_id)
+                && !sess_tokens.is_empty()
+            {
+                if full_ids.len() > sess_tokens.len() && full_ids.starts_with(sess_tokens) {
+                    let cached = sess_tokens.len();
+                    return (full_ids[cached..].to_vec(), full_ids.len(), cached, false);
+                }
+                for alt_budget in [50u32, 75, 15, 65, 100, 20, 10, 25, 85] {
+                    if alt_budget == opts.reasoning_budget {
+                        continue;
+                    }
+                    let sys_opts = Dsv41PromptOptions {
+                        reasoning_budget: alt_budget,
+                        ..opts.clone()
+                    };
+                    let alt_formatted = format_dsv41_prompt(messages, &sys_opts, add_gen);
+                    let alt_ids = tok.encode(&alt_formatted, true);
+                    if alt_ids.len() > sess_tokens.len() && alt_ids.starts_with(sess_tokens) {
+                        let cached = sess_tokens.len();
+                        let delta = alt_ids[cached..].to_vec();
+                        return (delta, alt_ids.len(), cached, false);
+                    }
+                }
+                if did_fork && messages.len() == 1 {
+                    let mut formatted = format_dsv41_fork_delta(messages, opts, add_gen);
+                    if session_open_turn_dsv41(sess_tokens) {
+                        formatted = format!("<｜end▁of▁sentence｜>{formatted}");
+                    }
+                    let delta = tok.encode(&formatted, true);
+                    let delta_len = delta.len();
+                    let cached = sess_tokens.len();
+                    return (delta, cached + delta_len, cached, false);
+                }
+                if (!opts.drop_thinking || !opts.tools.is_empty())
+                    && let Some(rec) = transcript_tracker.get(session_id)
+                    && sess_tokens.len() == rec.token_len
+                    && fnv1a_tokens(sess_tokens) == rec.token_hash
+                    && canonical_tools_digest(&opts.tools) == rec.tools_hash
+                    && messages.len() > rec.msg_digests.len()
+                    && messages[..rec.msg_digests.len()]
+                        .iter()
+                        .zip(&rec.msg_digests)
+                        .all(|(m, &d)| canonical_message_digest(m) == d)
+                {
+                    let prev_asst = rec
+                        .msg_digests
+                        .len()
+                        .checked_sub(1)
+                        .and_then(|idx| messages.get(idx));
+                    let tail = &messages[rec.msg_digests.len()..];
+                    let mut formatted =
+                        format_dsv41_tail_messages(prev_asst, tail, opts, add_gen);
+                    if session_open_turn_dsv41(sess_tokens) {
+                        formatted = format!("<｜end▁of▁sentence｜>{formatted}");
+                    }
+                    let delta = tok.encode(&formatted, true);
+                    if !delta.is_empty() {
+                        let delta_len = delta.len();
+                        let cached = sess_tokens.len();
+                        return (delta, cached + delta_len, cached, false);
+                    }
+                }
+            }
+            let total = full_ids.len();
+            (full_ids, total, 0, true)
+        }
     }
 }
 
@@ -1251,6 +1369,10 @@ fn detect_syscache_prefix(eng: &EngineBackend, full_ids: &[u32]) -> Option<(Stri
     let sys_len = if eng.is_glm5() {
         let user_tok = tok.token_id("<|user|>")?;
         full_ids.iter().position(|&t| t == user_tok)?
+    } else if eng.is_deepseek41() {
+        // DeepSeek-V4.1 uses its native 128-token NVMe Radix Block KV Cache
+        // across arbitrary shared prefixes instead of reserving a second CoW slot.
+        return None;
     } else {
         let sys_hdr = tok.encode("<|im_start|>system\n", true);
         if sys_hdr.is_empty() || !full_ids.starts_with(&sys_hdr) {
@@ -1608,7 +1730,7 @@ fn admit_chat_batch(
             PromptInput::RichQwen { messages, opts } => {
                 let meta = (!c.ephemeral && c.sampling.max_tokens > 0).then(|| {
                     TranscriptTurnMeta {
-                        is_glm5: false,
+                        parser_kind: StreamParserKind::Qwen,
                         prompt_opens_think: opts.enable_thinking,
                         tools: opts.tools.clone(),
                         tools_hash: canonical_tools_digest(&opts.tools),
@@ -1620,7 +1742,7 @@ fn admit_chat_batch(
             PromptInput::RichGlm { messages, opts } => {
                 let meta = (!c.ephemeral && c.sampling.max_tokens > 0).then(|| {
                     TranscriptTurnMeta {
-                        is_glm5: true,
+                        parser_kind: StreamParserKind::Glm,
                         prompt_opens_think: opts.enable_thinking,
                         tools: opts.tools.clone(),
                         tools_hash: canonical_tools_digest(&opts.tools),
@@ -1629,8 +1751,21 @@ fn admit_chat_batch(
                 });
                 (true, opts.enable_thinking, meta)
             }
+            PromptInput::RichDsv41 { messages, opts } => {
+                let opens_think = format_dsv41_prompt_opens_think(messages, opts);
+                let meta = (!c.ephemeral && c.sampling.max_tokens > 0).then(|| {
+                    TranscriptTurnMeta {
+                        parser_kind: StreamParserKind::Dsv41,
+                        prompt_opens_think: opens_think,
+                        tools: opts.tools.clone(),
+                        tools_hash: canonical_tools_digest(&opts.tools),
+                        input_msg_digests: messages.iter().map(canonical_message_digest).collect(),
+                    }
+                });
+                (true, opens_think, meta)
+            }
             PromptInput::Legacy(_) => {
-                let structured = eng.is_glm5() || eng.is_qwen4();
+                let structured = eng.is_glm5() || eng.is_qwen4() || eng.is_deepseek41();
                 (structured, structured, None)
             }
         };
@@ -1769,6 +1904,7 @@ fn admit_chat_batch(
                 Some(&p.cancel),
             ) {
                 Ok((first_tok, prefill_ms)) => {
+                    p.cached_tokens += eng.last_radix_disk_hit_tokens();
                     if is_request_cancelled(&p.cancel, &p.event_tx) {
                         rollback_or_release_aborted(
                             eng,
@@ -2459,7 +2595,7 @@ fn engine_worker_loop(
         match step_res {
             Ok(outputs) => {
                 let end_think_tok = eng.tokenizer().token_id("</think>");
-                let close_think_ids = if eng.is_qwen4() {
+                let close_think_ids = if eng.is_qwen4() || eng.is_deepseek41() {
                     eng.tokenizer().encode("</think>", true)
                 } else if eng.is_glm5() {
                     eng.tokenizer().encode("\n</think>", true)
@@ -3258,14 +3394,21 @@ fn airig_stats_json(session_id: &str, stats: &GenerationStats) -> Value {
 enum ActiveStreamParser {
     Qwen(QwenStreamParser),
     Glm(GlmStreamParser),
+    Dsv41(Dsv41StreamParser),
 }
 
 impl ActiveStreamParser {
-    fn new(is_glm5: bool, prompt_opens_think: bool, tools: &[Value], seed: u64) -> Self {
-        if is_glm5 {
-            Self::Glm(GlmStreamParser::new(prompt_opens_think, tools, seed))
-        } else {
-            Self::Qwen(QwenStreamParser::new(prompt_opens_think, tools, seed))
+    fn new(kind: StreamParserKind, prompt_opens_think: bool, tools: &[Value], seed: u64) -> Self {
+        match kind {
+            StreamParserKind::Qwen => {
+                Self::Qwen(QwenStreamParser::new(prompt_opens_think, tools, seed))
+            }
+            StreamParserKind::Glm => {
+                Self::Glm(GlmStreamParser::new(prompt_opens_think, tools, seed))
+            }
+            StreamParserKind::Dsv41 => {
+                Self::Dsv41(Dsv41StreamParser::new(prompt_opens_think, tools, seed))
+            }
         }
     }
 
@@ -3273,6 +3416,7 @@ impl ActiveStreamParser {
         match self {
             Self::Qwen(p) => p.push(delta),
             Self::Glm(p) => p.push(delta),
+            Self::Dsv41(p) => p.push(delta),
         }
     }
 
@@ -3280,6 +3424,7 @@ impl ActiveStreamParser {
         match self {
             Self::Qwen(p) => p.finish(),
             Self::Glm(p) => p.finish(),
+            Self::Dsv41(p) => p.finish(),
         }
     }
 
@@ -3287,20 +3432,27 @@ impl ActiveStreamParser {
         match self {
             Self::Qwen(p) => p.tool_call_count(),
             Self::Glm(p) => p.tool_call_count(),
+            Self::Dsv41(p) => p.tool_call_count(),
         }
     }
 
     fn parse_full(
-        is_glm5: bool,
+        kind: StreamParserKind,
         raw: &str,
         prompt_opens_think: bool,
         tools: &[Value],
         seed: u64,
     ) -> ParsedFullOutput {
-        if is_glm5 {
-            GlmStreamParser::parse_full(raw, prompt_opens_think, tools, seed)
-        } else {
-            QwenStreamParser::parse_full(raw, prompt_opens_think, tools, seed)
+        match kind {
+            StreamParserKind::Qwen => {
+                QwenStreamParser::parse_full(raw, prompt_opens_think, tools, seed)
+            }
+            StreamParserKind::Glm => {
+                GlmStreamParser::parse_full(raw, prompt_opens_think, tools, seed)
+            }
+            StreamParserKind::Dsv41 => {
+                Dsv41StreamParser::parse_full(raw, prompt_opens_think, tools, seed)
+            }
         }
     }
 }
@@ -3363,6 +3515,7 @@ async fn handle_chat_completions(
     };
     let is_glm5 = snap.is_glm5;
     let is_qwen4 = snap.is_qwen4;
+    let is_deepseek41 = snap.is_deepseek41;
     let model = match raw_model_opt {
         Some(m) if !is_generic_model_alias(m) => m.to_owned(),
         _ => snap.loaded_model.clone(),
@@ -3387,12 +3540,32 @@ async fn handle_chat_completions(
         .cloned()
         .unwrap_or_default();
 
+    let parser_kind = if is_glm5 {
+        StreamParserKind::Glm
+    } else if is_deepseek41 {
+        StreamParserKind::Dsv41
+    } else {
+        StreamParserKind::Qwen
+    };
     let (prompt, prompt_opens_think, tools_for_parser, rich_mode) = if is_glm5 {
         let opts = extract_glm_options(&req, grammar.is_some());
         let opens_think = opts.enable_thinking;
         let tools = opts.tools.clone();
         (
             PromptInput::RichGlm {
+                messages: msgs_val,
+                opts,
+            },
+            opens_think,
+            tools,
+            true,
+        )
+    } else if is_deepseek41 {
+        let opts = extract_dsv41_options(&req, grammar.is_some());
+        let opens_think = format_dsv41_prompt_opens_think(&msgs_val, &opts);
+        let tools = opts.tools.clone();
+        (
+            PromptInput::RichDsv41 {
                 messages: msgs_val,
                 opts,
             },
@@ -3530,11 +3703,34 @@ async fn handle_chat_completions(
         .or_else(|| req.pointer("/extra_body/thinking_budget_tokens"))
         .or_else(|| req.pointer("/extra_body/thinking_budget"))
         .and_then(|v| v.as_i64());
-    let thinking_budget = match raw_thinking_budget {
+    let mut thinking_budget = match raw_thinking_budget {
         Some(0) if prompt_opens_think => 1,
         Some(n) if n > 0 => n as usize,
         _ => 0,
     };
+    if is_deepseek41 && prompt_opens_think {
+        let raw_eff = req
+            .get("reasoning_effort")
+            .or_else(|| req.pointer("/reasoning/effort"))
+            .or_else(|| req.pointer("/extra_body/reasoning_effort"))
+            .or_else(|| req.pointer("/chat_template_kwargs/reasoning_effort"))
+            .or_else(|| req.pointer("/extra_body/chat_template_kwargs/reasoning_effort"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let dsv_cap = match raw_eff.as_deref() {
+            Some("minimal") => Some(128usize),
+            Some("low") => Some(256usize),
+            Some("medium") => Some(640usize),
+            _ => None,
+        };
+        if let Some(cap) = dsv_cap {
+            thinking_budget = if thinking_budget == 0 {
+                cap
+            } else {
+                thinking_budget.min(cap)
+            };
+        }
+    }
 
     let spec_k_override = req
         .get("spec_k")
@@ -3595,7 +3791,7 @@ async fn handle_chat_completions(
         let mut headers_sent = false;
         let mut role_sent = false;
         let mut parser = rich_mode.then(|| {
-            ActiveStreamParser::new(is_glm5, prompt_opens_think, &tools_for_parser, req_seq)
+            ActiveStreamParser::new(parser_kind, prompt_opens_think, &tools_for_parser, req_seq)
         });
 
         let write_sse_delta = |delta_obj: Value| -> String {
@@ -3807,7 +4003,7 @@ async fn handle_chat_completions(
 
                     let (message_val, finish_reason) = if rich_mode {
                         let parsed = ActiveStreamParser::parse_full(
-                            is_glm5,
+                            parser_kind,
                             &full_text,
                             prompt_opens_think,
                             &tools_for_parser,
@@ -4034,6 +4230,8 @@ async fn handle_anthropic_messages(
                     .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
                 let visible_text = if snap.is_glm5 {
                     GlmStreamParser::parse_full(&full_text, true, &[], 0).content
+                } else if snap.is_deepseek41 {
+                    Dsv41StreamParser::parse_full(&full_text, true, &[], 0).content
                 } else if snap.is_qwen4 {
                     QwenStreamParser::parse_full(&full_text, true, &[], 0).content
                 } else {

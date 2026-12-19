@@ -1,3 +1,7 @@
+use airig_router::dsv41_chat::{
+    Dsv41PromptOptions, Dsv41StreamParser, extract_dsv41_options, format_dsv41_prompt,
+    format_dsv41_tail_messages,
+};
 use airig_router::glm_chat::{
     GlmPromptOptions, GlmStreamParser, extract_glm_options, format_glm5_fork_delta,
     format_glm5_prompt, format_glm5_tail_messages,
@@ -22,9 +26,9 @@ fn test_nodes_toml_and_colab_circuit_breaker() {
     assert_eq!(cfg.gateway.max_concurrent_prefill, 1);
     assert_eq!(
         cfg.gateway.default_model,
-        "qwen4-35b-a3b-abliterated-q5_k_xl"
+        "deepseek-v4.1-flash-1214-arex-iq2"
     );
-    assert_eq!(cfg.models.len(), 3);
+    assert_eq!(cfg.models.len(), 5);
     let q4 = cfg
         .find_local_model("qwen4-35b-a3b")
         .expect("resolve qwen4 alias");
@@ -45,6 +49,20 @@ fn test_nodes_toml_and_colab_circuit_breaker() {
         .expect("resolve glm5 alias");
     assert_eq!(glm.id, "huihui-glm-5.3-flash-abliterated-iq2");
     assert_eq!(glm.shards.len(), 2);
+    let dsv = cfg
+        .find_local_model("dsv41")
+        .expect("resolve dsv41 alias");
+    assert_eq!(dsv.id, "deepseek-v4.1-flash-1214-arex-iq2");
+    assert_eq!(dsv.shards.len(), 4);
+    assert_eq!(dsv.spec_k, Some(4));
+    assert_eq!(dsv.spec_min_p, Some(0.30));
+    assert_eq!(dsv.kv_pages, Some(16384));
+    assert_eq!(dsv.recr_slots, Some(1));
+    let dsv_xl = cfg
+        .find_local_model("dsv41-xl")
+        .expect("resolve dsv41-xl alias");
+    assert_eq!(dsv_xl.id, "deepseek-v4.1-flash-1214-ud-q2_k_xl");
+    assert_eq!(dsv_xl.shards.len(), 6);
     assert_eq!(cfg.nodes.len(), 5);
     assert!(cfg.nodes[0].enabled);
     assert_eq!(cfg.nodes[0].id, "local-r9700-0");
@@ -789,4 +807,207 @@ fn test_qwen_parser_normalizes_codemode_tools_prefix() {
     assert_eq!(parsed.tool_calls[1].name, "tools.unknown_fn");
     assert_eq!(parsed.tool_calls[2].name, "codemode");
     assert_eq!(parsed.tool_calls[3].name, "tools.literal");
+}
+
+#[test]
+fn test_dsv41_prompt_tools_reordering_and_tail_prefix_exactness() {
+    let tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "limit": {"type": "integer"}
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"}
+                    }
+                }
+            }
+        }),
+    ];
+    let opts = Dsv41PromptOptions {
+        tools,
+        enable_thinking: true,
+        reasoning_budget: 75,
+        drop_thinking: true,
+    };
+
+    let prefix_msgs = vec![
+        json!({"role": "system", "content": "Be concise."}),
+        json!({"role": "user", "content": "Check files"}),
+        json!({
+            "role": "assistant",
+            "reasoning_content": "Need both read and bash.",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"Cargo.toml\",\"limit\":10}"}},
+                {"id": "call_2", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"ls -la\"}"}}
+            ]
+        }),
+    ];
+
+    // Send tool results in reversed order (call_2 then call_1) + trailing user turn.
+    let tail_msgs = vec![
+        json!({"role": "tool", "tool_call_id": "call_2", "content": "target\ncrates"}),
+        json!({"role": "tool", "tool_call_id": "call_1", "content": "[workspace]"}),
+        json!({"role": "user", "content": "Summarize"}),
+    ];
+
+    let mut full_msgs = prefix_msgs.clone();
+    full_msgs.extend(tail_msgs.clone());
+
+    let prefix_rendered = format_dsv41_prompt(&prefix_msgs, &opts, false);
+    let full_rendered = format_dsv41_prompt(&full_msgs, &opts, true);
+    let tail_rendered =
+        format_dsv41_tail_messages(prefix_msgs.last(), &tail_msgs, &opts, true);
+
+    assert!(full_rendered.contains("## Tools"));
+    assert!(full_rendered.contains("<｜DSML｜ calls>"));
+    assert!(full_rendered.contains("<｜DSML｜ invoke name=\"read\">"));
+    assert!(full_rendered.contains("<｜DSML｜ parameter name=\"limit\" string=\"false\">10</｜DSML｜ parameter>"));
+    // Tool results reordered to call_1 then call_2 inside <｜User｜>
+    let pos1 = full_rendered.find("<tool_result>[workspace]</tool_result>").unwrap();
+    let pos2 = full_rendered.find("<tool_result>target\ncrates</tool_result>").unwrap();
+    assert!(pos1 < pos2, "expected call_1 tool_result before call_2");
+    assert_eq!(format!("{prefix_rendered}{tail_rendered}"), full_rendered);
+}
+
+#[test]
+fn test_dsv41_stream_parser_chunked_dsml_and_digest_parity() {
+    let tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "edit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "old_text": {"type": "string"},
+                        "line": {"type": "integer"},
+                        "dry_run": {"type": "boolean"}
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "meta": {"type": "object"}
+                    }
+                }
+            }
+        }),
+    ];
+
+    let raw = concat!(
+        "Let me reason step by step.</think>\n\n",
+        "Checking code.\n\n",
+        "<｜DSML｜ calls>\n",
+        "<｜DSML｜ invoke name=\"edit\">\n",
+        "<｜DSML｜ parameter name=\"path\" string=\"true\">src/main.rs</｜DSML｜ parameter>\n",
+        "<｜DSML｜ parameter name=\"old_text\" string=\"true\">\nfn main() {\n    println!(\"hi\");\n}\n</｜DSML｜ parameter>\n",
+        "<｜DSML｜ parameter name=\"line\" string=\"false\">42</｜DSML｜ parameter>\n",
+        "<｜DSML｜ parameter name=\"dry_run\" string=\"false\">true</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n",
+        "<｜DSML｜ invoke name=\"tools.write\">\n",
+        "<｜DSML｜ parameter name=\"path\" string=\"true\">out.json</｜DSML｜ parameter>\n",
+        "<｜DSML｜ parameter name=\"meta\" string=\"false\">{\"ok\": true, \"n\": 2}</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n",
+        "</｜DSML｜ calls>\n"
+    );
+
+    let mut parser = Dsv41StreamParser::new(true, &tools, 99);
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    for ch in raw.chars() {
+        let mut s = [0u8; 4];
+        let slice = ch.encode_utf8(&mut s);
+        for d in parser.push(slice) {
+            match d {
+                ParsedDelta::Reasoning(r) => reasoning.push_str(&r),
+                ParsedDelta::Content(c) => content.push_str(&c),
+                ParsedDelta::ToolCall(tc) => tool_calls.push(tc),
+            }
+        }
+    }
+    for d in parser.finish() {
+        match d {
+            ParsedDelta::Reasoning(r) => reasoning.push_str(&r),
+            ParsedDelta::Content(c) => content.push_str(&c),
+            ParsedDelta::ToolCall(tc) => tool_calls.push(tc),
+        }
+    }
+
+    assert_eq!(reasoning, "Let me reason step by step.");
+    assert_eq!(content, "Checking code.");
+    assert_eq!(tool_calls.len(), 2);
+    assert_eq!(tool_calls[0].name, "edit");
+    assert_eq!(tool_calls[1].name, "write");
+
+    let args0: serde_json::Value = serde_json::from_str(&tool_calls[0].arguments).unwrap();
+    assert_eq!(args0["path"], json!("src/main.rs"));
+    assert_eq!(
+        args0["old_text"],
+        json!("\nfn main() {\n    println!(\"hi\");\n}\n")
+    );
+    assert_eq!(args0["line"], json!(42));
+    assert_eq!(args0["dry_run"], json!(true));
+
+    let args1: serde_json::Value = serde_json::from_str(&tool_calls[1].arguments).unwrap();
+    assert_eq!(args1["path"], json!("out.json"));
+    assert_eq!(args1["meta"], json!({"ok": true, "n": 2}));
+
+    let parsed_full = Dsv41StreamParser::parse_full(raw, true, &tools, 99);
+    let replayed = json!({
+        "role": "assistant",
+        "content": parsed_full.content,
+        "tool_calls": [
+            {"id": "call_99_0", "type": "function", "function": {"name": "edit", "arguments": tool_calls[0].arguments}},
+            {"id": "call_99_1", "type": "function", "function": {"name": "write", "arguments": tool_calls[1].arguments}}
+        ]
+    });
+    assert_eq!(
+        canonical_assistant_output_digest(&parsed_full),
+        canonical_message_digest(&replayed)
+    );
+}
+
+#[test]
+fn test_dsv41_effort_budget_mapping() {
+    for (effort, expected) in [
+        ("minimal", 15),
+        ("low", 50),
+        ("medium", 65),
+        ("high", 75),
+        ("max", 100),
+    ] {
+        let req = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": effort,
+        });
+        let opts = extract_dsv41_options(&req, false);
+        assert!(opts.enable_thinking, "effort={effort}");
+        assert_eq!(opts.reasoning_budget, expected, "effort={effort}");
+    }
 }

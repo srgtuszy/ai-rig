@@ -1,6 +1,6 @@
 use crate::common::{
-    GpuTensor, ModelError, QsaIndexerWeights, ReapLayerProfile, build_think_token_mask,
-    run_hc_mix_opt, run_hc_mix_opt_host_cur, run_shared_expert,
+    GpuTensor, HybridTensor, ModelError, QsaIndexerWeights, ReapLayerProfile, ScreenedLmHead,
+    build_think_token_mask, run_hc_mix_opt, run_hc_mix_opt_host_cur, run_shared_expert,
 };
 use crate::lora::GpuLoraRegistry;
 use crate::mtp::{MtpDraftEngine, MtpKvWorkBufs, assert_valid_kv_meta, reserve_meta_offset};
@@ -28,6 +28,7 @@ use std::time::Instant;
 pub struct EngineConfig {
     pub model_shards: Vec<PathBuf>,
     pub mtp_path: Option<PathBuf>,
+    pub engram_path: Option<PathBuf>,
     pub expert_rank_path: Option<PathBuf>,
     pub adapter_path: Option<PathBuf>,
     pub device_id: i32,
@@ -51,6 +52,11 @@ impl Default for EngineConfig {
         Self {
             model_shards,
             mtp_path,
+            engram_path: std::env::var("AIRIG_ENGRAM_PATH")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
             expert_rank_path: rank,
             adapter_path: None,
             device_id: 0,
@@ -791,8 +797,9 @@ pub struct Qwen4ExpEngine {
     d2h_ev: HipEvent,
     pub kernels: HipKernels,
     pub state_pool: SwarmStatePool,
-    tok_embd: GpuTensor,
-    output: GpuTensor,
+    tok_embd: HybridTensor,
+    output: HybridTensor,
+    screened_head: Option<ScreenedLmHead>,
     output_hc_norm: GpuTensor,
     output_hc_down: GpuTensor,
     output_hc_up: GpuTensor,
@@ -812,6 +819,8 @@ pub struct Qwen4ExpEngine {
     pub lora: GpuLoraRegistry,
     host_pinned: bool,
     scratch_prewarmed: bool,
+    session_gen_toks: std::collections::HashMap<String, usize>,
+    allow_decode_promo: bool,
     stats: EngineStats,
 }
 
@@ -831,18 +840,22 @@ impl Qwen4ExpEngine {
         let dev_info = hip.info()?;
         let mut staging = PinnedHostBuffer::<u8>::alloc(448 * 1024 * 1024)?;
 
-        // 1. Upload 100% of dense trunk tensors into R9700 VRAM.
-        let tok_embd = GpuTensor::upload_staged(&gguf.req_tensor("token_embd.weight")?, &mut staging, &stream)?;
-        let output = GpuTensor::upload_staged(&gguf.req_tensor("output.weight")?, &mut staging, &stream)?;
+        // 1. Load `tok_embd` & `output` in host-pinned UVA initially and pack compact 2-bit RDNA4 `ScreenedLmHead` (`~161 MiB`)
+        //    in GDDR6 VRAM so maximum VRAM goes to permanent GPU MoE experts; promote `output` & `tok_embd` to VRAM post-MoE
+        //    whenever 100% of routed experts fit on GPU.
+        let mut tok_embd = HybridTensor::load_host_pinned(&gguf.req_tensor("token_embd.weight")?)?;
+        let mut output = HybridTensor::load_host_pinned(&gguf.req_tensor("output.weight")?)?;
+        let screened_head = ScreenedLmHead::build(&kernels, &stream, &output)?;
         let output_hc_norm = GpuTensor::upload_staged(&gguf.req_tensor("output_hc_norm.weight")?, &mut staging, &stream)?;
         let output_hc_down = GpuTensor::upload_staged(&gguf.req_tensor("output_hc_down.weight")?, &mut staging, &stream)?;
         let output_hc_up = GpuTensor::upload_staged(&gguf.req_tensor("output_hc_up.weight")?, &mut staging, &stream)?;
 
-        let mut dense_bytes = tok_embd.buf.byte_len()
-            + output.buf.byte_len()
+        let mut dense_bytes = tok_embd.vram_byte_len()
+            + output.vram_byte_len()
             + output_hc_norm.buf.byte_len()
             + output_hc_down.buf.byte_len()
-            + output_hc_up.buf.byte_len();
+            + output_hc_up.buf.byte_len()
+            + screened_head.as_ref().map_or(0, |s| s.vram_byte_len());
 
         let qsa_supported = cfg.enable_qsa
             && hp.indexer_n_head > 0
@@ -1131,13 +1144,10 @@ impl Qwen4ExpEngine {
                     .tensor(&format!("blk.{mtp_il}.nextn.eh_proj.weight"))
                     .is_some()
             {
-                let out_tref = gguf.req_tensor("output.weight")?;
                 Some(MtpDraftEngine::load_embedded(
                     &gguf,
                     mtp_il,
                     &hp,
-                    &out_tref,
-                    &vocab_bytes,
                     &mut staging,
                     &stream,
                     cfg.kv_pages,
@@ -1155,12 +1165,9 @@ impl Qwen4ExpEngine {
                         .is_some_and(|t| t.desc.ne0() == hp.n_embd);
                 drop(mtp_probe);
                 if compat {
-                    let out_tref = gguf.req_tensor("output.weight")?;
                     Some(MtpDraftEngine::load(
                         mtp_p,
                         &hp,
-                        &out_tref,
-                        &vocab_bytes,
                         &mut staging,
                         &stream,
                         cfg.kv_pages,
@@ -1348,6 +1355,16 @@ impl Qwen4ExpEngine {
             });
         }
         stream.synchronize()?;
+        if moe_gpu_experts == total_routed_exps {
+            let free_post_moe = hip.info()?.free_vram_bytes;
+            if free_post_moe.saturating_sub(safety_bytes) >= output.byte_len() + (64 << 20) {
+                dense_bytes += output.promote_to_device(&stream)?;
+            }
+            let free_post_out = hip.info()?.free_vram_bytes;
+            if free_post_out.saturating_sub(safety_bytes) >= tok_embd.byte_len() + (64 << 20) {
+                dense_bytes += tok_embd.promote_to_device(&stream)?;
+            }
+        }
 
         // 4. Sequentially pre-warm cold non-GPU CPU experts (`!selected_flags[il][ex]`) into the
         // Linux page cache without allocating duplicate anonymous RAM.
@@ -1436,6 +1453,7 @@ impl Qwen4ExpEngine {
             state_pool,
             tok_embd,
             output,
+            screened_head,
             output_hc_norm,
             output_hc_down,
             output_hc_up,
@@ -1453,6 +1471,8 @@ impl Qwen4ExpEngine {
             lora,
             host_pinned: false,
             scratch_prewarmed: false,
+            session_gen_toks: std::collections::HashMap::new(),
+            allow_decode_promo: false,
             stats,
         })
     }
@@ -2203,6 +2223,11 @@ impl Qwen4ExpEngine {
                     eps,
                 )?;
 
+                let layer_all_gpu = self.calib_stats.is_none()
+                    && self.layers[il]
+                        .gpu_moe
+                        .as_ref()
+                        .is_some_and(|gm| gm.slot_to_exp.len() >= self.layers[il].ffn_gate_inp.ne1);
                 run_hc_mix_opt_host_cur(
                     k,
                     stream,
@@ -2221,14 +2246,19 @@ impl Qwen4ExpEngine {
                     nt_i,
                     eps,
                     true,
-                    if nt <= CPU_MOE_MAX_T {
+                    if !layer_all_gpu && nt <= CPU_MOE_MAX_T {
                         Some(&mut self.scratch.h_cur.as_mut_slice()[..nt * self.hp.n_embd])
                     } else {
                         None
                     },
                 )?;
             }
-            let cur_d2h_avail = nt > 256 && self.calib_stats.is_none();
+            let layer_all_gpu = self.calib_stats.is_none()
+                && self.layers[il]
+                    .gpu_moe
+                    .as_ref()
+                    .is_some_and(|gm| gm.slot_to_exp.len() >= self.layers[il].ffn_gate_inp.ne1);
+            let cur_d2h_avail = !layer_all_gpu && nt > 256 && self.calib_stats.is_none();
             if cur_d2h_avail {
                 self.cold_moe.cur_ready_ev.record(stream)?;
                 self.cold_moe
@@ -2259,6 +2289,7 @@ impl Qwen4ExpEngine {
                 &self.hp,
                 nt,
                 cur_d2h_avail,
+                self.allow_decode_promo,
                 &mut staging_cursor,
                 &mut self.stats.moe_lookups,
                 &mut self.stats.moe_hits,
@@ -2300,7 +2331,6 @@ impl Qwen4ExpEngine {
         let greedy_ids = if let Some(mode) = head_mode {
             self.eval_tail_output_head(nt, n_out, mode)?
         } else {
-            self.compute_tail_output_logits(nt, n_out)?;
             Vec::new()
         };
 
@@ -2336,6 +2366,9 @@ impl Qwen4ExpEngine {
             self.stream.synchronize()?;
             self.scratch.meta_cursor = 0;
             mtp_eng.reset_meta_cursor();
+        }
+        if head_mode.is_none() {
+            self.compute_tail_output_cur(nt, n_out)?;
         }
 
         Ok(greedy_ids)
@@ -3058,6 +3091,7 @@ impl Qwen4ExpEngine {
         hp: &Qwen4ExpHyperParams,
         nt: usize,
         cur_d2h_avail: bool,
+        allow_decode_promo: bool,
         staging_cursor: &mut usize,
         stat_lookups: &mut u64,
         stat_hits: &mut u64,
@@ -3105,6 +3139,7 @@ impl Qwen4ExpEngine {
         if let Some(gpu_moe) = &mut layer.gpu_moe {
             let max_buckets = gpu_moe.slot_to_exp.len().min(topk_len) as u32;
             let n_exp_u = layer_n_exp.min(512);
+            let all_gpu = calib.is_none() && gpu_moe.slot_to_exp.len() >= layer_n_exp;
 
             if small_cpu_path {
                 if fused_pack {
@@ -3119,14 +3154,18 @@ impl Qwen4ExpEngine {
                         scratch.bkt_assigns.as_mut_ptr(),
                         scratch.d_n_act.as_mut_ptr(),
                         scratch.d_miss.as_mut_ptr(),
-                        scratch.h_moe_xfer.as_mut_ptr(),
+                        if all_gpu {
+                            std::ptr::null_mut()
+                        } else {
+                            scratch.h_moe_xfer.as_mut_ptr()
+                        },
                         n_exp,
                         top_k,
                         nt_i,
                     )?;
                 } else {
                     // Regime B (17..=64 prefill): idempotently promote repeated prompt domain experts BEFORE MoE eval.
-                    if nt > 16 && calib.is_none() {
+                    if !all_gpu && nt > 16 && calib.is_none() {
                         scratch.top_idx.copy_slice_to_host(
                             0,
                             &mut scratch.h_top_idx.as_mut_slice()[..topk_len],
@@ -3194,16 +3233,20 @@ impl Qwen4ExpEngine {
                         topk_len as i32,
                         n_exp,
                     )?;
-                    k.moe_pack_meta_d2h(
-                        stream,
-                        scratch.d_miss.as_ptr(),
-                        scratch.top_idx.as_ptr(),
-                        scratch.top_wts.as_ptr(),
-                        scratch.h_moe_xfer.as_mut_ptr(),
-                        topk_len as i32,
-                    )?;
+                    if !all_gpu {
+                        k.moe_pack_meta_d2h(
+                            stream,
+                            scratch.d_miss.as_ptr(),
+                            scratch.top_idx.as_ptr(),
+                            scratch.top_wts.as_ptr(),
+                            scratch.h_moe_xfer.as_mut_ptr(),
+                            topk_len as i32,
+                        )?;
+                    }
                 }
-                d2h_ev.record(stream)?;
+                if !all_gpu {
+                    d2h_ev.record(stream)?;
+                }
 
                 k.moe_gate_up_bucketed(
                     stream,
@@ -3271,131 +3314,140 @@ impl Qwen4ExpEngine {
                     nt_i,
                 )?;
 
-                d2h_ev.synchronize()?;
+                if all_gpu {
+                    *stat_lookups += topk_len as u64;
+                    *stat_hits += topk_len as u64;
+                } else {
+                    d2h_ev.synchronize()?;
 
-                let h_u32 = scratch.h_moe_xfer.as_slice();
-                let miss_count = (h_u32[0] as i32).max(0) as usize;
-                let h_top_idx = unsafe {
-                    std::slice::from_raw_parts(h_u32[1..].as_ptr() as *const i32, topk_len)
-                };
-                let h_top_wts = unsafe {
-                    std::slice::from_raw_parts(
-                        h_u32[1 + topk_len..].as_ptr() as *const f32,
-                        topk_len,
-                    )
-                };
-                let h_cur = &scratch.h_cur.as_slice()[..cur_len];
-                if let Some(cal) = calib.as_deref_mut()
-                    && il < cal.counts.len()
-                {
-                    let tk_u = hp.expert_used_count.max(1);
-                    for (i, &ex_i) in h_top_idx.iter().enumerate() {
-                        if ex_i >= 0 && (ex_i as usize) < n_exp_u {
-                            let ex = ex_i as usize;
-                            let tok_i = i / tk_u;
-                            let w = h_top_wts[i] as f64;
-                            cal.counts[il][ex] += 1;
-                            if cal.think_mask.get(tok_i).copied().unwrap_or(false) {
-                                cal.think_weights[il][ex] += w;
-                            } else {
-                                cal.weights[il][ex] += w;
-                            }
-                        }
-                    }
-                }
-                if calib.is_none() {
-                    gpu_moe.cur_stamp += 1;
-                    let stamp = gpu_moe.cur_stamp;
-                    for &ex_i in h_top_idx {
-                        if ex_i >= 0 && (ex_i as usize) < n_exp_u {
-                            let slot = gpu_moe.exp_to_slot_host[ex_i as usize];
-                            if slot >= 0 {
-                                let s = slot as usize;
-                                if gpu_moe.slot_stamp[s] != stamp {
-                                    gpu_moe.slot_stamp[s] = stamp;
-                                    if gpu_moe.slot_ref[s] < 3 {
-                                        gpu_moe.slot_ref[s] += 1;
-                                    }
+                    let h_u32 = scratch.h_moe_xfer.as_slice();
+                    let miss_count = (h_u32[0] as i32).max(0) as usize;
+                    let h_top_idx = unsafe {
+                        std::slice::from_raw_parts(h_u32[1..].as_ptr() as *const i32, topk_len)
+                    };
+                    let h_top_wts = unsafe {
+                        std::slice::from_raw_parts(
+                            h_u32[1 + topk_len..].as_ptr() as *const f32,
+                            topk_len,
+                        )
+                    };
+                    let h_cur = &scratch.h_cur.as_slice()[..cur_len];
+                    if let Some(cal) = calib.as_deref_mut()
+                        && il < cal.counts.len()
+                    {
+                        let tk_u = hp.expert_used_count.max(1);
+                        for (i, &ex_i) in h_top_idx.iter().enumerate() {
+                            if ex_i >= 0 && (ex_i as usize) < n_exp_u {
+                                let ex = ex_i as usize;
+                                let tok_i = i / tk_u;
+                                let w = h_top_wts[i] as f64;
+                                cal.counts[il][ex] += 1;
+                                if cal.think_mask.get(tok_i).copied().unwrap_or(false) {
+                                    cal.think_weights[il][ex] += w;
+                                } else {
+                                    cal.weights[il][ex] += w;
                                 }
                             }
                         }
                     }
-                }
-                *stat_lookups += topk_len as u64;
-                *stat_hits += topk_len.saturating_sub(miss_count) as u64;
-
-                if miss_count > 0 {
-                    let cpu_moe = &layer.cpu_moe;
-                    let n_eval = moe_ffn_cpu_missed_ext(
-                        h_cur,
-                        h_top_idx,
-                        h_top_wts,
-                        &gpu_moe.exp_to_slot_host,
-                        nt,
-                        hp.expert_used_count,
-                        cpu_moe.qt_gate,
-                        cpu_moe.gate_slice(),
-                        cpu_moe.qt_up,
-                        cpu_moe.up_slice(),
-                        cpu_moe.qt_down,
-                        cpu_moe.down_slice(),
-                        hp.n_embd,
-                        hp.n_ff_exp,
-                        cpu_pool,
-                        &mut scratch.h_cpu_moe[il & 1].as_mut_slice()[..cur_len],
-                        None,
-                        None,
-                    );
-                    if n_eval > 0 {
-                        k.add(
-                            stream,
-                            scratch.moe_out.as_ptr(),
-                            scratch.h_cpu_moe[il & 1].as_ptr(),
-                            scratch.moe_out.as_mut_ptr(),
-                            cur_len as i32,
-                        )?;
-                    }
-
-                    // Adaptive decode-time MoE promotion (`nt <= 16`): promote recurring hot session
-                    // experts (e.g. `<think>`, `<tool_call>`, language-specific experts) into VRAM
-                    // once seen >= 3 times during decode so long interactive sessions converge to >90% hit rate.
-                    if nt <= 16 && calib.is_none() && gpu_moe.slot_to_exp.len() >= 64 {
-                        gpu_moe.decode_steps += 1;
-                        if (gpu_moe.decode_steps & 255) == 0 {
-                            for c in &mut gpu_moe.miss_hits {
-                                *c >>= 1;
-                            }
-                        }
-                        let mut step_seen = [0u64; 8];
-                        let mut promo: Vec<usize> = Vec::new();
+                    if calib.is_none() {
+                        gpu_moe.cur_stamp += 1;
+                        let stamp = gpu_moe.cur_stamp;
                         for &ex_i in h_top_idx {
                             if ex_i >= 0 && (ex_i as usize) < n_exp_u {
-                                let ex = ex_i as usize;
-                                if gpu_moe.exp_to_slot_host[ex] < 0 {
-                                    let w = ex >> 6;
-                                    let bit = 1u64 << (ex & 63);
-                                    if (step_seen[w] & bit) == 0 {
-                                        step_seen[w] |= bit;
-                                        let hits = gpu_moe.miss_hits[ex].saturating_add(1);
-                                        gpu_moe.miss_hits[ex] = hits;
-                                        if hits >= 4 && promo.len() < 2 {
-                                            gpu_moe.miss_hits[ex] = 0;
-                                            promo.push(ex);
+                                let slot = gpu_moe.exp_to_slot_host[ex_i as usize];
+                                if slot >= 0 {
+                                    let s = slot as usize;
+                                    if gpu_moe.slot_stamp[s] != stamp {
+                                        gpu_moe.slot_stamp[s] = stamp;
+                                        if gpu_moe.slot_ref[s] < 3 {
+                                            gpu_moe.slot_ref[s] += 1;
                                         }
                                     }
                                 }
                             }
                         }
-                        if !promo.is_empty() {
-                            cold_moe.sync_h2d()?;
-                            Self::page_missed_experts_cursor(
+                    }
+                    *stat_lookups += topk_len as u64;
+                    *stat_hits += topk_len.saturating_sub(miss_count) as u64;
+
+                    if miss_count > 0 {
+                        let cpu_moe = &layer.cpu_moe;
+                        let n_eval = moe_ffn_cpu_missed_ext(
+                            h_cur,
+                            h_top_idx,
+                            h_top_wts,
+                            &gpu_moe.exp_to_slot_host,
+                            nt,
+                            hp.expert_used_count,
+                            cpu_moe.qt_gate,
+                            cpu_moe.gate_slice(),
+                            cpu_moe.qt_up,
+                            cpu_moe.up_slice(),
+                            cpu_moe.qt_down,
+                            cpu_moe.down_slice(),
+                            hp.n_embd,
+                            hp.n_ff_exp,
+                            cpu_pool,
+                            &mut scratch.h_cpu_moe[il & 1].as_mut_slice()[..cur_len],
+                            None,
+                            None,
+                        );
+                        if n_eval > 0 {
+                            k.add(
                                 stream,
-                                gpu_moe,
-                                &layer.cpu_moe,
-                                staging,
-                                staging_cursor,
-                                &promo,
+                                scratch.moe_out.as_ptr(),
+                                scratch.h_cpu_moe[il & 1].as_ptr(),
+                                scratch.moe_out.as_mut_ptr(),
+                                cur_len as i32,
                             )?;
+                        }
+
+                        // Adaptive decode-time MoE promotion (`nt <= 16`): promote recurring hot session
+                        // experts (e.g. `<think>`, `<tool_call>`, language-specific experts) into VRAM
+                        // once seen >= 3 times during decode so long interactive sessions converge to >90% hit rate.
+                        if allow_decode_promo
+                            && nt <= 16
+                            && calib.is_none()
+                            && gpu_moe.slot_to_exp.len() >= 64
+                        {
+                            gpu_moe.decode_steps += 1;
+                            if (gpu_moe.decode_steps & 255) == 0 {
+                                for c in &mut gpu_moe.miss_hits {
+                                    *c >>= 1;
+                                }
+                            }
+                            let mut step_seen = [0u64; 8];
+                            let mut promo: Vec<usize> = Vec::new();
+                            for &ex_i in h_top_idx {
+                                if ex_i >= 0 && (ex_i as usize) < n_exp_u {
+                                    let ex = ex_i as usize;
+                                    if gpu_moe.exp_to_slot_host[ex] < 0 {
+                                        let w = ex >> 6;
+                                        let bit = 1u64 << (ex & 63);
+                                        if (step_seen[w] & bit) == 0 {
+                                            step_seen[w] |= bit;
+                                            let hits = gpu_moe.miss_hits[ex].saturating_add(1);
+                                            gpu_moe.miss_hits[ex] = hits;
+                                            if hits >= 4 && promo.len() < 2 {
+                                                gpu_moe.miss_hits[ex] = 0;
+                                                promo.push(ex);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !promo.is_empty() {
+                                cold_moe.sync_h2d()?;
+                                Self::page_missed_experts_cursor(
+                                    stream,
+                                    gpu_moe,
+                                    &layer.cpu_moe,
+                                    staging,
+                                    staging_cursor,
+                                    &promo,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -3409,7 +3461,7 @@ impl Qwen4ExpEngine {
                 let mut res_max_m = 0usize;
                 let mut missed_vec: Option<Vec<usize>> = None;
 
-                if nt <= 256 && calib.is_none() {
+                if !all_gpu && nt <= 256 && calib.is_none() {
                     scratch.top_idx.copy_slice_to_host(
                         0,
                         &mut scratch.h_top_idx.as_mut_slice()[..topk_len],
@@ -3931,9 +3983,9 @@ impl Qwen4ExpEngine {
         Ok(())
     }
 
-    /// Evaluate the final HC mixer and `output.weight` projection for the trailing `n_out` rows of `scratch.res_hc`,
-    /// writing raw vocabulary logits into `scratch.logits [0..n_out, vocab_size]`.
-    fn compute_tail_output_logits(&mut self, nt: usize, n_out: usize) -> Result<(), ModelError> {
+    /// Evaluate the final HC mixer for the trailing `n_out` rows of `scratch.res_hc`,
+    /// writing normalized embeddings `[n_out, n_embd]` into `scratch.cur`.
+    fn compute_tail_output_cur(&mut self, nt: usize, n_out: usize) -> Result<(), ModelError> {
         let k = &self.kernels;
         let stream = &self.stream;
         let n_embd = self.hp.n_embd as i32;
@@ -4028,36 +4080,16 @@ impl Qwen4ExpEngine {
                 n_out_i,
             )?;
         }
-
-        k.gemm_quant(
-            stream,
-            self.output.as_u8_ptr(),
-            self.scratch.cur.as_ptr(),
-            self.scratch.logits.as_mut_ptr(),
-            self.output.ne1 as i32,
-            self.output.ne0 as i32,
-            self.output.qt,
-            n_out_u,
-        )?;
-        if let Some(lp) = self.lora.active().and_then(|a| a.output_head.as_ref()) {
-            lp.apply(
-                k,
-                stream,
-                self.scratch.cur.as_ptr(),
-                self.scratch.logits.as_mut_ptr(),
-                n_out_i,
-            )?;
-        }
         Ok(())
     }
 
-    fn apply_penalties_packed(
+    fn upload_penalties_packed(
         &mut self,
-        rows: &[(usize, usize, usize, f32, f32, f32)],
+        rows: Vec<(usize, usize, usize, f32, f32, f32)>,
         total_pen: usize,
-    ) -> Result<(), ModelError> {
+    ) -> Result<Vec<(usize, usize, usize, f32, f32, f32)>, ModelError> {
         if total_pen == 0 || rows.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.scratch.d_pen_ids.copy_chunk_from_host(
             0,
@@ -4069,6 +4101,13 @@ impl Qwen4ExpEngine {
             &self.scratch.h_pen_cnts.as_slice()[..total_pen],
             &self.stream,
         )?;
+        Ok(rows)
+    }
+
+    fn apply_prepared_penalties(
+        &mut self,
+        rows: &[(usize, usize, usize, f32, f32, f32)],
+    ) -> Result<(), ModelError> {
         let vocab_sz = self.hp.vocab_size;
         for &(row_idx, pen_off, n_pen, rep_p, pres_p, freq_p) in rows {
             if n_pen > 0 {
@@ -4089,13 +4128,13 @@ impl Qwen4ExpEngine {
         Ok(())
     }
 
-    fn apply_single_row_penalties(
+    fn prepare_single_row_penalties(
         &mut self,
         row_idx: usize,
         params: &SamplingParams,
-    ) -> Result<(), ModelError> {
+    ) -> Result<Vec<(usize, usize, usize, f32, f32, f32)>, ModelError> {
         if !params.has_penalties() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let src = if params.penalty_tokens.len() > PENALTY_CAP_PER_ROW {
             &params.penalty_tokens[params.penalty_tokens.len() - PENALTY_CAP_PER_ROW..]
@@ -4111,7 +4150,7 @@ impl Qwen4ExpEngine {
                 h_cnts[i] = cnt;
             }
         }
-        let spec = [(
+        let spec = vec![(
             row_idx,
             0usize,
             n,
@@ -4119,13 +4158,13 @@ impl Qwen4ExpEngine {
             params.presence_penalty,
             params.frequency_penalty,
         )];
-        self.apply_penalties_packed(&spec, n)
+        self.upload_penalties_packed(spec, n)
     }
 
-    fn apply_batch_prefill_penalties(
+    fn prepare_batch_prefill_penalties(
         &mut self,
         reqs: &[BatchPrefillReq<'_>],
-    ) -> Result<(), ModelError> {
+    ) -> Result<Vec<(usize, usize, usize, f32, f32, f32)>, ModelError> {
         let mut specs: Vec<(usize, usize, usize, f32, f32, f32)> = Vec::with_capacity(reqs.len());
         let mut cursor = 0usize;
         {
@@ -4161,15 +4200,15 @@ impl Qwen4ExpEngine {
                 }
             }
         }
-        self.apply_penalties_packed(&specs, cursor)
+        self.upload_penalties_packed(specs, cursor)
     }
 
-    fn apply_swarm_penalties(
+    fn prepare_swarm_penalties(
         &mut self,
         items: &[SwarmStepItem<'_>],
         row_slices: &[(usize, usize)],
         drafts_per_item: &[Vec<u32>],
-    ) -> Result<(), ModelError> {
+    ) -> Result<Vec<(usize, usize, usize, f32, f32, f32)>, ModelError> {
         let mut specs: Vec<(usize, usize, usize, f32, f32, f32)> = Vec::new();
         let mut cursor = 0usize;
         {
@@ -4233,7 +4272,157 @@ impl Qwen4ExpEngine {
                 }
             }
         }
-        self.apply_penalties_packed(&specs, cursor)
+        self.upload_penalties_packed(specs, cursor)
+    }
+
+    fn extract_screened_head_outputs(
+        &mut self,
+        n_out: usize,
+        head_mode: HeadOutMode,
+        use_pen_logits: bool,
+    ) -> Result<Vec<u32>, ModelError> {
+        let sh = self.screened_head.as_ref().expect("screened_head checked");
+        let pen_ptr = if use_pen_logits {
+            self.scratch.logits.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let k = &self.kernels;
+        let stream = &self.stream;
+        let res = match head_mode {
+            HeadOutMode::FullLogits => unreachable!("FullLogits handled outside screened path"),
+            HeadOutMode::TopK(k_req) => {
+                let k_top = k_req.clamp(1, airig_hip::ops::TOPK_LOGITS_MAX_K);
+                k.head_topk_512(
+                    stream,
+                    sh.d_hot_rows.as_ptr(),
+                    sh.d_rescored.as_ptr(),
+                    pen_ptr,
+                    self.scratch.d_topk_ids.as_mut_ptr(),
+                    self.scratch.d_topk_vals.as_mut_ptr(),
+                    self.hp.vocab_size as i32,
+                    k_top as i32,
+                    n_out as i32,
+                )?;
+                self.scratch.d_topk_ids.copy_slice_to_host(
+                    0,
+                    &mut self.scratch.h_topk_ids.as_mut_slice()[..n_out * k_top],
+                    stream,
+                )?;
+                self.scratch.d_topk_vals.copy_slice_to_host(
+                    0,
+                    &mut self.scratch.h_topk_vals.as_mut_slice()[..n_out * k_top],
+                    stream,
+                )?;
+                stream.synchronize()?;
+                let ids_s = self.scratch.h_topk_ids.as_slice();
+                (0..n_out).map(|r| ids_s[r * k_top].max(0) as u32).collect()
+            }
+            HeadOutMode::Greedy => {
+                k.head_argmax_512(
+                    stream,
+                    sh.d_hot_rows.as_ptr(),
+                    sh.d_rescored.as_ptr(),
+                    pen_ptr,
+                    self.scratch.argmax_out.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    self.hp.vocab_size as i32,
+                    n_out as i32,
+                )?;
+                self.scratch.argmax_out.copy_slice_to_host(
+                    0,
+                    &mut self.scratch.h_argmax.as_mut_slice()[..n_out],
+                    stream,
+                )?;
+                stream.synchronize()?;
+                self.scratch.h_argmax.as_slice()[..n_out]
+                    .iter()
+                    .map(|&v| v as u32)
+                    .collect()
+            }
+        };
+        self.scratch.meta_cursor = 0;
+        if let Some(ref mut mtp_eng) = self.mtp {
+            mtp_eng.reset_meta_cursor();
+        }
+        Ok(res)
+    }
+
+    fn eval_cur_output_head(
+        &mut self,
+        n_out: usize,
+        head_mode: HeadOutMode,
+        pen_specs: &[(usize, usize, usize, f32, f32, f32)],
+    ) -> Result<Vec<u32>, ModelError> {
+        let can_screen = self.screened_head.is_some()
+            && n_out > 0
+            && n_out <= airig_hip::ops::HEAD_SCREEN_MAX_NT
+            && !matches!(head_mode, HeadOutMode::FullLogits)
+            && self
+                .lora
+                .active()
+                .and_then(|a| a.output_head.as_ref())
+                .is_none();
+        if can_screen {
+            let x_ptr = self.scratch.cur.as_ptr();
+            if let Some(ref mut sh) = self.screened_head {
+                sh.screen(
+                    &self.kernels,
+                    &self.stream,
+                    x_ptr,
+                    self.scratch.logits.as_mut_ptr(),
+                    n_out,
+                )?;
+            }
+            let has_pen = !pen_specs.is_empty();
+            if has_pen {
+                self.apply_prepared_penalties(pen_specs)?;
+            }
+            if let Some(ref mut sh) = self.screened_head {
+                let scatter = if has_pen {
+                    self.scratch.logits.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                };
+                sh.pick_and_rescore(
+                    &self.kernels,
+                    &self.stream,
+                    &self.output,
+                    x_ptr,
+                    self.scratch.logits.as_ptr(),
+                    scatter,
+                    n_out,
+                )?;
+            }
+            if has_pen {
+                self.apply_prepared_penalties(pen_specs)?;
+            }
+            self.extract_screened_head_outputs(n_out, head_mode, has_pen)
+        } else {
+            self.kernels.gemm_quant(
+                &self.stream,
+                self.output.as_u8_ptr(),
+                self.scratch.cur.as_ptr(),
+                self.scratch.logits.as_mut_ptr(),
+                self.output.ne1 as i32,
+                self.output.ne0 as i32,
+                self.output.qt,
+                n_out as u32,
+            )?;
+            if let Some(lp) = self.lora.active().and_then(|a| a.output_head.as_ref()) {
+                lp.apply(
+                    &self.kernels,
+                    &self.stream,
+                    self.scratch.cur.as_ptr(),
+                    self.scratch.logits.as_mut_ptr(),
+                    n_out as i32,
+                )?;
+            }
+            if !pen_specs.is_empty() {
+                self.apply_prepared_penalties(pen_specs)?;
+            }
+            self.extract_head_outputs(n_out, head_mode)
+        }
     }
 
     fn extract_head_outputs(
@@ -4312,8 +4501,8 @@ impl Qwen4ExpEngine {
         n_out: usize,
         head_mode: HeadOutMode,
     ) -> Result<Vec<u32>, ModelError> {
-        self.compute_tail_output_logits(nt, n_out)?;
-        self.extract_head_outputs(n_out, head_mode)
+        self.compute_tail_output_cur(nt, n_out)?;
+        self.eval_cur_output_head(n_out, head_mode, &[])
     }
 
     /// Execute one chunk (`<= max_chunk_tokens`) returning the argmax token of the last row.
@@ -4523,6 +4712,14 @@ impl Qwen4ExpEngine {
         if reset_session || self.state_pool.get_session(session_id).is_none() {
             self.state_pool.create_session(session_id, &self.stream)?;
         }
+        if reset_session {
+            self.session_gen_toks.insert(session_id.to_owned(), 0);
+        }
+        if self.session_gen_toks.len() > 256 {
+            self.session_gen_toks
+                .retain(|sid, _| self.state_pool.get_session(sid).is_some());
+        }
+        self.allow_decode_promo = false;
 
         let last_mode = HeadOutMode::for_single(
             self.hp.vocab_size,
@@ -4556,8 +4753,8 @@ impl Qwen4ExpEngine {
             }
             if is_last {
                 if has_pen {
-                    self.apply_single_row_penalties(0, params)?;
-                    res = self.extract_head_outputs(1, last_mode)?;
+                    let pen_specs = self.prepare_single_row_penalties(0, params)?;
+                    res = self.eval_cur_output_head(1, last_mode, &pen_specs)?;
                 }
                 next_tok = match last_mode {
                     HeadOutMode::FullLogits => sample_from_logits(
@@ -4580,6 +4777,10 @@ impl Qwen4ExpEngine {
                 };
             }
         }
+        *self
+            .session_gen_toks
+            .entry(session_id.to_owned())
+            .or_insert(0) += 1;
         Ok((next_tok, t0.elapsed().as_secs_f64() * 1000.0))
     }
 
@@ -4621,7 +4822,15 @@ impl Qwen4ExpEngine {
             if r.reset_session || self.state_pool.get_session(r.session_id).is_none() {
                 self.state_pool.create_session(r.session_id, &self.stream)?;
             }
+            if r.reset_session {
+                self.session_gen_toks.insert(r.session_id.to_owned(), 0);
+            }
         }
+        if self.session_gen_toks.len() > 256 {
+            self.session_gen_toks
+                .retain(|sid, _| self.state_pool.get_session(sid).is_some());
+        }
+        self.allow_decode_promo = false;
 
         let seqs: Vec<MultiSeqTrunkItem<'_>> = reqs
             .iter()
@@ -4703,9 +4912,9 @@ impl Qwen4ExpEngine {
             ));
         }
         let greedy = if any_pen {
-            self.compute_tail_output_logits(b_cnt, b_cnt)?;
-            self.apply_batch_prefill_penalties(reqs)?;
-            self.extract_head_outputs(b_cnt, head_mode)?
+            self.compute_tail_output_cur(b_cnt, b_cnt)?;
+            let pen_specs = self.prepare_batch_prefill_penalties(reqs)?;
+            self.eval_cur_output_head(b_cnt, head_mode, &pen_specs)?
         } else {
             self.eval_tail_output_head(b_cnt, b_cnt, head_mode)?
         };
@@ -4744,6 +4953,12 @@ impl Qwen4ExpEngine {
                 greedy[bi]
             };
             next_toks.push(tok);
+        }
+        for r in reqs.iter() {
+            *self
+                .session_gen_toks
+                .entry(r.session_id.to_owned())
+                .or_insert(0) += 1;
         }
         Ok((next_toks, t0.elapsed().as_secs_f64() * 1000.0))
     }
@@ -5503,6 +5718,11 @@ impl Qwen4ExpEngine {
                     eps,
                 )?;
 
+                let layer_all_gpu = self.calib_stats.is_none()
+                    && self.layers[il]
+                        .gpu_moe
+                        .as_ref()
+                        .is_some_and(|gm| gm.slot_to_exp.len() >= self.layers[il].ffn_gate_inp.ne1);
                 run_hc_mix_opt_host_cur(
                     k,
                     stream,
@@ -5521,7 +5741,7 @@ impl Qwen4ExpEngine {
                     nt_i,
                     eps,
                     true,
-                    if total_nt <= CPU_MOE_MAX_T {
+                    if !layer_all_gpu && total_nt <= CPU_MOE_MAX_T {
                         Some(&mut self.scratch.h_cur.as_mut_slice()[..total_nt * self.hp.n_embd])
                     } else {
                         None
@@ -5544,6 +5764,7 @@ impl Qwen4ExpEngine {
                 &self.hp,
                 total_nt,
                 false,
+                self.allow_decode_promo,
                 &mut staging_cursor,
                 &mut self.stats.moe_lookups,
                 &mut self.stats.moe_hits,
@@ -5651,6 +5872,8 @@ impl Qwen4ExpEngine {
                 &batch_reqs,
                 eos,
                 &self.tok_embd,
+                &self.output,
+                self.screened_head.as_mut(),
                 &mut self.scratch.logits,
                 &mut self.state_pool,
                 &self.kernels,
@@ -5678,6 +5901,7 @@ impl Qwen4ExpEngine {
                     eos,
                     &self.tok_embd,
                     &self.output,
+                    self.screened_head.as_mut(),
                     &mut self.scratch.logits,
                     &mut self.scratch.h_logits,
                     item.grammar.as_deref_mut(),
@@ -5746,6 +5970,13 @@ impl Qwen4ExpEngine {
         }
 
         // 2. Run unified target trunk verification (`b_cnt == 1` uses clean single-seq fast path; `b_cnt > 1` batches!)
+        self.allow_decode_promo = items.iter().any(|it| {
+            self.session_gen_toks
+                .get(&it.session_id)
+                .copied()
+                .unwrap_or(0)
+                > 64
+        });
         let any_pen = items.iter().any(|it| {
             (it.repetition_penalty > 0.0 && (it.repetition_penalty - 1.0).abs() > 1e-6)
                 || it.presence_penalty.abs() > 1e-6
@@ -5766,8 +5997,8 @@ impl Qwen4ExpEngine {
                     snap_offsets[0],
                     false,
                 )?;
-                self.apply_swarm_penalties(items, &row_slices, &drafts_per_item)?;
-                greedy_all = self.extract_head_outputs(vtoks.len(), head_mode)?;
+                let pen_specs = self.prepare_swarm_penalties(items, &row_slices, &drafts_per_item)?;
+                greedy_all = self.eval_cur_output_head(vtoks.len(), head_mode, &pen_specs)?;
             } else {
                 greedy_all = self.forward_trunk_single(
                     &items[0].session_id,
@@ -5790,9 +6021,9 @@ impl Qwen4ExpEngine {
             assert!(total_nt <= max_total);
             row_slices = slices;
             if any_pen {
-                self.compute_tail_output_logits(total_nt, total_nt)?;
-                self.apply_swarm_penalties(items, &row_slices, &drafts_per_item)?;
-                greedy_all = self.extract_head_outputs(total_nt, head_mode)?;
+                self.compute_tail_output_cur(total_nt, total_nt)?;
+                let pen_specs = self.prepare_swarm_penalties(items, &row_slices, &drafts_per_item)?;
+                greedy_all = self.eval_cur_output_head(total_nt, head_mode, &pen_specs)?;
             } else {
                 greedy_all = self.eval_tail_output_head(total_nt, total_nt, head_mode)?;
             }
@@ -5957,6 +6188,11 @@ impl Qwen4ExpEngine {
 
             self.stats.drafts_proposed += k_len as u64;
             self.stats.drafts_accepted += a as u64;
+
+            *self
+                .session_gen_toks
+                .entry(item.session_id.clone())
+                .or_insert(0) += emitted.len();
 
             outputs.push(SwarmStepOutput {
                 emitted_tokens: emitted,
@@ -6131,7 +6367,7 @@ fn next_u01() -> f32 {
 /// sorted Top-K `(id, logit)` pairs (`K <= 64`, `< 1 KB` D2H instead of `5 MB`).
 /// For deterministic draft `d` (`q(d) = 1`), accepts `d` with exact target probability `p(d)` and,
 /// on rejection, samples from residual `p'(x != d) = p(x) / (1 - p(d))`, preserving `p` identically.
-fn sample_or_verify_topk(
+pub(crate) fn sample_or_verify_topk(
     top_ids: &[i32],
     top_vals: &[f32],
     draft_tok: Option<u32>,
@@ -6242,7 +6478,7 @@ fn sample_or_verify_topk(
     ids[0]
 }
 
-fn verify_or_sample_from_logits(
+pub(crate) fn verify_or_sample_from_logits(
     logits: &mut [f32],
     draft_tok: Option<u32>,
     params: &SamplingParams,
@@ -6348,7 +6584,7 @@ fn verify_or_sample_from_logits(
     fallback
 }
 
-fn sample_from_logits(
+pub(crate) fn sample_from_logits(
     logits: &mut [f32],
     params: &SamplingParams,
     grammar: Option<&mut CompiledGrammar>,

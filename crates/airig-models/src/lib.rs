@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod common;
+pub mod deepseek41;
 pub mod glm5next;
 pub mod lora;
 pub mod mtp;
@@ -7,6 +8,7 @@ pub mod qwen4exp;
 
 pub use backend::{EngineBackend, EngineCheckpoint};
 pub use common::{ModelError, ReapLayerProfile};
+pub use deepseek41::{DeepSeekV41Checkpoint, DeepSeekV41Engine};
 pub use glm5next::{
     Glm5NextEngine, GlmLayerHealSample, GlmStudentLayerEval, GlmTeacherHealCapture,
 };

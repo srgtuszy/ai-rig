@@ -1,10 +1,11 @@
 use airig_cpu::{
-    BlockQ8F, ColdExpertPackRef, PinnedPool, PleGatherer, compute_ple_indices, cpu_capabilities,
-    gemv_quant_row_major, load_expert_rank_table, moe_ffn_cpu, moe_ffn_cpu_batch,
-    moe_ffn_cpu_clamped, moe_ffn_cpu_missed, moe_ffn_cpu_missed_ext,
+    BlockQ8F, ColdExpertAosRef, ColdExpertPackRef, PinnedPool, PleGatherer, compute_ple_indices,
+    cpu_capabilities, gemv_quant_row_major, load_expert_rank_table, moe_ffn_cpu,
+    moe_ffn_cpu_batch, moe_ffn_cpu_clamped, moe_ffn_cpu_missed, moe_ffn_cpu_missed_aos_clamped,
+    moe_ffn_cpu_missed_aos_clamped_async_cold, moe_ffn_cpu_missed_ext,
     moe_ffn_cpu_missed_ext_clamped, moe_ffn_cpu_sparse_compact,
     moe_ffn_cpu_sparse_compact_with_host_clamped, quantize_q8_f32, quantize_rows_q8, vec_dot,
-    vec_dot2_q8_fast, vec_dot_f32_ref, vec_dot_q8_fast, vec_dot_q8_ref,
+    vec_dot2_multi_q8_fast, vec_dot2_q8_fast, vec_dot_f32_ref, vec_dot_q8_fast, vec_dot_q8_ref,
 };
 use airig_gguf::{BpeTokenizer, GgufModelSet, QuantType, Qwen4ExpHyperParams, discover_model_shards};
 use std::time::Instant;
@@ -752,4 +753,392 @@ fn test_iq2_xxs_avx512_and_clamped_swiglu() {
     assert_eq!(n_act, 1);
     let diff3 = ref_out.iter().zip(out3.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(diff3 < 1e-4, "moe_ffn_cpu_sparse_compact_with_host_clamped diff={diff3}");
+}
+
+#[test]
+fn test_mxfp4_and_iq2_xs_avx512_vnni_and_dsv41_engram() {
+    use airig_cpu::compute_engram_indices;
+    use airig_gguf::{DeepSeekV41HyperParams, quant};
+
+    // 1. Synthetic MXFP4 (including odd block count: 2304 = 72 blocks, and 288 = 9 odd blocks!)
+    for &cols in &[288usize, 2304usize] {
+        let mut w0 = vec![0u8; QuantType::MXFP4.row_bytes(cols)];
+        let mut w1 = vec![0u8; QuantType::MXFP4.row_bytes(cols)];
+        let mut x = vec![0.0f32; cols];
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.031).sin() - 0.3 * ((i as f32) * 0.077).cos();
+        }
+        let fsrc0: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.017).cos()).collect();
+        let fsrc1: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.029).sin()).collect();
+        quant::quantize_row_with_imatrix(QuantType::MXFP4, &fsrc0, None, &mut w0).unwrap();
+        quant::quantize_row_with_imatrix(QuantType::MXFP4, &fsrc1, None, &mut w1).unwrap();
+
+        let xq = quantize_q8_f32(&x);
+        let r0 = vec_dot_q8_ref(QuantType::MXFP4, &w0, &xq);
+        let r1 = vec_dot_q8_ref(QuantType::MXFP4, &w1, &xq);
+        let s0 = vec_dot_q8_fast(QuantType::MXFP4, &w0, &xq);
+        let s1 = vec_dot_q8_fast(QuantType::MXFP4, &w1, &xq);
+        let (p0, p1) = vec_dot2_q8_fast(QuantType::MXFP4, &w0, &w1, &xq);
+        assert!((r0 - s0).abs() < 1e-3, "MXFP4 cols={cols} r0={r0} s0={s0}");
+        assert!((r1 - s1).abs() < 1e-3, "MXFP4 cols={cols} r1={r1} s1={s1}");
+        assert!((r0 - p0).abs() < 1e-3, "MXFP4 cols={cols} r0={r0} p0={p0}");
+        assert!((r1 - p1).abs() < 1e-3, "MXFP4 cols={cols} r1={r1} p1={p1}");
+    }
+
+    // 2. Live IQ2_XS, MXFP4, and Engram MXFP8 check on DeepSeek-V4.1 shards if present
+    let base_dir = std::path::Path::new("/path/to/models/deepseek-v4.1-flash-1214");
+    let shard1 = base_dir.join("UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf");
+    let engram = base_dir.join("engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file");
+    if !shard1.exists() || !engram.exists() {
+        eprintln!("Skipping live DeepSeek-V4.1 CPU kernel & Engram test (files absent)");
+        return;
+    }
+
+    let mut shard_paths = Vec::new();
+    for s in 1..=6 {
+        shard_paths.push(base_dir.join(format!(
+            "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-{s:05}-of-00007.gguf"
+        )));
+    }
+    shard_paths.push(engram);
+    let model = GgufModelSet::open(&shard_paths).unwrap();
+    let hp = DeepSeekV41HyperParams::from_gguf(&model).unwrap();
+
+    // Check IQ2_XS and MXFP4 tensors directly from live GGUF
+    for tname in ["blk.0.ffn_down_exps.weight", "blk.2.ffn_gate_exps.weight", "blk.4.ffn_gate_exps.weight"] {
+        let tref = model.req_tensor(tname).unwrap();
+        let cols = tref.desc.ne0();
+        let row0 = tref.row_slice(0);
+        let row1 = tref.row_slice(1);
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i as f32) * 0.011).sin() + 0.5 * ((i as f32) * 0.053).cos())
+            .collect();
+        let xq = quantize_q8_f32(&x);
+        let r0 = vec_dot_q8_ref(tref.desc.quant, row0, &xq);
+        let r1 = vec_dot_q8_ref(tref.desc.quant, row1, &xq);
+        let s0 = vec_dot_q8_fast(tref.desc.quant, row0, &xq);
+        let (p0, p1) = vec_dot2_q8_fast(tref.desc.quant, row0, row1, &xq);
+        let tol = r0.abs().max(1.0) * 1e-4;
+        assert!((r0 - s0).abs() <= tol, "{tname} ({:?}) r0={r0} s0={s0}", tref.desc.quant);
+        assert!((r0 - p0).abs() <= tol, "{tname} ({:?}) r0={r0} p0={p0}", tref.desc.quant);
+        assert!(
+            (r1 - p1).abs() <= r1.abs().max(1.0) * 1e-4,
+            "{tname} ({:?}) r1={r1} p1={p1}",
+            tref.desc.quant
+        );
+    }
+
+    // Check Engram hashing & pread64 MXFP8 gather (prefill + decode suffix parity!)
+    let pool = PinnedPool::default_ryzen7700();
+    let ple = PleGatherer::from_dsv41_gguf(&model, &hp).unwrap();
+    let seq = [0u32, 128803, 21750, 260, 58408, 2019];
+    let idx_full = compute_engram_indices(&hp, 0, &seq, &[]);
+    let idx_prefix = compute_engram_indices(&hp, 0, &seq[..4], &[]);
+    let idx_suffix = compute_engram_indices(&hp, 0, &seq[4..], &seq[..4]);
+    let cols_per = hp.ple_cols_per_layer();
+    assert_eq!(idx_full.len(), seq.len() * cols_per);
+    assert_eq!(&idx_full[..4 * cols_per], &idx_prefix[..]);
+    assert_eq!(&idx_full[4 * cols_per..], &idx_suffix[..]);
+
+    let gathered = ple.gather_token_engram_f32(&hp, 0, &seq, &[], &pool);
+    assert_eq!(gathered.len(), seq.len() * cols_per * hp.ple_head_dim);
+    assert!(gathered.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn test_moe_ffn_cpu_missed_aos_clamped_parity() {
+    use airig_gguf::quant;
+    let pool = PinnedPool::default_ryzen7700();
+    let n_embd = 256usize;
+    let n_ff = 256usize;
+    let n_exp = 16usize;
+    let top_k = 4usize;
+    let nt = 5usize;
+    let qt = QuantType::IQ2_S;
+
+    let grb = qt.row_bytes(n_embd);
+    let urb = qt.row_bytes(n_embd);
+    let drb = qt.row_bytes(n_ff);
+    let g_eb = n_ff * grb;
+    let u_eb = n_ff * urb;
+    let d_eb = n_embd * drb;
+    let raw_eb = g_eb + u_eb + d_eb;
+    let slot_stride = raw_eb.next_multiple_of(4096);
+
+    let mut w_g = vec![0u8; n_exp * g_eb];
+    let mut w_u = vec![0u8; n_exp * u_eb];
+    let mut w_d = vec![0u8; n_exp * d_eb];
+    for ex in 0..n_exp {
+        for r in 0..n_ff {
+            let src_g: Vec<f32> = (0..n_embd).map(|c| ((ex * 31 + r * 7 + c) as f32 * 0.05).sin()).collect();
+            let src_u: Vec<f32> = (0..n_embd).map(|c| ((ex * 19 + r * 11 + c) as f32 * 0.04).cos()).collect();
+            quant::quantize_row_with_imatrix(qt, &src_g, None, &mut w_g[ex * g_eb + r * grb..ex * g_eb + (r + 1) * grb]).unwrap();
+            quant::quantize_row_with_imatrix(qt, &src_u, None, &mut w_u[ex * u_eb + r * urb..ex * u_eb + (r + 1) * urb]).unwrap();
+        }
+        for r in 0..n_embd {
+            let src_d: Vec<f32> = (0..n_ff).map(|c| ((ex * 23 + r * 5 + c) as f32 * 0.03).sin()).collect();
+            quant::quantize_row_with_imatrix(qt, &src_d, None, &mut w_d[ex * d_eb + r * drb..ex * d_eb + (r + 1) * drb]).unwrap();
+        }
+    }
+
+    let x: Vec<f32> = (0..nt * n_embd).map(|i| (i as f32 * 0.021).cos()).collect();
+    // Mix GPU-resident (0..4 => slot >= 0), warm mmap (-1 in exp_to_cold: 4..10), and AoS-cached (10..16)
+    let exp_to_gpu = vec![0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1];
+    let ids = vec![
+        0, 1, 2, 3,       // token 0: all GPU
+        4, 10, 5, 11,     // token 1: mixed warm + AoS
+        12, 13, 6, 0,     // token 2: AoS + warm + GPU
+        14, 15, 7, 10,    // token 3: repeated AoS
+        8, 9, 11, 14,     // token 4
+    ];
+    let wts = vec![0.25f32; nt * top_k];
+
+    let mut aos_packed = vec![0u8; 6 * slot_stride];
+    let mut e2c = vec![-1i32; n_exp];
+    for (ci, ex) in (10..n_exp).enumerate() {
+        e2c[ex] = ci as i32;
+        let base = ci * slot_stride;
+        aos_packed[base..base + g_eb].copy_from_slice(&w_g[ex * g_eb..(ex + 1) * g_eb]);
+        aos_packed[base + g_eb..base + g_eb + u_eb].copy_from_slice(&w_u[ex * u_eb..(ex + 1) * u_eb]);
+        aos_packed[base + g_eb + u_eb..base + g_eb + u_eb + d_eb].copy_from_slice(&w_d[ex * d_eb..(ex + 1) * d_eb]);
+    }
+    // Poison cold GGUF ranges for ex in 10..n_exp to prove AoS slices are read instead of GGUF mmap!
+    let mut corrupted_g = w_g.clone();
+    let mut corrupted_u = w_u.clone();
+    let mut corrupted_d = w_d.clone();
+    corrupted_g[10 * g_eb..].fill(0xAA);
+    corrupted_u[10 * u_eb..].fill(0xAA);
+    corrupted_d[10 * d_eb..].fill(0xAA);
+
+    let mut pre_q8 = Vec::new();
+    quantize_rows_q8(&x, nt, n_embd, &mut pre_q8);
+
+    let mut ref_out = vec![0.0f32; nt * n_embd];
+    let mut aos_out = vec![0.0f32; nt * n_embd];
+    let r_cnt = moe_ffn_cpu_missed_ext_clamped(
+        &x, &ids, &wts, &exp_to_gpu, nt, top_k,
+        qt, &w_g, qt, &w_u, qt, &w_d,
+        n_embd, n_ff, &pool, &mut ref_out,
+        Some(&pre_q8), None, 7.0,
+    );
+    let a_cnt = moe_ffn_cpu_missed_aos_clamped(
+        &x, &ids, &wts, &exp_to_gpu, nt, top_k,
+        qt, &corrupted_g, qt, &corrupted_u, qt, &corrupted_d,
+        n_embd, n_ff, &pool, &mut aos_out,
+        Some(&pre_q8),
+        Some(ColdExpertAosRef {
+            packed: &aos_packed,
+            slot_stride,
+            exp_to_cold: &e2c,
+        }),
+        7.0,
+    );
+    assert_eq!(r_cnt, a_cnt);
+    assert_eq!(ref_out, aos_out, "AoS cold path must be bitwise identical");
+}
+
+#[test]
+fn test_iq_zero_stall_and_multi_token_vnni_parity() {
+    use airig_gguf::{quant, tables::KSIGNS_IQ2XS};
+
+    for (x, &expected) in KSIGNS_IQ2XS.iter().enumerate() {
+        let computed = (x as u8) | (((x.count_ones() & 1) as u8) << 7);
+        assert_eq!(computed, expected, "KSIGNS_IQ2XS mismatch at index {x}");
+    }
+
+    let qts = [
+        QuantType::IQ2_XXS,
+        QuantType::IQ2_XS,
+        QuantType::IQ2_S,
+        QuantType::IQ3_S,
+        QuantType::IQ3_XXS,
+    ];
+    for &cols in &[2560usize, 1536usize] {
+        let acts_vec: Vec<Vec<BlockQ8F>> = (0..5)
+            .map(|t| {
+                let x: Vec<f32> = (0..cols)
+                    .map(|c| ((t * 131 + c) as f32 * 0.0173).sin() + 0.4 * ((t * 17 + c) as f32 * 0.061).cos())
+                    .collect();
+                quantize_q8_f32(&x)
+            })
+            .collect();
+        for &qt in &qts {
+            let rb = qt.row_bytes(cols);
+            let ts = qt.type_size();
+            let mut w0 = vec![0u8; rb];
+            let mut w1 = vec![0u8; rb];
+            let d0 = half::f16::from_f32(0.03125).to_le_bytes();
+            let d1 = half::f16::from_f32(0.0234375).to_le_bytes();
+            for (bi, blk) in w0.chunks_exact_mut(ts).enumerate() {
+                blk[0] = d0[0];
+                blk[1] = d0[1];
+                for (j, b) in blk[2..].iter_mut().enumerate() {
+                    *b = ((bi * 173 + j * 97 + (qt as usize) * 31 + 19) & 0xff) as u8;
+                }
+            }
+            for (bi, blk) in w1.chunks_exact_mut(ts).enumerate() {
+                blk[0] = d1[0];
+                blk[1] = d1[1];
+                for (j, b) in blk[2..].iter_mut().enumerate() {
+                    *b = ((bi * 211 + j * 53 + (qt as usize) * 43 + 11) & 0xff) as u8;
+                }
+            }
+
+            let mut ref_pairs = [(0.0f32, 0.0f32); 5];
+            let mut single_pairs = [(0.0f32, 0.0f32); 5];
+            for t in 0..5 {
+                let rq0 = vec_dot_q8_ref(qt, &w0, &acts_vec[t]);
+                let rq1 = vec_dot_q8_ref(qt, &w1, &acts_vec[t]);
+                let v0 = vec_dot_q8_fast(qt, &w0, &acts_vec[t]);
+                let v1 = vec_dot_q8_fast(qt, &w1, &acts_vec[t]);
+                let rel0 = (rq0 - v0).abs() / rq0.abs().max(1e-6);
+                let rel1 = (rq1 - v1).abs() / rq1.abs().max(1e-6);
+                assert!(
+                    rel0 < 1e-4 && rel1 < 1e-4,
+                    "{qt:?} cols={cols} t={t} rq=({rq0},{rq1}) v=({v0},{v1}) rel=({rel0},{rel1})"
+                );
+                let d2 = vec_dot2_q8_fast(qt, &w0, &w1, &acts_vec[t]);
+                assert_eq!(d2.0.to_bits(), v0.to_bits(), "{qt:?} cols={cols} t={t} row0 bit mismatch");
+                assert_eq!(d2.1.to_bits(), v1.to_bits(), "{qt:?} cols={cols} t={t} row1 bit mismatch");
+                ref_pairs[t] = (rq0, rq1);
+                single_pairs[t] = d2;
+            }
+            let m2 = vec_dot2_multi_q8_fast::<2>(qt, &w0, &w1, [&acts_vec[0], &acts_vec[1]]);
+            let m3 = vec_dot2_multi_q8_fast::<3>(qt, &w0, &w1, [&acts_vec[0], &acts_vec[1], &acts_vec[2]]);
+            let m4 = vec_dot2_multi_q8_fast::<4>(
+                qt, &w0, &w1,
+                [&acts_vec[0], &acts_vec[1], &acts_vec[2], &acts_vec[3]],
+            );
+            let m5 = vec_dot2_multi_q8_fast::<5>(
+                qt, &w0, &w1,
+                [&acts_vec[0], &acts_vec[1], &acts_vec[2], &acts_vec[3], &acts_vec[4]],
+            );
+            for (p, slice) in [(2, &m2[..]), (3, &m3[..]), (4, &m4[..]), (5, &m5[..])] {
+                for (t, &(a, b)) in slice.iter().enumerate() {
+                    assert_eq!(
+                        a.to_bits(), single_pairs[t].0.to_bits(),
+                        "{qt:?} cols={cols} P={p} t={t} row0 multi bit mismatch"
+                    );
+                    assert_eq!(
+                        b.to_bits(), single_pairs[t].1.to_bits(),
+                        "{qt:?} cols={cols} P={p} t={t} row1 multi bit mismatch"
+                    );
+                    let _ = ref_pairs[t];
+                }
+            }
+        }
+    }
+
+    // Verify async cold Phase 1a/1b overlap is bitwise identical to synchronous AoS path.
+    let pool = PinnedPool::default_ryzen7700();
+    let qt = QuantType::IQ2_XXS;
+    let n_embd = 512usize;
+    let n_ff = 256usize;
+    let n_exp = 16usize;
+    let nt = 5usize;
+    let top_k = 4usize;
+    let grb = qt.row_bytes(n_embd);
+    let drb = qt.row_bytes(n_ff);
+    let g_eb = n_ff * grb;
+    let d_eb = n_embd * drb;
+    let slot_stride = (2 * g_eb + d_eb).next_multiple_of(4096);
+    let mut w_g = vec![0u8; n_exp * g_eb];
+    let mut w_u = vec![0u8; n_exp * g_eb];
+    let mut w_d = vec![0u8; n_exp * d_eb];
+    for ex in 0..n_exp {
+        for r in 0..n_ff {
+            let sg: Vec<f32> = (0..n_embd).map(|c| ((ex * 29 + r * 7 + c) as f32 * 0.041).sin()).collect();
+            let su: Vec<f32> = (0..n_embd).map(|c| ((ex * 17 + r * 11 + c) as f32 * 0.037).cos()).collect();
+            quant::quantize_row_with_imatrix(qt, &sg, None, &mut w_g[ex * g_eb + r * grb..ex * g_eb + (r + 1) * grb]).unwrap();
+            quant::quantize_row_with_imatrix(qt, &su, None, &mut w_u[ex * g_eb + r * grb..ex * g_eb + (r + 1) * grb]).unwrap();
+        }
+        for r in 0..n_embd {
+            let sd: Vec<f32> = (0..n_ff).map(|c| ((ex * 19 + r * 5 + c) as f32 * 0.029).sin()).collect();
+            quant::quantize_row_with_imatrix(qt, &sd, None, &mut w_d[ex * d_eb + r * drb..ex * d_eb + (r + 1) * drb]).unwrap();
+        }
+    }
+    let x: Vec<f32> = (0..nt * n_embd).map(|i| (i as f32 * 0.019).cos()).collect();
+    let exp_to_gpu = vec![0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1];
+    let ids = vec![
+        4, 5, 10, 11,
+        4, 6, 10, 12,
+        4, 7, 10, 13,
+        4, 8, 10, 14,
+        4, 9, 10, 15,
+    ];
+    let wts = vec![0.25f32; nt * top_k];
+    let mut aos_packed = vec![0u8; 6 * slot_stride];
+    let mut e2c = vec![-1i32; n_exp];
+    for (ci, ex) in (10..n_exp).enumerate() {
+        e2c[ex] = ci as i32;
+        let base = ci * slot_stride;
+        aos_packed[base..base + g_eb].copy_from_slice(&w_g[ex * g_eb..(ex + 1) * g_eb]);
+        aos_packed[base + g_eb..base + 2 * g_eb].copy_from_slice(&w_u[ex * g_eb..(ex + 1) * g_eb]);
+        aos_packed[base + 2 * g_eb..base + 2 * g_eb + d_eb].copy_from_slice(&w_d[ex * d_eb..(ex + 1) * d_eb]);
+    }
+    let mut pre_q8 = Vec::new();
+    quantize_rows_q8(&x, nt, n_embd, &mut pre_q8);
+    let mut sync_out = vec![0.0f32; nt * n_embd];
+    let mut async_out = vec![0.0f32; nt * n_embd];
+    let mut fmask = [0u64; 1];
+    for ex in [10usize, 12, 14] {
+        fmask[0] |= 1u64 << ex;
+    }
+    let n_sync = moe_ffn_cpu_missed_aos_clamped(
+        &x, &ids, &wts, &exp_to_gpu, nt, top_k,
+        qt, &w_g, qt, &w_u, qt, &w_d,
+        n_embd, n_ff, &pool, &mut sync_out, Some(&pre_q8),
+        Some(ColdExpertAosRef { packed: &aos_packed, slot_stride, exp_to_cold: &e2c }),
+        7.0,
+    );
+    let mut wait_calls = 0usize;
+    let n_async = moe_ffn_cpu_missed_aos_clamped_async_cold(
+        &x, &ids, &wts, &exp_to_gpu, nt, top_k,
+        qt, &w_g, qt, &w_u, qt, &w_d,
+        n_embd, n_ff, &pool, &mut async_out, Some(&pre_q8),
+        Some(ColdExpertAosRef { packed: &aos_packed, slot_stride, exp_to_cold: &e2c }),
+        7.0,
+        Some(&fmask),
+        || { wait_calls += 1; },
+    );
+    assert_eq!(n_sync, n_async);
+    assert_eq!(wait_calls, 1);
+    for (i, (&s, &a)) in sync_out.iter().zip(async_out.iter()).enumerate() {
+        assert_eq!(s.to_bits(), a.to_bits(), "async cold Phase 1a/1b mismatch at {i}: {s} vs {a}");
+    }
+
+    // 8-core IQ2_XXS (2560 x 1536) expert microbenchmark across P = 1, 4, 5.
+    let bm_embd = 2560usize;
+    let bm_ff = 1536usize;
+    let bm_grb = qt.row_bytes(bm_embd);
+    let bm_drb = qt.row_bytes(bm_ff);
+    let bm_g = vec![0x23u8; bm_ff * bm_grb];
+    let bm_u = vec![0x45u8; bm_ff * bm_grb];
+    let bm_d = vec![0x67u8; bm_embd * bm_drb];
+    let exp_bytes = (2 * bm_g.len() + bm_d.len()) as f64;
+    let bm_x: Vec<f32> = (0..5 * bm_embd).map(|i| (i as f32 * 0.013).sin()).collect();
+    let mut bm_q8 = Vec::new();
+    quantize_rows_q8(&bm_x, 5, bm_embd, &mut bm_q8);
+    let mut bm_out = vec![0.0f32; 5 * bm_embd];
+    let bm_e2g = [-1i32; 1];
+    let iters = 32usize;
+    for p in [1usize, 4usize, 5usize] {
+        let ids_p = vec![0i32; p];
+        let wts_p = vec![0.25f32; p];
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = moe_ffn_cpu_missed_ext_clamped(
+                &bm_x[..p * bm_embd], &ids_p, &wts_p, &bm_e2g, p, 1,
+                qt, &bm_g, qt, &bm_u, qt, &bm_d,
+                bm_embd, bm_ff, &pool, &mut bm_out[..p * bm_embd],
+                Some(&bm_q8[..p * (bm_embd / 32)]), None, 7.0,
+            );
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let gbps = exp_bytes / (us * 1e3);
+        let us_per_tok = us / p as f64;
+        println!(
+            "  IQ2_XXS 2560x1536 8-core P={p}: {us:.1} us/exp ({us_per_tok:.1} us/tok), {gbps:.2} GB/s weight read"
+        );
+    }
 }

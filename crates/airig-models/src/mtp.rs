@@ -1,11 +1,11 @@
 use crate::common::{
-    GpuTensor, ModelError, QsaIndexerWeights, run_hc_mix, run_hc_mix_opt, run_shared_expert,
+    GpuTensor, HybridTensor, ModelError, QsaIndexerWeights, ScreenedLmHead, run_hc_mix,
+    run_hc_mix_opt, run_shared_expert,
 };
-use airig_gguf::{GgufModelSet, Qwen4ExpHyperParams, TensorRef};
+use airig_gguf::{GgufModelSet, Qwen4ExpHyperParams};
 use airig_grammar::{CompiledGrammar, VocabBytes};
 use airig_hip::{DeviceBuffer, HipKernels, HipStream, PinnedHostBuffer};
 use airig_scheduler::SwarmStatePool;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 pub(crate) struct MtpKvWorkBufs<'a> {
@@ -251,7 +251,7 @@ impl MtpKvWeights {
         block_tbl: &[i32],
         start_pos: usize,
         qsa_tail_ptr: *mut f32,
-        target_tok_embd: &GpuTensor,
+        target_tok_embd: &HybridTensor,
         state_pool: &mut SwarmStatePool,
         k: &HipKernels,
         stream: &HipStream,
@@ -323,7 +323,7 @@ impl MtpKvWeights {
         d_pids: *const i32,
         d_poffs: *const i32,
         qsa_tails: Option<&[(usize, usize, usize, *mut f32)]>,
-        target_tok_embd: &GpuTensor,
+        target_tok_embd: &HybridTensor,
         state_pool: &mut SwarmStatePool,
         k: &HipKernels,
         stream: &HipStream,
@@ -599,9 +599,6 @@ pub(crate) struct MtpDraftEngine {
     hc_head_norm: GpuTensor,
     hc_head_down: GpuTensor,
     hc_head_up: GpuTensor,
-    draft_output: GpuTensor,
-    draft_map_ids: DeviceBuffer<i32>,
-    draft_logits: DeviceBuffer<f32>,
 
     max_t: usize,
     scratch: MtpScratch,
@@ -613,8 +610,6 @@ impl MtpDraftEngine {
     pub fn load(
         mtp_path: &Path,
         hp: &Qwen4ExpHyperParams,
-        output_tref: &TensorRef<'_>,
-        vocab: &VocabBytes,
         staging: &mut PinnedHostBuffer<u8>,
         stream: &HipStream,
         max_kv_pages: usize,
@@ -627,8 +622,6 @@ impl MtpDraftEngine {
                 &mtp,
                 mtp_il,
                 hp,
-                output_tref,
-                vocab,
                 staging,
                 stream,
                 max_kv_pages,
@@ -758,8 +751,6 @@ impl MtpDraftEngine {
             stream,
         )?;
 
-        let (draft_output, draft_map_ids, draft_logits) =
-            Self::build_compact_draft_head(hp, output_tref, vocab, staging, stream)?;
         for shard in &mtp.shards {
             shard.advise_dontneed_all();
         }
@@ -803,9 +794,6 @@ impl MtpDraftEngine {
             hc_head_norm,
             hc_head_down,
             hc_head_up,
-            draft_output,
-            draft_map_ids,
-            draft_logits,
             stream,
         )
     }
@@ -815,8 +803,6 @@ impl MtpDraftEngine {
         gguf: &GgufModelSet,
         il: usize,
         hp: &Qwen4ExpHyperParams,
-        output_tref: &TensorRef<'_>,
-        vocab: &VocabBytes,
         staging: &mut PinnedHostBuffer<u8>,
         stream: &HipStream,
         max_kv_pages: usize,
@@ -973,9 +959,6 @@ impl MtpDraftEngine {
             stream,
         )?;
 
-        let (draft_output, draft_map_ids, draft_logits) =
-            Self::build_compact_draft_head(hp, output_tref, vocab, staging, stream)?;
-
         Self::assemble(
             hp,
             mtp_expert_count,
@@ -1015,114 +998,8 @@ impl MtpDraftEngine {
             hc_head_norm,
             hc_head_down,
             hc_head_up,
-            draft_output,
-            draft_map_ids,
-            draft_logits,
             stream,
         )
-    }
-
-    fn build_compact_draft_head(
-        hp: &Qwen4ExpHyperParams,
-        output_tref: &TensorRef<'_>,
-        vocab: &VocabBytes,
-        staging: &mut PinnedHostBuffer<u8>,
-        stream: &HipStream,
-    ) -> Result<(GpuTensor, DeviceBuffer<i32>, DeviceBuffer<f32>), ModelError> {
-        const DRAFT_VOCAB_CAP: usize = 49_152;
-        let cap = DRAFT_VOCAB_CAP.min(hp.vocab_size);
-        let mut selected = vec![false; hp.vocab_size];
-        let mut compact_ids: Vec<i32> = Vec::with_capacity(cap);
-        for id in 0..hp.vocab_size {
-            let orig_id = hp
-                .compact_to_orig
-                .get(id)
-                .copied()
-                .unwrap_or(id as u32) as usize;
-            if (orig_id >= 248_000 || id as u32 == vocab.eos_id) && compact_ids.len() < cap {
-                selected[id] = true;
-                compact_ids.push(id as i32);
-            }
-        }
-        let mut punct_added = 0usize;
-        for id in 0..hp.vocab_size.min(100_000) {
-            if selected[id] || punct_added >= 2048 || compact_ids.len() >= cap {
-                continue;
-            }
-            let b = vocab.token_bytes(id as u32);
-            if !b.is_empty()
-                && let Ok(s) = std::str::from_utf8(b)
-                && !s.is_ascii()
-                && s.chars().all(|c| (c as u32) <= 0x25FF)
-            {
-                selected[id] = true;
-                compact_ids.push(id as i32);
-                punct_added += 1;
-            }
-        }
-        for id in 0..hp.vocab_size {
-            if compact_ids.len() >= cap {
-                break;
-            }
-            if selected[id] {
-                continue;
-            }
-            let b = vocab.token_bytes(id as u32);
-            if !b.is_empty() && b.iter().all(|&x| x < 128) {
-                selected[id] = true;
-                compact_ids.push(id as i32);
-            }
-        }
-        for id in 0..hp.vocab_size {
-            if compact_ids.len() >= cap {
-                break;
-            }
-            if !selected[id] {
-                selected[id] = true;
-                compact_ids.push(id as i32);
-            }
-        }
-        compact_ids.sort_unstable();
-        compact_ids.dedup();
-
-        let n_draft = compact_ids.len();
-        let ne0 = output_tref.desc.ne0();
-        let rb_out = output_tref.desc.quant.row_bytes(ne0);
-        let mut draft_buf = DeviceBuffer::<u8>::alloc(n_draft * rb_out)?;
-        let row_cap = (staging.as_slice().len() / rb_out).max(1);
-        let file = output_tref.shard.file();
-        let base_off = output_tref.desc.abs_offset;
-        let mut done = 0usize;
-        while done < n_draft {
-            let batch = (n_draft - done).min(row_cap);
-            let dst = staging.as_mut_slice();
-            let mut i = 0usize;
-            while i < batch {
-                let r0 = compact_ids[done + i] as usize;
-                let mut run = 1usize;
-                while i + run < batch && (compact_ids[done + i + run] as usize) == r0 + run {
-                    run += 1;
-                }
-                file.read_exact_at(
-                    &mut dst[i * rb_out..(i + run) * rb_out],
-                    (base_off + r0 * rb_out) as u64,
-                )?;
-                i += run;
-            }
-            draft_buf.copy_chunk_from_host(done * rb_out, &staging.as_slice()[..batch * rb_out], stream)?;
-            stream.synchronize()?;
-            done += batch;
-        }
-        let draft_output = GpuTensor {
-            buf: draft_buf,
-            qt: output_tref.desc.quant,
-            ne0,
-            ne1: n_draft,
-        };
-        output_tref.advise_dontneed();
-        let draft_map_ids = DeviceBuffer::from_slice(&compact_ids, stream)?;
-        let draft_logits = DeviceBuffer::<f32>::alloc(n_draft)?;
-        Ok((draft_output, draft_map_ids, draft_logits))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1165,9 +1042,6 @@ impl MtpDraftEngine {
         hc_head_norm: GpuTensor,
         hc_head_down: GpuTensor,
         hc_head_up: GpuTensor,
-        draft_output: GpuTensor,
-        draft_map_ids: DeviceBuffer<i32>,
-        draft_logits: DeviceBuffer<f32>,
         stream: &HipStream,
     ) -> Result<Self, ModelError> {
         let max_t = 16usize;
@@ -1203,10 +1077,7 @@ impl MtpDraftEngine {
             + shexp_down.buf.byte_len()
             + hc_head_norm.buf.byte_len()
             + hc_head_down.buf.byte_len()
-            + hc_head_up.buf.byte_len()
-            + draft_output.buf.byte_len()
-            + draft_map_ids.byte_len()
-            + draft_logits.byte_len();
+            + hc_head_up.buf.byte_len();
 
         Ok(Self {
             hp_eps: hp.rms_eps,
@@ -1266,9 +1137,6 @@ impl MtpDraftEngine {
             hc_head_norm,
             hc_head_down,
             hc_head_up,
-            draft_output,
-            draft_map_ids,
-            draft_logits,
             max_t,
             scratch,
             total_vram_bytes: weight_bytes + scratch_bytes,
@@ -1294,7 +1162,7 @@ impl MtpDraftEngine {
         seq_len: usize,
         start_pos: usize,
         qsa_tail_ptr: *mut f32,
-        target_tok_embd: &GpuTensor,
+        target_tok_embd: &HybridTensor,
         state_pool: &mut SwarmStatePool,
         k: &HipKernels,
         stream: &HipStream,
@@ -1750,7 +1618,7 @@ impl MtpDraftEngine {
         h_tgt_buf: &DeviceBuffer<f32>,
         h_tgt_tok_offset: usize,
         anchor_already_in_mtp_kv: bool,
-        target_tok_embd: &GpuTensor,
+        target_tok_embd: &HybridTensor,
         state_pool: &mut SwarmStatePool,
         k: &HipKernels,
         stream: &HipStream,
@@ -1942,7 +1810,9 @@ impl MtpDraftEngine {
         &mut self,
         reqs: &[(&str, u32, usize)],
         eos_tok: u32,
-        target_tok_embd: &GpuTensor,
+        target_tok_embd: &HybridTensor,
+        target_output: &HybridTensor,
+        mut screened_head: Option<&mut ScreenedLmHead>,
         logits_scratch: &mut DeviceBuffer<f32>,
         state_pool: &mut SwarmStatePool,
         k: &HipKernels,
@@ -2207,47 +2077,58 @@ impl MtpDraftEngine {
             true,
         )?;
 
-        let n_draft = self.draft_output.ne1 as i32;
-        k.gemm_quant(
-            stream,
-            self.draft_output.as_u8_ptr(),
-            self.scratch.cur.as_ptr(),
-            logits_scratch.as_mut_ptr(),
-            n_draft,
-            self.n_embd as i32,
-            self.draft_output.qt,
-            m as u32,
-        )?;
-        let d_out_ptr = self.scratch.d_draft_out.as_mut_ptr();
-        k.argmax_mapped_prob(
-            stream,
-            logits_scratch.as_ptr(),
-            self.draft_map_ids.as_ptr(),
-            d_out_ptr as *mut i32,
-            unsafe { d_out_ptr.add(m) as *mut f32 },
-            n_draft,
-            m as u32,
-        )?;
-        self.scratch.d_draft_out.copy_slice_to_host(
-            0,
-            &mut self.scratch.h_draft_out.as_mut_slice()[..2 * m],
-            stream,
-        )?;
-        stream.synchronize()?;
-        self.scratch.meta_cursor = 0;
+        if let Some(sh) = screened_head.as_deref_mut() {
+            sh.screen(
+                k,
+                stream,
+                self.scratch.cur.as_ptr(),
+                logits_scratch.as_mut_ptr(),
+                m,
+            )?;
+            sh.pick_and_rescore(
+                k,
+                stream,
+                target_output,
+                self.scratch.cur.as_ptr(),
+                logits_scratch.as_ptr(),
+                std::ptr::null_mut(),
+                m,
+            )?;
+            k.head_argmax_512(
+                stream,
+                sh.d_hot_rows.as_ptr(),
+                sh.d_rescored.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                self.scratch.d_draft_out.as_mut_ptr(),
+                self.vocab_size as i32,
+                m as i32,
+            )?;
+            self.scratch.d_draft_out.copy_slice_to_host(
+                0,
+                &mut self.scratch.h_draft_out.as_mut_slice()[..2 * m],
+                stream,
+            )?;
+            stream.synchronize()?;
+            self.scratch.meta_cursor = 0;
 
-        let raw = self.scratch.h_draft_out.as_slice();
-        let mut out = Vec::with_capacity(m);
-        for bi in 0..m {
-            let best_tok = raw[bi];
-            let best_prob = f32::from_bits(raw[m + bi]);
-            if best_tok != eos_tok && best_prob >= 0.25 {
-                out.push(Some(best_tok));
-            } else {
-                out.push(None);
+            let raw = self.scratch.h_draft_out.as_slice();
+            let mut out = Vec::with_capacity(m);
+            for bi in 0..m {
+                let best_tok = raw[2 * bi];
+                let best_prob = f32::from_bits(raw[2 * bi + 1]);
+                if best_tok != eos_tok && best_prob >= 0.25 {
+                    out.push(Some(best_tok));
+                } else {
+                    out.push(None);
+                }
             }
+            Ok(out)
+        } else {
+            stream.synchronize()?;
+            self.scratch.meta_cursor = 0;
+            Ok(vec![None; m])
         }
-        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2259,8 +2140,9 @@ impl MtpDraftEngine {
         spec_k: usize,
         min_p: f32,
         eos_tok: u32,
-        target_tok_embd: &GpuTensor,
-        target_output: &GpuTensor,
+        target_tok_embd: &HybridTensor,
+        target_output: &HybridTensor,
+        mut screened_head: Option<&mut ScreenedLmHead>,
         target_logits_dev: &mut DeviceBuffer<f32>,
         target_h_logits: &mut PinnedHostBuffer<f32>,
         mut grammar: Option<&mut CompiledGrammar>,
@@ -2359,8 +2241,63 @@ impl MtpDraftEngine {
                 true,
             )?;
 
-            let (best_tok, best_prob) = {
-                if let Some(g) = grammar.as_deref_mut() {
+            let (best_tok, best_prob) = if grammar.is_none()
+                && let Some(sh) = screened_head.as_deref_mut()
+            {
+                sh.screen(
+                    k,
+                    stream,
+                    self.scratch.cur.as_ptr(),
+                    target_logits_dev.as_mut_ptr(),
+                    1,
+                )?;
+                sh.pick_and_rescore(
+                    k,
+                    stream,
+                    target_output,
+                    self.scratch.cur.as_ptr(),
+                    target_logits_dev.as_ptr(),
+                    std::ptr::null_mut(),
+                    1,
+                )?;
+                k.head_argmax_512(
+                    stream,
+                    sh.d_hot_rows.as_ptr(),
+                    sh.d_rescored.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    self.scratch.d_draft_out.as_mut_ptr(),
+                    self.vocab_size as i32,
+                    1,
+                )?;
+                self.scratch.d_draft_out.copy_slice_to_host(
+                    0,
+                    &mut self.scratch.h_draft_out.as_mut_slice()[..2],
+                    stream,
+                )?;
+                stream.synchronize()?;
+                self.scratch.meta_cursor = 0;
+                let raw = self.scratch.h_draft_out.as_slice();
+                (raw[0], f32::from_bits(raw[1]))
+            } else {
+                if let Some(sh) = screened_head.as_deref_mut() {
+                    sh.screen(
+                        k,
+                        stream,
+                        self.scratch.cur.as_ptr(),
+                        target_logits_dev.as_mut_ptr(),
+                        1,
+                    )?;
+                    sh.pick_and_rescore(
+                        k,
+                        stream,
+                        target_output,
+                        self.scratch.cur.as_ptr(),
+                        target_logits_dev.as_ptr(),
+                        target_logits_dev.as_mut_ptr(),
+                        1,
+                    )?;
+                } else {
                     k.gemm_quant(
                         stream,
                         target_output.as_u8_ptr(),
@@ -2371,67 +2308,38 @@ impl MtpDraftEngine {
                         target_output.qt,
                         1,
                     )?;
-                    target_logits_dev.copy_slice_to_host(
-                        0,
-                        &mut target_h_logits.as_mut_slice()[..self.vocab_size],
-                        stream,
-                    )?;
-                    stream.synchronize()?;
-                    self.scratch.meta_cursor = 0;
-
-                    let row = &mut target_h_logits.as_mut_slice()[..self.vocab_size];
-                    g.apply_logit_mask(vocab, row);
-                    let mut best_i = 0usize;
-                    let mut best_v = f32::NEG_INFINITY;
-                    for (i, &v) in row.iter().enumerate() {
-                        if v > best_v {
-                            best_v = v;
-                            best_i = i;
-                        }
-                    }
-                    if !best_v.is_finite() {
-                        break;
-                    }
-                    let mut sum_exp = 0.0f32;
-                    for &v in row.iter() {
-                        if v.is_finite() {
-                            sum_exp += (v - best_v).exp();
-                        }
-                    }
-                    let p = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
-                    (best_i as u32, p)
-                } else {
-                    let n_draft = self.draft_output.ne1 as i32;
-                    k.gemm_quant(
-                        stream,
-                        self.draft_output.as_u8_ptr(),
-                        self.scratch.cur.as_ptr(),
-                        self.draft_logits.as_mut_ptr(),
-                        n_draft,
-                        self.n_embd as i32,
-                        self.draft_output.qt,
-                        1,
-                    )?;
-                    let d_out_ptr = self.scratch.d_draft_out.as_mut_ptr();
-                    k.argmax_mapped_prob(
-                        stream,
-                        self.draft_logits.as_ptr(),
-                        self.draft_map_ids.as_ptr(),
-                        d_out_ptr as *mut i32,
-                        unsafe { d_out_ptr.add(1) as *mut f32 },
-                        n_draft,
-                        1,
-                    )?;
-                    self.scratch.d_draft_out.copy_slice_to_host(
-                        0,
-                        &mut self.scratch.h_draft_out.as_mut_slice()[..2],
-                        stream,
-                    )?;
-                    stream.synchronize()?;
-                    self.scratch.meta_cursor = 0;
-                    let raw = self.scratch.h_draft_out.as_slice();
-                    (raw[0], f32::from_bits(raw[1]))
                 }
+                target_logits_dev.copy_slice_to_host(
+                    0,
+                    &mut target_h_logits.as_mut_slice()[..self.vocab_size],
+                    stream,
+                )?;
+                stream.synchronize()?;
+                self.scratch.meta_cursor = 0;
+
+                let row = &mut target_h_logits.as_mut_slice()[..self.vocab_size];
+                if let Some(g) = grammar.as_deref_mut() {
+                    g.apply_logit_mask(vocab, row);
+                }
+                let mut best_i = 0usize;
+                let mut best_v = f32::NEG_INFINITY;
+                for (i, &v) in row.iter().enumerate() {
+                    if v > best_v {
+                        best_v = v;
+                        best_i = i;
+                    }
+                }
+                if !best_v.is_finite() {
+                    break;
+                }
+                let mut sum_exp = 0.0f32;
+                for &v in row.iter() {
+                    if v.is_finite() {
+                        sum_exp += (v - best_v).exp();
+                    }
+                }
+                let p = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+                (best_i as u32, p)
             };
 
             let step_floor = if step == 0 { 0.25 } else { min_p };
@@ -2441,16 +2349,17 @@ impl MtpDraftEngine {
             drafts.push(best_tok);
             cur_tok = best_tok;
 
-            if let Some(g) = grammar.as_deref_mut() {
-                if !g.advance_token(vocab, best_tok) || g.is_finished() {
-                    break;
-                }
+            if let Some(g) = grammar.as_deref_mut()
+                && (!g.advance_token(vocab, best_tok) || g.is_finished())
+            {
+                break;
             }
             if step + 1 < spec_k && best_prob < 0.58 {
                 break;
             }
         }
 
+        state_pool.align_mtp_kv(session_id, pos0 + drafts.len().max(1), stream)?;
         if let (Some(g), Some(st)) = (grammar, saved_grammar_state) {
             g.set_state(st);
         }

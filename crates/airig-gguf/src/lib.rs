@@ -1,4 +1,5 @@
 pub mod airw;
+pub mod deepseek41;
 pub mod gguf;
 pub mod glm5next;
 pub mod quant;
@@ -11,6 +12,7 @@ pub use airw::{
     AirwHeader, AirwPack, AirwTensorMeta, AirwWriteEntry, write_airw_pack,
     write_airw_pack_with_scales,
 };
+pub use deepseek41::{DSparkHyperParams, DeepSeekV41HyperParams};
 pub use gguf::{
     GgufError, GgufFile, GgufModelSet, MetaValue, TensorDesc, TensorRef, discover_model_shards,
     discover_mtp_path, resolve_cache_home, resolve_data_home,
@@ -18,5 +20,5 @@ pub use gguf::{
 pub use glm5next::Glm5NextHyperParams;
 pub use quant::QuantType;
 pub use qwen4exp::{MtpHyperParams, Qwen4ExpHyperParams};
-pub use tokenizer::{BpeTokenizer, ChatMessage};
+pub use tokenizer::{BpeTokenizer, ChatMessage, format_deepseek41_chat_prompt};
 pub use writer::{PlannedWriteTensor, collect_merged_metadata, write_gguf_shards_streaming};

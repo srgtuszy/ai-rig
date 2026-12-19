@@ -29,6 +29,231 @@ pub(crate) struct GpuTensor {
     pub ne1: usize,
 }
 
+pub(crate) enum HybridBacking {
+    Device(DeviceBuffer<u8>),
+    HostPinned(PinnedHostBuffer<u8>),
+}
+
+/// Matrix tensor backed either by device VRAM or zero-copy UVA pinned host memory.
+pub(crate) struct HybridTensor {
+    pub backing: HybridBacking,
+    pub qt: QuantType,
+    pub ne0: usize,
+    pub ne1: usize,
+}
+
+impl HybridTensor {
+    #[allow(dead_code)]
+    pub fn upload_staged(
+        tref: &TensorRef<'_>,
+        staging: &mut PinnedHostBuffer<u8>,
+        stream: &HipStream,
+    ) -> Result<Self, ModelError> {
+        let g = GpuTensor::upload_staged(tref, staging, stream)?;
+        Ok(Self {
+            backing: HybridBacking::Device(g.buf),
+            qt: g.qt,
+            ne0: g.ne0,
+            ne1: g.ne1,
+        })
+    }
+
+    pub fn load_host_pinned(tref: &TensorRef<'_>) -> Result<Self, ModelError> {
+        let total = tref.desc.byte_len;
+        let mut buf = PinnedHostBuffer::<u8>::alloc(total)?;
+        tref.shard
+            .file()
+            .read_exact_at(buf.as_mut_slice(), tref.desc.abs_offset as u64)?;
+        tref.advise_dontneed();
+        Ok(Self {
+            backing: HybridBacking::HostPinned(buf),
+            qt: tref.desc.quant,
+            ne0: tref.desc.ne0(),
+            ne1: tref.desc.ne1(),
+        })
+    }
+
+    pub fn promote_to_device(&mut self, stream: &HipStream) -> Result<usize, ModelError> {
+        let bytes = match &self.backing {
+            HybridBacking::Device(_) => return Ok(0),
+            HybridBacking::HostPinned(h) => {
+                let slice = h.as_slice();
+                let dev = DeviceBuffer::<u8>::alloc(slice.len())?;
+                dev.copy_from_host(slice, stream)?;
+                stream.synchronize()?;
+                let n = slice.len();
+                self.backing = HybridBacking::Device(dev);
+                n
+            }
+        };
+        Ok(bytes)
+    }
+
+    #[inline]
+    pub fn as_u8_ptr(&self) -> *const u8 {
+        match &self.backing {
+            HybridBacking::Device(d) => d.as_ptr(),
+            HybridBacking::HostPinned(h) => h.as_ptr(),
+        }
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        match &self.backing {
+            HybridBacking::Device(d) => d.byte_len(),
+            HybridBacking::HostPinned(h) => h.as_slice().len(),
+        }
+    }
+
+    #[inline]
+    pub fn vram_byte_len(&self) -> usize {
+        match &self.backing {
+            HybridBacking::Device(d) => d.byte_len(),
+            HybridBacking::HostPinned(_) => 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn host_pinned_byte_len(&self) -> usize {
+        match &self.backing {
+            HybridBacking::Device(_) => 0,
+            HybridBacking::HostPinned(h) => h.as_slice().len(),
+        }
+    }
+}
+
+/// RDNA4 (`gfx1201`) two-stage 2-bit Lloyd-Max `iu8` WMMA LM-head screener + 512-row exact rescorer.
+pub(crate) struct ScreenedLmHead {
+    pub d_w2bit: DeviceBuffer<u8>,
+    pub d_x_q8_1: DeviceBuffer<u8>,
+    pub d_hot_rows: DeviceBuffer<i32>,
+    pub d_rescored: DeviceBuffer<f32>,
+    pub n_rows: usize,
+    pub n_cols: usize,
+}
+
+impl ScreenedLmHead {
+    pub fn build(
+        k: &HipKernels,
+        stream: &HipStream,
+        output: &HybridTensor,
+    ) -> Result<Option<Self>, ModelError> {
+        let n_rows = output.ne1;
+        let n_cols = output.ne0;
+        if n_rows == 0 || n_cols == 0 || (n_cols % 128) != 0 {
+            return Ok(None);
+        }
+        let w2_bytes = HipKernels::w2bit_byte_len(n_rows, n_cols);
+        let mut d_w2bit = DeviceBuffer::<u8>::alloc(w2_bytes)?;
+        let rb = output.qt.row_bytes(n_cols);
+        k.pack_w2bit_quant(
+            stream,
+            output.as_u8_ptr(),
+            d_w2bit.as_mut_ptr(),
+            n_rows as i32,
+            n_cols as i32,
+            rb,
+            output.qt,
+        )?;
+        let d_x_q8_1 = DeviceBuffer::<u8>::alloc(HipKernels::x_q8_1_byte_len(
+            airig_hip::ops::HEAD_SCREEN_MAX_NT,
+            n_cols,
+        ))?;
+        let d_hot_rows = DeviceBuffer::<i32>::alloc(
+            airig_hip::ops::HEAD_SCREEN_MAX_NT * airig_hip::ops::HEAD_SCREEN_CANDIDATES,
+        )?;
+        let d_rescored = DeviceBuffer::<f32>::alloc(
+            airig_hip::ops::HEAD_SCREEN_MAX_NT * airig_hip::ops::HEAD_SCREEN_CANDIDATES,
+        )?;
+        stream.synchronize()?;
+        Ok(Some(Self {
+            d_w2bit,
+            d_x_q8_1,
+            d_hot_rows,
+            d_rescored,
+            n_rows,
+            n_cols,
+        }))
+    }
+
+    #[inline]
+    pub fn vram_byte_len(&self) -> usize {
+        self.d_w2bit.byte_len()
+            + self.d_x_q8_1.byte_len()
+            + self.d_hot_rows.byte_len()
+            + self.d_rescored.byte_len()
+    }
+
+    pub fn screen(
+        &mut self,
+        k: &HipKernels,
+        stream: &HipStream,
+        x: *const f32,
+        logits_out: *mut f32,
+        nt: usize,
+    ) -> Result<(), ModelError> {
+        assert!(nt > 0 && nt <= airig_hip::ops::HEAD_SCREEN_MAX_NT);
+        k.quant_q8_1_screen(
+            stream,
+            x,
+            self.d_x_q8_1.as_mut_ptr(),
+            self.n_cols as i32,
+            nt as i32,
+        )?;
+        k.head_screen_2bit_wmma(
+            stream,
+            self.d_w2bit.as_ptr(),
+            self.d_x_q8_1.as_ptr(),
+            logits_out,
+            self.n_rows as i32,
+            self.n_cols as i32,
+            nt as i32,
+        )?;
+        Ok(())
+    }
+
+    pub fn pick_and_rescore(
+        &mut self,
+        k: &HipKernels,
+        stream: &HipStream,
+        output: &HybridTensor,
+        x: *const f32,
+        screen_logits: *const f32,
+        logits_scatter: *mut f32,
+        nt: usize,
+    ) -> Result<(), ModelError> {
+        assert!(nt > 0 && nt <= airig_hip::ops::HEAD_SCREEN_MAX_NT);
+        k.head_pick_top4x128(
+            stream,
+            screen_logits,
+            self.d_hot_rows.as_mut_ptr(),
+            self.n_rows as i32,
+            nt as i32,
+        )?;
+        let rb = output.qt.row_bytes(self.n_cols);
+        k.head_rescore_rows(
+            stream,
+            output.as_u8_ptr(),
+            x,
+            self.d_hot_rows.as_ptr(),
+            self.d_rescored.as_mut_ptr(),
+            logits_scatter,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            self.n_rows as i32,
+            self.n_cols as i32,
+            rb,
+            output.qt,
+            0,
+            nt as i32,
+        )?;
+        Ok(())
+    }
+}
+
 impl GpuTensor {
     pub fn upload_staged(
         tref: &TensorRef<'_>,
