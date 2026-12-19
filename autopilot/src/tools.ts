@@ -49,7 +49,9 @@ function textResult(text: string, details?: Record<string, unknown>) {
 
 export function readTrajectoriesFallbackFromDisk(limit = 20): { summaries: any[]; dir: string } {
 	const dir =
-		process.env.AIRIG_TRACE_DIR || path.join(os.homedir(), ".cache", "ai-rig", "trajectories");
+		process.env.AIRIG_TRAJECTORY_DIR ||
+		process.env.AIRIG_TRACE_DIR ||
+		path.join(os.homedir(), ".cache", "ai-rig", "trajectories");
 	if (!fs.existsSync(dir)) return { summaries: [], dir };
 	const files = fs
 		.readdirSync(dir)
@@ -70,7 +72,9 @@ export function readTrajectoriesFallbackFromDisk(limit = 20): { summaries: any[]
 
 export function readSingleTrajectoryFromDisk(id: string): any | null {
 	const dir =
-		process.env.AIRIG_TRACE_DIR || path.join(os.homedir(), ".cache", "ai-rig", "trajectories");
+		process.env.AIRIG_TRAJECTORY_DIR ||
+		process.env.AIRIG_TRACE_DIR ||
+		path.join(os.homedir(), ".cache", "ai-rig", "trajectories");
 	const safe = id.replace(/[^A-Za-z0-9_.-]/g, "_");
 	const fp = path.join(dir, `${safe}.json`);
 	if (!fs.existsSync(fp)) return null;

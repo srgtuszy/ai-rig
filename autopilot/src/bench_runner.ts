@@ -74,6 +74,64 @@ async function waitForVramFree(maxUsedMb = 220, timeoutMs = 25_000): Promise<num
 	return last;
 }
 
+export function resolveAirigCtlBinary(repoRoot: string, sharedCargoTargetDir?: string): string {
+	const candidates = [
+		sharedCargoTargetDir ? path.join(sharedCargoTargetDir, "release", "airig-ctl") : "",
+		path.join(repoRoot, "target", "release", "airig-ctl"),
+		path.join(os.homedir(), "projects", "ai-rig", "target", "release", "airig-ctl"),
+	].filter(Boolean);
+	for (const p of candidates) {
+		if (fs.existsSync(p)) return p;
+	}
+	return path.join(repoRoot, "target", "release", "airig-ctl");
+}
+
+/**
+ * Captures a fresh `layer_timeline` baseline benchmark against the already-warm live `:8091` server.
+ * Invoked automatically once before Iteration 1's Phase A so DeepSeek always diagnoses from fresh
+ * 6-lane GPU/PCIe/CPU/NVMe spans (reused in Phase B with zero duplicate benchmark cost).
+ */
+export async function captureLiveBaselineBench(opts: {
+	repoRoot: string;
+	sharedCargoTargetDir?: string;
+	goals: AutopilotGoalsConfig;
+	airigBaseUrl?: string;
+	tag?: string;
+	onLog?: (msg: string) => void;
+}): Promise<{ arch: string; metrics: BenchTrialMetrics }> {
+	const origin = (opts.airigBaseUrl ?? "http://127.0.0.1:8091").replace(/\/+$/, "");
+	const ctlBin = resolveAirigCtlBinary(opts.repoRoot, opts.sharedCargoTargetDir);
+	let prevTraceLevel = "step_summary";
+	try {
+		const cfgRes = await fetch(`${origin}/v1/trace/config`, { signal: AbortSignal.timeout(3_000) });
+		if (cfgRes.ok) {
+			const j = (await cfgRes.json()) as any;
+			if (typeof j?.level === "string") prevTraceLevel = j.level;
+		}
+	} catch {
+		// keep default step_summary
+	}
+
+	try {
+		const res = await runBenchTrialsAgainstLiveServer({
+			ctlBinary: ctlBin,
+			origin,
+			tag: opts.tag ?? "baseline",
+			warmupTrials: opts.goals.promotion.warmupTrials,
+			measuredTrials: opts.goals.promotion.measuredTrials,
+			onLog: opts.onLog,
+		});
+		return { arch: res.arch, metrics: res.aggregated };
+	} finally {
+		await fetch(`${origin}/v1/trace/config`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ level: prevTraceLevel }),
+			signal: AbortSignal.timeout(3_000),
+		}).catch(() => {});
+	}
+}
+
 async function runBenchTrialsAgainstLiveServer(params: {
 	ctlBinary: string;
 	origin: string;
@@ -266,8 +324,7 @@ export async function runPhaseBMetalGauntlet(opts: PhaseBOptions): Promise<Phase
 
 		const candidateServe = path.join(opts.sharedCargoTargetDir, "release", "airig-serve");
 		const candidateCtl = path.join(opts.sharedCargoTargetDir, "release", "airig-ctl");
-		const fallbackCtl = path.join(opts.repoRoot, "target", "release", "airig-ctl");
-		const ctlBin = fs.existsSync(candidateCtl) ? candidateCtl : fallbackCtl;
+		const ctlBin = resolveAirigCtlBinary(opts.repoRoot, opts.sharedCargoTargetDir);
 		if (!fs.existsSync(candidateServe)) {
 			throw new Error(`Candidate binary not found at ${candidateServe}`);
 		}

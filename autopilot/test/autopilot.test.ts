@@ -379,13 +379,22 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 				await cp.close();
 			}
 
-			// 2. Test full 3-Phase runAutopilotIteration with syntheticDriver + mockGpu
+			// 2. Test full 3-Phase runAutopilotIteration with pre-Phase-A baseline capture + syntheticDriver + mockGpu
 			const beforeCount = loadExperimentHistory(miniRepo).length;
+			let baselineCaptureCalls = 0;
+			let seenBaselineIds: string[] = [];
 			const out = await runAutopilotIteration({
 				repoRoot: miniRepo,
 				expId: "exp-test-mock",
 				mockGpu: true,
-				syntheticDriver: async ({ worktreeDir, submit }) => {
+				captureBaselineHook: async () => {
+					baselineCaptureCalls += 1;
+					const m = makeBaseTrial();
+					m.trajectoryIds = ["baseline-prefill-001", "baseline-decode-002"];
+					return { arch: "deepseek41", metrics: m };
+				},
+				syntheticDriver: async ({ worktreeDir, baselineTrajectoryIds, submit }) => {
+					seenBaselineIds = baselineTrajectoryIds;
 					const targetFile = path.join(worktreeDir, "crates/airig-cpu/src/kernels.rs");
 					fs.writeFileSync(
 						targetFile,
@@ -393,7 +402,7 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 					);
 					submit({
 						hypothesis: "Use wrapping_add in inner loop to avoid overflow branch",
-						bottleneckEvidence: "traj-base-1 cpu_avx512 SOL=44%",
+						bottleneckEvidence: "baseline-decode-002 cpu_avx512 SOL=44%",
 						rooflineMath: "Saves ~0.4ms across 40 layers",
 						priorExperimentsChecked: ["exp-000-baseline"],
 						category: "cpu_vnni",
@@ -401,6 +410,8 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 					});
 				},
 			});
+			assert.equal(baselineCaptureCalls, 1);
+			assert.deepEqual(seenBaselineIds, ["baseline-prefill-001", "baseline-decode-002"]);
 			assert.equal(out.promoted, true);
 			assert.equal(out.gate?.verdict, "PROMOTED");
 			const afterHist = loadExperimentHistory(miniRepo);

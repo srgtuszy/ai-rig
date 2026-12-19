@@ -9,7 +9,7 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { runPhaseBMetalGauntlet } from "./bench_runner.ts";
+import { captureLiveBaselineBench, runPhaseBMetalGauntlet } from "./bench_runner.ts";
 import type { BenchTrialMetrics, GateEvaluationResult } from "./gates.ts";
 import { type AutopilotGoalsConfig, loadGoalsConfig } from "./goals.ts";
 import { appendExperimentRecord, type ExperimentRecord, loadExperimentHistory } from "./intel/knowledge.ts";
@@ -44,12 +44,17 @@ export interface AutopilotIterationOptions {
 	abortSignal?: AbortSignal;
 	onEvent?: (ev: AutopilotEvent) => void;
 	/**
+	 * Optional deterministic hook for capturing a fresh pre-Phase-A baseline in tests.
+	 */
+	captureBaselineHook?: () => Promise<{ arch: string; metrics: BenchTrialMetrics }>;
+	/**
 	 * Optional deterministic driver used by unit tests and `--dry-run-synthetic`
 	 * to exercise the full worktree -> sandbox -> diff audit -> Phase B -> experiments.jsonl
 	 * loop without requiring a live LLM completion turn.
 	 */
 	syntheticDriver?: (ctx: {
 		worktreeDir: string;
+		baselineTrajectoryIds: string[];
 		submit: (sub: CandidateSubmission) => void;
 	}) => Promise<void>;
 }
@@ -151,6 +156,32 @@ export async function runAutopilotIteration(
 	};
 
 	try {
+		// ================= PRE-PHASE A: FRESH LAYER_TIMELINE BASELINE (ITERATION 1) =================
+		let resolvedBaseline = opts.cachedBaseline ?? null;
+		if (!resolvedBaseline && (opts.captureBaselineHook || (!opts.mockGpu && !opts.syntheticDriver))) {
+			emit({
+				phase: "PHASE_A_DIAGNOSE_EDIT",
+				iterationLabel: expId,
+				message: `[${expId}] Capturing fresh N=${goals.promotion.measuredTrials} layer_timeline baseline trajectories on :8091 before Phase A...`,
+			});
+			resolvedBaseline = opts.captureBaselineHook
+				? await opts.captureBaselineHook()
+				: await captureLiveBaselineBench({
+						repoRoot: opts.repoRoot,
+						sharedCargoTargetDir,
+						goals,
+						airigBaseUrl,
+						tag: "baseline",
+						onLog: log,
+					});
+			log(
+				`Baseline ready: decode=${resolvedBaseline.metrics.decodeTokS.toFixed(2)} tok/s, ` +
+					`prefill=${resolvedBaseline.metrics.prefillTokS.toFixed(1)} tok/s, ` +
+					`trajectories=[${resolvedBaseline.metrics.trajectoryIds.join(", ")}]`,
+			);
+		}
+		const baselineTrajectoryIds = resolvedBaseline?.metrics.trajectoryIds ?? [];
+
 		// ================= PHASE A: BRAIN-ONLINE DIAGNOSIS & SANDBOXED AUTHORING =================
 		emit({
 			phase: "PHASE_A_DIAGNOSE_EDIT",
@@ -161,6 +192,7 @@ export async function runAutopilotIteration(
 		if (opts.syntheticDriver) {
 			await opts.syntheticDriver({
 				worktreeDir: worktree.worktreeDir,
+				baselineTrajectoryIds,
 				submit: (sub) => {
 					toolState.lastCpuChecksPassed = true;
 					toolState.submitted = sub;
@@ -243,8 +275,12 @@ export async function runAutopilotIteration(
 			});
 
 			try {
+				const baselineHint =
+					baselineTrajectoryIds.length > 0
+						? ` Fresh layer_timeline baseline trajectories captured for this run: [${baselineTrajectoryIds.join(", ")}] — inspect them with query_trajectory_detail alongside daytime workload_shapes.`
+						: "";
 				await session.prompt(
-					`Begin experiment ${expId}. Inspect recent AI-Rig trajectories and workload shapes, consult the playbooks and experiments.jsonl, identify one concrete exposed bottleneck with room on the hardware SOL% roofline, implement a surgical optimization in the worktree, verify 0 warnings via run_cpu_checks, and call submit_candidate_experiment.`,
+					`Begin experiment ${expId}.${baselineHint} Inspect recent AI-Rig trajectories and workload shapes, consult the playbooks and experiments.jsonl, identify one concrete exposed bottleneck with room on the hardware SOL% roofline, implement a surgical optimization in the worktree, verify 0 warnings via run_cpu_checks, and call submit_candidate_experiment.`,
 				);
 			} finally {
 				unsub();
@@ -298,7 +334,7 @@ export async function runAutopilotIteration(
 			goals,
 			diffAudit,
 			airigBaseUrl,
-			cachedBaseline: opts.cachedBaseline,
+			cachedBaseline: resolvedBaseline,
 			mockGpu: opts.mockGpu,
 			onLog: log,
 		});

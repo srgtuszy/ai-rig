@@ -81,10 +81,11 @@ Controlled live via `POST /v1/trace/config {"level": "<level>"}` or the Dashboar
 
 Because `deepseek-v4.1-flash-1214-harex-q8` occupies `~31.5 GiB` of the R9700's `32 GiB` VRAM while serving as the engineering brain, `autopilot/src/loop.ts` separates **LLM reasoning** from **bare-metal GPU benchmarking** across three sequential phases:
 
-### Phase A — Brain Online Diagnosis & Sandboxed Worktree Authoring (`:8091` Live)
-1. Creates an isolated git worktree at `.airig-lab/worktrees/<exp_id>` on branch `autopilot/exp-<exp_id>` (never touching your checked-out working tree).
-2. Launches an embedded Pi SDK `AgentSession` (`createAgentSession` with `noTools: "builtin"`, MCP/extensions disabled, and frozen `knowledge/tier0_core.md` system prefix for `~1.5 s` Radix KV cache reuse).
-3. DeepSeek uses strictly typed custom tools (`autopilot/src/tools.ts`):
+### Phase A — Pre-Flight `layer_timeline` Baseline, Brain Online Diagnosis & Worktree Authoring (`:8091` Live)
+1. **Fresh Baseline Capture (Iteration 1 of Each Night)**: When no baseline is cached yet for tonight, `loop.ts` calls `captureLiveBaselineBench` against the already-warm `:8091` server (`trace_level = layer_timeline`, `1` warmup + `N=3` measured `airig-ctl bench --profile --json --tag baseline` trials, then restores `step_summary`). Those fresh full 6-lane trajectory IDs are injected straight into DeepSeek's opening prompt and reused in Phase B with zero duplicate benchmarking.
+2. Creates an isolated git worktree at `.airig-lab/worktrees/<exp_id>` on branch `autopilot/exp-<exp_id>` (never touching your checked-out working tree).
+3. Launches an embedded Pi SDK `AgentSession` (`createAgentSession` with `noTools: "builtin"`, MCP/extensions disabled, and frozen `knowledge/tier0_core.md` system prefix for `~1.5 s` Radix KV cache reuse).
+4. DeepSeek uses strictly typed custom tools (`autopilot/src/tools.ts`):
    - `inspect_trajectories` & `query_trajectory_detail` (6-lane `SOL%`, bottlenecks, slowest layers, daytime workload shapes).
    - `search_rig_knowledge` (searches `knowledge/*.md` playbooks and value-ranked `knowledge/experiments.jsonl`, surfacing `REJECTED_*` dead-end warnings automatically).
    - `code_intel` (`symbols`, 4-hop `bridge_kernel` Rust → `ops.rs` → `gfx1201_ops.hip` → HSACO ELF, and `rg_search`).
@@ -95,7 +96,7 @@ Because `deepseek-v4.1-flash-1214-harex-q8` occupies `~31.5 GiB` of the R9700's 
 
 ### Phase B — Exclusive GPU-0 Hardware Lease & Metal Gauntlet (`autopilot/src/bench_runner.ts`)
 1. Acquires the atomic GPU-0 hardware lease (`/tmp/airig-gpu0.lease.json`, stale-PID-safe) and checks R9700 thermals (`edge < 95 °C`, `VRAM < 92 °C`).
-2. Measures (and caches for the night) `N=3` profiled baseline trials on `:8091` if not yet cached, drains sessions (`POST /v1/swarm/release {"all":true}`), stops `ai-rig-serve.service`, and verifies `USED_VRAM < 200 MB`.
+2. Reuses tonight's cached `layer_timeline` baseline (or captures one if absent), drains sessions (`POST /v1/swarm/release {"all":true}`), stops `ai-rig-serve.service`, and verifies `USED_VRAM < 200 MB`.
 3. Runs trusted GPU kernel & CoW scheduler tests (`airig-hip`, `airig-scheduler`).
 4. Boots the candidate `airig-serve` in an isolated process group, runs `1` warmup + `N=3` measured `airig-ctl bench --profile --json` trials (plus a live Rust codegen fidelity probe when kernel/model files changed), hard-kills the candidate process group, and verifies `USED_VRAM < 200 MB`.
 5. Evaluates `evaluateCandidateGates` (`autopilot/src/gates.ts`):
