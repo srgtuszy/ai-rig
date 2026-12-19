@@ -47,7 +47,8 @@ Recalibrate on a model via `airig-serve --calibrate-experts <OUT>`, or blend/per
 
 | Model ID | Aliases | `kv_pages` | `recr_slots` | `spec_k` | Context |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| `deepseek-v4.1-flash-1214-arex-iq2` | `deepseek-v4.1-flash`, `dsv41` | `16384` | `1` | `4` (`min_p=0.30`) | `256K` All-VRAM (pass `--kv-pages 65536` for `1M` Pinned-UVA) |
+| `deepseek-v4.1-flash-1214-arex-iq2` | `deepseek-v4.1-flash`, `dsv41` | `16384` | `1` | `4` (`min_p=0.30`) | `256K` All-VRAM (`23.85–29.92 tok/s`; `--kv-pages 65536` for `1M` Pinned-UVA) |
+| `deepseek-v4.1-flash-1214-harex-q8` | `deepseek-v4.1-harex`, `dsv41-harex` | `16384` | `1` | `4` (`min_p=0.0` `OASD-5`) | `256K` All-VRAM `100% Q8_0` Dense + `H-AREX` Dual-Bank (`22.98–28.98 tok/s`, `3.51–3.84` PPL) |
 | `qwen4-35b-a3b-abliterated-q5_k_xl` | `qwen4-35b-a3b`, `qwen4` | `14336` | `8` | `4` | `229K` (`100%` VRAM, `10,240/10,240` experts) |
 | `qwen3.8-flash-next-abliterated-iq3_s` | `qwen3.8-flash-next`, `qwen3.8` | `8192` | `5` | `4` | `131K` |
 | `huihui-glm-5.3-flash-abliterated-iq2` | `glm-5.3-flash`, `glm5` | `8192` | `5` | `4` | `131K` |
@@ -96,5 +97,5 @@ Remove `/tmp/prof_run` and `.rocprofv3/` artifacts after profiling.
 - **`libamdhip64.so` not found**: Export `LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}"`.
 - **Restarting `ai-rig-serve.service` takes ~16–25 s before `:8091` binds**: The engine loads the default model into VRAM/DDR5 before opening TCP. Wait for `GET /health` to return `200 OK` rather than using a fixed `sleep 8`.
 - **Pi subagents re-prefilling slowly**: Run `/reload` in Pi so the updated prefix-safe `context_trash` policy and `160K` auto-compaction threshold take effect.
-- **GTT `PinnedHostBuffer` vs `hipHostRegister` (`userptr`) on ROCm `7.x`**: `Dsv41DecodeTailCache` (`9.24–9.81 GiB`) uses driver-owned GTT `PinnedHostBuffer` (`hipHostMalloc`) by default (`AIRIG_HOST_REGISTER_GB=0`). Enabling large multi-BO `hipHostRegister` (`userptr`) attaches Linux `amdkfd` MMU-interval notifiers that add `~3.7 ms` of PTE revalidation after large `munmap()` calls right before CoW `fork_session`.
+- **GTT `PinnedHostBuffer` vs `hipHostRegister` (`userptr`) on ROCm `7.x`**: `Dsv41DecodeTailCache` (`12.79 GiB` / `1,440` slots on `H-AREX` & `AREX-IQ2_TIERED`; `9.81 GiB` / `560` slots on uniform `MXFP4`) uses driver-owned GTT `PinnedHostBuffer` (`hipHostMalloc`) by default (`AIRIG_HOST_REGISTER_GB=0`). Enabling large multi-BO `hipHostRegister` (`userptr`) attaches Linux `amdkfd` MMU-interval notifiers that add `~3.7 ms` of PTE revalidation after large `munmap()` calls right before CoW `fork_session`.
 - **Cold `Qwen3.8` / `DeepSeek-V4.1` first request**: Remember `DeepSeek-V4.1` `256K` All-VRAM reserves `max_recr_slots = 1`, so parallel `delegate_recon` batches run sequentially (1 child at a time) and spill/restore the parent session via NVMe.

@@ -235,6 +235,7 @@ pub struct HipKernels {
     pub attn_gqa_sparse_split_fp8_gfx12: HipFunction,
     pub apply_token_penalties_f32: HipFunction,
     pub moe_topk_sqrtsoftplus_bias_f32: HipFunction,
+    pub moe_topk_sqrtsoftplus_buckets_pack_f32: HipFunction,
     pub dsv41_hc_sinkhorn_f32: HipFunction,
     pub dsv41_hc_apply_pre_f32: HipFunction,
     pub dsv41_engram_inject_f32: HipFunction,
@@ -485,6 +486,8 @@ impl HipKernels {
             attn_gqa_sparse_split_fp8_gfx12: ctx.function("attn_gqa_sparse_split_fp8_gfx12")?,
             apply_token_penalties_f32: ctx.function("apply_token_penalties_f32")?,
             moe_topk_sqrtsoftplus_bias_f32: ctx.function("moe_topk_sqrtsoftplus_bias_f32")?,
+            moe_topk_sqrtsoftplus_buckets_pack_f32: ctx
+                .function("moe_topk_sqrtsoftplus_buckets_pack_f32")?,
             dsv41_hc_sinkhorn_f32: ctx.function("dsv41_hc_sinkhorn_f32")?,
             dsv41_hc_apply_pre_f32: ctx.function("dsv41_hc_apply_pre_f32")?,
             dsv41_engram_inject_f32: ctx.function("dsv41_engram_inject_f32")?,
@@ -4763,6 +4766,55 @@ impl HipKernels {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_sqrtsoftplus_buckets_pack(
+        &self,
+        stream: &HipStream,
+        logits: *const f32,
+        bias: *const f32,
+        exp_to_slot: *const i32,
+        top_idx: *mut i32,
+        top_wts: *mut f32,
+        active_slots: *mut i32,
+        bucket_offsets: *mut i32,
+        bucket_assigns: *mut i32,
+        d_n_active: *mut i32,
+        d_miss_count: *mut i32,
+        out_u32: *mut u32,
+        n_experts: i32,
+        top_k: i32,
+        norm_weights: bool,
+        routed_scale: f32,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 || n_experts <= 0 || top_k <= 0 {
+            return Ok(());
+        }
+        let norm_i = i32::from(norm_weights);
+        let mut args: [*mut c_void; 16] = [
+            &logits as *const _ as *mut c_void,
+            &bias as *const _ as *mut c_void,
+            &exp_to_slot as *const _ as *mut c_void,
+            &top_idx as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &active_slots as *const _ as *mut c_void,
+            &bucket_offsets as *const _ as *mut c_void,
+            &bucket_assigns as *const _ as *mut c_void,
+            &d_n_active as *const _ as *mut c_void,
+            &d_miss_count as *const _ as *mut c_void,
+            &out_u32 as *const _ as *mut c_void,
+            &n_experts as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+            &norm_i as *const _ as *mut c_void,
+            &routed_scale as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_topk_sqrtsoftplus_buckets_pack_f32
+                .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn dsv41_hc_sinkhorn(
         &self,
         stream: &HipStream,
@@ -4809,14 +4861,41 @@ impl HipKernels {
         eps: f32,
         nt: i32,
     ) -> Result<(), HipError> {
+        self.dsv41_hc_apply_pre_dual(
+            stream,
+            x_hc,
+            pre_prev,
+            norm_w,
+            out,
+            std::ptr::null_mut(),
+            n_embd,
+            eps,
+            nt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_hc_apply_pre_dual(
+        &self,
+        stream: &HipStream,
+        x_hc: *const f32,
+        pre_prev: *const f32,
+        norm_w: *const f32,
+        out: *mut f32,
+        host_out: *mut f32,
+        n_embd: i32,
+        eps: f32,
+        nt: i32,
+    ) -> Result<(), HipError> {
         if nt <= 0 || n_embd <= 0 {
             return Ok(());
         }
-        let mut args: [*mut c_void; 7] = [
+        let mut args: [*mut c_void; 8] = [
             &x_hc as *const _ as *mut c_void,
             &pre_prev as *const _ as *mut c_void,
             &norm_w as *const _ as *mut c_void,
             &out as *const _ as *mut c_void,
+            &host_out as *const _ as *mut c_void,
             &n_embd as *const _ as *mut c_void,
             &eps as *const _ as *mut c_void,
             &nt as *const _ as *mut c_void,

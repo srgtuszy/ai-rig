@@ -10375,6 +10375,214 @@ extern "C" __global__ void moe_topk_sqrtsoftplus_bias_f32(
     }
 }
 
+// Fused 1-block 8-warp DeepSeek-V4.1 MoE sqrtsoftplus+bias top-k + bucket builder + optional meta D2H pack
+// (`nt <= 16, n_experts <= 512, top_k <= 16`). Launch: grid = (1, 1, 1), block = (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256, 4) void moe_topk_sqrtsoftplus_buckets_pack_f32(
+    const float* __restrict__ logits,        // [nt, n_experts]
+    const float* __restrict__ bias,          // nullable [n_experts]
+    const int32_t* __restrict__ exp_to_slot, // [n_experts]
+    int32_t* __restrict__ top_idx,           // [nt * top_k]
+    float* __restrict__ top_wts,             // [nt * top_k]
+    int32_t* __restrict__ active_slots,      // [n_experts]
+    int32_t* __restrict__ bucket_offsets,    // [n_experts + 1]
+    int32_t* __restrict__ bucket_assigns,    // [nt * top_k]
+    int32_t* __restrict__ d_n_active,        // [1]
+    int32_t* __restrict__ d_miss_count,      // [1]
+    uint32_t* __restrict__ out_u32,          // [1 + 2*nt*top_k] or nullptr
+    int n_experts,
+    int top_k,
+    int norm_weights,
+    float routed_scale,
+    int nt
+) {
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ int32_t sh_counts[512];
+    __shared__ int32_t sh_offsets[512];
+    __shared__ int32_t sh_slot[512];
+    __shared__ int32_t sh_w_act[8];
+    __shared__ int32_t sh_w_off[8];
+    __shared__ int32_t sh_miss;
+
+    for (int e = tid; e < n_experts; e += 256) {
+        sh_counts[e] = 0;
+        sh_slot[e] = exp_to_slot[e];
+    }
+    if (tid == 0) sh_miss = 0;
+    __syncthreads();
+
+    for (int t = wid; t < nt; t += 8) {
+        const float* lr = logits + (size_t)t * (size_t)n_experts;
+        float p_arr[16];
+        float sc_arr[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            int e = lane + (i << 5);
+            if (e < n_experts) {
+                float sp = softplusf_fast(lr[e]);
+                float p = sqrtf(fmaxf(sp, 0.0f));
+                p_arr[i] = p;
+                float b = (bias != nullptr) ? bias[e] : 0.0f;
+                sc_arr[i] = p + b;
+            } else {
+                p_arr[i] = 0.0f;
+                sc_arr[i] = -1e30f;
+            }
+        }
+
+        int my_idx = 0;
+        float my_p = 0.0f;
+        float p_sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            float best_sc = -1e30f;
+            float best_p = 0.0f;
+            int best_e = n_experts;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                int e = lane + (i << 5);
+                float sc = sc_arr[i];
+                if (e < n_experts && (sc > best_sc || (sc == best_sc && e < best_e))) {
+                    best_sc = sc;
+                    best_p = p_arr[i];
+                    best_e = e;
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float o_sc = __shfl_xor(best_sc, off, 32);
+                float o_p  = __shfl_xor(best_p,  off, 32);
+                int   o_e  = __shfl_xor(best_e,  off, 32);
+                if (o_sc > best_sc || (o_sc == best_sc && o_e < best_e)) {
+                    best_sc = o_sc;
+                    best_p = o_p;
+                    best_e = o_e;
+                }
+            }
+            p_sum += best_p;
+            if (lane == k) {
+                my_idx = best_e;
+                my_p = best_p;
+            }
+            if ((best_e & 31) == lane) {
+                int wj = best_e >> 5;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    if (i == wj) sc_arr[i] = -1e30f;
+                }
+            }
+        }
+
+        if (lane < top_k) {
+            float scale = norm_weights ? (routed_scale / fmaxf(p_sum, 1e-20f)) : routed_scale;
+            float w_out = my_p * scale;
+            int g_idx = t * top_k + lane;
+            top_idx[g_idx] = my_idx;
+            top_wts[g_idx] = w_out;
+            if (out_u32 != nullptr) {
+                int topk_len = nt * top_k;
+                out_u32[1 + g_idx] = (uint32_t)my_idx;
+                out_u32[1 + topk_len + g_idx] = __float_as_uint(w_out);
+            }
+            if (my_idx >= 0 && my_idx < n_experts && sh_slot[my_idx] >= 0) {
+                atomicAdd(&sh_counts[my_idx], 1);
+            } else {
+                atomicAdd(&sh_miss, 1);
+            }
+        }
+    }
+    __syncthreads();
+
+    int e0 = wid * 64 + lane;
+    int c0 = (e0 < n_experts) ? sh_counts[e0] : 0;
+    bool act0 = (c0 > 0);
+    uint64_t m0 = __ballot(act0);
+    int rank0 = __popcll(m0 & ((1ull << lane) - 1ull));
+    int pfx0 = c0;
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        int n = __shfl_up(pfx0, d, 32);
+        if (lane >= d) pfx0 += n;
+    }
+    int off0 = pfx0 - c0;
+    int w_act0 = __popcll(m0);
+    int w_off0 = __shfl(pfx0, 31, 32);
+
+    int e1 = e0 + 32;
+    int c1 = (e1 < n_experts) ? sh_counts[e1] : 0;
+    bool act1 = (c1 > 0);
+    uint64_t m1 = __ballot(act1);
+    int rank1 = w_act0 + __popcll(m1 & ((1ull << lane) - 1ull));
+    int pfx1 = c1;
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        int n = __shfl_up(pfx1, d, 32);
+        if (lane >= d) pfx1 += n;
+    }
+    int off1 = w_off0 + pfx1 - c1;
+    int w_act = w_act0 + __popcll(m1);
+    int w_off = w_off0 + __shfl(pfx1, 31, 32);
+
+    if (lane == 0) {
+        sh_w_act[wid] = w_act;
+        sh_w_off[wid] = w_off;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        int orig_a = (lane < 8) ? sh_w_act[lane] : 0;
+        int orig_o = (lane < 8) ? sh_w_off[lane] : 0;
+        int a = orig_a;
+        int o = orig_o;
+        #pragma unroll
+        for (int d = 1; d < 8; d <<= 1) {
+            int na = __shfl_up(a, d, 32);
+            int no = __shfl_up(o, d, 32);
+            if (lane >= d) {
+                a += na;
+                o += no;
+            }
+        }
+        if (lane < 8) {
+            sh_w_act[lane] = a - orig_a;
+            sh_w_off[lane] = o - orig_o;
+        }
+        if (lane == 7) {
+            bucket_offsets[a] = o;
+            *d_n_active = a;
+            *d_miss_count = sh_miss;
+            if (out_u32 != nullptr) {
+                out_u32[0] = (uint32_t)sh_miss;
+            }
+        }
+    }
+    __syncthreads();
+
+    int base_act = sh_w_act[wid];
+    int base_off = sh_w_off[wid];
+    if (act0) {
+        active_slots[base_act + rank0] = sh_slot[e0];
+        bucket_offsets[base_act + rank0] = base_off + off0;
+        sh_offsets[e0] = base_off + off0;
+    }
+    if (act1) {
+        active_slots[base_act + rank1] = sh_slot[e1];
+        bucket_offsets[base_act + rank1] = base_off + off1;
+        sh_offsets[e1] = base_off + off1;
+    }
+    __syncthreads();
+
+    int n_assigns = nt * top_k;
+    for (int i = tid; i < n_assigns; i += 256) {
+        int e = top_idx[i];
+        if (e >= 0 && e < n_experts && sh_slot[e] >= 0) {
+            int pos = atomicAdd(&sh_offsets[e], 1);
+            bucket_assigns[pos] = i;
+        }
+    }
+}
+
 // DeepSeek-V4.1 Sinkhorn-20 mHC coefficient generator (`grid = (ceil(nt / 32), 1, 1)`, `block = (32, 1, 1)`).
 // Note: `pre_out[t, s]` includes `+ hc_eps` after sigmoid, and `comb_out` starts with softmax_dst + hc_eps -> col_norm -> (n_iters-1)x(row, col).
 extern "C" __global__ void dsv41_hc_sinkhorn_f32(
@@ -10456,6 +10664,7 @@ extern "C" __global__ void dsv41_hc_apply_pre_f32(
     const float* __restrict__ pre_prev, // nullable [nt, 4]
     const float* __restrict__ norm_w,   // nullable [n_embd]
     float* __restrict__ out,            // [nt, n_embd]
+    float* __restrict__ host_out,       // nullable [nt, n_embd] pinned GTT
     int n_embd,
     float eps,
     int nt
@@ -10473,18 +10682,23 @@ extern "C" __global__ void dsv41_hc_apply_pre_f32(
     float p0 = sh_p[0], p1 = sh_p[1], p2 = sh_p[2], p3 = sh_p[3];
     const float* xr = x_hc + (size_t)t * 4u * (size_t)n_embd;
     float* yr = out + (size_t)t * (size_t)n_embd;
+    float* hyr = (host_out != nullptr) ? (host_out + (size_t)t * (size_t)n_embd) : nullptr;
 
     if (norm_w == nullptr) {
         if (pre_prev == nullptr) {
             for (int d = tid; d < n_embd; d += 256) {
-                yr[d] = xr[d];
+                float yv = xr[d];
+                yr[d] = yv;
+                if (hyr != nullptr) hyr[d] = yv;
             }
         } else {
             for (int d = tid; d < n_embd; d += 256) {
-                yr[d] = p0 * xr[d]
-                      + p1 * xr[d + (size_t)n_embd]
-                      + p2 * xr[d + (size_t)n_embd * 2u]
-                      + p3 * xr[d + (size_t)n_embd * 3u];
+                float yv = p0 * xr[d]
+                         + p1 * xr[d + (size_t)n_embd]
+                         + p2 * xr[d + (size_t)n_embd * 2u]
+                         + p3 * xr[d + (size_t)n_embd * 3u];
+                yr[d] = yv;
+                if (hyr != nullptr) hyr[d] = yv;
             }
         }
         return;
@@ -10536,8 +10750,16 @@ extern "C" __global__ void dsv41_hc_apply_pre_f32(
 
     if (n_embd <= 256 * 32) {
         k = 0;
-        for (int d = tid; d < n_embd; d += 256, ++k) {
-            yr[d] = reg_v[k] * inv * norm_w[d];
+        if (hyr != nullptr) {
+            for (int d = tid; d < n_embd; d += 256, ++k) {
+                float yv = reg_v[k] * inv * norm_w[d];
+                yr[d] = yv;
+                hyr[d] = yv;
+            }
+        } else {
+            for (int d = tid; d < n_embd; d += 256, ++k) {
+                yr[d] = reg_v[k] * inv * norm_w[d];
+            }
         }
     } else {
         for (int d = tid; d < n_embd; d += 256) {
@@ -10545,7 +10767,9 @@ extern "C" __global__ void dsv41_hc_apply_pre_f32(
                 ? xr[d]
                 : (p0 * xr[d] + p1 * xr[d + (size_t)n_embd]
                    + p2 * xr[d + (size_t)n_embd * 2u] + p3 * xr[d + (size_t)n_embd * 3u]);
-            yr[d] = v * inv * norm_w[d];
+            float yv = v * inv * norm_w[d];
+            yr[d] = yv;
+            if (hyr != nullptr) hyr[d] = yv;
         }
     }
 }

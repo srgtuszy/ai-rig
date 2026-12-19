@@ -6042,3 +6042,184 @@ fn test_host_register_rw_and_ro_mmap_async_h2d() {
     }
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn test_dsv41_fused_sqrtsoftplus_buckets_and_dual_hc_pre_parity() {
+    let ctx = HipContext::init(0).expect("HIP context");
+    let stream = HipStream::new_non_blocking().expect("stream");
+    let k = HipKernels::load(ctx).expect("kernels");
+
+    // 1. Verify `dsv41_hc_apply_pre_dual` writes bit-identical VRAM `out` and pinned GTT `host_out`.
+    let nt = 5usize;
+    let n_embd = 5120usize;
+    let x_hc: Vec<f32> = (0..nt * 4 * n_embd)
+        .map(|i| (((i * 17 + 5) % 997) as f32 - 498.0) * 0.003)
+        .collect();
+    let pre: Vec<f32> = (0..nt * 4)
+        .map(|i| 0.1 + 0.2 * ((i % 4) as f32))
+        .collect();
+    let norm_w: Vec<f32> = (0..n_embd)
+        .map(|i| 0.8 + 0.4 * (((i * 13) % 101) as f32 / 101.0))
+        .collect();
+    let d_xhc = DeviceBuffer::from_slice(&x_hc, &stream).unwrap();
+    let d_pre = DeviceBuffer::from_slice(&pre, &stream).unwrap();
+    let d_nw = DeviceBuffer::from_slice(&norm_w, &stream).unwrap();
+    let mut d_ref = DeviceBuffer::<f32>::alloc(nt * n_embd).unwrap();
+    let mut d_dual = DeviceBuffer::<f32>::alloc(nt * n_embd).unwrap();
+    let mut h_dual = PinnedHostBuffer::<f32>::alloc(nt * n_embd).unwrap();
+
+    k.dsv41_hc_apply_pre(
+        &stream,
+        d_xhc.as_ptr(),
+        d_pre.as_ptr(),
+        d_nw.as_ptr(),
+        d_ref.as_mut_ptr(),
+        n_embd as i32,
+        1e-6,
+        nt as i32,
+    )
+    .unwrap();
+    k.dsv41_hc_apply_pre_dual(
+        &stream,
+        d_xhc.as_ptr(),
+        d_pre.as_ptr(),
+        d_nw.as_ptr(),
+        d_dual.as_mut_ptr(),
+        h_dual.as_mut_ptr(),
+        n_embd as i32,
+        1e-6,
+        nt as i32,
+    )
+    .unwrap();
+    let mut v_ref = vec![0.0f32; nt * n_embd];
+    let mut v_dual = vec![0.0f32; nt * n_embd];
+    d_ref.copy_to_host(&mut v_ref, &stream).unwrap();
+    d_dual.copy_to_host(&mut v_dual, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(v_ref, v_dual);
+    assert_eq!(v_ref.as_slice(), h_dual.as_slice());
+
+    // 2. Verify `moe_topk_sqrtsoftplus_buckets_pack` bit-identical parity against
+    //    `moe_topk_sqrtsoftplus_bias` + `moe_build_buckets` + `moe_pack_meta_d2h`.
+    let n_exp = 384usize;
+    let top_k = 6usize;
+    let topk_len = nt * top_k;
+    let logits: Vec<f32> = (0..nt * n_exp)
+        .map(|i| (((i * 73 + 19) % 1009) as f32 - 504.0) * 0.015)
+        .collect();
+    let bias: Vec<f32> = (0..n_exp)
+        .map(|i| (((i * 29 + 3) % 113) as f32 - 56.0) * 0.002)
+        .collect();
+    let e2s: Vec<i32> = (0..n_exp)
+        .map(|i| if i % 5 == 0 { (i / 5) as i32 } else { -1 })
+        .collect();
+
+    let d_logits = DeviceBuffer::from_slice(&logits, &stream).unwrap();
+    let d_bias = DeviceBuffer::from_slice(&bias, &stream).unwrap();
+    let d_e2s = DeviceBuffer::from_slice(&e2s, &stream).unwrap();
+
+    let mut idx_ref = DeviceBuffer::<i32>::alloc(topk_len).unwrap();
+    let mut wts_ref = DeviceBuffer::<f32>::alloc(topk_len).unwrap();
+    let mut act_ref = DeviceBuffer::<i32>::alloc(n_exp + 1).unwrap();
+    let mut off_ref = DeviceBuffer::<i32>::alloc(n_exp + 1).unwrap();
+    let mut asg_ref = DeviceBuffer::<i32>::alloc(topk_len).unwrap();
+    let mut nact_ref = DeviceBuffer::<i32>::alloc(1).unwrap();
+    let mut miss_ref = DeviceBuffer::<i32>::alloc(1).unwrap();
+    let mut xfer_ref = PinnedHostBuffer::<u32>::alloc(1 + 2 * topk_len).unwrap();
+
+    let mut idx_fus = DeviceBuffer::<i32>::alloc(topk_len).unwrap();
+    let mut wts_fus = DeviceBuffer::<f32>::alloc(topk_len).unwrap();
+    let mut act_fus = DeviceBuffer::<i32>::alloc(n_exp + 1).unwrap();
+    let mut off_fus = DeviceBuffer::<i32>::alloc(n_exp + 1).unwrap();
+    let mut asg_fus = DeviceBuffer::<i32>::alloc(topk_len).unwrap();
+    let mut nact_fus = DeviceBuffer::<i32>::alloc(1).unwrap();
+    let mut miss_fus = DeviceBuffer::<i32>::alloc(1).unwrap();
+    let mut xfer_fus = PinnedHostBuffer::<u32>::alloc(1 + 2 * topk_len).unwrap();
+
+    k.moe_topk_sqrtsoftplus_bias(
+        &stream,
+        d_logits.as_ptr(),
+        d_bias.as_ptr(),
+        idx_ref.as_mut_ptr(),
+        wts_ref.as_mut_ptr(),
+        nt as i32,
+        n_exp as i32,
+        top_k as i32,
+        true,
+        2.5,
+    )
+    .unwrap();
+    k.moe_build_buckets(
+        &stream,
+        idx_ref.as_ptr(),
+        d_e2s.as_ptr(),
+        act_ref.as_mut_ptr(),
+        off_ref.as_mut_ptr(),
+        asg_ref.as_mut_ptr(),
+        nact_ref.as_mut_ptr(),
+        miss_ref.as_mut_ptr(),
+        topk_len as i32,
+        n_exp as i32,
+    )
+    .unwrap();
+    k.moe_pack_meta_d2h(
+        &stream,
+        miss_ref.as_ptr(),
+        idx_ref.as_ptr(),
+        wts_ref.as_ptr(),
+        xfer_ref.as_mut_ptr(),
+        topk_len as i32,
+    )
+    .unwrap();
+
+    k.moe_topk_sqrtsoftplus_buckets_pack(
+        &stream,
+        d_logits.as_ptr(),
+        d_bias.as_ptr(),
+        d_e2s.as_ptr(),
+        idx_fus.as_mut_ptr(),
+        wts_fus.as_mut_ptr(),
+        act_fus.as_mut_ptr(),
+        off_fus.as_mut_ptr(),
+        asg_fus.as_mut_ptr(),
+        nact_fus.as_mut_ptr(),
+        miss_fus.as_mut_ptr(),
+        xfer_fus.as_mut_ptr(),
+        n_exp as i32,
+        top_k as i32,
+        true,
+        2.5,
+        nt as i32,
+    )
+    .unwrap();
+
+    let mut h_idx_ref = vec![0i32; topk_len];
+    let mut h_idx_fus = vec![0i32; topk_len];
+    let mut h_wts_ref = vec![0.0f32; topk_len];
+    let mut h_wts_fus = vec![0.0f32; topk_len];
+    let mut h_nact_ref = [0i32; 1];
+    let mut h_nact_fus = [0i32; 1];
+    let mut h_act_ref = vec![0i32; n_exp + 1];
+    let mut h_act_fus = vec![0i32; n_exp + 1];
+    let mut h_off_ref = vec![0i32; n_exp + 1];
+    let mut h_off_fus = vec![0i32; n_exp + 1];
+    idx_ref.copy_to_host(&mut h_idx_ref, &stream).unwrap();
+    idx_fus.copy_to_host(&mut h_idx_fus, &stream).unwrap();
+    wts_ref.copy_to_host(&mut h_wts_ref, &stream).unwrap();
+    wts_fus.copy_to_host(&mut h_wts_fus, &stream).unwrap();
+    nact_ref.copy_to_host(&mut h_nact_ref, &stream).unwrap();
+    nact_fus.copy_to_host(&mut h_nact_fus, &stream).unwrap();
+    act_ref.copy_to_host(&mut h_act_ref, &stream).unwrap();
+    act_fus.copy_to_host(&mut h_act_fus, &stream).unwrap();
+    off_ref.copy_to_host(&mut h_off_ref, &stream).unwrap();
+    off_fus.copy_to_host(&mut h_off_fus, &stream).unwrap();
+    stream.synchronize().unwrap();
+
+    assert_eq!(h_idx_ref, h_idx_fus);
+    assert_eq!(h_wts_ref, h_wts_fus);
+    assert_eq!(xfer_ref.as_slice(), xfer_fus.as_slice());
+    assert_eq!(h_nact_ref, h_nact_fus);
+    let na = h_nact_ref[0] as usize;
+    assert_eq!(&h_act_ref[..na], &h_act_fus[..na]);
+    assert_eq!(&h_off_ref[..=na], &h_off_fus[..=na]);
+}

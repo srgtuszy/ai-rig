@@ -79,6 +79,9 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 - `AIRIG_CACHE_DIR`: Base cache dir (default `~/.cache/ai-rig`) storing `sessions/*.airs`, `dsv41_cold_v1_*.{bin,idx}`, and `dsv41_radix_kv_v1/*.{rkv,swa}`.
 - `AIRIG_RADIX_KV_DIR`: Override DeepSeek-V4.1 persistent NVMe Radix KV directory.
 - `AIRIG_DISK_CACHE_MB`: `.airs` LRU cap in MiB (default `16384`; `0` disables).
+- `AIRIG_HAREX_MXFP4_EXPERTS`, `AIRIG_HAREX_TAIL_DIR`, `AIRIG_DISABLE_HAREX`: Tune `H-AREX` Dual-Bank pinned Native `MXFP4` Bank A expert count (default `380`), override the `40/40` AREX-aligned companion fast-tier directory, or set `AIRIG_DISABLE_HAREX=1` to force uniform `277.5 GiB` `MXFP4` execution.
+- `AIRIG_OASD_MIN_P`, `AIRIG_DISABLE_OASD`: Tune `DSpark` Offload-Aware Speculative Draft Pruning (`OASD-5`) Top-512 softmax confidence floor (default `0.22`; `>= 0.48` unlocks the 5th block-diffusion slot `d_5` when `--spec-min-p 0.0`), or set `AIRIG_DISABLE_OASD=1` to disable.
+- `AIRIG_ROUTER_PREFETCH`: Set to `1` to opt into pre-attention speculative router probing (`P2a`/`P2b`, off by default).
 - `AIRIG_DISABLE_IO_URING`: Set to `1` to bypass Linux `io_uring` (`IORING_SETUP_COOP_TASKRUN`) `O_DIRECT` and fall back to threaded `pread+O_DIRECT`.
 - `AIRIG_HOST_REGISTER_GB`: Optional GiB cap for `hipHostRegisterReadOnly` (`userptr`) on DDR5-warm GGUF `mmap` slices (default `0`, relying on driver-owned GTT `Dsv41DecodeTailCache` to avoid KFD MMU-notifier latency on `munmap()`).
 - `AIRIG_DSV41_ORACLE`: Override path to `dsv41_oracle.json` for tests (defaults to vendored `crates/airig-gguf/tests/fixtures/dsv41_oracle.json`).
@@ -94,8 +97,8 @@ Offline DeepSeek-V4.1 tiered repacker, Path 1 / Option A streaming quantizer, an
 - `--dspark-compact <in.gguf> [--imatrix <path>] [--dspark-quant <iq2_s|iq2_xxs|q2_0|iq3_xxs|iq3_s>] --out-file <out.gguf>`: Single-pass re-quantize `DSpark` (`Q8_0 → IQ2_S` `4.5 GiB` or `IQ2_XXS` `3.70 GiB`, with a 2-bit double-quantization guard) for 100%-VRAM fit.
 - `--blend-arex <a.bin> <b.bin> --weight <w> --out-arex <out.bin>`: Blend live coding and `imatrix` expert rankings.
 - `--shards <dir_or_list> [--imatrix <path>] --sort-experts-by-arex <ranks.bin> [--exclude-engram] <PROFILE> (--dry-run | --out-dir <dir>)`:
-  - `--rig-tiered`: `142.4 GiB` `AREX-IQ2_TIERED` pack (`23.85–24.86 tok/s` `spec_k=4`).
-  - `--arex-lossless-q8`: `277.5 GiB` `AREX-MXFP4_Q8_DENSE` pack (100% untouched native `MXFP4` routed experts + `Q8_0` imatrix 2D dense reclaiming `6.13 GiB` VRAM; hardlinks unchanged `AREX`-sorted shards in O(1) — `14.0 s` repack).
+  - `--rig-tiered`: `142.4 GiB` `AREX-IQ2_TIERED` pack (`23.85–29.92 tok/s` `spec_k=4`).
+  - `--arex-lossless-q8`: `277.5 GiB` `AREX-MXFP4_Q8_DENSE` pack (`100%` untouched native `MXFP4` routed experts + `Q8_0` imatrix 2D dense reclaiming `6.13 GiB` VRAM; hardlinks unchanged `AREX`-sorted shards in O(1) — `14.0 s` repack; runs at **`22.98–28.98 tok/s`** via automatic `H-AREX` Dual-Bank companion mounting or `6.15–7.57 tok/s` uniform with `AIRIG_DISABLE_HAREX=1`).
   - `--arex-lossless`: `284.6 GiB` zero-requantization pure `AREX` physical permutation.
   - `--path1-hybrid`: `~235 GiB` (`Q8_0` dense + lossless `MXFP4` `ffn_down_exps` + imatrix `IQ3_S` `L02..39` `ffn_gate/up_exps`).
   - `--path1-fast`: `~202 GiB` (`Q8_0` dense + imatrix `IQ3_S` `ffn_down_exps` + `IQ3_XXS` `L02..39` `ffn_gate/up_exps`).
