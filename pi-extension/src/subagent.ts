@@ -298,12 +298,27 @@ export function buildSubagentTaskPrompt(cwd: string, task: string): string {
 
 export function defaultChildMaxBurstTurns(agentName: string): string {
 	switch (agentName) {
+		case "worker":
+			return "28";
 		case "analyst":
 		case "mcp-analyst":
-		case "worker":
-			return "30";
+		case "reviewer":
+			return "14";
 		default:
-			return "20";
+			return "10";
+	}
+}
+
+export function defaultChildCheckpointTurns(agentName: string): string {
+	switch (agentName) {
+		case "worker":
+			return "16";
+		case "analyst":
+		case "mcp-analyst":
+		case "reviewer":
+			return "9";
+		default:
+			return "7";
 	}
 }
 
@@ -408,6 +423,8 @@ async function runSingleAgent(
 			PI_AIRIG_SESSION_ID: childSessionId,
 			PI_AIRIG_MAX_BURST_TURNS:
 				process.env.PI_AIRIG_CHILD_MAX_BURST_TURNS ?? defaultChildMaxBurstTurns(agent.name),
+			PI_AIRIG_CHECKPOINT_TURNS:
+				process.env.PI_AIRIG_CHILD_CHECKPOINT_TURNS ?? defaultChildCheckpointTurns(agent.name),
 			...(agent.ephemeral ? { PI_AIRIG_EPHEMERAL: "1" } : {}),
 		};
 
@@ -605,7 +622,8 @@ const DelegateReconParams = Type.Object({
 		Type.Object({
 			focus: Type.String({ description: "Specific slice or hypothesis to inspect" }),
 			paths: Type.Optional(Type.String({ description: "Optional paths or globs to check" })),
-			deep: Type.Optional(Type.Boolean({ description: "Set true to use analyst (medium thinking) instead of scout" })),
+			deep: Type.Optional(Type.Boolean({ description: "Set true to use analyst instead of scout" })),
+			agent: Type.Optional(Type.String({ description: "Optional role override: scout (default) or analyst" })),
 		}),
 		{
 			minItems: 1,
@@ -899,7 +917,7 @@ export function registerAiRigSubagentTool(pi: ExtensionAPI, builtinAgentsDir: st
 				baseUrl: ctx.model?.baseUrl,
 			};
 			const tasks: TaskItemInput[] = params.tasks.map((t) => ({
-				agent: t.deep ? "analyst" : "scout",
+				agent: t.deep || t.agent === "analyst" ? "analyst" : "scout",
 				task: `Investigate: ${t.focus}${t.paths ? `\nTarget paths: ${t.paths}` : ""}`,
 			}));
 			const resolvedTasks = tasks.map((t) => resolveAgent(ctx.cwd, "user", t.agent, builtinAgentsDir));

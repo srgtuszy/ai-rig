@@ -22,7 +22,12 @@ import {
 	persistContinuityBrief,
 	stripThinkingFromMessages,
 } from "../src/compaction.ts";
-import { planContextTrash, type ProjectedMessageLike } from "../src/context_trash.ts";
+import {
+	planContextTrash,
+	type ProjectedMessageLike,
+	resolveAutoCompactThreshold,
+	resolveLiveContextTrashPolicy,
+} from "../src/context_trash.ts";
 import { ToolLoopGuard } from "../src/loop_guard.ts";
 import { processLargeObservation, shouldInspectToolForOffload } from "../src/offload.ts";
 import { readWorkingState, registerWorkingStateTool } from "../src/state_ledger.ts";
@@ -39,17 +44,7 @@ import {
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BUILTIN_AGENTS_DIR = path.join(PACKAGE_ROOT, "agents");
-const AIRIG_CTL_BIN = path.resolve(PACKAGE_ROOT, "../target/release/airig-ctl");
 const SWARM_TOOL_NAMES = new Set(["subagent", "delegate_research", "delegate_recon", "run_isolated"]);
-
-const AIRIG_EXECUTION_DISCIPLINE = `## AI-Rig Local Subagent Orchestration
-Running locally on **AI-Rig** (\`http://127.0.0.1:8091/v1\`, paged FP8 + QSA sparse KV, CLI \`${AIRIG_CTL_BIN}\`). Keep the main context lean and offload heavy work across AI-Rig's 4 GPU slots:
-- **Direct tools**: targeted \`read\` (\`offset\`+\`limit\`), surgical \`edit\`/\`write\`, quick status checks, or single build/test commands.
-- **\`delegate_recon({ tasks })\`**: 1-4 parallel read-only codebase slices (auto-batched on GPU, KV released on exit).
-- **\`delegate_research({ query, focus? })\`**: isolated web/doc lookup returning a cited <3 KB brief without raw pages.
-- **\`run_isolated({ goal, hints?, allow_mcp? })\`**: noisy/iterative CLI, test, log, or external MCP diagnostics in a disposable subagent.
-- **\`subagent({ chain })\`**: sequential \`worker -> reviewer\` edit/audit pipelines or specialized agent roles.
-- **Execution hygiene**: consolidate multi-step shell checks into 1 bounded command; track goal/confirmed/dead-ends in \`.pi/state.md\` via \`update_state\`; use \`/handoff\` across major phases.`;
 
 const HANDOFF_SYSTEM_PROMPT = [
 	"You are a precision context-transfer assistant for an autonomous software engineering agent.",
@@ -150,14 +145,10 @@ export default function (pi: ExtensionAPI) {
 		});
 	}
 
-	// 1. Teach parent Pi harness how and when to spawn AI-Rig subagents + reset per-run loop guard
-	pi.on("before_agent_start", (event) => {
+	// 1. Reset per-run loop guard on each new user turn
+	pi.on("before_agent_start", () => {
 		loopGuard.onNewAgentRun();
-		if (isSubagent) return undefined;
-		if (event.systemPrompt.includes("## AI-Rig Local Subagent Orchestration")) return undefined;
-		return {
-			systemPrompt: `${event.systemPrompt}\n\n${AIRIG_EXECUTION_DISCIPLINE}`,
-		};
+		return undefined;
 	});
 
 	// 1b. Deterministic Agentic Tool-Loop Circuit Breaker
@@ -233,20 +224,14 @@ export default function (pi: ExtensionAPI) {
 				})
 			: { offloaded: false, text: rawText, savedPath: undefined };
 
-		const probeHint =
-			!isSubagent && !event.parentToolCallId ? loopGuard.consumeProbeEscalationHint() : null;
-
-		if (!outcome.offloaded && !loopOutcome.appendWarning && !probeHint) return;
+		if (!outcome.offloaded && !loopOutcome.appendWarning) return;
 
 		if (outcome.offloaded) {
 			stats.offloadedCount++;
 			stats.offloadedCharsSaved += Math.max(0, rawText.length - outcome.text.length);
 		}
 
-		const extras = [loopOutcome.appendWarning, probeHint ? `\n\n${probeHint}` : undefined]
-			.filter(Boolean)
-			.join("");
-		const finalText = `${outcome.text}${extras}`;
+		const finalText = `${outcome.text}${loopOutcome.appendWarning ?? ""}`;
 		const patch: ToolResultEventResult = {
 			content: [{ type: "text", text: finalText }],
 		};
@@ -268,26 +253,44 @@ export default function (pi: ExtensionAPI) {
 		return patch;
 	});
 
-	// 2b. Epoch-Batched Context Trashing, Burst Checkpoint/Halt & Proactive 72K Compaction
+	// 2b. Epoch-Batched Context Trashing, Burst Checkpoint/Halt & Proactive Compaction
 	pi.on("turn_end", (event, ctx): BoundaryResult | undefined => {
 		stats.totalTurnsObserved++;
 		const drafts: SessionBoundaryDraft[] = [...event.entries];
-		const ctxTokens = ctx.getContextUsage?.()?.tokens ?? stats.lastTotalPromptTokens;
+		const ctxUsage = ctx.getContextUsage?.();
+		const ctxTokens = ctxUsage?.tokens ?? stats.lastTotalPromptTokens;
+		const ctxWindow = ctxUsage?.contextWindow ?? ctx.model?.contextWindow;
+		const isLocalAiRig =
+			ctx.model?.provider === "ai-rig" || isPrivateOrLoopbackUrl(ctx.model?.baseUrl);
 
-		const plan = planContextTrash(event.context.contextEntries as unknown as ProjectedMessageLike[], {
+		const trashPolicy = resolveLiveContextTrashPolicy({
+			isSubagent,
+			isLocalAiRig,
 			trigger: "turn_end",
 			contextTokens: ctxTokens,
+			contextWindow: ctxWindow,
 			force: stats.pendingForceTrash,
-			cwd: ctx.cwd,
 		});
-		if (plan.shouldApply && plan.edits.length > 0) {
-			stats.pendingForceTrash = false;
-			stats.trashEpochs++;
-			stats.trashedCount += plan.edits.length;
-			stats.trashedCharsSaved += plan.totalReclaimableChars;
-			const trashedPaths = plan.candidates.map((c) => c.filePath).filter((p): p is string => Boolean(p));
-			if (trashedPaths.length > 0) loopGuard.forgetReadPaths(trashedPaths);
-			drafts.push(...(plan.edits as SessionBoundaryDraft[]));
+		if (trashPolicy.allow) {
+			const plan = planContextTrash(event.context.contextEntries as unknown as ProjectedMessageLike[], {
+				trigger: "turn_end",
+				contextTokens: ctxTokens,
+				force: stats.pendingForceTrash,
+				cwd: ctx.cwd,
+				midRunThresholdChars: trashPolicy.midRunThresholdChars,
+				highCtxTokens: trashPolicy.highCtxTokens,
+				highCtxThresholdChars: trashPolicy.highCtxThresholdChars,
+				settleThresholdChars: trashPolicy.settleThresholdChars,
+			});
+			if (plan.shouldApply && plan.edits.length > 0) {
+				stats.pendingForceTrash = false;
+				stats.trashEpochs++;
+				stats.trashedCount += plan.edits.length;
+				stats.trashedCharsSaved += plan.totalReclaimableChars;
+				const trashedPaths = plan.candidates.map((c) => c.filePath).filter((p): p is string => Boolean(p));
+				if (trashedPaths.length > 0) loopGuard.forgetReadPaths(trashedPaths);
+				drafts.push(...(plan.edits as SessionBoundaryDraft[]));
+			}
 		}
 
 		const burst = loopGuard.recordTurnEnd();
@@ -301,19 +304,16 @@ export default function (pi: ExtensionAPI) {
 					content:
 						"[AI-RIG BURST LIMIT REACHED] Autonomous turn budget exhausted. Do NOT call any further tools; summarize verified findings, exact current state, and any blocker for the user.",
 				});
-			} else if (burst.shouldCheckpoint) {
-				const state = readWorkingState(ctx.cwd);
-				const stateBlock = state ? `\n<working_state>\n${state}\n</working_state>` : "";
+			} else if (burst.shouldCheckpoint && isSubagent) {
 				drafts.push({
 					type: "custom_message",
 					customType: "airig-checkpoint",
 					display: false,
-					content:
-						`[AI-RIG ${burst.checkpointTurns}-TURN CHECKPOINT] Pause to verify progress. Update .pi/state.md via update_state and delegate remaining multi-step exploration via delegate_recon / run_isolated.${stateBlock}`,
+					content: `[AI-RIG SUBAGENT ${burst.checkpointTurns}-TURN CHECKPOINT] Wrap up probing within your remaining turn budget and return a concise, verified report now — do not expand scope.`,
 				});
 			}
 
-			const compactThreshold = Number.parseInt(process.env.PI_AIRIG_COMPACT_TOKENS ?? "", 10) || 72_000;
+			const compactThreshold = resolveAutoCompactThreshold(ctxWindow);
 			if (
 				!isSubagent &&
 				ctxTokens >= compactThreshold &&
@@ -328,10 +328,29 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_before_settle", (event, ctx): BoundaryResult | undefined => {
+		const ctxUsage = ctx.getContextUsage?.();
+		const ctxTokens = ctxUsage?.tokens ?? stats.lastTotalPromptTokens;
+		const ctxWindow = ctxUsage?.contextWindow ?? ctx.model?.contextWindow;
+		const isLocalAiRig =
+			ctx.model?.provider === "ai-rig" || isPrivateOrLoopbackUrl(ctx.model?.baseUrl);
+		const trashPolicy = resolveLiveContextTrashPolicy({
+			isSubagent,
+			isLocalAiRig,
+			trigger: "agent_before_settle",
+			contextTokens: ctxTokens,
+			contextWindow: ctxWindow,
+			force: stats.pendingForceTrash,
+		});
+		if (!trashPolicy.allow) return undefined;
 		const plan = planContextTrash(event.context.contextEntries as unknown as ProjectedMessageLike[], {
 			trigger: "agent_before_settle",
+			contextTokens: ctxTokens,
 			force: stats.pendingForceTrash,
 			cwd: ctx.cwd,
+			midRunThresholdChars: trashPolicy.midRunThresholdChars,
+			highCtxTokens: trashPolicy.highCtxTokens,
+			highCtxThresholdChars: trashPolicy.highCtxThresholdChars,
+			settleThresholdChars: trashPolicy.settleThresholdChars,
 		});
 		if (!plan.shouldApply || plan.edits.length === 0) return undefined;
 		stats.pendingForceTrash = false;

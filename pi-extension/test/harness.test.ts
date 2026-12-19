@@ -11,7 +11,12 @@ import {
 	extractDeterministicLedger,
 	stripThinkingFromMessages,
 } from "../src/compaction.ts";
-import { planContextTrash, type ProjectedMessageLike } from "../src/context_trash.ts";
+import {
+	planContextTrash,
+	type ProjectedMessageLike,
+	resolveAutoCompactThreshold,
+	resolveLiveContextTrashPolicy,
+} from "../src/context_trash.ts";
 import {
 	ToolLoopGuard,
 	normalizeBashCoreCommand,
@@ -25,7 +30,11 @@ import {
 	shouldInspectToolForOffload,
 } from "../src/offload.ts";
 import { MAX_WORKING_STATE_BYTES, readWorkingState, writeWorkingState } from "../src/state_ledger.ts";
-import { buildSubagentTaskPrompt, defaultChildMaxBurstTurns } from "../src/subagent.ts";
+import {
+	buildSubagentTaskPrompt,
+	defaultChildCheckpointTurns,
+	defaultChildMaxBurstTurns,
+} from "../src/subagent.ts";
 import {
 	computeSubagentBudget,
 	type AiRigTelemetry,
@@ -175,6 +184,7 @@ describe("pi-ai-rig built-in agents & offload", () => {
 		assert.equal(d2.block, true);
 		assert.equal(d2.terminate, false);
 		assert.equal(guard.getBoostLevel(), 1);
+		assert.doesNotMatch(d2.reason ?? "", /delegate_recon|run_isolated|subagent/i);
 
 		// 3rd identical call triggers hard circuit breaker (terminate=true) and boost=2
 		const d3 = guard.inspectToolCall({ toolCallId: "c3", toolName: "bash", input: { command: cmd1 } });
@@ -272,7 +282,10 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 			const id = `cy${i}`;
 			cycGuard.inspectToolCall({ toolCallId: id, toolName: "bash", input: { command: probes[i].cmd } });
 			const out = cycGuard.recordToolResult({ toolCallId: id, toolName: "bash", rawText: probes[i].out });
-			if (out.alternatingCycle) sawCycleWarn = true;
+			if (out.alternatingCycle) {
+				sawCycleWarn = true;
+				assert.doesNotMatch(out.appendWarning ?? "", /delegate_recon|run_isolated|subagent/i);
+			}
 		}
 		assert.equal(sawCycleWarn, true);
 
@@ -294,10 +307,12 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 				});
 				if (i >= 4) {
 					assert.match(resOut.appendWarning ?? "", /AI-RIG SHAPE WARNING/);
+					assert.doesNotMatch(resOut.appendWarning ?? "", /delegate_recon|run_isolated|subagent/i);
 				}
 			} else if (i <= 7) {
 				assert.equal(dec.block, true);
 				assert.equal(dec.terminate, false);
+				assert.doesNotMatch(dec.reason ?? "", /delegate_recon|run_isolated|subagent/i);
 			} else {
 				assert.equal(dec.block, true);
 				assert.equal(dec.terminate, true);
@@ -305,7 +320,7 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 		}
 	});
 
-	it("enforces /tmp edit immunity, 3rd-edit halving, probe escalation, & burst turn budgets", () => {
+	it("enforces /tmp edit immunity, 3rd-edit halving, no probe swarm nudge, & burst turn budgets", () => {
 		const guard = new ToolLoopGuard();
 		for (let i = 1; i <= 6; i++) {
 			const id = `p${i}`;
@@ -313,7 +328,7 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 			guard.recordToolResult({ toolCallId: id, toolName: "grep", rawText: `match_${i}: line_content_${"z".repeat(25)}` });
 		}
 		assert.equal(guard.getMainProbeStreak(), 6);
-		assert.match(guard.consumeProbeEscalationHint() ?? "", /delegate_recon/);
+		assert.equal(guard.consumeProbeEscalationHint(), null);
 
 		// /tmp write must NOT reset mainProbeStreak or shape hits
 		guard.inspectToolCall({ toolCallId: "tmpw", toolName: "write", input: { path: "/tmp/probe.py" } });
@@ -532,8 +547,72 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 			const taskPrompt = buildSubagentTaskPrompt(tmpDir, "Check worker.ts");
 			assert.match(taskPrompt, /<parent_working_state>/);
 			assert.match(taskPrompt, /Task: Check worker\.ts$/);
-			assert.equal(defaultChildMaxBurstTurns("scout"), "20");
-			assert.equal(defaultChildMaxBurstTurns("worker"), "30");
+			assert.equal(defaultChildMaxBurstTurns("scout"), "10");
+			assert.equal(defaultChildMaxBurstTurns("analyst"), "14");
+			assert.equal(defaultChildMaxBurstTurns("worker"), "28");
+			assert.equal(defaultChildCheckpointTurns("scout"), "7");
+			assert.equal(defaultChildCheckpointTurns("analyst"), "9");
+			assert.equal(defaultChildCheckpointTurns("worker"), "16");
+
+			// Prefix-safe context_trash policy & scaled 256K compaction threshold
+			assert.equal(
+				resolveLiveContextTrashPolicy({
+					isSubagent: true,
+					isLocalAiRig: true,
+					trigger: "turn_end",
+					contextTokens: 50_000,
+					contextWindow: 262_144,
+				}).allow,
+				false,
+			);
+			assert.equal(
+				resolveLiveContextTrashPolicy({
+					isSubagent: true,
+					isLocalAiRig: true,
+					trigger: "turn_end",
+					contextTokens: 50_000,
+					contextWindow: 262_144,
+					force: true,
+				}).allow,
+				true,
+			);
+			assert.equal(
+				resolveLiveContextTrashPolicy({
+					isSubagent: false,
+					isLocalAiRig: true,
+					trigger: "turn_end",
+					contextTokens: 55_000,
+					contextWindow: 262_144,
+				}).allow,
+				false,
+			);
+			const highCtxPolicy = resolveLiveContextTrashPolicy({
+				isSubagent: false,
+				isLocalAiRig: true,
+				trigger: "turn_end",
+				contextTokens: 210_000,
+				contextWindow: 262_144,
+			});
+			assert.equal(highCtxPolicy.allow, true);
+			assert.equal(highCtxPolicy.midRunThresholdChars, 48_000);
+			assert.equal(
+				resolveLiveContextTrashPolicy({
+					isSubagent: false,
+					isLocalAiRig: true,
+					trigger: "turn_end",
+					contextTokens: 55_000,
+					contextWindow: 262_144,
+					force: true,
+				}).allow,
+				true,
+			);
+			assert.equal(resolveAutoCompactThreshold(262_144, ""), 160_000);
+			assert.equal(resolveAutoCompactThreshold(131_072, ""), 72_000);
+
+			// Subagent vs parent offload thresholds
+			assert.equal(defaultMaxCharsForTool("bash", true), 5_000);
+			assert.equal(defaultMaxCharsForTool("read", true), 8_000);
+			assert.equal(defaultMaxCharsForTool("read", false), 16_000);
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}

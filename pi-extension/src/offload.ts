@@ -23,6 +23,10 @@ const DEFAULT_MAX_CHARS = 10_000;
 const READ_MAX_CHARS = 16_000;
 const DEFAULT_HEAD_CHARS = 3_500;
 const DEFAULT_TAIL_CHARS = 3_500;
+const SUBAGENT_DEFAULT_MAX_CHARS = 5_000;
+const SUBAGENT_READ_MAX_CHARS = 8_000;
+const SUBAGENT_HEAD_CHARS = 1_800;
+const SUBAGENT_TAIL_CHARS = 1_800;
 const DEFAULT_MAX_ANCHORS = 20;
 
 const OFFLOAD_INSPECTED_TOOLS = new Set([
@@ -92,7 +96,13 @@ export function shouldInspectToolForOffload(toolName: string, parentToolCallId?:
 	return OFFLOAD_INSPECTED_TOOLS.has(toolName) || toolName.startsWith("mcp__");
 }
 
-export function defaultMaxCharsForTool(toolName: string): number {
+export function defaultMaxCharsForTool(
+	toolName: string,
+	isSubagent = process.env.PI_AIRIG_SUBAGENT === "1",
+): number {
+	if (isSubagent) {
+		return toolName === "read" ? SUBAGENT_READ_MAX_CHARS : SUBAGENT_DEFAULT_MAX_CHARS;
+	}
 	return toolName === "read" ? READ_MAX_CHARS : DEFAULT_MAX_CHARS;
 }
 
@@ -166,8 +176,9 @@ export function offloadLargeObservation(rawText: string, opts: OffloadOptions): 
 		};
 	}
 
-	const headLimit = opts.headChars ?? DEFAULT_HEAD_CHARS;
-	const tailLimit = opts.tailChars ?? DEFAULT_TAIL_CHARS;
+	const isSubagent = process.env.PI_AIRIG_SUBAGENT === "1";
+	const headLimit = opts.headChars ?? (isSubagent ? SUBAGENT_HEAD_CHARS : DEFAULT_HEAD_CHARS);
+	const tailLimit = opts.tailChars ?? (isSubagent ? SUBAGENT_TAIL_CHARS : DEFAULT_TAIL_CHARS);
 	const maxAnchors = opts.maxAnchorLines ?? DEFAULT_MAX_ANCHORS;
 
 	const headEnd = snapForwardNewline(rawText, headLimit);

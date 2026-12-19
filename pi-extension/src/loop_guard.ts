@@ -178,8 +178,6 @@ export class ToolLoopGuard {
 	private circuitBreaksTotal = 0;
 	private burstTurns = 0;
 	private mainProbeStreak = 0;
-	private nextEscalationHintAt = 6;
-	private pendingEscalationHint: string | null = null;
 
 	reset(): void {
 		this.onNewAgentRun();
@@ -204,8 +202,6 @@ export class ToolLoopGuard {
 		this.boostLevel = 0;
 		this.burstTurns = 0;
 		this.mainProbeStreak = 0;
-		this.nextEscalationHintAt = 6;
-		this.pendingEscalationHint = null;
 	}
 
 	getBoostLevel(): number {
@@ -235,11 +231,9 @@ export class ToolLoopGuard {
 		};
 	}
 
-	/** Returns and clears a one-shot swarm/offload suggestion after 6+ sequential main-agent probes. */
+	/** Deprecated no-op retained for callers such as eval-session; automatic swarm nudges are disabled. */
 	consumeProbeEscalationHint(): string | null {
-		const hint = this.pendingEscalationHint;
-		this.pendingEscalationHint = null;
-		return hint;
+		return null;
 	}
 
 	/** Arms deterministic termination if the model tries another tool call after hitting maxBurstTurns. */
@@ -319,8 +313,6 @@ export class ToolLoopGuard {
 		this.forceTerminateNextProbe = false;
 		this.boostLevel = Math.max(0, this.boostLevel - 1);
 		this.mainProbeStreak = 0;
-		this.nextEscalationHintAt = 6;
-		this.pendingEscalationHint = null;
 
 		if (editsForFile >= 3) {
 			// Prevent tight edit-test-edit thrashing on the same file from wiping loop memory completely.
@@ -349,8 +341,6 @@ export class ToolLoopGuard {
 		if (SWARM_RESET_TOOLS.has(params.toolName)) {
 			this.consecutiveBlocks = 0;
 			this.mainProbeStreak = 0;
-			this.nextEscalationHintAt = 6;
-			this.pendingEscalationHint = null;
 			return { block: false, exactHits: 1, coreHits: 1, shapeHits: 1 };
 		}
 
@@ -365,12 +355,6 @@ export class ToolLoopGuard {
 		}
 
 		this.mainProbeStreak++;
-		if (this.mainProbeStreak >= this.nextEscalationHintAt) {
-			this.nextEscalationHintAt += 6;
-			this.pendingEscalationHint =
-				`[AI-RIG SWARM NUDGE] You have executed ${this.mainProbeStreak} exploratory probes directly in the main context without an edit or delegation. ` +
-				`Consider calling delegate_recon / delegate_research / run_isolated so raw outputs stay out of your main context window.`;
-		}
 
 		const { exactKey, coreKey, shapeKey } = fingerprintToolCall(params.toolName, params.input);
 		if (params.toolName === "read") {
@@ -436,7 +420,7 @@ export class ToolLoopGuard {
 				shapeHits,
 				reason:
 					"[AI-RIG LOOP GUARD] Blocked duplicate tool call: you already ran this exact probe in the current run and its output is in context above. " +
-					"Do NOT re-run the same command or minor variations. Synthesize existing evidence, inspect files directly, or delegate a fresh worker.",
+					"Do NOT re-run the same command or minor variations. Synthesize existing evidence, read a different target, or apply an edit directly.",
 			};
 		}
 
@@ -452,7 +436,7 @@ export class ToolLoopGuard {
 				shapeHits,
 				reason:
 					`[AI-RIG LOOP GUARD] Blocked ${shapeHits}th same-shape ${params.toolName} probe in the last ${SHAPE_WINDOW_SIZE} probes. ` +
-					"Stop iterating variations manually — write one targeted script, delegate a fresh subagent (delegate_recon / run_isolated), or mutate code directly.",
+					"Stop iterating variations manually — consolidate into one bounded command/script, synthesize confirmed findings, or mutate code directly.",
 			};
 		}
 
@@ -540,7 +524,7 @@ export class ToolLoopGuard {
 				alternatingCycle: true,
 				appendWarning:
 					"\n\n[AI-RIG LOOP GUARD WARNING] Alternating probe cycle (A -> B -> A -> B) produced identical outputs. " +
-					"Do NOT ping-pong between the same two probes — synthesize existing facts or delegate a fresh subagent.",
+					"Do NOT ping-pong between the same two probes — synthesize existing facts or switch to a genuinely different action.",
 			};
 		}
 
@@ -559,7 +543,7 @@ export class ToolLoopGuard {
 				identicalResultStreak: this.identicalOutputStreak,
 				appendWarning:
 					`\n\n[AI-RIG SHAPE WARNING] ${pending.shapeHits} same-shape ${params.toolName} probes in the last ${SHAPE_WINDOW_SIZE} calls. ` +
-					"Avoid repetitive manual variations (6th will be blocked) — consolidate into a script or delegate to a subagent.",
+					"Avoid repetitive manual variations (6th will be blocked) — consolidate into a single bounded command/script or act on what you already have.",
 			};
 		}
 

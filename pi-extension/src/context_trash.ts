@@ -136,6 +136,57 @@ function rangesOverlapOrContain(later: { start: number; end: number }, earlier: 
 	return later.start <= earlier.start && later.end >= earlier.end;
 }
 
+export interface LiveContextTrashPolicyInput {
+	isSubagent: boolean;
+	isLocalAiRig: boolean;
+	trigger: "turn_end" | "agent_before_settle";
+	contextTokens: number;
+	contextWindow?: number;
+	force?: boolean;
+}
+
+export interface LiveContextTrashPolicy {
+	allow: boolean;
+	midRunThresholdChars?: number;
+	highCtxTokens?: number;
+	highCtxThresholdChars?: number;
+	settleThresholdChars?: number;
+}
+
+export function resolveLiveContextTrashPolicy(input: LiveContextTrashPolicyInput): LiveContextTrashPolicy {
+	if (input.force) {
+		return { allow: true };
+	}
+	// Disposable subagents release 100% of KV pages on exit; mutating mid-history breaks causal KV reuse.
+	if (input.isSubagent) {
+		return { allow: false };
+	}
+	if (input.isLocalAiRig) {
+		const window = input.contextWindow && input.contextWindow > 0 ? input.contextWindow : 131_072;
+		const minTokens = Math.floor(window * 0.75);
+		if (input.contextTokens < minTokens) {
+			return { allow: false };
+		}
+		return {
+			allow: true,
+			midRunThresholdChars: 48_000,
+			highCtxTokens: minTokens,
+			highCtxThresholdChars: 48_000,
+			settleThresholdChars: 48_000,
+		};
+	}
+	return { allow: true };
+}
+
+export function resolveAutoCompactThreshold(
+	contextWindow?: number,
+	envVal = process.env.PI_AIRIG_COMPACT_TOKENS,
+): number {
+	const parsed = Number.parseInt(envVal ?? "", 10);
+	if (Number.isFinite(parsed) && parsed > 0) return parsed;
+	return (contextWindow ?? 0) >= 200_000 ? 160_000 : 72_000;
+}
+
 /**
  * Computes epoch-batched ContextEdit replacements over live projected session entries.
  * Never returns `replacement: null` for toolResults so `<tool_call>`/`<tool_response>` pairing stays valid.
