@@ -45,8 +45,8 @@ On top of the engine sits a **local HTTP/SSE server** (`airig-serve`, bound to `
 | :--- | :--- |
 | **Fastest solo decode** | **`140.6 tok/s`** (`Qwen4-35B-A3B`, 100% VRAM) |
 | **Fastest multi-agent swarm** | **`220.6 agg tok/s`** across 4 concurrent agents |
-| **Largest model (no pruning)** | **`748B` DeepSeek-V4.1-Flash-1214** — **`29.9 tok/s`** warm (`23.9` cold) on `AREX-IQ2_TIERED`, **`332 tok/s`** cold prefill |
-| **`100% Q8_0`-dense `748B` (`H-AREX`)** | **`22.98–28.98 tok/s`** (`27.1` warm smoke, `20.5` `<think>` Rust codegen, **`3.51–3.84` PPL** vs `4.76` `IQ2_TIERED`; `6.0–7.6 tok/s` `3.13` PPL uniform `MXFP4`) |
+| **Largest model (no pruning)** | **`748B` DeepSeek-V4.1-Flash-1214 (MoE)** — **`29.9 tok/s`** warm (`23.9` cold) on `AREX-IQ2_TIERED`, **`332 tok/s`** cold prefill |
+| **`Q8_0`-trunk `748B` (`H-AREX` MoE)** | **`22.98–28.98 tok/s`** (`27.1` warm smoke, `20.5` `<think>` Rust, `100% Q8_0` attention+shared-expert trunk + `15,360` MoE experts, **`3.51–3.84` PPL**) |
 | **Context window** | Up to **`256K` All-VRAM** / **`1M` Pinned-UVA** (persistent NVMe Radix KV cache) |
 | **Agent session fork latency** | **`259–640 µs`** Copy-on-Write (KV + recurrent state) |
 
@@ -88,8 +88,9 @@ Measured via `./target/release/airig-ctl bench`:
 | **Live `:8091` `256K` SSE decode** | **`17.67 tok/s`** Rust (`off`) · **`13.78 tok/s`** `｜DSML｜` tool call · **`13.12 tok/s`** `<think>` Rust · **`11.53 tok/s`** chat | `cached = 203/213`, `ttft = 784 ms` multi-turn |
 | **CoW fork latency** | **`296–654 µs`** | Refcounted FP8 MLA/SWA + `DSpark` state clone (`< 660 µs` post-373-tok prefill) |
 
-### DeepSeek-V4.1-Flash-1214 (`748B` `100% Q8_0` Dense · `H-AREX` Dual-Bank & Uniform `AREX-MXFP4_Q8_DENSE`)
-`H-AREX` keeps **100% of the `Q8_0` + `F32` dense trunk (`7,569 MiB` VRAM)** and pins **`380` super-hot Native `MXFP4` experts** in VRAM Bank A while mounting the verified `40/40` AREX-aligned fast tier into dynamic `ClassLRU` Bank B (`1,267–1,364` VRAM slots), `37.28 GiB` DDR5, `1,440` zero-copy GTT tail slots (`12.79 GiB`), and the `86.54 GiB` `5:1` dual-NVMe `O_DIRECT` sidecar (`0` extra disk bytes, `VmSwap = 0`):
+### DeepSeek-V4.1-Flash-1214 (`748B` Sparse MoE · `H-AREX` Dual-Bank w/ `Q8_0` Attention/Shared-Expert Trunk)
+DeepSeek-V4.1-Flash-1214 is a **748B sparse MoE** (`40` layers × `384` routed experts = `15,360` routed experts + always-on shared experts + `196B` `MXFP8` Engram). In `AREX-MXFP4_Q8_DENSE`, `"Q8_0 dense"` refers specifically to the **always-active non-routed trunk layers** (MLA attention projections, shared experts `ffn_*_shexp`, `engram_kv`, embeddings, and `output.weight` = `7,569 MiB` VRAM) staying untouched at `Q8_0` + `F32` rather than shrinking to `Q4_K` (`5,096 MiB`):
+`H-AREX` pins **`380` super-hot Native `MXFP4` experts** in VRAM Bank A while mounting the verified `40/40` AREX-aligned fast tier into dynamic `ClassLRU` Bank B (`1,258–1,364` VRAM slots), `37.27 GiB` DDR5, `1,440` zero-copy GTT tail slots (`12.79 GiB`), and the `86.54 GiB` `5:1` dual-NVMe `O_DIRECT` sidecar (`0` extra disk bytes, `VmSwap = 0`):
 
 | Workload / Metric | `H-AREX` Dual-Bank (`Q8_0` Dense) | Uniform `277.5 GiB` `MXFP4` (`AIRIG_DISABLE_HAREX=1`) |
 | :--- | :--- | :--- |
@@ -111,7 +112,7 @@ Measured via `./target/release/airig-ctl bench`:
 | :--- | :--- | :--- | :--- | :--- |
 | **`qwen4exp`** | `Qwen4-35B-A3B` (`UD-Q5_K_XL`) | `40.2 GiB` | `229K` | Ultra-fast daily coding & 4-agent swarms (`140–221 tok/s`) |
 | **`qwen4exp`** | `Qwen3.8-Flash-Next` (`IQ3_S` + PLE) | `78.1 GiB` | `131K` | High-speed large MoE with persistent `.airs` prefixes (`72.6 tok/s`) |
-| **`deepseek41`** | `DeepSeek-V4.1-Flash-1214` (`H-AREX` `Q8_0`-Dense / `AREX-IQ2_TIERED`) | `142.4–277.5 GiB` + Engram | `256K` / `1M` | Frontier `748B` reasoning (`23.0–29.9 tok/s`), `｜DSML｜` tools & huge context |
+| **`deepseek41`** | `DeepSeek-V4.1-Flash-1214` (`H-AREX` `Q8_0`-Trunk MoE / `AREX-IQ2_TIERED`) | `142.4–277.5 GiB` + Engram | `256K` / `1M` | Frontier `748B` sparse MoE (`23.0–29.9 tok/s`), `｜DSML｜` tools & huge context |
 | **`glm5-next`** | `GLM-5.3-Flash` (repacked `IQ2`) | `89.1 GiB` | `131K` | Sparse MLA + Kimi Delta Attention (KDA) |
 
 ---
