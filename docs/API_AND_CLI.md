@@ -75,10 +75,12 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 | `--calibrate-experts <OUT>` | `None` | Run built-in calibration corpus, write `AREX` ranks to `<OUT>`, and exit |
 
 **Environment Variables**:
-- `AIRIG_DATA_DIR`, `AIRIG_MODEL_SHARDS`, `AIRIG_MTP_PATH`, `AIRIG_EXPERT_RANK_PATH`: Shard/sidecar discovery overrides.
+- `AIRIG_DATA_DIR`, `AIRIG_MODEL_SHARDS`, `AIRIG_MTP_PATH`, `AIRIG_DSPARK_PATH`, `AIRIG_ENGRAM_PATH`, `AIRIG_EXPERT_RANK_PATH`, `AIRIG_DSV41_DIR`: Shard/sidecar discovery overrides.
 - `AIRIG_CACHE_DIR`: Base cache dir (default `~/.cache/ai-rig`) storing `sessions/*.airs`, `dsv41_cold_v1_*.{bin,idx}`, and `dsv41_radix_kv_v1/*.{rkv,swa}`.
 - `AIRIG_RADIX_KV_DIR`: Override DeepSeek-V4.1 persistent NVMe Radix KV directory.
 - `AIRIG_DISK_CACHE_MB`: `.airs` LRU cap in MiB (default `16384`; `0` disables).
+- `AIRIG_DISABLE_IO_URING`: Set to `1` to bypass Linux `io_uring` (`IORING_SETUP_COOP_TASKRUN`) `O_DIRECT` and fall back to threaded `pread+O_DIRECT`.
+- `AIRIG_HOST_REGISTER_GB`: Optional GiB cap for `hipHostRegisterReadOnly` (`userptr`) on DDR5-warm GGUF `mmap` slices (default `0`, relying on driver-owned GTT `Dsv41DecodeTailCache` to avoid KFD MMU-notifier latency on `munmap()`).
 - `AIRIG_DSV41_ORACLE`: Override path to `dsv41_oracle.json` for tests (defaults to vendored `crates/airig-gguf/tests/fixtures/dsv41_oracle.json`).
 
 ### `airig-ctl` (`bins/airig-ctl`)
@@ -87,8 +89,14 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 ```
 - `status`, `models`, `chat <PROMPT...>`, `fork <PARENT> <CHILD>`, `release <--all | SESSION_ID>`, `repack-glm5`, and `bench` (5-phase gated benchmark verifying placement, prefill, solo MTP decode, `SchemaDfa` JSON, `4×` CoW forks, 4-agent barrier swarm, SSE chunks, and zero-leak cleanup).
 
-### `airig-dsv41-quant` (`crates/airig-gguf/src/bin/airig-dsv41-quant.rs`)
-Offline DeepSeek-V4.1 tiered repacker and `AREX` tool:
-- `--dspark-compact <in.gguf> --out-file <out.gguf>`: Re-quantize `DSpark` (`Q8_0 → IQ2_S`) for 100%-VRAM fit.
+### `airig-dsv41-quant` (`crates/airig-gguf/src/bin/airig-dsv41-quant.rs`) & `scripts/fetch_and_pack_dsv41_path1.sh`
+Offline DeepSeek-V4.1 tiered repacker, Path 1 / Option A streaming quantizer, and `AREX` tool:
+- `--dspark-compact <in.gguf> [--imatrix <path>] [--dspark-quant <iq2_s|iq2_xxs|q2_0|iq3_xxs|iq3_s>] --out-file <out.gguf>`: Single-pass re-quantize `DSpark` (`Q8_0 → IQ2_S` `4.5 GiB` or `IQ2_XXS` `3.70 GiB`, with a 2-bit double-quantization guard) for 100%-VRAM fit.
 - `--blend-arex <a.bin> <b.bin> --weight <w> --out-arex <out.bin>`: Blend live coding and `imatrix` expert rankings.
-- `--shards <dir_or_list> [--imatrix <path>] --sort-experts-by-arex <ranks.bin> --rig-tiered (--dry-run | --out-dir <dir>)`: Build `AREX-IQ2_TIERED` shards with physically permuted hot→cold expert slices and post-permutation `expert_rank.bin`.
+- `--shards <dir_or_list> [--imatrix <path>] --sort-experts-by-arex <ranks.bin> [--exclude-engram] <PROFILE> (--dry-run | --out-dir <dir>)`:
+  - `--rig-tiered`: `142.4 GiB` `AREX-IQ2_TIERED` pack (`23.85–24.86 tok/s` `spec_k=4`).
+  - `--arex-lossless-q8`: `277.5 GiB` `AREX-MXFP4_Q8_DENSE` pack (100% untouched native `MXFP4` routed experts + `Q8_0` imatrix 2D dense reclaiming `6.13 GiB` VRAM; hardlinks unchanged `AREX`-sorted shards in O(1) — `14.0 s` repack).
+  - `--arex-lossless`: `284.6 GiB` zero-requantization pure `AREX` physical permutation.
+  - `--path1-hybrid`: `~235 GiB` (`Q8_0` dense + lossless `MXFP4` `ffn_down_exps` + imatrix `IQ3_S` `L02..39` `ffn_gate/up_exps`).
+  - `--path1-fast`: `~202 GiB` (`Q8_0` dense + imatrix `IQ3_S` `ffn_down_exps` + `IQ3_XXS` `L02..39` `ffn_gate/up_exps`).
+- `scripts/fetch_and_pack_dsv41_path1.sh [--mode lossless|lossless-q8|hybrid|fast] [--dry-run] [--clean-raw]`: Resumable `hf-xet` fetch + single-pass `dspark-IQ2_XXS` compaction + `AREX` packing pipeline (reusing existing `engram-MXFP8`).

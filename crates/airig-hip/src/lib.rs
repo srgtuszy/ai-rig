@@ -5,5 +5,5 @@ pub mod runtime;
 pub use ops::HipKernels;
 pub use runtime::{
     DeviceBuffer, DeviceInfo, HipContext, HipError, HipEvent, HipFunction, HipGraphExec,
-    HipStream, PinnedHostBuffer,
+    HipStream, HostRegisteredRegion, PinnedHostBuffer,
 };

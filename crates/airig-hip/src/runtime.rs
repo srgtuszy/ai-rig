@@ -548,3 +548,90 @@ impl<T: Copy> Drop for PinnedHostBuffer<T> {
         }
     }
 }
+
+/// RAII guard for existing 4 KiB-aligned host allocations (anonymous THP or read-only file-backed
+/// `mmap` ranges) registered with ROCm SDMA via `hipHostRegister`.
+pub struct HostRegisteredRegion {
+    ptr: *mut c_void,
+    addr: usize,
+    len: usize,
+}
+
+unsafe impl Send for HostRegisteredRegion {}
+unsafe impl Sync for HostRegisteredRegion {}
+
+impl HostRegisteredRegion {
+    /// Register a writable 4 KiB-aligned anonymous host buffer (e.g. `Dsv41DecodeTailCache` THP)
+    /// for zero-copy asynchronous SDMA `hipMemcpyAsync`.
+    pub unsafe fn try_register_rw(ptr: *mut u8, len: usize) -> Option<Self> {
+        let addr = ptr as usize;
+        if ptr.is_null() || len == 0 || (addr & 4095) != 0 || (len & 4095) != 0 {
+            return None;
+        }
+        let code = unsafe {
+            ffi::hipHostRegister(ptr as *mut c_void, len, ffi::HIP_HOST_REGISTER_MAPPED)
+        };
+        if code == ffi::HIP_SUCCESS {
+            Some(Self {
+                ptr: ptr as *mut c_void,
+                addr,
+                len,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Register the inward 4 KiB-aligned sub-range of `[base_addr, base_addr + byte_len)` as
+    /// read-only mapped host memory (`HIP_HOST_REGISTER_MAPPED | HIP_HOST_REGISTER_READ_ONLY`),
+    /// suitable for `PROT_READ` GGUF weight `mmap` slices.
+    pub unsafe fn try_register_ro_4k_inward(base_addr: usize, byte_len: usize) -> Option<Self> {
+        const PAGE: usize = 4096;
+        let start = (base_addr.saturating_add(PAGE - 1)) & !(PAGE - 1);
+        let end = base_addr.saturating_add(byte_len) & !(PAGE - 1);
+        if start == 0 || end <= start {
+            return None;
+        }
+        let len = end - start;
+        let ptr = start as *mut c_void;
+        let code = unsafe {
+            ffi::hipHostRegister(
+                ptr,
+                len,
+                ffi::HIP_HOST_REGISTER_MAPPED | ffi::HIP_HOST_REGISTER_READ_ONLY,
+            )
+        };
+        if code == ffi::HIP_SUCCESS {
+            Some(Self {
+                ptr,
+                addr: start,
+                len,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn addr_range(&self) -> (usize, usize) {
+        (self.addr, self.addr + self.len)
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn contains_range(&self, addr: usize, len: usize) -> bool {
+        addr >= self.addr && addr.saturating_add(len) <= self.addr.saturating_add(self.len)
+    }
+}
+
+impl Drop for HostRegisteredRegion {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let _ = unsafe { ffi::hipHostUnregister(self.ptr) };
+        }
+    }
+}

@@ -19,7 +19,7 @@ This guide walks through what happens inside AI-Rig (`v0.1.0`) from process star
    - Dense weights and draft sidecars (`MtpDraftEngine` / `DSpark`) are uploaded to VRAM and immediately deduplicated from Linux page cache via inward-4KiB-aligned `MADV_DONTNEED` + `POSIX_FADV_DONTNEED`.
 5. **Memory Tier Setup**:
    - **`Qwen4-35B-A3B` (`100%` VRAM)**: Packs all `10,240 / 10,240` experts across `40/40` layers into VRAM (`810 MiB` free headroom), plus `14,336` FP8 + QSA KV pages (`229K` tok) and `8` recurrent slots.
-   - **`DeepSeek-V4.1-Flash-1214` (`AREX-IQ2_TIERED`)**: Packs `2,172 / 15,360` hot experts into VRAM (`19,715 MiB`, `554 MiB` free), keeps `3,718` static warm experts in DDR5 (`38.23 GiB`), allocates the per-layer 2 MiB THP pre-faulted `Dsv41DecodeTailCache` (`1,040` slots / `9.24 GiB`), and opens/builds the 4K-aligned `5:1` dual-NVMe `O_DIRECT` cold sidecar (`86.54 GiB` across `nvme0n1` + `nvme1n1`). Above `256K` (`kv_pages > 16384`), `comp_kv_fp8` overflows to `PinnedHostBuffer` UVA while `idx_k_fp8` and `raw_kv` remain in VRAM.
+   - **`DeepSeek-V4.1-Flash-1214` (`AREX-IQ2_TIERED` / `AREX-MXFP4_Q8_DENSE`)**: Packs `2,172 / 15,360` hot experts into VRAM (`19,715 MiB`, `554 MiB` free on `AREX-IQ2_TIERED`; `1,070` native `MXFP4` experts on `AREX-MXFP4_Q8_DENSE`) managed by an 8-class `ClassLRU` (`CRF` half-life = 128, ~85% unfrozen slots), keeps `3,718` (`1,862` on `MXFP4`) static warm experts in DDR5 (`37.5–38.2 GiB`), allocates the driver-owned ROCm GTT `PinnedHostBuffer` `Dsv41DecodeTailCache` (`1,040` / `560` zero-copy SDMA slots, `9.24–9.81 GiB`), and opens/builds the 4K-aligned `5:1` dual-NVMe `io_uring` (`IORING_SETUP_COOP_TASKRUN`) `O_DIRECT` cold sidecar (`nvme0n1` + `nvme1n1`). Above `256K` (`kv_pages > 16384`, or `> 64K` on `>= 200 GiB` packs), `comp_kv_fp8` overflows to `PinnedHostBuffer` UVA while `idx_k_fp8` and `raw_kv` remain in VRAM.
    - **`Qwen3.8-Flash-Next`**: Packs `11,628–11,915 / 24,576` hot experts across all `48/48` layers using `config/expert_rank_qwen4exp.bin`, with `8,192` FP8 KV pages (`131K` tok) and `5` recurrent slots.
 6. **Gateway Thread Launch (`airig-router`)**: `spawn_engine_worker` moves `EngineBackend` onto `"airig-engine-worker"`, calls `bind_hip_thread()` once, publishes the initial `TelemetrySnapshot`, and opens `127.0.0.1:8091`.
 
@@ -54,10 +54,10 @@ This guide walks through what happens inside AI-Rig (`v0.1.0`) from process star
 
 1. **Adaptive Depth**: `1` slot → `default_spec_k (4)`, `2` slots → `min(d, 2)`, `3–4` slots → `min(d, 1)`.
 2. **Drafting**:
-   - `DeepSeek-V4.1`: 100%-GPU `DSpark` (`IQ2_S`, `spec_k = 4`, `spec_min_p = 0.30`).
+   - `DeepSeek-V4.1`: 100%-GPU `DSpark` (`IQ2_S` or `IQ2_XXS`, `spec_k = 4`, `spec_min_p = 0.30`).
    - `Qwen4Exp`: `MtpDraftEngine` (using `draft_step0_batch` when `2..=8` slots run at `k_budget == 1`), plus 4-gram suffix extension when greedy & unconstrained.
 3. **Hybrid Target Verification**:
-   - `DeepSeek-V4.1` overlaps GPU-resident experts (`2,172`) with zero-stall pure-SIMD/BMI2 weight-stationary multi-token VNNI (`vec_dot2_multi_q8_fast::<1..=5>`) on DDR5/tail-cache groups while async `O_DIRECT` finishes cold NVMe slots (`fetching_mask`).
+   - `DeepSeek-V4.1` runs Resident-MoE + Shared-Expert on GPU while splitting ready misses across **cIOD PCIe x16 `h2d_stream`** (bank-planar `gate+up` vs `down` split-join + `~500 GB/s` VRAM D2D `ClassLRU` CRF promotion) and **8-core Zen 4 AVX-512** (`vec_dot2_multi_q8_fast::<1..=5>`, `vpshufb` 4-bit / `vpermb` `IQ*` VNNI), overlapped with 1 MiB SQE `io_uring` `O_DIRECT` cold NVMe reads (`fetching_mask`).
    - `ScreenedLmHead` screens the vocabulary with 2-bit Lloyd-Max `iu8` WMMA tiles and rescores only the Top-512 exact rows in VRAM/UVA.
 4. **Rejection Sampling, Rollback & Streaming**:
    - 2-stage GPU `topk_logits` (`< 1 KB` D2H) drives greedy verification or exact residual rejection sampling (`sample_or_verify_topk`); `CompiledGrammar` masks invalid logits (`22.6 µs` cached) when JSON schema mode is active.

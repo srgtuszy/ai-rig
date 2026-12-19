@@ -26,6 +26,12 @@ pub const HIP_HOST_MALLOC_DEFAULT: c_uint = 0x0;
 pub const HIP_HOST_MALLOC_PORTABLE: c_uint = 0x1;
 pub const HIP_HOST_MALLOC_MAPPED: c_uint = 0x2;
 
+pub const HIP_HOST_REGISTER_DEFAULT: c_uint = 0x0;
+pub const HIP_HOST_REGISTER_PORTABLE: c_uint = 0x1;
+pub const HIP_HOST_REGISTER_MAPPED: c_uint = 0x2;
+pub const HIP_HOST_REGISTER_IO_MEMORY: c_uint = 0x4;
+pub const HIP_HOST_REGISTER_READ_ONLY: c_uint = 0x8;
+
 pub const HIP_EVENT_DEFAULT: c_uint = 0x0;
 pub const HIP_EVENT_DISABLE_TIMING: c_uint = 0x2;
 
@@ -47,6 +53,8 @@ unsafe extern "C" {
     pub fn hipFree(ptr: *mut c_void) -> hipError_t;
     pub fn hipHostMalloc(ptr: *mut *mut c_void, size: size_t, flags: c_uint) -> hipError_t;
     pub fn hipHostFree(ptr: *mut c_void) -> hipError_t;
+    pub fn hipHostRegister(host_ptr: *mut c_void, size_bytes: size_t, flags: c_uint) -> hipError_t;
+    pub fn hipHostUnregister(host_ptr: *mut c_void) -> hipError_t;
 
     pub fn hipMemcpy(dst: *mut c_void, src: *const c_void, size_bytes: size_t, kind: c_int) -> hipError_t;
     pub fn hipMemcpyAsync(

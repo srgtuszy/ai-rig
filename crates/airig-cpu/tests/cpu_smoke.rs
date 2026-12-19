@@ -959,6 +959,9 @@ fn test_iq_zero_stall_and_multi_token_vnni_parity() {
         QuantType::IQ2_S,
         QuantType::IQ3_S,
         QuantType::IQ3_XXS,
+        QuantType::MXFP4,
+        QuantType::IQ4_NL,
+        QuantType::IQ4_XS,
     ];
     for &cols in &[2560usize, 1536usize] {
         let acts_vec: Vec<Vec<BlockQ8F>> = (0..5)
@@ -977,17 +980,31 @@ fn test_iq_zero_stall_and_multi_token_vnni_parity() {
             let d0 = half::f16::from_f32(0.03125).to_le_bytes();
             let d1 = half::f16::from_f32(0.0234375).to_le_bytes();
             for (bi, blk) in w0.chunks_exact_mut(ts).enumerate() {
-                blk[0] = d0[0];
-                blk[1] = d0[1];
-                for (j, b) in blk[2..].iter_mut().enumerate() {
-                    *b = ((bi * 173 + j * 97 + (qt as usize) * 31 + 19) & 0xff) as u8;
+                if qt == QuantType::MXFP4 {
+                    blk[0] = 123; // 2^(123-128) = 0.03125
+                    for (j, b) in blk[1..].iter_mut().enumerate() {
+                        *b = ((bi * 173 + j * 97 + (qt as usize) * 31 + 19) & 0xff) as u8;
+                    }
+                } else {
+                    blk[0] = d0[0];
+                    blk[1] = d0[1];
+                    for (j, b) in blk[2..].iter_mut().enumerate() {
+                        *b = ((bi * 173 + j * 97 + (qt as usize) * 31 + 19) & 0xff) as u8;
+                    }
                 }
             }
             for (bi, blk) in w1.chunks_exact_mut(ts).enumerate() {
-                blk[0] = d1[0];
-                blk[1] = d1[1];
-                for (j, b) in blk[2..].iter_mut().enumerate() {
-                    *b = ((bi * 211 + j * 53 + (qt as usize) * 43 + 11) & 0xff) as u8;
+                if qt == QuantType::MXFP4 {
+                    blk[0] = 122; // 2^(122-128) = 0.015625
+                    for (j, b) in blk[1..].iter_mut().enumerate() {
+                        *b = ((bi * 211 + j * 53 + (qt as usize) * 43 + 11) & 0xff) as u8;
+                    }
+                } else {
+                    blk[0] = d1[0];
+                    blk[1] = d1[1];
+                    for (j, b) in blk[2..].iter_mut().enumerate() {
+                        *b = ((bi * 211 + j * 53 + (qt as usize) * 43 + 11) & 0xff) as u8;
+                    }
                 }
             }
 
@@ -1033,6 +1050,55 @@ fn test_iq_zero_stall_and_multi_token_vnni_parity() {
                     let _ = ref_pairs[t];
                 }
             }
+        }
+    }
+
+    // Odd-block (cols = 96 = 3 x 32) bit-exact parity for 32-block 4-bit formats (MXFP4, IQ4_NL)
+    for &qt in &[QuantType::MXFP4, QuantType::IQ4_NL] {
+        let cols = 96usize;
+        let acts_odd: Vec<Vec<BlockQ8F>> = (0..5)
+            .map(|t| {
+                let x: Vec<f32> = (0..cols).map(|c| ((t * 59 + c) as f32 * 0.043).sin()).collect();
+                quantize_q8_f32(&x)
+            })
+            .collect();
+        let rb = qt.row_bytes(cols);
+        let ts = qt.type_size();
+        let mut w0 = vec![0u8; rb];
+        let mut w1 = vec![0u8; rb];
+        let d16 = half::f16::from_f32(0.0625).to_le_bytes();
+        for (bi, (b0, b1)) in w0.chunks_exact_mut(ts).zip(w1.chunks_exact_mut(ts)).enumerate() {
+            if qt == QuantType::MXFP4 {
+                b0[0] = 124;
+                b1[0] = 123;
+                for j in 1..ts {
+                    b0[j] = ((bi * 37 + j * 83 + 7) & 0xff) as u8;
+                    b1[j] = ((bi * 71 + j * 41 + 13) & 0xff) as u8;
+                }
+            } else {
+                b0[0..2].copy_from_slice(&d16);
+                b1[0..2].copy_from_slice(&d16);
+                for j in 2..ts {
+                    b0[j] = ((bi * 37 + j * 83 + 7) & 0xff) as u8;
+                    b1[j] = ((bi * 71 + j * 41 + 13) & 0xff) as u8;
+                }
+            }
+        }
+        let m5 = vec_dot2_multi_q8_fast::<5>(
+            qt, &w0, &w1,
+            [&acts_odd[0], &acts_odd[1], &acts_odd[2], &acts_odd[3], &acts_odd[4]],
+        );
+        for t in 0..5 {
+            let rq0 = vec_dot_q8_ref(qt, &w0, &acts_odd[t]);
+            let rq1 = vec_dot_q8_ref(qt, &w1, &acts_odd[t]);
+            let v0 = vec_dot_q8_fast(qt, &w0, &acts_odd[t]);
+            let v1 = vec_dot_q8_fast(qt, &w1, &acts_odd[t]);
+            let d2 = vec_dot2_q8_fast(qt, &w0, &w1, &acts_odd[t]);
+            assert!((rq0 - v0).abs() < 1e-4 && (rq1 - v1).abs() < 1e-4);
+            assert_eq!(d2.0.to_bits(), v0.to_bits());
+            assert_eq!(d2.1.to_bits(), v1.to_bits());
+            assert_eq!(m5[t].0.to_bits(), v0.to_bits());
+            assert_eq!(m5[t].1.to_bits(), v1.to_bits());
         }
     }
 
@@ -1147,5 +1213,46 @@ fn test_iq_zero_stall_and_multi_token_vnni_parity() {
         println!(
             "  IQ2_XXS 2560x1536 8-core P={p}: {us:.1} us/exp ({us_per_tok:.1} us/tok), {gbps:.2} GB/s weight read"
         );
+    }
+
+    // DeepSeek-V4.1 shape (5120 x 2304) P=1 vs P=5 benchmark for MXFP4 & IQ4_XS vs IQ2_XXS
+    let ds_embd = 5120usize;
+    let ds_ff = 2304usize;
+    let ds_x: Vec<f32> = (0..5 * ds_embd).map(|i| (i as f32 * 0.013).sin()).collect();
+    let mut ds_q8 = Vec::new();
+    quantize_rows_q8(&ds_x, 5, ds_embd, &mut ds_q8);
+    let mut ds_out = vec![0.0f32; 5 * ds_embd];
+    for &bqt in &[QuantType::IQ2_XXS, QuantType::IQ3_S, QuantType::MXFP4, QuantType::IQ4_XS] {
+        let g_rb = bqt.row_bytes(ds_embd);
+        let d_rb = bqt.row_bytes(ds_ff);
+        let g_w = vec![0x7bu8; ds_ff * g_rb];
+        let u_w = vec![0x7au8; ds_ff * g_rb];
+        let d_w = vec![0x7cu8; ds_embd * d_rb];
+        let eb = (2 * g_w.len() + d_w.len()) as f64;
+        for p in [1usize, 5usize] {
+            let ids_p = vec![0i32; p];
+            let wts_p = vec![0.25f32; p];
+            let _ = moe_ffn_cpu_missed_ext_clamped(
+                &ds_x[..p * ds_embd], &ids_p, &wts_p, &bm_e2g, p, 1,
+                bqt, &g_w, bqt, &u_w, bqt, &d_w,
+                ds_embd, ds_ff, &pool, &mut ds_out[..p * ds_embd],
+                Some(&ds_q8[..p * (ds_embd / 32)]), None, 10.0,
+            );
+            let t0 = Instant::now();
+            for _ in 0..12 {
+                let _ = moe_ffn_cpu_missed_ext_clamped(
+                    &ds_x[..p * ds_embd], &ids_p, &wts_p, &bm_e2g, p, 1,
+                    bqt, &g_w, bqt, &u_w, bqt, &d_w,
+                    ds_embd, ds_ff, &pool, &mut ds_out[..p * ds_embd],
+                    Some(&ds_q8[..p * (ds_embd / 32)]), None, 10.0,
+                );
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / 12.0;
+            println!(
+                "  {bqt:7?} 5120x2304 8-core P={p}: {us:6.1} us/exp ({:5.1} us/tok), {:5.2} GB/s",
+                us / p as f64,
+                eb / (us * 1e3)
+            );
+        }
     }
 }

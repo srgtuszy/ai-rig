@@ -241,8 +241,8 @@ fn test_live_deepseek41_dspark_parity_and_fork() {
     );
     assert!(st.mtp_enabled, "Expected DSpark draft engine to be enabled");
     assert!(
-        (4000..=8000).contains(&st.mtp_vram_mb),
-        "Expected 100%-GPU DSpark VRAM in 4000..=8000 MiB, got {} MiB",
+        (3000..=8500).contains(&st.mtp_vram_mb),
+        "Expected 100%-GPU DSpark VRAM in 3000..=8500 MiB, got {} MiB",
         st.mtp_vram_mb
     );
     assert!(

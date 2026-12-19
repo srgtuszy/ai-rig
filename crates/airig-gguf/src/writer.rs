@@ -181,6 +181,130 @@ pub fn serialize_gguf_header(
     Ok(hdr)
 }
 
+/// Write a single shard `sidx` (out of `n_shards`, with `total_tensors` across the split)
+/// of a GGUF v3 model set via streaming `emit_tensor` callbacks.
+/// Unlinks any pre-existing `out_path` before creating a fresh inode so hardlinked source shards
+/// can never be truncated in place.
+#[allow(clippy::too_many_arguments)]
+pub fn write_gguf_single_shard_streaming<F>(
+    out_dir: &Path,
+    file_stem: &str,
+    merged_meta: &BTreeMap<String, MetaValue>,
+    mut tensors: Vec<PlannedWriteTensor>,
+    sidx: usize,
+    n_shards: usize,
+    total_tensors: usize,
+    align: u64,
+    mut emit_tensor: F,
+) -> Result<PathBuf, GgufError>
+where
+    F: FnMut(&PlannedWriteTensor, &mut BufWriter<File>) -> Result<usize, GgufError>,
+{
+    let align = if align.is_power_of_two() { align } else { 32 };
+    let mut cur_bytes = 0u64;
+    for pt in &mut tensors {
+        pt.rel_offset = cur_bytes;
+        cur_bytes += align_up_u64(pt.byte_len as u64, align);
+    }
+
+    fs::create_dir_all(out_dir).map_err(|source| GgufError::Io {
+        path: out_dir.to_path_buf(),
+        source,
+    })?;
+
+    let file_name = if n_shards == 1 {
+        format!("{file_stem}.gguf")
+    } else {
+        format!("{file_stem}-{:05}-of-{:05}.gguf", sidx + 1, n_shards)
+    };
+    let out_path = out_dir.join(file_name);
+    if out_path.exists() {
+        fs::remove_file(&out_path).map_err(|source| GgufError::Io {
+            path: out_path.clone(),
+            source,
+        })?;
+    }
+    let file = File::create(&out_path).map_err(|source| GgufError::Io {
+        path: out_path.clone(),
+        source,
+    })?;
+    let mut w = BufWriter::with_capacity(DEFAULT_COPY_CHUNK_BYTES, file);
+
+    let mut kv_entries: Vec<(String, MetaValue)> = if sidx == 0 {
+        merged_meta
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    } else {
+        let mut v = Vec::new();
+        if let Some(arch) = merged_meta.get("general.architecture") {
+            v.push(("general.architecture".to_owned(), arch.clone()));
+        }
+        if let Some(al) = merged_meta.get("general.alignment") {
+            v.push(("general.alignment".to_owned(), al.clone()));
+        }
+        v
+    };
+    if n_shards > 1 {
+        kv_entries.push(("split.no".to_owned(), MetaValue::U16(sidx as u16)));
+        kv_entries.push(("split.count".to_owned(), MetaValue::U16(n_shards as u16)));
+        kv_entries.push((
+            "split.tensors.count".to_owned(),
+            MetaValue::I32(total_tensors as i32),
+        ));
+    }
+
+    let hdr = serialize_gguf_header(&kv_entries, &tensors, align).map_err(|source| {
+        GgufError::Io {
+            path: out_path.clone(),
+            source,
+        }
+    })?;
+    w.write_all(&hdr).map_err(|source| GgufError::Io {
+        path: out_path.clone(),
+        source,
+    })?;
+
+    for pt in &tensors {
+        let written = emit_tensor(pt, &mut w)?;
+        if written != pt.byte_len {
+            return Err(GgufError::Io {
+                path: out_path.clone(),
+                source: io::Error::other(format!(
+                    "tensor {} wrote {written} bytes, expected {}",
+                    pt.name, pt.byte_len
+                )),
+            });
+        }
+        let padded = align_up_u64(written as u64, align) as usize;
+        write_zero_padding(&mut w, padded - written).map_err(|source| GgufError::Io {
+            path: out_path.clone(),
+            source,
+        })?;
+    }
+
+    w.flush().map_err(|source| GgufError::Io {
+        path: out_path.clone(),
+        source,
+    })?;
+    let file = w.into_inner().map_err(|e| GgufError::Io {
+        path: out_path.clone(),
+        source: e.into_error(),
+    })?;
+    #[cfg(target_os = "linux")]
+    if let Ok(md) = file.metadata()
+        && md.len() >= (128 << 20)
+    {
+        use std::os::fd::AsRawFd;
+        let _ = file.sync_data();
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+    drop(file);
+    Ok(out_path)
+}
+
 /// Write a multi-shard (or single-file) GGUF v3 model set via streaming `emit_tensor` callbacks.
 /// Keeps host RSS bounded to `DEFAULT_COPY_CHUNK_BYTES` + per-tensor working buffers.
 pub fn write_gguf_shards_streaming<F>(
@@ -206,77 +330,18 @@ where
     })?;
 
     let mut out_paths = Vec::with_capacity(n_shards);
-    for (sidx, tensors) in shard_plans.iter().enumerate() {
-        let file_name = if n_shards == 1 {
-            format!("{file_stem}.gguf")
-        } else {
-            format!("{file_stem}-{:05}-of-{:05}.gguf", sidx + 1, n_shards)
-        };
-        let out_path = out_dir.join(file_name);
-        let file = File::create(&out_path).map_err(|source| GgufError::Io {
-            path: out_path.clone(),
-            source,
-        })?;
-        let mut w = BufWriter::with_capacity(DEFAULT_COPY_CHUNK_BYTES, file);
-
-        let mut kv_entries: Vec<(String, MetaValue)> = if sidx == 0 {
-            merged_meta
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        } else {
-            let mut v = Vec::new();
-            if let Some(arch) = merged_meta.get("general.architecture") {
-                v.push(("general.architecture".to_owned(), arch.clone()));
-            }
-            if let Some(al) = merged_meta.get("general.alignment") {
-                v.push(("general.alignment".to_owned(), al.clone()));
-            }
-            v
-        };
-        if n_shards > 1 {
-            kv_entries.push(("split.no".to_owned(), MetaValue::U16(sidx as u16)));
-            kv_entries.push(("split.count".to_owned(), MetaValue::U16(n_shards as u16)));
-            kv_entries.push((
-                "split.tensors.count".to_owned(),
-                MetaValue::I32(total_tensors as i32),
-            ));
-        }
-
-        let hdr = serialize_gguf_header(&kv_entries, tensors, align).map_err(|source| {
-            GgufError::Io {
-                path: out_path.clone(),
-                source,
-            }
-        })?;
-        w.write_all(&hdr).map_err(|source| GgufError::Io {
-            path: out_path.clone(),
-            source,
-        })?;
-
-        for pt in tensors {
-            let written = emit_tensor(pt, &mut w)?;
-            if written != pt.byte_len {
-                return Err(GgufError::Io {
-                    path: out_path.clone(),
-                    source: io::Error::other(format!(
-                        "tensor {} wrote {written} bytes, expected {}",
-                        pt.name, pt.byte_len
-                    )),
-                });
-            }
-            let padded = align_up_u64(written as u64, align) as usize;
-            write_zero_padding(&mut w, padded - written).map_err(|source| GgufError::Io {
-                path: out_path.clone(),
-                source,
-            })?;
-        }
-
-        w.flush().map_err(|source| GgufError::Io {
-            path: out_path.clone(),
-            source,
-        })?;
-        drop(w);
+    for (sidx, tensors) in shard_plans.into_iter().enumerate() {
+        let out_path = write_gguf_single_shard_streaming(
+            out_dir,
+            file_stem,
+            merged_meta,
+            tensors,
+            sidx,
+            n_shards,
+            total_tensors,
+            align,
+            &mut emit_tensor,
+        )?;
         out_paths.push(out_path);
     }
 

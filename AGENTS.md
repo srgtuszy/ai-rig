@@ -46,9 +46,10 @@ cargo test --release -p airig-gguf -p airig-cpu -p airig-grammar -p airig-router
 # GPU kernel & CoW scheduler tests (~1 s, requires free GPU)
 cargo test --release -p airig-hip -p airig-scheduler -- --nocapture
 
-# Live model smoke tests (requires free 32 GiB R9700 + model shards)
+# Live model smoke & fidelity tests (requires free 32 GiB R9700 + model shards)
 cargo test --release -p airig-models --test model_smoke -- --nocapture
 cargo test --release -p airig-models --test deepseek41_smoke -- --nocapture
+cargo test --release -p airig-models --test deepseek41_fidelity -- --ignored --nocapture
 ```
 
 ---
@@ -65,15 +66,16 @@ Any change touching `airig-hip`, `airig-cpu`, `airig-models`, `airig-scheduler`,
 | Solo `256`-tok MTP Decode | **`140.63 tok/s`** (`moe_hit = 100.0%`, `mtp_accept = 68.3%`) | `airig-ctl bench` Phase 2 |
 | `4×` CoW Fork & 4-Agent Swarm | **`258.5 µs` avg fork**, **`220.59 agg tok/s`** (`512` tok in `2,321 ms`) | `airig-ctl bench` Phases 4b–4c |
 
-### `DeepSeek-V4.1-Flash-1214` (`748B`, `AREX-IQ2_TIERED` + `DSpark` `spec_k=4`)
+### `DeepSeek-V4.1-Flash-1214` (`748B`, `AREX-IQ2_TIERED` & `AREX-MXFP4_Q8_DENSE` + `DSpark` `spec_k=4`)
 | Gate | Verified Result | Where Verified |
 | :--- | :--- | :--- |
-| Placement (`256K` All-VRAM) | `40/40` layers, **`2,172 / 15,360`** GPU experts, `3,718` DDR5 (`38.23 GiB`), `1,040` THP tail slots (`9.24 GiB`), `free_vram_mb = 554`, `VmSwap = 0` | `airig-serve` `/v1/status` |
+| Placement (`256K` All-VRAM) | `40/40` layers, **`2,172 / 15,360`** GPU experts, `3,718` DDR5 (`38.23 GiB`), `1,040` GTT tail slots (`9.24 GiB`), `free_vram_mb = 554`, `VmSwap = 0` | `airig-serve` `/v1/status` |
 | Placement (`1M` Pinned-UVA) | `2,170 / 15,360` GPU experts (`+21 MiB` KV VRAM vs `256K`), `free_vram_mb = 552` | `airig-serve --kv-pages 65536 --recr-slots 1` |
 | Cold `BF16` Mega-Slab Prefill | **`332.1 tok/s`** (`16,475` tok) / **`309.3 tok/s`** (`27,432` tok) | live `:8091` `256K` |
-| NVMe `128`-Tok Radix KV | **`5.71 s` TTFT** (`8.69×` tail-edit) / **`1.55 s` TTFT** cross-restart (**`10,642 eff tok/s`**), **`16/16` lockstep parity** | `deepseek41_smoke`, live `:8091` |
-| Decode (`spec_k=4`) | **`21.75 tok/s`** cold / **`23.31 tok/s`** warm (vs `10.99` `spec_k=0`); live `:8091` SSE **`17.67 tok/s`** (`off`), **`13.78 tok/s`** `｜DSML｜` | `deepseek41_smoke`, live `:8091` |
-| CoW Fork & Cleanup | **`296 µs`** fork; `release --all` → `active_sessions == 0 && kv_pages_used == 0` | `deepseek41_smoke`, live `:8091` |
+| NVMe `128`-Tok Radix KV | **`5.71 s` TTFT** (`8.69×` tail-edit) / **`1.55 s` TTFT** cross-restart (**`10,642 eff tok/s`**), **`31.08×`** in-session slab hit, **`16/16` lockstep parity** | `deepseek41_smoke`, live `:8091` |
+| Decode (`AREX-IQ2_TIERED`, `spec_k=4`) | **`23.85 tok/s`** cold (`79.8%` hit) / **`24.86 tok/s`** warm (`83.3%` hit; `25.06` w/ host-reg; vs `11.05` `spec_k=0`); live `:8091` SSE **`17.67 tok/s`** (`off`), **`13.78 tok/s`** `｜DSML｜` | `deepseek41_smoke`, live `:8091` |
+| Native `MXFP4` + `Q8_0` Dense (`277.5 GiB`) | **`1,070 / 15,360`** GPU `MXFP4` experts (`7,569 MiB` dense, `3.70 GiB` `dspark-IQ2_XXS`), **`3.129` Agg PPL** (`2.055` Rust `15/16` Top-1, `2.364` HIP), **`6.00–7.35 tok/s`** (`VmSwap = 0`) | `deepseek41_fidelity` |
+| CoW Fork & Cleanup | **`296–640 µs`** fork (`< 2,000 µs` post-373-tok gate); `release --all` → `active_sessions == 0 && kv_pages_used == 0` | `deepseek41_smoke`, live `:8091` |
 
 ### `Qwen3.8-Flash-Next` (`model_smoke` Regression Gates)
 | Gate | Target | Where Verified |
@@ -89,8 +91,9 @@ Any change touching `airig-hip`, `airig-cpu`, `airig-models`, `airig-scheduler`,
 
 Do **not** break these empirically proven RDNA4 (`gfx1201`) + Zen 4 (`Ryzen 7 7700`) optimizations without profiling evidence:
 
-1. **RDNA4 LDS Occupancy in `moe_wmma_down_q_impl`** (`crates/airig-hip/kernels/gfx1201_ops.hip`):
+1. **RDNA4 LDS Occupancy & 4-Bit `IU8` WMMA MoE** (`crates/airig-hip/kernels/gfx1201_ops.hip`):
    - Keep static LDS `<= 16,384 B` (4 WG/WGP occupancy): `LutBuf<QT>` stays inside the `sh.s` union and the output tile uses XOR-swizzled `out[64][64]` (`col ^ (row & 31)`).
+   - Keep `moe_wmma_down_iu8_4bit_impl` restricted to `QT_MXFP4` (clamped SwiGLU `limit = 10`), leaving unclamped `IQ4_NL`/`IQ4_XS` `down` on `BF16` WMMA so Qwen3.8 `blk.17` `rel_l2` stays `< 6.0e-3` (`3.45e-3`).
 2. **Contiguous Scalar Loads in `hc_post_combine_rmsnorm_f32`** (`gfx1201_ops.hip`):
    - Keep contiguous scalar `reg_v[12]` loads; strided `float4` loads regressed `+11.6 ms`.
 3. **2-Bit `iu8` WMMA `ScreenedLmHead` & Tiny-Row WMMA GEMM** (`gfx1201_ops.hip`, `crates/airig-hip/src/ops.rs`, `crates/airig-models/src/common.rs`):
@@ -99,14 +102,15 @@ Do **not** break these empirically proven RDNA4 (`gfx1201`) + Zen 4 (`Ryzen 7 77
 4. **RDNA4 FP8 E4M3 & `SWA_RING_CAP = 256` Guards** (`gfx1201_ops.hip`):
    - Always decode FP8 E4M3 via single-element `__builtin_amdgcn_cvt_f32_fp8(u32, byte_sel)` — do **not** use `__builtin_amdgcn_cvt_pk_f32_fp8` (ROCm LLVM bug `SWDEV-532959`).
    - Keep the `nt > 256` ring-write guard in `dsv41_store_kv_fp16` and the 512-element bitonic sort in `dsv41_radix_topk_i32` so top-512 indices stay deterministic across CoW forks and Radix restores.
-5. **Zero-Stall Pure-SIMD/BMI2 Zen 4 `IQ*` & Async `O_DIRECT` Overlap** (`crates/airig-cpu/src/kernels.rs`, `crates/airig-models/src/deepseek41.rs`):
-   - Keep `pack_u64x8_from_lut`, `pack_u32x16_from_lut`, branchless BMI2/SWAR `KSIGNS_IQ2XS`, `vec_dot2_multi_q8_fast::<1..=5>`, and `#[inline]` (never `#[inline(always)]` on `#[target_feature]` fns — rustc rejects it). Do **not** reintroduce stack-array reloads (`_mm256_loadu_si256` after scalar stores) that stall Zen 4 store-to-load forwarding.
-   - Keep `moe_ffn_cpu_missed_aos_clamped_async_cold` + `fetching_mask` overlap so ready DDR5/tail-cache groups evaluate concurrently while `O_DIRECT` finishes cold NVMe slots.
+5. **Zero-Stall Zen 4 `IQ*`/`MXFP4` VNNI & `io_uring` Async `O_DIRECT` Overlap** (`crates/airig-cpu/src/kernels.rs`, `crates/airig-models/src/deepseek41.rs`):
+   - Keep 1-cycle 4-lane-replicated `_mm512_shuffle_epi8` (`vpshufb`) + balanced `-16 * a.sum` across all 8 `i32` lanes for 4-bit `MXFP4`/`IQ4_NL`/`IQ4_XS` (`82.34 GB/s`), `pack_u64x8_from_lut`, `pack_u32x16_from_lut`, branchless BMI2/SWAR `KSIGNS_IQ2XS`, `AtomicU8`-cached `has_avx512_vnni_bmi2()`, `vec_dot2_multi_q8_fast::<1..=5>`, and `#[inline]` (never `#[inline(always)]` on `#[target_feature]` fns — rustc rejects it). Do **not** reintroduce stack-array reloads (`_mm256_loadu_si256` after scalar stores) that stall Zen 4 store-to-load forwarding.
+   - Keep `IoUringDirectRing` (`IORING_SETUP_COOP_TASKRUN`, 1 MiB SQE dual-NVMe splitting) + `moe_ffn_cpu_missed_aos_clamped_async_cold` `fetching_mask` overlap so ready DDR5/tail-cache groups evaluate concurrently while `O_DIRECT` finishes cold NVMe slots.
 6. **3-Thread SMT `ColdMoeGpu` Packer + 7-Core AVX-512 Split** (`crates/airig-models/src/qwen4exp.rs`):
    - `PinnedPool::default_ryzen7700()` pins 7 workers to physical cores `1..=7`. `ColdMoeGpu::packer_pool` uses `PinnedPool::new(&[14, 15])` + Core 0 (`host_fn`). Do **not** revert to single-threaded packing.
-7. **DeepSeek-V4.1 Bounded DDR5 Memory & `256K`/`1M` Split** (`crates/airig-models/src/deepseek41.rs`):
-   - Keep `Dsv41DecodeTailCache` (per-layer 2 MiB THP pre-faulted, `1,040` slots / `9.24 GiB`), static DDR5 warm pool (`3,718` experts / `38.23 GiB`), and `5:1` dual-NVMe 4K-aligned zero-bounce `O_DIRECT` cold sidecar (`86.54 GiB`) so `VmSwap` stays `0` and cold prefill never evicts warm DDR5.
-   - Keep `comp_kv_fp8` in VRAM when `recr_slots * max_ctx <= 262_144` and spill `comp_kv` to `PinnedHostBuffer` UVA above `256K` while keeping `idx_k_fp8` + `raw_kv` in VRAM.
+7. **DeepSeek-V4.1 GTT Tail Cache, `ClassLRU` (`CRF`), Dual-Engine Split-Join & `256K`/`1M` Split** (`crates/airig-models/src/deepseek41.rs`):
+   - Back `Dsv41DecodeTailCache` (`~9.2–9.8 GiB`, `1,040` slots on `AREX-IQ2_TIERED` / `560` slots on `>= 200 GiB` `MXFP4` packs) with driver-owned ROCm GTT `PinnedHostBuffer` (`hipHostMalloc`) rather than multi-BO `hipHostRegister` (`userptr`), avoiding Linux `amdkfd` MMU-notifier PTE revalidation stalls after `munmap()` (`fork_session` `640 µs` vs `4,336 µs`).
+   - Keep 8-class `ClassLRU` (`CRF` half-life = 128, ~85% unfrozen GPU slots with `host_backed_start = (k_slots * 3) / 4` preserving sidecar fingerprints), Regime B Dual-Engine cIOD PCIe `h2d_stream` (`gate+up` vs `down` split-join + VRAM D2D promotion) + Zen 4 AVX-512 split, static DDR5 warm pool (`38.23 GiB`), and `5:1` dual-NVMe `O_DIRECT` cold sidecar so `VmSwap` stays `0`.
+   - Keep `comp_kv_fp8` in VRAM when `recr_slots * max_ctx <= 262_144` (or `<= 65_536` on `>= 200 GiB` packs) and spill `comp_kv` to `PinnedHostBuffer` UVA above that threshold while keeping `idx_k_fp8` + `raw_kv` in VRAM.
 8. **Single Engine Owner Thread & Effort-Aware `<think>` Ceilings** (`crates/airig-router/src/server.rs`, `dsv41_chat.rs`):
    - `EngineBackend` lives exclusively on `"airig-engine-worker"` (`hip.bind_thread()` once). Serve `/v1/status`, `/health`, and `/metrics` strictly from `Arc<RwLock<TelemetrySnapshot>>`.
    - Keep `!is_stream` decoding free of per-step `tokenizer.decode` and `tokio_mpsc` `Delta` wakeups.

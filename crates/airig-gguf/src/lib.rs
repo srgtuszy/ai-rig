@@ -21,4 +21,7 @@ pub use glm5next::Glm5NextHyperParams;
 pub use quant::QuantType;
 pub use qwen4exp::{MtpHyperParams, Qwen4ExpHyperParams};
 pub use tokenizer::{BpeTokenizer, ChatMessage, format_deepseek41_chat_prompt};
-pub use writer::{PlannedWriteTensor, collect_merged_metadata, write_gguf_shards_streaming};
+pub use writer::{
+    PlannedWriteTensor, collect_merged_metadata, write_gguf_shards_streaming,
+    write_gguf_single_shard_streaming,
+};

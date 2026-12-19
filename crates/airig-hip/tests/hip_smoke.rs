@@ -4407,9 +4407,24 @@ fn test_group_i_dsv41_and_dspark_kernels_parity() {
     let wts = vec![0.5f32; nt_moe * top_k_moe];
     let d_wts = DeviceBuffer::from_slice(&wts, &stream).unwrap();
 
+    let rbi4xs = QuantType::IQ4_XS.row_bytes(n_embd_moe);
+    let mut w_iq4xs = vec![0u8; 64 * rbi4xs];
+    for (ri, row) in w_iq4xs.chunks_exact_mut(rbi4xs).enumerate() {
+        let d16 = half::f16::from_f32(0.025).to_le_bytes();
+        row[0..2].copy_from_slice(&d16);
+        row[2..4].copy_from_slice(&0x5555u16.to_le_bytes()); // sh bits = 1 -> ls = 16 + sl (~24 -> -8..+8)
+        for j in 4..8 {
+            row[j] = 0xbb; // sl = 11 -> ls = 16 + 11 = 27 -> dl = d * -5; mix signs/magnitudes
+        }
+        for (j, b) in row[8..].iter_mut().enumerate() {
+            *b = ((ri * 131 + j * 73 + 29) & 0xff) as u8;
+        }
+    }
+
     for (label, qt, wg_sub) in [
         ("IQ2_XS", QuantType::IQ2_XS, &w_iq2xs),
         ("MXFP4", QuantType::MXFP4, &w_mxfp4),
+        ("IQ4_XS", QuantType::IQ4_XS, &w_iq4xs),
     ] {
         // w_gate, w_up, w_down: [256 rows, 256 cols] tiled from 64-row matrix
         let rbg = qt.row_bytes(n_embd_moe);
@@ -4495,9 +4510,10 @@ fn test_group_i_dsv41_and_dspark_kernels_parity() {
             }
         }
         let err = rel_l2(&gpu_out, &cpu_out);
+        println!("    Group I MoE WMMA {label:6}: rel_l2={err:.3e}");
         assert!(err < 1.2e-2, "{label} MoE WMMA rel_l2={err:.3e}");
     }
-    println!("  Group I MoE WMMA bucketed kernels (IQ2_XS, MXFP4) verified");
+    println!("  Group I MoE WMMA bucketed kernels (IQ2_XS, MXFP4 iu8, IQ4_XS iu8) verified");
 
     // --- 2. moe_topk_sqrtsoftplus_bias (384 experts, top_k = 6, norm = true, scale = 1.5) ---
     let n_exp = 384usize;
@@ -5945,4 +5961,84 @@ fn test_dsv41_fp8_kv_and_bf16_uva() {
     );
     let _ = ck_fp16_h;
     let _ = ck_fp8_h;
+}
+
+#[test]
+fn test_host_register_rw_and_ro_mmap_async_h2d() {
+    use airig_hip::HostRegisteredRegion;
+    use std::alloc::{Layout, alloc, dealloc};
+    use std::io::Write;
+
+    let _ctx = HipContext::init(0).unwrap();
+    let stream = HipStream::new_non_blocking().unwrap();
+
+    // 1. 4K-aligned writable anonymous memory -> try_register_rw + async copy_htod_raw
+    let len = 64 * 1024;
+    let layout = Layout::from_size_align(len, 4096).unwrap();
+    let ptr = unsafe { alloc(layout) };
+    assert!(!ptr.is_null());
+    let src_slice = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+    for (i, b) in src_slice.iter_mut().enumerate() {
+        *b = ((i * 31 + 7) & 0xff) as u8;
+    }
+    let reg_rw = unsafe { HostRegisteredRegion::try_register_rw(ptr, len) };
+    assert!(reg_rw.is_some(), "expected try_register_rw to succeed on 4K-aligned anon buffer");
+    let reg_rw = reg_rw.unwrap();
+    assert!(reg_rw.contains_range(ptr as usize + 4096, 8192));
+
+    let mut d_buf = DeviceBuffer::<u8>::alloc(len).unwrap();
+    unsafe {
+        stream.copy_htod_raw(d_buf.as_mut_ptr(), src_slice).unwrap();
+    }
+    let mut back = vec![0u8; len];
+    d_buf.copy_to_host(&mut back, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(&back[..], src_slice);
+    drop(reg_rw);
+    unsafe { dealloc(ptr, layout) };
+
+    // 2. Read-only file-backed mmap -> try_register_ro_4k_inward
+    use std::os::fd::AsRawFd;
+    let tmp_path = std::env::temp_dir().join(format!("airig_hip_ro_reg_{}.bin", std::process::id()));
+    let file_bytes: Vec<u8> = (0..len).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+    {
+        let mut f = std::fs::File::create(&tmp_path).unwrap();
+        f.write_all(&file_bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+    let ro_file = std::fs::File::open(&tmp_path).unwrap();
+    let map_ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            ro_file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(map_ptr, libc::MAP_FAILED);
+    let ro_reg = unsafe {
+        HostRegisteredRegion::try_register_ro_4k_inward(map_ptr as usize, len)
+    };
+    println!(
+        "  hipHostRegister RO file-backed mmap supported={} (len={})",
+        ro_reg.is_some(),
+        ro_reg.as_ref().map_or(0, |r| r.byte_len())
+    );
+    if let Some(r) = ro_reg {
+        let mut back_ro = vec![0u8; len];
+        let ro_slice = unsafe { std::slice::from_raw_parts(map_ptr as *const u8, len) };
+        unsafe {
+            stream.copy_htod_raw(d_buf.as_mut_ptr(), ro_slice).unwrap();
+        }
+        d_buf.copy_to_host(&mut back_ro, &stream).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(back_ro, file_bytes);
+        drop(r);
+    }
+    unsafe {
+        let _ = libc::munmap(map_ptr, len);
+    }
+    let _ = std::fs::remove_file(&tmp_path);
 }

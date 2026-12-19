@@ -37,7 +37,7 @@ AI-Rig packs the highest-value `(layer, expert)` slices across every MoE layer i
 Experts are scored by activation density per byte:
 $$\text{score}(l, e) = \frac{\text{activations}(l, e) + 0.25 \cdot \sum \text{router\_weight}(l, e)}{\text{expert\_bytes}(l)}$$
 
-Recalibrate on a model via `airig-serve --calibrate-experts <OUT>`, or blend/permute DeepSeek-V4.1 shards with `airig-dsv41-quant` (`--blend-arex`, `--sort-experts-by-arex`, `--rig-tiered`).
+Recalibrate on a model via `airig-serve --calibrate-experts <OUT>`, or blend/permute DeepSeek-V4.1 shards with `airig-dsv41-quant` (`--blend-arex`, `--sort-experts-by-arex`, `--rig-tiered`, `--arex-lossless-q8`, `--path1-hybrid`, `--path1-fast`) and `scripts/fetch_and_pack_dsv41_path1.sh`. When the input pack is already `deepseek41.arex_sorted = true`, `airig-dsv41-quant` hardlinks unchanged `MXFP4` expert shards in O(1) (`0` extra disk bytes) and re-encodes only modified dense shards (`14.0 s` for `AREX-MXFP4_Q8_DENSE`).
 
 ---
 
@@ -60,7 +60,7 @@ Optional secondary/remote `[[nodes]]` entries in `config/nodes.toml` are disable
 
 | Cache Path | Contents | Lifecycle |
 | :--- | :--- | :--- |
-| `~/.cache/ai-rig/dsv41_cold_v1_*_s0.bin` + `.idx` (`72.3 GiB`) & `/var/tmp/ai-rig-1000/..._s1.bin` (`14.3 GiB`) | 4K-aligned `5:1` dual-NVMe cold-expert sidecar (`9,760` experts, `rank >= 5,600`) | Auto-built once from read-only GGUF shards; zero-bounce `O_DIRECT` reads |
+| `~/.cache/ai-rig/dsv41_cold_v1_*_s0.bin` + `.idx` & `/var/tmp/ai-rig-1000/..._s1.bin` (`86.5 GiB` on `IQ2_TIERED`; `217.6 GiB` on `MXFP4_Q8_DENSE`) | 4K-aligned `5:1` dual-NVMe cold-expert sidecar (`rank >= hot_skip_ranks`) | Auto-built once from read-only GGUF shards; zero-bounce Linux `io_uring` (`IORING_SETUP_COOP_TASKRUN`) 1 MiB SQE `O_DIRECT` reads |
 | `~/.cache/ai-rig/dsv41_radix_kv_v1/*.{rkv,swa}` | Persistent `128`-token content-addressed DeepSeek-V4.1 Radix KV blocks | Survives server restarts (`1.55 s` `16.5K` TTFT); override via `AIRIG_RADIX_KV_DIR` |
 | `~/.cache/ai-rig/sessions/g_<geom>/*.airs` | Atomic `AIRS` v1/v2 session & `__syscache__` snapshots | Bounded by `AIRIG_DISK_CACHE_MB` (default `16384` MiB; `0` disables); `release --all` retains `__syscache__` |
 
@@ -96,4 +96,5 @@ Remove `/tmp/prof_run` and `.rocprofv3/` artifacts after profiling.
 - **`libamdhip64.so` not found**: Export `LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}"`.
 - **Restarting `ai-rig-serve.service` takes ~16–25 s before `:8091` binds**: The engine loads the default model into VRAM/DDR5 before opening TCP. Wait for `GET /health` to return `200 OK` rather than using a fixed `sleep 8`.
 - **Pi subagents re-prefilling slowly**: Run `/reload` in Pi so the updated prefix-safe `context_trash` policy and `160K` auto-compaction threshold take effect.
+- **GTT `PinnedHostBuffer` vs `hipHostRegister` (`userptr`) on ROCm `7.x`**: `Dsv41DecodeTailCache` (`9.24–9.81 GiB`) uses driver-owned GTT `PinnedHostBuffer` (`hipHostMalloc`) by default (`AIRIG_HOST_REGISTER_GB=0`). Enabling large multi-BO `hipHostRegister` (`userptr`) attaches Linux `amdkfd` MMU-interval notifiers that add `~3.7 ms` of PTE revalidation after large `munmap()` calls right before CoW `fork_session`.
 - **Cold `Qwen3.8` / `DeepSeek-V4.1` first request**: Remember `DeepSeek-V4.1` `256K` All-VRAM reserves `max_recr_slots = 1`, so parallel `delegate_recon` batches run sequentially (1 child at a time) and spill/restore the parent session via NVMe.

@@ -1684,12 +1684,14 @@ pub fn quantize_row_with_imatrix(
         QuantType::Q4_K => quantize_row_q4_k_imatrix(src, imatrix, out),
         QuantType::IQ2_XXS => quantize_row_iq2_xxs_imatrix(src, imatrix, out),
         QuantType::IQ2_S => quantize_row_iq2_s_imatrix(src, imatrix, out),
+        QuantType::IQ3_XXS => quantize_row_iq3_xxs_imatrix(src, imatrix, out),
         QuantType::IQ3_S => quantize_row_iq3_s_imatrix(src, imatrix, out),
         QuantType::IQ4_NL => quantize_row_iq4_nl_imatrix(src, imatrix, out),
+        QuantType::IQ4_XS => quantize_row_iq4_xs_imatrix(src, imatrix, out),
         QuantType::MXFP4 => quantize_row_mxfp4_imatrix(src, imatrix, out),
         other => {
             return Err(format!(
-                "direct re-encoding into {:?} is unsupported; choose MXFP4, IQ3_S, IQ4_NL, Q4_K, Q8_0, IQ2_S, IQ2_XXS, Q2_0, BF16, F16, or F32",
+                "direct re-encoding into {:?} is unsupported; choose MXFP4, IQ4_XS, IQ4_NL, IQ3_S, IQ3_XXS, Q4_K, Q8_0, IQ2_S, IQ2_XXS, Q2_0, BF16, F16, or F32",
                 other
             ));
         }
@@ -1948,5 +1950,588 @@ pub fn quantize_row_iq2_xxs_imatrix(src: &[f32], imatrix: Option<&[f32]>, out: &
             blk[2 + ib32 * 8..2 + ib32 * 8 + 4].copy_from_slice(&aux0_arr[ib32].to_le_bytes());
             blk[2 + ib32 * 8 + 4..2 + ib32 * 8 + 8].copy_from_slice(&aux1_arr[ib32].to_le_bytes());
         }
+    }
+}
+
+#[inline]
+fn nearest_iq4nl_idx(val: f32) -> usize {
+    // Midpoints between consecutive KVALUES_IQ4NL =
+    // [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+    if val <= -4.5 {
+        if val <= -57.0 {
+            if val <= -93.5 {
+                if val <= -115.5 { 0 } else { 1 }
+            } else if val <= -74.0 {
+                2
+            } else {
+                3
+            }
+        } else if val <= -28.5 {
+            if val <= -42.0 { 4 } else { 5 }
+        } else if val <= -16.0 {
+            6
+        } else {
+            7
+        }
+    } else if val <= 45.5 {
+        if val <= 19.0 {
+            if val <= 7.0 { 8 } else { 9 }
+        } else if val <= 31.5 {
+            10
+        } else {
+            11
+        }
+    } else if val <= 79.0 {
+        if val <= 61.0 { 12 } else { 13 }
+    } else if val <= 101.0 {
+        14
+    } else {
+        15
+    }
+}
+
+/// Quantize `src` (multiple of 256) into `IQ4_XS` (`136 B / 256` weights) with optional `imatrix` importance weights.
+pub fn quantize_row_iq4_xs_imatrix(src: &[f32], imatrix: Option<&[f32]>, out: &mut [u8]) {
+    assert_eq!(src.len() % 256, 0);
+    assert_eq!(out.len(), (src.len() / 256) * 136);
+    if let Some(im) = imatrix {
+        assert_eq!(im.len(), src.len());
+    }
+    let mut kvals = [0.0f32; 16];
+    for i in 0..16 {
+        kvals[i] = KVALUES_IQ4NL[i] as f32;
+    }
+
+    for (sbi, (x, blk)) in src.chunks_exact(256).zip(out.chunks_exact_mut(136)).enumerate() {
+        let mut wts = [1.0f32; 256];
+        if let Some(im) = imatrix {
+            for i in 0..256 {
+                wts[i] = im[sbi * 256 + i].max(1e-8);
+            }
+        }
+
+        // First find ideal real-valued signed scale `dl_ideal[ib]` per 32-weight sub-block.
+        let mut dl_ideal = [0.0f32; 8];
+        let mut sub_wx2 = [0.0f32; 8];
+        let mut max_pos_dl = 0.0f32;
+        let mut max_neg_dl = 0.0f32;
+
+        for ib in 0..8 {
+            let sx = &x[ib * 32..ib * 32 + 32];
+            let sw = &wts[ib * 32..ib * 32 + 32];
+            let mut max_abs = 0.0f32;
+            let mut wx2 = 0.0f32;
+            for i in 0..32 {
+                let av = sx[i].abs();
+                max_abs = max_abs.max(av);
+                wx2 += sw[i] * sx[i] * sx[i];
+            }
+            sub_wx2[ib] = wx2;
+            if max_abs == 0.0 {
+                continue;
+            }
+            let fit_sign = |init_dl: f32| -> (f32, f32) {
+                let mut dl = init_dl;
+                for _ in 0..3 {
+                    if dl.abs() < 1e-12 {
+                        break;
+                    }
+                    let inv = 1.0 / dl;
+                    let mut sum_wxk = 0.0f32;
+                    let mut sum_wk2 = 0.0f32;
+                    for i in 0..32 {
+                        let idx = nearest_iq4nl_idx(sx[i] * inv);
+                        let kv = kvals[idx];
+                        sum_wxk += sw[i] * sx[i] * kv;
+                        sum_wk2 += sw[i] * kv * kv;
+                    }
+                    if sum_wk2 > 0.0 {
+                        let nd = sum_wxk / sum_wk2;
+                        if nd.abs() > 1e-12 {
+                            dl = nd;
+                        }
+                    }
+                }
+                if dl.abs() < 1e-12 {
+                    return (0.0, wx2);
+                }
+                let inv = 1.0 / dl;
+                let mut err = 0.0f32;
+                for i in 0..32 {
+                    let kv = kvals[nearest_iq4nl_idx(sx[i] * inv)];
+                    let df = sx[i] - dl * kv;
+                    err += sw[i] * df * df;
+                }
+                (dl, err)
+            };
+            let base = (max_abs / 120.0).max(1e-12);
+            let cp = fit_sign(base);
+            let cn = fit_sign(-base);
+            let best_dl = if cp.1 <= cn.1 { cp.0 } else { cn.0 };
+            dl_ideal[ib] = best_dl;
+            if best_dl >= 0.0 {
+                max_pos_dl = max_pos_dl.max(best_dl);
+            } else {
+                max_neg_dl = max_neg_dl.max(-best_dl);
+            }
+        }
+
+        let d_init = (max_pos_dl / 31.0).max(max_neg_dl / 32.0);
+        if d_init <= 0.0 {
+            blk.fill(0);
+            continue;
+        }
+
+        let pack_with_d = |d_raw: f32| -> (f16, [u8; 8], [[u8; 32]; 8], f32) {
+            let d16 = f16::from_f32(d_raw);
+            let d = d16.to_f32();
+            let mut lss = [32u8; 8];
+            let mut qall = [[8u8; 32]; 8];
+            if d <= 1e-12 {
+                return (f16::ZERO, lss, qall, 0.0);
+            }
+            let mut sum_wxy = 0.0f32;
+            let mut sum_wy2 = 0.0f32;
+
+            for ib in 0..8 {
+                if sub_wx2[ib] == 0.0 {
+                    continue;
+                }
+                let sx = &x[ib * 32..ib * 32 + 32];
+                let sw = &wts[ib * 32..ib * 32 + 32];
+                let est = (32.0 + (dl_ideal[ib] / d).round()).clamp(0.0, 63.0) as i32;
+                let mirror = (64 - est).clamp(0, 63);
+                let mut cand_mask = 0u64;
+                for c in (est - 2).max(0)..=(est + 2).min(63) {
+                    cand_mask |= 1u64 << (c as u32);
+                }
+                for c in (mirror - 1).max(0)..=(mirror + 1).min(63) {
+                    cand_mask |= 1u64 << (c as u32);
+                }
+
+                let mut best_ls = 32u8;
+                let mut best_q = [8u8; 32];
+                let mut best_err = sub_wx2[ib];
+                let mut best_wxy_u = 0.0f32;
+                let mut best_wy2_u = 0.0f32;
+
+                let mut m = cand_mask;
+                while m != 0 {
+                    let ls = m.trailing_zeros() as i32;
+                    m &= m - 1;
+                    let su = (ls - 32) as f32;
+                    if su == 0.0 {
+                        continue;
+                    }
+                    let dl = d * su;
+                    let inv = 1.0 / dl;
+                    let mut cur_q = [0u8; 32];
+                    let mut wdot = 0.0f32;
+                    let mut wk2 = 0.0f32;
+                    for i in 0..32 {
+                        let idx = nearest_iq4nl_idx(sx[i] * inv);
+                        cur_q[i] = idx as u8;
+                        let kv = kvals[idx];
+                        wdot += sw[i] * sx[i] * kv;
+                        wk2 += sw[i] * kv * kv;
+                    }
+                    let err = sub_wx2[ib] - 2.0 * dl * wdot + dl * dl * wk2;
+                    if err < best_err {
+                        best_err = err;
+                        best_ls = ls as u8;
+                        best_q = cur_q;
+                        best_wxy_u = su * wdot;
+                        best_wy2_u = su * su * wk2;
+                    }
+                }
+                lss[ib] = best_ls;
+                qall[ib] = best_q;
+                sum_wxy += best_wxy_u;
+                sum_wy2 += best_wy2_u;
+            }
+
+            let d_opt = if sum_wy2 > 0.0 {
+                (sum_wxy / sum_wy2).max(1e-12)
+            } else {
+                d
+            };
+            (d16, lss, qall, d_opt)
+        };
+
+        let (mut d16, mut lss, mut qall, mut d_opt) = pack_with_d(d_init);
+        for _ in 0..2 {
+            if (d_opt - d16.to_f32()).abs() > 0.005 * d16.to_f32() {
+                let (d16_2, lss_2, qall_2, d_next) = pack_with_d(d_opt);
+                d16 = d16_2;
+                lss = lss_2;
+                qall = qall_2;
+                d_opt = d_next;
+            } else {
+                break;
+            }
+        }
+
+        blk[0..2].copy_from_slice(&d16.to_le_bytes());
+        let mut scales_h = 0u16;
+        let mut scales_l = [0u8; 4];
+        for ib in 0..8 {
+            let ls = lss[ib] & 0x3f;
+            scales_l[ib / 2] |= (ls & 0x0f) << (4 * (ib % 2));
+            scales_h |= (((ls >> 4) & 0x03) as u16) << (2 * ib);
+            let qdst = &mut blk[8 + ib * 16..8 + (ib + 1) * 16];
+            for j in 0..16 {
+                qdst[j] = (qall[ib][j] & 0x0f) | ((qall[ib][j + 16] & 0x0f) << 4);
+            }
+        }
+        blk[2..4].copy_from_slice(&scales_h.to_le_bytes());
+        blk[4..8].copy_from_slice(&scales_l);
+    }
+}
+
+struct Iq3xxsLut {
+    grid_f32: [[f32; 4]; 256],
+    top4_gi: [[u8; 4]; 4096],
+    sign_to_k7: [u8; 256],
+}
+
+fn iq3xxs_lut() -> &'static Iq3xxsLut {
+    static LUT: OnceLock<Iq3xxsLut> = OnceLock::new();
+    LUT.get_or_init(|| {
+        const LEVELS: [f32; 8] = [4.0, 12.0, 20.0, 28.0, 36.0, 44.0, 52.0, 62.0];
+        let mut grid_f32 = [[0.0f32; 4]; 256];
+        for (gi, &val) in IQ3XXS_GRID.iter().enumerate() {
+            let bs = val.to_le_bytes();
+            for j in 0..4 {
+                grid_f32[gi][j] = bs[j] as f32;
+            }
+        }
+        let mut top4_gi = [[0u8; 4]; 4096];
+        for idx8 in 0..4096usize {
+            let target = [
+                LEVELS[idx8 & 7],
+                LEVELS[(idx8 >> 3) & 7],
+                LEVELS[(idx8 >> 6) & 7],
+                LEVELS[(idx8 >> 9) & 7],
+            ];
+            let mut best = [(f32::INFINITY, 0u8); 4];
+            for (gi, g) in grid_f32.iter().enumerate() {
+                let mut d2 = 0.0f32;
+                for j in 0..4 {
+                    let df = target[j] - g[j];
+                    d2 += df * df;
+                }
+                if d2 < best[3].0 {
+                    best[3] = (d2, gi as u8);
+                    let mut k = 3usize;
+                    while k > 0 && best[k].0 < best[k - 1].0 {
+                        best.swap(k, k - 1);
+                        k -= 1;
+                    }
+                }
+            }
+            for k in 0..4 {
+                top4_gi[idx8][k] = best[k].1;
+            }
+        }
+        let mut sign_to_k7 = [0xFFu8; 256];
+        for (k7, &sg) in KSIGNS_IQ2XS.iter().enumerate() {
+            sign_to_k7[sg as usize] = k7 as u8;
+        }
+        Iq3xxsLut {
+            grid_f32,
+            top4_gi,
+            sign_to_k7,
+        }
+    })
+}
+
+/// Quantize `src` (multiple of 256) into `IQ3_XXS` (`98 B / 256` weights) with optional `imatrix` importance weights.
+pub fn quantize_row_iq3_xxs_imatrix(src: &[f32], imatrix: Option<&[f32]>, out: &mut [u8]) {
+    assert_eq!(src.len() % 256, 0);
+    assert_eq!(out.len(), (src.len() / 256) * 98);
+    if let Some(im) = imatrix {
+        assert_eq!(im.len(), src.len());
+    }
+    let lut = iq3xxs_lut();
+
+    for (sbi, (x, blk)) in src.chunks_exact(256).zip(out.chunks_exact_mut(98)).enumerate() {
+        let mut wts = [1.0f32; 256];
+        if let Some(im) = imatrix {
+            for i in 0..256 {
+                wts[i] = im[sbi * 256 + i].max(1e-8);
+            }
+        }
+        let mut blk_max = 0.0f32;
+        let mut sub_max = [0.0f32; 8];
+        let mut sub_wx2 = [0.0f32; 8];
+        for ib32 in 0..8 {
+            let mut sm = 0.0f32;
+            let mut wx2 = 0.0f32;
+            for i in 0..32 {
+                let idx = ib32 * 32 + i;
+                let av = x[idx].abs();
+                sm = sm.max(av);
+                wx2 += wts[idx] * av * av;
+            }
+            sub_max[ib32] = sm;
+            sub_wx2[ib32] = wx2;
+            blk_max = blk_max.max(sm);
+        }
+        if blk_max == 0.0 {
+            blk.fill(0);
+            continue;
+        }
+
+        let pack_with_d = |d_raw: f32| -> (f16, [u8; 64], [u32; 8], f32) {
+            let d16 = f16::from_f32(d_raw);
+            let d = d16.to_f32();
+            let mut qs = [0u8; 64];
+            let mut aux_arr = [0u32; 8];
+            if d <= 1e-12 {
+                return (f16::ZERO, qs, aux_arr, 0.0);
+            }
+            let mut sum_wxy = 0.0f32;
+            let mut sum_wy2 = 0.0f32;
+
+            for ib32 in 0..8 {
+                if sub_max[ib32] == 0.0 {
+                    continue;
+                }
+                let sx = &x[ib32 * 32..ib32 * 32 + 32];
+                let sw = &wts[ib32 * 32..ib32 * 32 + 32];
+                let sc_est = ((sub_max[ib32] / (d * 0.5 * 56.0)) - 0.5)
+                    .round()
+                    .clamp(0.0, 15.0) as u32;
+                let sc_lo = sc_est.saturating_sub(3);
+                let sc_hi = (sc_est + 3).min(15);
+
+                let mut best_err = f32::INFINITY;
+                let mut best_q8 = [0u8; 8];
+                let mut best_aux = 0u32;
+                let mut best_wxy_u = 0.0f32;
+                let mut best_wy2_u = 0.0f32;
+
+                for sc4 in sc_lo..=sc_hi {
+                    let scale_unit = (0.5 + sc4 as f32) * 0.5;
+                    let db = d * scale_unit;
+                    let inv_db = 1.0 / db;
+
+                    let mut q8 = [0u8; 8];
+                    let mut aux32 = sc4 << 28;
+                    let mut wdot = 0.0f32;
+                    let mut wg2 = 0.0f32;
+
+                    for l in 0..4 {
+                        let lx = &sx[l * 8..l * 8 + 8];
+                        let lw = &sw[l * 8..l * 8 + 8];
+                        let mut raw_sg = 0u8;
+                        let mut ax = [0.0f32; 8];
+                        for j in 0..8 {
+                            if lx[j] < 0.0 {
+                                raw_sg |= KMASK_IQ2XS[j];
+                            }
+                            ax[j] = lx[j].abs();
+                        }
+                        let mut idx8_0 = 0usize;
+                        let mut idx8_1 = 0usize;
+                        for j in 0..4 {
+                            let k0 = (((ax[j] * inv_db) - 4.0) * 0.125).round().clamp(0.0, 7.0) as usize;
+                            let k1 = (((ax[j + 4] * inv_db) - 4.0) * 0.125).round().clamp(0.0, 7.0) as usize;
+                            idx8_0 |= k0 << (3 * j);
+                            idx8_1 |= k1 << (3 * j);
+                        }
+                        let c0 = &lut.top4_gi[idx8_0];
+                        let c1 = &lut.top4_gi[idx8_1];
+
+                        let mut best_g0 = c0[0] as usize;
+                        let mut best_g1 = c1[0] as usize;
+                        let mut best_k7 = 0u8;
+
+                        if lut.sign_to_k7[raw_sg as usize] != 0xFF {
+                            best_k7 = lut.sign_to_k7[raw_sg as usize];
+                            let mut min_e0 = f32::INFINITY;
+                            for &cg0 in c0 {
+                                let g = &lut.grid_f32[cg0 as usize];
+                                let mut e0 = 0.0f32;
+                                for j in 0..4 {
+                                    let df = ax[j] - db * g[j];
+                                    e0 += lw[j] * df * df;
+                                }
+                                if e0 < min_e0 {
+                                    min_e0 = e0;
+                                    best_g0 = cg0 as usize;
+                                }
+                            }
+                            let mut min_e1 = f32::INFINITY;
+                            for &cg1 in c1 {
+                                let g = &lut.grid_f32[cg1 as usize];
+                                let mut e1 = 0.0f32;
+                                for j in 0..4 {
+                                    let df = ax[j + 4] - db * g[j];
+                                    e1 += lw[j + 4] * df * df;
+                                }
+                                if e1 < min_e1 {
+                                    min_e1 = e1;
+                                    best_g1 = cg1 as usize;
+                                }
+                            }
+                        } else {
+                            let mut min_err = f32::INFINITY;
+                            for &cg0 in c0 {
+                                let g0 = &lut.grid_f32[cg0 as usize];
+                                for &cg1 in c1 {
+                                    let g1 = &lut.grid_f32[cg1 as usize];
+                                    let mut best_j = 0usize;
+                                    let mut min_pen = f32::INFINITY;
+                                    for j in 0..4 {
+                                        let p0 = lw[j] * ax[j] * g0[j];
+                                        if p0 < min_pen {
+                                            min_pen = p0;
+                                            best_j = j;
+                                        }
+                                        let p1 = lw[j + 4] * ax[j + 4] * g1[j];
+                                        if p1 < min_pen {
+                                            min_pen = p1;
+                                            best_j = j + 4;
+                                        }
+                                    }
+                                    let k7 = lut.sign_to_k7[(raw_sg ^ KMASK_IQ2XS[best_j]) as usize];
+                                    let fsg = KSIGNS_IQ2XS[k7 as usize];
+                                    let mut l_err = 0.0f32;
+                                    for j in 0..4 {
+                                        let s0 = if (fsg & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+                                        let s1 = if (fsg & KMASK_IQ2XS[j + 4]) != 0 { -1.0 } else { 1.0 };
+                                        let df0 = lx[j] - db * g0[j] * s0;
+                                        let df1 = lx[j + 4] - db * g1[j] * s1;
+                                        l_err += lw[j] * df0 * df0 + lw[j + 4] * df1 * df1;
+                                    }
+                                    if l_err < min_err {
+                                        min_err = l_err;
+                                        best_g0 = cg0 as usize;
+                                        best_g1 = cg1 as usize;
+                                        best_k7 = k7;
+                                    }
+                                }
+                            }
+                        }
+
+                        let g0_sel = &lut.grid_f32[best_g0];
+                        let g1_sel = &lut.grid_f32[best_g1];
+                        let fsg = KSIGNS_IQ2XS[best_k7 as usize];
+                        for j in 0..4 {
+                            let s0 = if (fsg & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+                            let s1 = if (fsg & KMASK_IQ2XS[j + 4]) != 0 { -1.0 } else { 1.0 };
+                            wdot += lw[j] * lx[j] * (g0_sel[j] * s0)
+                                + lw[j + 4] * lx[j + 4] * (g1_sel[j] * s1);
+                            wg2 += lw[j] * g0_sel[j] * g0_sel[j]
+                                + lw[j + 4] * g1_sel[j] * g1_sel[j];
+                        }
+                        q8[2 * l] = best_g0 as u8;
+                        q8[2 * l + 1] = best_g1 as u8;
+                        aux32 |= (best_k7 as u32) << (7 * l);
+                    }
+
+                    let sub_err = sub_wx2[ib32] - 2.0 * db * wdot + db * db * wg2;
+                    if sub_err < best_err {
+                        best_err = sub_err;
+                        best_q8 = q8;
+                        best_aux = aux32;
+                        best_wxy_u = scale_unit * wdot;
+                        best_wy2_u = scale_unit * scale_unit * wg2;
+                    }
+                }
+
+                qs[ib32 * 8..ib32 * 8 + 8].copy_from_slice(&best_q8);
+                aux_arr[ib32] = best_aux;
+                sum_wxy += best_wxy_u;
+                sum_wy2 += best_wy2_u;
+            }
+
+            let d_opt = if sum_wy2 > 0.0 {
+                (sum_wxy / sum_wy2).max(1e-12)
+            } else {
+                d
+            };
+            (d16, qs, aux_arr, d_opt)
+        };
+
+        let d_init = blk_max / (15.5 * 0.5 * 56.0);
+        let (mut d16, mut qs, mut aux_arr, mut d_opt) = pack_with_d(d_init);
+        for _ in 0..2 {
+            if (d_opt - d16.to_f32()).abs() > 0.008 * d16.to_f32() {
+                let (d16_2, qs_2, aux_2, d_next) = pack_with_d(d_opt);
+                d16 = d16_2;
+                qs = qs_2;
+                aux_arr = aux_2;
+                d_opt = d_next;
+            } else {
+                break;
+            }
+        }
+
+        blk[0..2].copy_from_slice(&d16.to_le_bytes());
+        blk[2..66].copy_from_slice(&qs);
+        for ib32 in 0..8 {
+            blk[66 + ib32 * 4..66 + ib32 * 4 + 4].copy_from_slice(&aux_arr[ib32].to_le_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+mod quant_encoder_tests {
+    use super::*;
+
+    fn sqnr_db(orig: &[f32], recon: &[f32]) -> f32 {
+        let mut sig = 0.0f64;
+        let mut err = 0.0f64;
+        for (&a, &b) in orig.iter().zip(recon.iter()) {
+            let af = a as f64;
+            let df = af - (b as f64);
+            sig += af * af;
+            err += df * df;
+        }
+        10.0 * ((sig / err.max(1e-30)).log10() as f32)
+    }
+
+    #[test]
+    fn test_iq4_xs_and_iq3_xxs_imatrix_roundtrip_sqnr() {
+        let n = 2048usize;
+        let mut src = vec![0.0f32; n];
+        let mut imat = vec![1.0f32; n];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..n {
+            // Box-Muller-like near-Gaussian distribution matching DeepSeek-V4.1 weights
+            let mut acc = 0.0f32;
+            for _ in 0..6 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                acc += (((state >> 32) as u32) as f32) / (u32::MAX as f32) - 0.5;
+            }
+            let sub_scale = 0.015 * (1.0 + 0.6 * (((i / 32) as f32) * 0.7).sin());
+            src[i] = acc * sub_scale;
+            imat[i] = 0.5 + ((i % 37) as f32) * 0.1;
+        }
+
+        let mut q_iq4xs = vec![0u8; QuantType::IQ4_XS.row_bytes(n)];
+        quantize_row_with_imatrix(QuantType::IQ4_XS, &src, Some(&imat), &mut q_iq4xs).unwrap();
+        let mut rec_iq4xs = vec![0.0f32; n];
+        dequantize_row(QuantType::IQ4_XS, &q_iq4xs, &mut rec_iq4xs);
+        let sqnr_iq4xs = sqnr_db(&src, &rec_iq4xs);
+        assert!(
+            sqnr_iq4xs > 21.0,
+            "IQ4_XS roundtrip SQNR too low: {sqnr_iq4xs:.2} dB"
+        );
+
+        let mut q_iq3xxs = vec![0u8; QuantType::IQ3_XXS.row_bytes(n)];
+        quantize_row_with_imatrix(QuantType::IQ3_XXS, &src, Some(&imat), &mut q_iq3xxs).unwrap();
+        let mut rec_iq3xxs = vec![0.0f32; n];
+        dequantize_row(QuantType::IQ3_XXS, &q_iq3xxs, &mut rec_iq3xxs);
+        let sqnr_iq3xxs = sqnr_db(&src, &rec_iq3xxs);
+        println!(
+            "  Encoder SQNR: IQ4_XS = {sqnr_iq4xs:.2} dB (4.25 bpw) | IQ3_XXS = {sqnr_iq3xxs:.2} dB (3.06 bpw)"
+        );
+        assert!(
+            sqnr_iq3xxs > 14.5,
+            "IQ3_XXS roundtrip SQNR too low: {sqnr_iq3xxs:.2} dB"
+        );
     }
 }

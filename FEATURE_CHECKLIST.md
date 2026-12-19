@@ -11,14 +11,15 @@ Status legend:
 - [x] Zero-copy `mmap` multi-shard GGUF v3 parser (`GgufModelSet`, `MADV_DONTNEED` + `POSIX_FADV_DONTNEED` deduplication, XDG discovery)
 - [x] Quantization support across `F32..Q2_0`, `IQ1_S..IQ4_XS`, `MXFP4`, `MXFP8`, `Q5_1`
 - [x] Native metadata & tokenizers for `deepseek41` (JoyAI/DeepSeek-V4.1, vendored `dsv41_oracle.json` parity fixture), `qwen4exp` (ChatML/Qwen3.8/Qwen4), and `glm5-next` (`glm4` pretokenizer)
-- [x] `airig-dsv41-quant`: `--rig-tiered` mixed-precision repacker (`185.9 → 142.4 GiB`), `--dspark-compact` (`Q8_0 → IQ2_S`), `--blend-arex`, and `--sort-experts-by-arex` physical disk permutation
+- [x] `airig-dsv41-quant`: `--rig-tiered` (`185.9 → 142.4 GiB`), Path 1 / Option A profiles (`--arex-lossless`, `--arex-lossless-q8` `277.5 GiB` in `14.0 s` via O(1) unchanged-shard hardlinking, `--path1-hybrid`, `--path1-fast`, `--exclude-engram`), imatrix `IQ4_XS` (`22.75 dB` SQNR) & `IQ3_XXS` (`14.81 dB` SQNR) encoders, streaming `MADV_DONTNEED`/`POSIX_FADV_DONTNEED`, `--dspark-compact` (`Q8_0 → IQ2_S` / `IQ2_XXS` with double-quant guard), `--blend-arex`, and `--sort-experts-by-arex`
+- [x] `scripts/fetch_and_pack_dsv41_path1.sh` resumable `hf-xet` fetch & `AREX` packing pipeline
 - [x] `airig-ctl repack-glm5` offline streaming shard repacker
 - [x] `crates/airig-forge` MoE surgery, exact-FP8 healing, and GGUF quant tooling
 
 ## 2. RDNA4 `gfx1201` HIP Kernels (`crates/airig-hip`)
-- [x] Raw `libamdhip64` FFI + `hipcc --genco --offload-arch=gfx1201 -O3` HSACO pipeline (`HipContext`, `HipStream`, `HipEvent`, `PinnedHostBuffer`, `HipGraphExec`)
+- [x] Raw `libamdhip64` FFI + `hipcc --genco --offload-arch=gfx1201 -O3` HSACO pipeline (`HipContext`, `HipStream`, `HipEvent`, `PinnedHostBuffer`, `HostRegisteredRegion`, `HipGraphExec`)
 - [x] 2-bit Lloyd-Max `iu8` WMMA `ScreenedLmHead` (`pack_w2bit_quant_gfx12`, `quant_q8_1_screen_f32`, `head_screen_2bit_wmma_gfx12`, `head_pick_top4x128_f32`, `head_rescore_rows_f32`)
-- [x] Multi-token/WMMA `batched_head_gemm_quant` & `64×64` WMMA MoE (`<= 16,384 B` static LDS + XOR-swizzled `out[64][64]`)
+- [x] Multi-token/WMMA `batched_head_gemm_quant`, 4-bit `IU8` WMMA MoE (`MXFP4`/`IQ4_XS`, `rel_l2 = 3.43e-4`), `IQ4_XS` bucketed/WMMA `down`, & `64×64` WMMA MoE (`<= 16,384 B` static LDS + XOR-swizzled `out[64][64]`)
 - [x] DeepSeek-V4.1 `FP8 E4M3` compressed MLA + Lightning Indexer kernels, `BF16` UVA casts, `nt > 256` SWA ring guard, and deterministic 512-element bitonic Radix top-k
 - [x] Gated DeltaNet (`GDN`), Kimi Delta Attention (`KDA`), Sinkhorn-20 mHC, QSA sparse attention, and GQA-8/12 Split-KV FP8 Flash-Decoding (`__builtin_amdgcn_cvt_f32_fp8`)
 - [x] 2-stage GPU `topk_logits` (`< 1 KB` D2H) & compact-vocab speculative argmax
@@ -26,18 +27,17 @@ Status legend:
 - [ ] Full HIP Graph capture of decode verify windows
 
 ## 3. Zen 4 AVX-512 CPU Engine & Dual-NVMe I/O (`crates/airig-cpu`)
-- [x] Runtime AVX-512 detection (`avx512f`, `avx512bw`, `avx512vnni`, `avx512vbmi`, `fma`)
-- [x] Zero-stall pure-SIMD/BMI2 `IQ*` unpackers (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_S`, `IQ3_XXS`), `KSIGNS_IQ2XS`, and `hsum_ps_512_pair_exact`
-- [x] Weight-stationary multi-token VNNI `vec_dot2_multi_q8_fast::<1..=5>` (`52.0 µs/tok` @ `P=5` on `IQ2_XXS 2560×1536` 8-core)
-- [x] AoS cold-expert CPU MoE + async `O_DIRECT` Phase 1a/1b overlap (`moe_ffn_cpu_missed_aos_clamped_async_cold`)
+- [x] Runtime AVX-512 detection (`avx512f`, `avx512bw`, `avx512vnni`, `avx512vbmi`, `fma`) cached in an `AtomicU8` (`has_avx512_vnni_bmi2()`)
+- [x] Zero-stall pure-SIMD/BMI2 `IQ*` unpackers (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_S`, `IQ3_XXS`), 1-cycle `vpshufb` 4-bit VNNI (`MXFP4`, `IQ4_NL`, `IQ4_XS` `P=1..=5`, `82.34 GB/s`), `KSIGNS_IQ2XS`, and `hsum_ps_512_pair_exact`
+- [x] Weight-stationary multi-token VNNI `vec_dot2_multi_q8_fast::<1..=5>` (`52.0 µs/tok` @ `P=5` on `IQ2_XXS 2560×1536` 8-core; `121.9 µs/tok` @ `P=5` on `MXFP4 5120×2304` 8-core)
+- [x] AoS cold-expert CPU MoE + Linux `io_uring` (`IORING_SETUP_COOP_TASKRUN`, 1 MiB SQE dual-NVMe splitting) async `O_DIRECT` Phase 1a/1b overlap (`moe_ffn_cpu_missed_aos_clamped_async_cold`)
 - [x] `PinnedPool::default_ryzen7700()` (7 physical cores `1..=7`) + SMT packer (`CPUs 14, 15`)
 - [x] Seqlock `PleGatherer` (`6.0 µs` warm) & `DeepSeek-V4.1` `MXFP8` Engram gather (`gather_token_engram_f32_into`, inline fast path up to `192` tokens)
 - [x] Binary `AREX` rank tables for `deepseek41`, `qwen4_35b`, `qwen4exp`, and `glm5next`
-- [ ] Hoist `is_x86_feature_detected!` once per MoE phase out of `vec_dot2_multi_q8_fast::<P>` inner loop
 
 ## 4. Model Engines (`crates/airig-models`)
 - [x] `EngineBackend` unified dispatch across `deepseek41`, `qwen4exp`, and `glm5-next`
-- [x] **`DeepSeekV41Engine` (`748B`, `AREX-IQ2_TIERED`)**: `256K` All-VRAM / `1M` Pinned-UVA FP8 MLA+indexer KV (`+21 MiB`), `32K` single-sweep `BF16` Mega-Slab (`309–332 tok/s`), `5:1` dual-NVMe zero-bounce `O_DIRECT` cold sidecar (`86.54 GiB`), `1,040`-slot 2 MiB THP decode tail cache (`VmSwap = 0`), `100%`-GPU `DSpark` (`IQ2_S`, `spec_k=4`), **`21.75–23.31 tok/s`** smoke / **`17.67 tok/s`** live `:8091` SSE decode
+- [x] **`DeepSeekV41Engine` (`748B`, `AREX-IQ2_TIERED` & `AREX-MXFP4_Q8_DENSE`)**: `256K` All-VRAM / `1M` Pinned-UVA FP8 MLA+indexer KV (`+21 MiB`), `32K` single-sweep `BF16` Mega-Slab (`309–332 tok/s`), `5:1` dual-NVMe `io_uring` `O_DIRECT` cold sidecar, GTT-pinned `Dsv41DecodeTailCache` (`9.24–9.81 GiB`, `VmSwap = 0`), 8-class `ClassLRU` (`CRF` half-life = 128, ~85% unfrozen GPU slots), Regime B Dual-Engine cIOD PCIe Split-Join (`gate+up` vs `down`) + VRAM D2D promotion + Zen 4 AVX-512 split, `100%`-GPU `DSpark` (`IQ2_S`/`IQ2_XXS`, `spec_k=4`), **`23.85–24.86 tok/s`** `AREX-IQ2_TIERED` (`83.3%` hit) / **`6.00–7.35 tok/s`** `AREX-MXFP4_Q8_DENSE` (`3.129` Agg PPL, `deepseek41_fidelity`)
 - [x] **`Qwen4ExpEngine` — `Qwen4-35B-A3B` (`UD-Q5_K_XL`, `100%` VRAM)**: `10,240/10,240` GPU experts, `229K` FP8+QSA KV, `ScreenedLmHead` + embedded MTP → **`140.63 tok/s`** solo, **`220.59 agg tok/s`** 4-agent swarm, **`2,496.0 tok/s`** prefill, **`258.5 µs`** CoW fork
 - [x] **`Qwen4ExpEngine` — `Qwen3.8-Flash-Next` (`IQ3_S`)**: `48/48` layers, 3-regime MoE + `ColdMoeGpu`, `MtpDraftEngine`, exact greedy parity, QSA + GPU penalties
 - [x] **`Glm5NextEngine` (`glm5-next`)**: Sinkhorn mHC, KDA, MLA/KPool, `GlmMtpEngine`

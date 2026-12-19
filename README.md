@@ -45,9 +45,10 @@ On top of the engine sits a **local HTTP/SSE server** (`airig-serve`, bound to `
 | :--- | :--- |
 | **Fastest solo decode** | **`140.6 tok/s`** (`Qwen4-35B-A3B`, 100% VRAM) |
 | **Fastest multi-agent swarm** | **`220.6 agg tok/s`** across 4 concurrent agents |
-| **Largest model (no pruning)** | **`748B` DeepSeek-V4.1-Flash-1214** — **`23.3 tok/s`** warm decode, **`332 tok/s`** cold prefill |
+| **Largest model (no pruning)** | **`748B` DeepSeek-V4.1-Flash-1214** — **`24.9 tok/s`** warm (`23.9` cold) decode, **`332 tok/s`** cold prefill |
+| **Near-lossless `748B` native `MXFP4`** | **`277.5 GiB` `AREX-MXFP4_Q8_DENSE`** — **`3.13` held-out PPL** (`15/16` Rust Top-1), **`6.0–7.4 tok/s`** (`VmSwap = 0`) |
 | **Context window** | Up to **`256K` All-VRAM** / **`1M` Pinned-UVA** (persistent NVMe Radix KV cache) |
-| **Agent session fork latency** | **`259–296 µs`** Copy-on-Write (KV + recurrent state) |
+| **Agent session fork latency** | **`259–640 µs`** Copy-on-Write (KV + recurrent state) |
 
 ---
 
@@ -79,13 +80,22 @@ Measured via `./target/release/airig-ctl bench`:
 
 | Workload / Metric | Result | Notes |
 | :--- | :--- | :--- |
-| **Memory layout (`256K` All-VRAM)** | `2,172 / 15,360` GPU experts · `3,718` DDR5 (`38.23 GiB`) · `1,040` THP tail slots (`9.24 GiB`) | `554 MiB` free VRAM · `RssFile = 38.30 GiB` · `VmSwap = 0` |
+| **Memory layout (`256K` All-VRAM)** | `2,172 / 15,360` GPU experts · `3,718` DDR5 (`38.23 GiB`) · `1,040` GTT tail slots (`9.24 GiB`) | `554 MiB` free VRAM · zero-copy SDMA GTT tail cache · `VmSwap = 0` |
 | **Memory layout (`1M` Pinned-UVA)** | `2,170 / 15,360` GPU experts (`-2` vs `256K`) | `+21 MiB` KV VRAM (`1,737 MiB`) for `4×` context (`1,048,576` tok) |
 | **Cold `BF16` Mega-Slab prefill** | **`332.1 tok/s`** (`16,475` tok, `49.60 s`) · **`309.3 tok/s`** (`27,432` tok, `88.69 s`) | `12.4×–13.3×` over `~25 tok/s` token-major baseline |
-| **NVMe `128`-tok Radix KV cache** | **`5.71 s` TTFT** (`8.69×` tail-edit) · **`1.55 s` TTFT** cross-restart (**`10,642 eff tok/s`**) | Persistent `.rkv`/`.swa` blocks · `16/16` lockstep parity |
-| **Smoke `spec_k=4` decode** | **`21.75 tok/s`** cold · **`23.31 tok/s`** warm (vs `10.99 tok/s` `spec_k=0`) | Zero-stall VBMI/VNNI `IQ*` + async `O_DIRECT` overlap |
+| **NVMe `128`-tok Radix KV cache** | **`5.71 s` TTFT** (`8.69×` tail-edit) · **`1.55 s` TTFT** cross-restart (**`10,642 eff tok/s`**) | Persistent `.rkv`/`.swa` · **`31.08×`** in-session slab hit · `16/16` lockstep parity |
+| **Smoke `spec_k=4` decode** | **`23.85 tok/s`** cold (`79.8%` hit) · **`24.86 tok/s`** warm (`83.3%` hit; `25.06` w/ host-reg) | 8-class `ClassLRU` CRF + Dual-Engine PCIe Split-Join + Zen 4 VNNI + `io_uring` `O_DIRECT` |
 | **Live `:8091` `256K` SSE decode** | **`17.67 tok/s`** Rust (`off`) · **`13.78 tok/s`** `｜DSML｜` tool call · **`13.12 tok/s`** `<think>` Rust · **`11.53 tok/s`** chat | `cached = 203/213`, `ttft = 784 ms` multi-turn |
-| **CoW fork latency** | **`296 µs`** | Refcounted FP8 MLA/SWA + `DSpark` state clone |
+| **CoW fork latency** | **`296–640 µs`** | Refcounted FP8 MLA/SWA + `DSpark` state clone (`< 650 µs` post-373-tok prefill) |
+
+### DeepSeek-V4.1-Flash-1214 (`748B` Native Fidelity · `AREX-MXFP4_Q8_DENSE` + `DSpark-IQ2_XXS` `spec_k=4`)
+`277.5 GiB` backbone (`100%` untouched native `MXFP4` routed experts + `Q8_0` imatrix dense, packed in `14.0 s` via O(1) shard hardlinking) + `3.70 GiB` `DSpark` (`IQ2_XXS`) + `MXFP8` NVMe Engram (`deepseek41_fidelity` scorecard):
+
+| Workload / Metric | Result | Notes |
+| :--- | :--- | :--- |
+| **Memory layout (`32K` FP8 KV)** | `1,070 / 15,360` GPU `MXFP4` experts (`19,184 MiB`) · `1,862` DDR5 (`37.51 GiB`) · `560` GTT tail slots (`9.81 GiB`) | `7,569 MiB` `Q8_0` dense (`-6.13 GiB` vs `BF16`) · `610 MiB` free VRAM · `VmSwap = 0` |
+| **Held-out fidelity (PPL / Top-1)** | **`2.055` PPL** (`15/16`) Rust · **`2.364` PPL** (`13–14/16`) HIP · **`3.129` Agg PPL** (`38–39/48` Top-1) | `3/3` `ScreenedLmHead == FullLogits` · `32/32` `spec_k=4 == spec_k=0` parity |
+| **Decode throughput (`spec_k=4`)** | **`6.00 – 7.35 tok/s`** (`54.1%–55.6%` VRAM hit; `4.38 tok/s` @ `spec_k=0`) | `IU8` 4-bit WMMA + 1-cycle `vpshufb` Zen 4 `MXFP4` VNNI (`82.3 GB/s`) + `io_uring` 5:1 NVMe |
 
 </details>
 
@@ -112,9 +122,9 @@ Measured via `./target/release/airig-ctl bench`:
 
 Instead of wrapping an existing C++ engine, `ai-rig` combines five custom systems ideas built specifically for **AMD RDNA4 + Zen 4**:
 
-1. **Per-Expert VRAM Paging (Not Whole-Layer Splits)** — Instead of pushing entire transformer layers off the GPU, `ai-rig` ranks individual `(layer, expert)` slices using calibrated `AREX` traffic tables and packs the hottest ones across *every* layer into VRAM, promoting recurring session experts on the fly with a 2-bit Clock sweep.
-2. **Custom RDNA4 Wave32 Kernels (`gfx1201_ops.hip`)** — Calls native `__builtin_amdgcn_wmma_*` (`BF16` and 2-bit Lloyd-Max `iu8` `ScreenedLmHead`) and single-cycle FP8 E4M3 conversions (`__builtin_amdgcn_cvt_f32_fp8`) directly, keeping LDS tiles `<= 16 KB` for high occupancy.
-3. **Zero-Stall Zen 4 AVX-512 + Dual-NVMe `O_DIRECT`** — While the GPU runs resident experts, 7 pinned CPU cores compute DDR5-resident missed experts using pure-SIMD/BMI2 `vpermb` + `vpdpbusd` multi-token kernels (`P=1..=5`), overlapped with 4K-aligned zero-bounce `O_DIRECT` reads across two NVMe drives.
+1. **Per-Expert VRAM Paging with 8-Class `ClassLRU` (`CRF`)** — Instead of pushing entire transformer layers off the GPU, `ai-rig` ranks individual `(layer, expert)` slices using calibrated `AREX` traffic tables, unfreezes ~85% of VRAM MoE slots under an exponentially decayed frequency-class cache (`CRF` half-life = 128 steps, retained across evictions), and promotes hot session experts via `~500 GB/s` VRAM-to-VRAM D2D copies without duplicate PCIe transfers.
+2. **Custom RDNA4 Wave32 Kernels (`gfx1201_ops.hip`)** — Calls native `__builtin_amdgcn_wmma_*` (`BF16`, 4-bit `MXFP4`/`IQ4_XS` `iu8` MoE, and 2-bit Lloyd-Max `iu8` `ScreenedLmHead`) and single-cycle FP8 E4M3 conversions (`__builtin_amdgcn_cvt_f32_fp8`) directly, keeping LDS tiles `<= 16 KB` for 4 WG/WGP occupancy.
+3. **Dual-Engine cIOD PCIe Split-Join + Zen 4 AVX-512 + `io_uring` Dual-NVMe `O_DIRECT`** — During decode, ready misses split across cIOD PCIe x16 (`h2d_stream` bank-planar `gate+up` vs `down` split-join from GTT-pinned memory) and 7 pinned Zen 4 cores (`vpshufb`/`vpermb` + `vpdpbusd` multi-token kernels `P=1..=5`, saturating `~80 GB/s` combined DDR5-6000 UMC bandwidth), overlapped with 1 MiB SQE `io_uring` (`IORING_SETUP_COOP_TASKRUN`) zero-bounce `O_DIRECT` reads across two NVMe drives.
 4. **Speculative Decoding (`MTP` / `DSpark`)** — A compact draft head predicts multiple tokens ahead on GPU and verifies them in one batched pass, cutting memory reads by `2×+` while keeping exact greedy parity.
 5. **Persistent Radix KV & Sub-Millisecond Forks** — Repeated prompts and system tool schemas are content-hashed in `128`-token blocks on NVMe (`.rkv`/`.swa` and `.airs`), surviving restarts so multi-turn chats skip expensive re-prefills. Forking an agent session only refcounts KV pages and clones the small recurrent state (`259–296 µs`).
 
@@ -209,6 +219,7 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 | `crates/airig-forge/` | MoE surgery, exact-FP8 healing, and GGUF quantization tooling |
 | `config/` | `nodes.toml` model registry + calibrated `AREX` expert rank tables |
 | `pi-extension/` | Pi coding agent extension & telemetry-aware subagent helpers |
+| `scripts/` | Resumable Path 1 / Option A `DeepSeek-V4.1` fetch & `AREX` repacking pipeline |
 | `sys/` | Host kernel/GPU tuning scripts and systemd units |
 
 | Guide | Read This For… |
