@@ -77,6 +77,38 @@ const DSPARK_TARGET_TAPS: usize = 3;
 const DSPARK_GPU_EXPERTS_PER_LAYER: usize = 128;
 const STAGING_BYTES: usize = 192 * 1024 * 1024;
 
+#[inline]
+fn f32_to_bf16_bits_rne(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((bits >> 16) | 0x0040) as u16;
+    }
+    let round = 0x7FFF + ((bits >> 16) & 1);
+    (bits.wrapping_add(round) >> 16) as u16
+}
+
+pub struct Dsv41CalibTapOut {
+    pub n_seqs: usize,
+    pub seq_len: usize,
+    pub top_k_logits: usize,
+    pub engram_cols_dim: usize,
+    pub token_ids: Vec<i32>,
+    pub engram_in_l1: Vec<u16>,
+    pub engram_in_l14: Vec<u16>,
+    pub comp_kv_20_fp8: Vec<u8>,
+    pub comp_kv_20_scale: Vec<f32>,
+    pub idx_k_20_fp8: Vec<u8>,
+    pub idx_k_20_scale: Vec<f32>,
+    pub hc_pre_ffn_35: Vec<f32>,
+    pub x_hc_36: Vec<u16>,
+    pub dspark_taps: [Vec<u16>; 3],
+    pub topk_ids: Vec<i32>,
+    pub topk_logprobs: Vec<f32>,
+    pub parity_top1_matches: usize,
+    pub parity_checked: usize,
+    pub parity_max_logprob_diff: f32,
+}
+
 struct Aligned4kBuf {
     ptr: *mut u8,
     len: usize,
@@ -6550,8 +6582,8 @@ impl DeepSeekV41Engine {
                 stream.synchronize()?;
 
                 // Release primary `MXFP4` mmap page-cache pages immediately so Bank A adds 0 DDR5 bytes (`VmSwap = 0`)!
+                let p = format!("blk.{il}");
                 if has_harex_tier {
-                    let p = format!("blk.{il}");
                     if let Some(t) = gguf.tensor(&format!("{p}.ffn_gate_exps.weight")) {
                         t.advise_dontneed();
                     }
@@ -6559,6 +6591,16 @@ impl DeepSeekV41Engine {
                         t.advise_dontneed();
                     }
                     if let Some(t) = gguf.tensor(&format!("{p}.ffn_down_exps.weight")) {
+                        t.advise_dontneed();
+                    }
+                } else {
+                    if let Some(t) = gguf.tensor(&format!("{p}.ffn_gate_exps_hot.weight")) {
+                        t.advise_dontneed();
+                    }
+                    if let Some(t) = gguf.tensor(&format!("{p}.ffn_up_exps_hot.weight")) {
+                        t.advise_dontneed();
+                    }
+                    if let Some(t) = gguf.tensor(&format!("{p}.ffn_down_exps_hot.weight")) {
                         t.advise_dontneed();
                     }
                 }
@@ -6774,16 +6816,19 @@ impl DeepSeekV41Engine {
         let dspark_host_bytes = dspark.as_ref().map_or(0, |d| d.host_warm_bytes);
         let host_pinned_weight_bytes =
             tok_embd.host_pinned_byte_len() + output.host_pinned_byte_len();
-        let reserve_bytes = if has_harex_tier && mem_total_bytes >= 58usize * 1024 * 1024 * 1024 {
-            (10usize * 1024 + 512) * 1024 * 1024 // 10.50 GiB reserve keeps 1,440 zero-copy GTT slots AND GPU+DDR5 >= 5,600 (VmSwap = 0)
-        } else {
-            (13usize * 1024 + 256) * 1024 * 1024 // 13.25 GiB OS + ROCm GTT + Engram VFS + free-RAM cushion
-        };
-        let max_host_pool_gib = if has_harex_tier && mem_total_bytes >= 58usize * 1024 * 1024 * 1024 {
-            52usize
-        } else {
-            49usize
-        };
+        let is_dual_bank_harex = has_harex_tier || any_hot_bank;
+        let reserve_bytes =
+            if is_dual_bank_harex && mem_total_bytes >= 58usize * 1024 * 1024 * 1024 {
+                (10usize * 1024 + 512) * 1024 * 1024 // 10.50 GiB reserve keeps 1,440 zero-copy GTT slots AND GPU+DDR5 >= 5,600 (VmSwap = 0)
+            } else {
+                (13usize * 1024 + 256) * 1024 * 1024 // 13.25 GiB OS + ROCm GTT + Engram VFS + free-RAM cushion
+            };
+        let max_host_pool_gib =
+            if is_dual_bank_harex && mem_total_bytes >= 58usize * 1024 * 1024 * 1024 {
+                52usize
+            } else {
+                49usize
+            };
         let ddr_budget = mem_total_bytes
             .saturating_sub(reserve_bytes)
             .min(max_host_pool_gib * 1024 * 1024 * 1024)
@@ -9894,6 +9939,7 @@ impl DeepSeekV41Engine {
             max_t,
             cancel,
             swa_capture,
+            None,
         );
         if ws.cap_tokens <= 8192 {
             self.slab_ws = Some(ws);
@@ -9924,7 +9970,9 @@ impl DeepSeekV41Engine {
         max_t: usize,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         mut swa_capture: Option<(&mut Dsv41SlabSwaCapture, &[u64], usize)>,
+        mut calib_tap: Option<(&mut Dsv41CalibTapOut, usize)>,
     ) -> Result<usize, ModelError> {
+        let indep_seqs = calib_tap.is_some();
         let total_nt = slab_tokens.len();
         let n_embd_i = N_EMBD as i32;
         let n_ff = self.hp.n_ff_exp as i32;
@@ -9952,7 +10000,19 @@ impl DeepSeekV41Engine {
             let hist_init = &full_hist_toks[..base_start_pos];
             for &ple_layer in &self.hp.ple_layers {
                 if let Some(ple_idx) = self.hp.ple_layer_idx(ple_layer) {
-                    let pref_idxs = compute_engram_indices(&self.hp, ple_idx, slab_tokens, hist_init);
+                    let mut pref_idxs = Vec::new();
+                    if indep_seqs {
+                        for &(c_off, nt_c) in &sub_ranges {
+                            pref_idxs.extend_from_slice(&compute_engram_indices(
+                                &self.hp,
+                                ple_idx,
+                                &slab_tokens[c_off..c_off + nt_c],
+                                &[],
+                            ));
+                        }
+                    } else {
+                        pref_idxs = compute_engram_indices(&self.hp, ple_idx, slab_tokens, hist_init);
+                    }
                     if !pref_idxs.is_empty() {
                         let _ = tx.try_send(pref_idxs);
                     }
@@ -10069,6 +10129,18 @@ impl DeepSeekV41Engine {
             let layer_ratio = self.hp.compress_ratios[il];
             let has_prev = il > 0;
 
+            if il == 36
+                && let Some((ref mut tap, base_tok_off)) = calib_tap
+            {
+                stream.synchronize()?;
+                tap.x_hc_36
+                    [base_tok_off * HC_FLAT_DIM..(base_tok_off + total_nt) * HC_FLAT_DIM]
+                    .copy_from_slice(&ws.x_hc.as_slice()[..total_nt * HC_FLAT_DIM]);
+                tap.hc_pre_ffn_35
+                    [base_tok_off * HC_COUNT..(base_tok_off + total_nt) * HC_COUNT]
+                    .copy_from_slice(&ws.pre_ffn.as_slice()[..total_nt * HC_COUNT]);
+            }
+
             let mut layer_miss_freq = [0u16; 512];
             let mut layer_missed: Vec<usize> = Vec::with_capacity(n_exp_u);
 
@@ -10076,7 +10148,7 @@ impl DeepSeekV41Engine {
             for (ci, &(c_off, nt_c)) in sub_ranges.iter().enumerate() {
                 let nt_ci = nt_c as i32;
                 let nt_cu = nt_c as u32;
-                let start_pos_c = base_start_pos + c_off;
+                let start_pos_c = if indep_seqs { 0 } else { base_start_pos + c_off };
                 let pos_c: Vec<i32> = (0..nt_c).map(|i| (start_pos_c + i) as i32).collect();
 
                 k.cvt_bf16_to_f32(
@@ -10097,7 +10169,11 @@ impl DeepSeekV41Engine {
                 if let (Some(engram), Some(ple)) = (&self.layers[il].engram, &self.ple_gatherer) {
                     let cols_dim = self.hp.ple_cols_per_layer() * self.hp.ple_head_dim;
                     let sub_toks = &slab_tokens[c_off..c_off + nt_c];
-                    let hist = &full_hist_toks[..start_pos_c];
+                    let hist = if indep_seqs {
+                        &[][..]
+                    } else {
+                        &full_hist_toks[..start_pos_c]
+                    };
                     let gathered = ple.gather_token_engram_f32(
                         &self.hp,
                         engram.ple_idx,
@@ -10105,6 +10181,21 @@ impl DeepSeekV41Engine {
                         hist,
                         &self.cpu_pool,
                     );
+                    if let Some((ref mut tap, base_tok_off)) = calib_tap {
+                        let dst_off = (base_tok_off + c_off) * cols_dim;
+                        let dst_opt = if il == 1 {
+                            Some(&mut tap.engram_in_l1[dst_off..dst_off + nt_c * cols_dim])
+                        } else if il == 14 {
+                            Some(&mut tap.engram_in_l14[dst_off..dst_off + nt_c * cols_dim])
+                        } else {
+                            None
+                        };
+                        if let Some(dst) = dst_opt {
+                            for (d, &v) in dst.iter_mut().zip(gathered[..nt_c * cols_dim].iter()) {
+                                *d = f32_to_bf16_bits_rne(v);
+                            }
+                        }
+                    }
                     self.scratch.engram_in.copy_chunk_from_host(0, &gathered, stream)?;
                     k.gemm_quant(
                         stream,
@@ -10127,7 +10218,32 @@ impl DeepSeekV41Engine {
                     )?;
                 }
 
-                if has_dspark
+                if let Some((ref mut tap, base_tok_off)) = calib_tap
+                    && (37..=39).contains(&il)
+                {
+                    let tap_idx = il - 37;
+                    k.mhc_mean_4(
+                        stream,
+                        self.scratch.x_hc_a.as_ptr(),
+                        self.scratch.dspark_tap[tap_idx].as_mut_ptr(),
+                        n_embd_i,
+                        nt_ci,
+                    )?;
+                    let mut tap_f32_tmp = vec![0.0f32; nt_c * N_EMBD];
+                    self.scratch.dspark_tap[tap_idx].copy_slice_to_host(
+                        0,
+                        &mut tap_f32_tmp,
+                        stream,
+                    )?;
+                    stream.synchronize()?;
+                    let dst_off = (base_tok_off + c_off) * N_EMBD;
+                    for (d, &v) in tap.dspark_taps[tap_idx][dst_off..dst_off + nt_c * N_EMBD]
+                        .iter_mut()
+                        .zip(tap_f32_tmp.iter())
+                    {
+                        *d = f32_to_bf16_bits_rne(v);
+                    }
+                } else if has_dspark
                     && let Some(tap_idx) = self
                         .dspark
                         .as_ref()
@@ -10319,6 +10435,7 @@ impl DeepSeekV41Engine {
                         let kv_idx = kv_prod.kv_idx;
                         let new_end = start_pos_c + nt_c;
                         if kv_prod.ratio == 2 {
+                            let kv_row_off = if indep_seqs { c_off / 2 } else { 0 };
                             let old_blocks = start_pos_c / 2;
                             let new_total = new_end / 2;
                             let n_new_blocks = new_total.saturating_sub(old_blocks);
@@ -10331,8 +10448,8 @@ impl DeepSeekV41Engine {
                                     slot.comp_rem_ckv[kv_idx].as_ptr(),
                                     slot.comp_rem_cgate[kv_idx].as_ptr(),
                                     self.scratch.comp_latent.as_mut_ptr(),
-                                    slot.comp_kv_fp8[kv_idx].as_mut_ptr(),
-                                    slot.comp_kv_scale[kv_idx].as_mut_ptr(),
+                                    unsafe { slot.comp_kv_fp8[kv_idx].as_mut_ptr().add(kv_row_off * COMP_DIM) },
+                                    unsafe { slot.comp_kv_scale[kv_idx].as_mut_ptr().add(kv_row_off) },
                                     COMP_DIM as i32,
                                     start_pos_c as i32,
                                     self.hp.rope_dim as i32,
@@ -10386,8 +10503,8 @@ impl DeepSeekV41Engine {
                                 k.dsv41_store_kv_fp8(
                                     stream,
                                     self.scratch.idx_k_tmp.as_ptr(),
-                                    slot.idx_k_fp8[kv_idx].as_mut_ptr(),
-                                    slot.idx_k_scale[kv_idx].as_mut_ptr(),
+                                    unsafe { slot.idx_k_fp8[kv_idx].as_mut_ptr().add(kv_row_off * IDX_DIM) },
+                                    unsafe { slot.idx_k_scale[kv_idx].as_mut_ptr().add(kv_row_off) },
                                     old_blocks as i32,
                                     IDX_DIM as i32,
                                     n_new_blocks as i32,
@@ -10410,6 +10527,7 @@ impl DeepSeekV41Engine {
                                 }
                             }
                         } else {
+                            let kv_row_off = if indep_seqs { c_off } else { 0 };
                             k.rmsnorm_grouped(
                                 stream,
                                 self.scratch.ckv_buf.as_ptr(),
@@ -10458,8 +10576,8 @@ impl DeepSeekV41Engine {
                             k.dsv41_store_kv_fp8(
                                 stream,
                                 self.scratch.idx_k_tmp.as_ptr(),
-                                slot.idx_k_fp8[kv_idx].as_mut_ptr(),
-                                slot.idx_k_scale[kv_idx].as_mut_ptr(),
+                                unsafe { slot.idx_k_fp8[kv_idx].as_mut_ptr().add(kv_row_off * IDX_DIM) },
+                                unsafe { slot.idx_k_scale[kv_idx].as_mut_ptr().add(kv_row_off) },
                                 start_pos_c as i32,
                                 IDX_DIM as i32,
                                 nt_ci,
@@ -10482,8 +10600,8 @@ impl DeepSeekV41Engine {
                             k.dsv41_store_kv_fp8(
                                 stream,
                                 self.scratch.comp_latent.as_ptr(),
-                                slot.comp_kv_fp8[kv_idx].as_mut_ptr(),
-                                slot.comp_kv_scale[kv_idx].as_mut_ptr(),
+                                unsafe { slot.comp_kv_fp8[kv_idx].as_mut_ptr().add(kv_row_off * COMP_DIM) },
+                                unsafe { slot.comp_kv_scale[kv_idx].as_mut_ptr().add(kv_row_off) },
                                 start_pos_c as i32,
                                 COMP_DIM as i32,
                                 nt_ci,
@@ -10537,6 +10655,14 @@ impl DeepSeekV41Engine {
                             nt_cu,
                         )?;
                         let kv_src_layer = self.hp.kv_src_of_layer[il];
+                        let src_ratio = self
+                            .hp
+                            .compress_ratios
+                            .get(kv_src_layer)
+                            .copied()
+                            .unwrap_or(1)
+                            .max(1);
+                        let kv_row_off = if indep_seqs { c_off / src_ratio } else { 0 };
                         let kv_idx = self
                             .hp
                             .kv_source_layers
@@ -10581,8 +10707,8 @@ impl DeepSeekV41Engine {
                                 stream,
                                 unsafe { self.scratch.idx_q_buf.as_ptr().add(q0 * IDX_HEADS * IDX_DIM) },
                                 unsafe { self.scratch.idx_w_buf.as_ptr().add(q0 * IDX_HEADS) },
-                                slot.idx_k_fp8[kv_idx].as_ptr(),
-                                slot.idx_k_scale[kv_idx].as_ptr(),
+                                unsafe { slot.idx_k_fp8[kv_idx].as_ptr().add(kv_row_off * IDX_DIM) },
+                                unsafe { slot.idx_k_scale[kv_idx].as_ptr().add(kv_row_off) },
                                 cand_mask_ptr,
                                 unsafe { self.scratch.pos_ids.as_ptr().add(q0) },
                                 scores_ptr,
@@ -10659,6 +10785,14 @@ impl DeepSeekV41Engine {
                     }
 
                     let kv_src_layer = self.hp.kv_src_of_layer[il];
+                    let src_ratio_attn = self
+                        .hp
+                        .compress_ratios
+                        .get(kv_src_layer)
+                        .copied()
+                        .unwrap_or(1)
+                        .max(1);
+                    let kv_row_off_attn = if indep_seqs { c_off / src_ratio_attn } else { 0 };
                     let kv_src_idx = self
                         .hp
                         .kv_source_layers
@@ -10668,8 +10802,12 @@ impl DeepSeekV41Engine {
                     let slot = &mut self.state_pool.slots[recr_slot];
                     let (comp_kv_ptr, comp_sc_ptr, sel_ptr, max_sel, comp_cap) = if use_comp {
                         (
-                            slot.comp_kv_fp8[kv_src_idx].as_ptr(),
-                            slot.comp_kv_scale[kv_src_idx].as_ptr(),
+                            unsafe {
+                                slot.comp_kv_fp8[kv_src_idx]
+                                    .as_ptr()
+                                    .add(kv_row_off_attn * COMP_DIM)
+                            },
+                            unsafe { slot.comp_kv_scale[kv_src_idx].as_ptr().add(kv_row_off_attn) },
                             self.scratch.idx_sel.as_ptr(),
                             top_k_idx as i32,
                             n_comp as i32,
@@ -11182,6 +11320,35 @@ impl DeepSeekV41Engine {
                 )?;
             }
 
+            if il == 20
+                && let Some((ref mut tap, base_tok_off)) = calib_tap
+            {
+                let slot = &self.state_pool.slots[recr_slot];
+                slot.comp_kv_fp8[3].copy_slice_to_host(
+                    0,
+                    &mut tap.comp_kv_20_fp8
+                        [base_tok_off * COMP_DIM..(base_tok_off + total_nt) * COMP_DIM],
+                    stream,
+                )?;
+                slot.comp_kv_scale[3].copy_slice_to_host(
+                    0,
+                    &mut tap.comp_kv_20_scale[base_tok_off..base_tok_off + total_nt],
+                    stream,
+                )?;
+                slot.idx_k_fp8[3].copy_slice_to_host(
+                    0,
+                    &mut tap.idx_k_20_fp8
+                        [base_tok_off * IDX_DIM..(base_tok_off + total_nt) * IDX_DIM],
+                    stream,
+                )?;
+                slot.idx_k_scale[3].copy_slice_to_host(
+                    0,
+                    &mut tap.idx_k_20_scale[base_tok_off..base_tok_off + total_nt],
+                    stream,
+                )?;
+                stream.synchronize()?;
+            }
+
             // Seed session domain `exp_crf` from Mega-Slab prefill frequencies without altering mid-prefill slots.
             if !layer_missed.is_empty()
                 && let Some(gm) = self.layers[il].gpu_moe.as_mut()
@@ -11448,7 +11615,7 @@ impl DeepSeekV41Engine {
             // Phase C: Apply final mHC post-combine per sub-chunk
             let is_last_layer = il + 1 == self.hp.n_layer;
             for (ci, &(c_off, nt_c)) in sub_ranges.iter().enumerate() {
-                if is_last_layer && ci + 1 < n_chunks {
+                if is_last_layer && calib_tap.is_none() && ci + 1 < n_chunks {
                     continue;
                 }
                 let nt_ci = nt_c as i32;
@@ -11478,7 +11645,7 @@ impl DeepSeekV41Engine {
                     n_embd_i,
                     nt_ci,
                 )?;
-                if !is_last_layer {
+                if !is_last_layer || calib_tap.is_some() {
                     k.cvt_f32_to_bf16(
                         stream,
                         self.scratch.x_hc_b.as_ptr(),
@@ -11490,6 +11657,86 @@ impl DeepSeekV41Engine {
         }
 
         self.cold_moe.drain_lookahead()?;
+
+        if let Some((tap, base_tok_off)) = calib_tap {
+            let tk = tap.top_k_logits;
+            let vocab = self.vocab_size;
+            let max_tile = self.scratch.max_out_logits.max(1);
+            for &(c_off, nt_c) in &sub_ranges {
+                self.kernels.cvt_bf16_to_f32(
+                    &self.stream,
+                    unsafe { ws.x_hc.as_ptr().add(c_off * HC_FLAT_DIM) },
+                    self.scratch.x_hc_b.as_mut_ptr(),
+                    nt_c * HC_FLAT_DIM,
+                )?;
+                self.scratch.hc_pre_ffn.copy_chunk_from_host(
+                    0,
+                    &ws.pre_ffn.as_slice()[c_off * HC_COUNT..(c_off + nt_c) * HC_COUNT],
+                    &self.stream,
+                )?;
+                self.kernels.dsv41_hc_apply_pre(
+                    &self.stream,
+                    self.scratch.x_hc_b.as_ptr(),
+                    self.scratch.hc_pre_ffn.as_ptr(),
+                    self.output_norm.as_f32_ptr(),
+                    self.scratch.work0.as_mut_ptr(),
+                    n_embd_i,
+                    self.hp.rms_norm_eps,
+                    nt_c as i32,
+                )?;
+                let mut r0 = 0usize;
+                while r0 < nt_c {
+                    let n_tile = (nt_c - r0).min(max_tile);
+                    let ptr = unsafe { self.scratch.work0.as_ptr().add(r0 * N_EMBD) };
+                    self.eval_output_head(ptr, n_tile, HeadOutMode::FullLogits, &[])?;
+                    let logits = &self.scratch.h_logits.as_slice()[..n_tile * vocab];
+                    for tr in 0..n_tile {
+                        let row = &logits[tr * vocab..(tr + 1) * vocab];
+                        let max_v = row
+                            .iter()
+                            .copied()
+                            .filter(|v| v.is_finite())
+                            .fold(f32::NEG_INFINITY, f32::max) as f64;
+                        let mut sum_exp = 0.0f64;
+                        for &v in row {
+                            if v.is_finite() {
+                                sum_exp += ((v as f64) - max_v).exp();
+                            }
+                        }
+                        let log_z = max_v + sum_exp.max(1e-30).ln();
+                        let mut cands: Vec<(f32, i32)> = row
+                            .iter()
+                            .enumerate()
+                            .map(|(vid, &v)| {
+                                let lp = if v.is_finite() {
+                                    ((v as f64) - log_z) as f32
+                                } else {
+                                    -80.0f32
+                                };
+                                (lp, vid as i32)
+                            })
+                            .collect();
+                        let k_keep = tk.min(cands.len());
+                        if k_keep > 0 {
+                            cands.select_nth_unstable_by(k_keep - 1, |a, b| {
+                                b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                            });
+                            cands.truncate(k_keep);
+                            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        }
+                        let g_row = base_tok_off + c_off + r0 + tr;
+                        let out_ids = &mut tap.topk_ids[g_row * tk..(g_row + 1) * tk];
+                        let out_lps = &mut tap.topk_logprobs[g_row * tk..(g_row + 1) * tk];
+                        for (j, &(lp, vid)) in cands.iter().enumerate() {
+                            out_ids[j] = vid;
+                            out_lps[j] = lp;
+                        }
+                    }
+                    r0 += n_tile;
+                }
+            }
+            return Ok(last_sub_nt);
+        }
 
         let last_off = sub_ranges.last().map(|&(o, _)| o).unwrap_or(0);
         self.scratch.hc_pre_ffn.copy_chunk_from_host(
@@ -12768,6 +13015,150 @@ impl DeepSeekV41Engine {
         })();
         self.state_pool.release_session(sid);
         res
+    }
+
+    /// Capture exact multi-sequence Mega-Slab teacher taps (`Engram[L1,L14]`, `comp_kv[L20]`,
+    /// `hc_pre_ffn[L35]`, `x_hc[L36]`, `dspark_taps[L37..L39]`, and full-vocab normalized Top-K
+    /// logprobs) across `seqs` (`n_seqs` independent sequences of uniform even length `seq_len`),
+    /// verifying Sequence 0 against standalone `eval_tail_logits`.
+    pub fn capture_calibration_slab(
+        &mut self,
+        seqs: &[Vec<u32>],
+        seq_len: usize,
+        top_k_logits: usize,
+    ) -> Result<Dsv41CalibTapOut, ModelError> {
+        if seqs.is_empty() || seq_len == 0 || (seq_len & 1) != 0 {
+            return Err(ModelError::Format(
+                "capture_calibration_slab requires non-empty even seq_len".into(),
+            ));
+        }
+        if seq_len > self.scratch.max_t {
+            return Err(ModelError::Format(format!(
+                "seq_len {} exceeds max_chunk_tokens {}",
+                seq_len, self.scratch.max_t
+            )));
+        }
+        for (i, s) in seqs.iter().enumerate() {
+            if s.len() != seq_len {
+                return Err(ModelError::Format(format!(
+                    "seq[{i}] length {} != expected seq_len {}",
+                    s.len(),
+                    seq_len
+                )));
+            }
+        }
+        self.hip.bind_thread()?;
+        let n_seqs = seqs.len();
+        let total_toks = n_seqs * seq_len;
+        let tk = top_k_logits.clamp(1, 128).min(self.vocab_size);
+        let cols_dim = self.hp.ple_cols_per_layer() * self.hp.ple_head_dim;
+
+        let mut token_ids = Vec::with_capacity(total_toks);
+        for s in seqs {
+            for &t in s {
+                token_ids.push(t as i32);
+            }
+        }
+
+        let mut tap = Dsv41CalibTapOut {
+            n_seqs,
+            seq_len,
+            top_k_logits: tk,
+            engram_cols_dim: cols_dim,
+            token_ids,
+            engram_in_l1: vec![0u16; total_toks * cols_dim],
+            engram_in_l14: vec![0u16; total_toks * cols_dim],
+            comp_kv_20_fp8: vec![0u8; total_toks * COMP_DIM],
+            comp_kv_20_scale: vec![0.0f32; total_toks],
+            idx_k_20_fp8: vec![0u8; total_toks * IDX_DIM],
+            idx_k_20_scale: vec![0.0f32; total_toks],
+            hc_pre_ffn_35: vec![0.0f32; total_toks * HC_COUNT],
+            x_hc_36: vec![0u16; total_toks * HC_FLAT_DIM],
+            dspark_taps: [
+                vec![0u16; total_toks * N_EMBD],
+                vec![0u16; total_toks * N_EMBD],
+                vec![0u16; total_toks * N_EMBD],
+            ],
+            topk_ids: vec![0i32; total_toks * tk],
+            topk_logprobs: vec![0.0f32; total_toks * tk],
+            parity_top1_matches: 0,
+            parity_checked: 0,
+            parity_max_logprob_diff: 0.0,
+        };
+
+        let max_chunks_per_slab = self
+            .max_slab_chunks()
+            .min(self.state_pool.max_ctx / seq_len)
+            .max(1);
+        let top_k_u = self.hp.n_expert_used.max(1);
+        let max_slab_toks = n_seqs.min(max_chunks_per_slab) * seq_len;
+        let mut ws = Dsv41SlabWorkspace::alloc(max_slab_toks, max_chunks_per_slab, top_k_u)?;
+
+        let sid = "__calib_tap_slab__";
+        self.state_pool.create_session(sid, &self.stream)?;
+        let recr_slot = self.state_pool.get_session(sid).unwrap().recr_slot;
+
+        let run_res = (|| -> Result<(), ModelError> {
+            let mut s0 = 0usize;
+            while s0 < n_seqs {
+                let n_sub = (n_seqs - s0).min(max_chunks_per_slab);
+                let mut slab_toks = Vec::with_capacity(n_sub * seq_len);
+                for s in &seqs[s0..s0 + n_sub] {
+                    slab_toks.extend_from_slice(s);
+                }
+                self.run_trunk_slab_inner(
+                    &mut ws,
+                    recr_slot,
+                    0,
+                    &slab_toks,
+                    &slab_toks,
+                    seq_len,
+                    None,
+                    None,
+                    Some((&mut tap, s0 * seq_len)),
+                )?;
+                s0 += n_sub;
+            }
+            Ok(())
+        })();
+        self.state_pool.release_session(sid);
+        run_res?;
+
+        // Self-verify Sequence 0's trailing 16 tokens against standalone `eval_tail_logits`.
+        let k_chk = 16usize.min(seq_len);
+        let ref_logits = self.eval_tail_logits(&seqs[0], k_chk)?;
+        let vocab = self.vocab_size;
+        let mut matches = 0usize;
+        let mut max_diff = 0.0f32;
+        for r in 0..k_chk {
+            let row = &ref_logits[r * vocab..(r + 1) * vocab];
+            let mut max_v = f32::NEG_INFINITY;
+            let mut argmax = 0i32;
+            for (idx, &v) in row.iter().enumerate() {
+                if v.is_finite() && v > max_v {
+                    max_v = v;
+                    argmax = idx as i32;
+                }
+            }
+            let mut sum_exp = 0.0f64;
+            for &v in row {
+                if v.is_finite() {
+                    sum_exp += ((v - max_v) as f64).exp();
+                }
+            }
+            let ref_lp = (max_v as f64 - ((max_v as f64) + sum_exp.max(1e-30).ln())) as f32;
+            let g_row = seq_len - k_chk + r;
+            let tap_id = tap.topk_ids[g_row * tk];
+            let tap_lp = tap.topk_logprobs[g_row * tk];
+            if tap_id == argmax {
+                matches += 1;
+            }
+            max_diff = max_diff.max((tap_lp - ref_lp).abs());
+        }
+        tap.parity_top1_matches = matches;
+        tap.parity_checked = k_chk;
+        tap.parity_max_logprob_diff = max_diff;
+        Ok(tap)
     }
 
     // Session & KV state delegation for EngineBackend

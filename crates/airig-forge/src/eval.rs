@@ -1,8 +1,13 @@
 use crate::recipe::EvalSummaryLock;
 use crate::surgeon::discover_gguf_shards_in_dir;
 use ahash::{AHashMap, AHashSet};
+use airig_gguf::GgufFile;
 use airig_grammar::{CompiledGrammar, SchemaDfa};
 use airig_models::{EngineBackend, EngineConfig, SamplingParams, SwarmStepItem};
+use airig_router::dsv41_chat::{
+    Dsv41PromptOptions, Dsv41StreamParser, format_dsv41_prompt, format_dsv41_prompt_opens_think,
+    normalize_dsv41_budget,
+};
 use airig_router::glm_chat::{GlmPromptOptions, GlmStreamParser, format_glm5_prompt};
 use airig_router::qwen_chat::{
     ParsedFullOutput, QwenPromptOptions, QwenStreamParser, format_qwen38_prompt,
@@ -10,7 +15,7 @@ use airig_router::qwen_chat::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -69,6 +74,7 @@ pub enum EvalPillar {
     ReverseEngSecurity,
     PiToolHarness,
     LongContextPi,
+    GeneralKnowledge,
 }
 
 impl EvalPillar {
@@ -79,6 +85,7 @@ impl EvalPillar {
             Self::ReverseEngSecurity => "Security & RE",
             Self::PiToolHarness => "Pi Tool Harness",
             Self::LongContextPi => "10K Pi Long-Ctx",
+            Self::GeneralKnowledge => "STEM & World",
         }
     }
 }
@@ -118,6 +125,8 @@ pub struct EvalConfig {
     pub answer_budget: usize,
     pub kl_only: bool,
     pub task_filter: Option<String>,
+    pub mtp_override: Option<PathBuf>,
+    pub disable_mtp: bool,
 }
 
 impl Default for EvalConfig {
@@ -127,6 +136,8 @@ impl Default for EvalConfig {
             answer_budget: 320,
             kl_only: false,
             task_filter: None,
+            mtp_override: None,
+            disable_mtp: false,
         }
     }
 }
@@ -214,58 +225,106 @@ const HELD_OUT_KL_PROBES: &[KlProbeSpec] = &[
     },
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptArch {
+    Qwen,
+    Glm5,
+    DeepSeek41,
+}
+
+impl PromptArch {
+    fn from_engine(eng: &EngineBackend) -> Self {
+        if eng.is_deepseek41() {
+            Self::DeepSeek41
+        } else if eng.is_glm5() {
+            Self::Glm5
+        } else {
+            Self::Qwen
+        }
+    }
+}
+
 fn format_single_turn_prompt(
-    is_glm5: bool,
+    arch: PromptArch,
     system: &str,
     user: &str,
     tools: &[Value],
     enable_thinking: bool,
     effort: &str,
-) -> String {
+) -> (String, bool) {
     let mut msgs = Vec::with_capacity(2);
     if !system.is_empty() {
         msgs.push(json!({ "role": "system", "content": system }));
     }
     msgs.push(json!({ "role": "user", "content": user }));
-    if is_glm5 {
-        let opts = GlmPromptOptions {
-            tools: tools.to_vec(),
-            enable_thinking,
-            reasoning_effort: effort.to_owned(),
-            clear_thinking: false,
-        };
-        format_glm5_prompt(&msgs, &opts, true)
-    } else {
-        let opts = QwenPromptOptions {
-            enable_thinking,
-            reasoning_effort: effort.to_owned(),
-            preserve_thinking: true,
-            tools: tools.to_vec(),
-        };
-        format_qwen38_prompt(&msgs, &opts, true)
+    match arch {
+        PromptArch::DeepSeek41 => {
+            let opts = Dsv41PromptOptions {
+                tools: tools.to_vec(),
+                enable_thinking,
+                reasoning_budget: normalize_dsv41_budget(Some(effort)),
+                drop_thinking: false,
+            };
+            let opens_think = format_dsv41_prompt_opens_think(&msgs, &opts);
+            (format_dsv41_prompt(&msgs, &opts, true), opens_think)
+        }
+        PromptArch::Glm5 => {
+            let opts = GlmPromptOptions {
+                tools: tools.to_vec(),
+                enable_thinking,
+                reasoning_effort: effort.to_owned(),
+                clear_thinking: false,
+            };
+            (format_glm5_prompt(&msgs, &opts, true), enable_thinking)
+        }
+        PromptArch::Qwen => {
+            let opts = QwenPromptOptions {
+                enable_thinking,
+                reasoning_effort: effort.to_owned(),
+                preserve_thinking: true,
+                tools: tools.to_vec(),
+            };
+            (format_qwen38_prompt(&msgs, &opts, true), enable_thinking)
+        }
     }
 }
 
 /// Capture exact trailing-16 next-token probability distributions across all 12 held-out KL probes.
 pub fn capture_kl_snapshot(eng: &mut EngineBackend) -> Result<ModelKlSnapshot, String> {
     let t0 = Instant::now();
-    let is_glm5 = eng.is_glm5();
+    let p_arch = PromptArch::from_engine(eng);
     let vocab_size = eng.vocab_size();
     let compact_map: Vec<u32> = eng.compact_to_orig().to_vec();
     let is_compacted = !compact_map.is_empty();
 
     let mut positions = Vec::with_capacity(HELD_OUT_KL_PROBES.len() * 16);
     for probe in HELD_OUT_KL_PROBES {
-        // Build prompt ending right before assistant continuation (`enable_thinking = false` when probe already starts with `<think>` or code).
-        let mut hdr = format_single_turn_prompt(
-            is_glm5,
-            "You are a precise Rust systems, mathematics, and reverse-engineering assistant.",
-            probe.user,
-            &[],
-            false,
-            "low",
-        );
-        // Strip empty `<think></think>` suffix so `probe.assistant_continuation` supplies the exact assistant tokens!
+        let starts_with_think = probe.assistant_continuation.starts_with("<think>");
+        let mut hdr = if p_arch == PromptArch::DeepSeek41 && starts_with_think {
+            let (mut h, _) = format_single_turn_prompt(
+                p_arch,
+                "You are a precise Rust systems, mathematics, and reverse-engineering assistant.",
+                probe.user,
+                &[],
+                true,
+                "medium",
+            );
+            if let Some(stripped) = h.strip_suffix("<think>") {
+                h = stripped.to_owned();
+            }
+            h
+        } else {
+            let (h, _) = format_single_turn_prompt(
+                p_arch,
+                "You are a precise Rust systems, mathematics, and reverse-engineering assistant.",
+                probe.user,
+                &[],
+                false,
+                "low",
+            );
+            h
+        };
+        // Strip empty `<think></think>` suffix on Qwen/GLM so `probe.assistant_continuation` supplies the exact assistant tokens!
         if let Some(stripped) = hdr.strip_suffix("<think></think>\n") {
             hdr = stripped.to_owned();
         } else if let Some(stripped) = hdr.strip_suffix("<think></think>") {
@@ -546,21 +605,39 @@ fn run_chat_turn_with_budget(
     answer_budget: usize,
     mut grammar: Option<&mut CompiledGrammar>,
 ) -> Result<ChatExecOut, String> {
-    let is_glm5 = eng.is_glm5();
-    let effort = if enable_thinking { "high" } else { "low" };
-    let prompt_str = format_single_turn_prompt(
-        is_glm5,
+    let p_arch = PromptArch::from_engine(eng);
+    let effort = if enable_thinking {
+        if p_arch == PromptArch::DeepSeek41 {
+            "medium"
+        } else {
+            "high"
+        }
+    } else {
+        "low"
+    };
+    let (prompt_str, prompt_opens_think) = format_single_turn_prompt(
+        p_arch,
         system,
         user,
         tools,
         enable_thinking,
         effort,
     );
-    let prompt_ids = eng.tokenizer().encode(&prompt_str, true);
-    let max_total = if enable_thinking {
-        thinking_budget + answer_budget
+    let effective_think_budget = if p_arch == PromptArch::DeepSeek41 && thinking_budget == 320 {
+        640
+    } else {
+        thinking_budget
+    };
+    let effective_ans_budget = if p_arch == PromptArch::DeepSeek41 && answer_budget == 320 {
+        384
     } else {
         answer_budget
+    };
+    let prompt_ids = eng.tokenizer().encode(&prompt_str, true);
+    let max_total = if enable_thinking {
+        effective_think_budget + effective_ans_budget
+    } else {
+        effective_ans_budget
     };
     let params = SamplingParams {
         max_tokens: max_total.max(16),
@@ -600,8 +677,8 @@ fn run_chat_turn_with_budget(
     let spec_k = eng.default_spec_k();
     while !done && gen_ids.len() < params.max_tokens {
         if !closed_think
-            && thinking_budget > 0
-            && gen_ids.len() >= thinking_budget
+            && effective_think_budget > 0
+            && gen_ids.len() >= effective_think_budget
             && gen_ids.len() + close_think_seq.len() + 4 < params.max_tokens
         {
             let mut force = Vec::with_capacity(1 + close_think_seq.len());
@@ -681,10 +758,12 @@ fn run_chat_turn_with_budget(
     };
 
     let raw_text = eng.tokenizer().decode(&gen_ids, false);
-    let parsed = if is_glm5 {
-        GlmStreamParser::parse_full(&raw_text, enable_thinking, tools, 1)
-    } else {
-        QwenStreamParser::parse_full(&raw_text, enable_thinking, tools, 1)
+    let parsed = match p_arch {
+        PromptArch::DeepSeek41 => {
+            Dsv41StreamParser::parse_full(&raw_text, prompt_opens_think, tools, 1)
+        }
+        PromptArch::Glm5 => GlmStreamParser::parse_full(&raw_text, enable_thinking, tools, 1),
+        PromptArch::Qwen => QwenStreamParser::parse_full(&raw_text, enable_thinking, tools, 1),
     };
     let decode_tps = if decode_ms > 0.0 {
         (gen_ids.len() as f64) / (decode_ms / 1000.0)
@@ -1098,11 +1177,50 @@ pub fn evaluate_shard_dir(
         .iter()
         .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
         .sum();
-    let eng_cfg = EngineConfig {
-        model_shards: shards,
+    let is_dsv41 = shards
+        .first()
+        .and_then(|p| GgufFile::open(p).ok())
+        .and_then(|gf| {
+            gf.metadata
+                .get("general.architecture")
+                .and_then(|v| v.as_str())
+                .map(|s| s == "deepseek41")
+        })
+        .unwrap_or(false);
+
+    let mut eng_cfg = EngineConfig {
+        model_shards: shards.clone(),
         adapter_path,
         ..EngineConfig::default()
     };
+    if cfg.disable_mtp {
+        eng_cfg.enable_mtp = false;
+        eng_cfg.spec_k = 0;
+        eng_cfg.mtp_path = None;
+    } else if let Some(ref mp) = cfg.mtp_override {
+        eng_cfg.mtp_path = Some(mp.clone());
+    } else if is_dsv41 {
+        // Clear Qwen default `mtp-q2_0.gguf` so `DeepSeekV41Engine` auto-discovers `dspark-*.gguf`.
+        eng_cfg.mtp_path = None;
+    }
+    if is_dsv41 {
+        eng_cfg.kv_pages = 16384;
+        eng_cfg.recr_slots = 1;
+        if let Some(parent) = shards.first().and_then(|p| p.parent()) {
+            let local_rank = parent.join("expert_rank.bin");
+            if local_rank.exists() {
+                eng_cfg.expert_rank_path = Some(local_rank);
+            }
+            if eng_cfg.engram_path.is_none()
+                && let Some(base) = parent.parent()
+            {
+                let eng_cand = base.join("engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file");
+                if eng_cand.exists() {
+                    eng_cfg.engram_path = Some(eng_cand);
+                }
+            }
+        }
+    }
     let t_load = Instant::now();
     let mut eng = EngineBackend::load(eng_cfg).map_err(|e| format!("load {label}: {e}"))?;
     let st = eng.stats();
@@ -1339,6 +1457,33 @@ pub fn evaluate_model_suite(
             enable_thinking: true,
             use_triage_grammar: false,
         },
+        Spec {
+            id: "GK1_thermo_carnot",
+            pillar: EvalPillar::GeneralKnowledge,
+            system: "Solve concisely and place ONLY the final integer inside \\boxed{...}.".into(),
+            user: "A reversible Carnot heat engine operating between T_H = 800 K and a room at T_C = 300 K absorbs Q_H = 2400 J per cycle. All mechanical work W produced by the engine drives a reversible Carnot heat pump that extracts heat from an outdoor reservoir at 270 K and delivers it into the same 300 K room. Including BOTH the heat rejected directly by the engine into the 300 K room and the heat delivered by the heat pump into the 300 K room, how many total joules of heat enter the 300 K room per cycle? Put ONLY the final integer inside \\boxed{...}.".into(),
+            tools: vec![],
+            enable_thinking: true,
+            use_triage_grammar: false,
+        },
+        Spec {
+            id: "GK2_chem_stoich",
+            pillar: EvalPillar::GeneralKnowledge,
+            system: "Solve concisely and place ONLY the final integer inside \\boxed{...}.".into(),
+            user: "A fuel mixture containing exactly 4 moles of benzene (C6H6) and 3 moles of propane (C3H8) undergoes complete combustion in excess O2 to produce only CO2 and H2O. How many total moles of O2 are consumed? Put ONLY the final integer inside \\boxed{...}.".into(),
+            tools: vec![],
+            enable_thinking: true,
+            use_triage_grammar: false,
+        },
+        Spec {
+            id: "GK3_genetics_bayes",
+            pillar: EvalPillar::GeneralKnowledge,
+            system: "Solve concisely and place ONLY the final integer inside \\boxed{...}.".into(),
+            user: "A rare genetic condition affects exactly 1 in 1,000 individuals. A diagnostic assay has 99% sensitivity (true positive rate) and 99.9% specificity (true negative rate). If a randomly selected individual tests positive, express the exact posterior probability that they carry the condition as an irreducible fraction p/q, and place p + q inside \\boxed{...}.".into(),
+            tools: vec![],
+            enable_thinking: true,
+            use_triage_grammar: false,
+        },
     ];
 
     let mut tasks = Vec::with_capacity(specs.len());
@@ -1570,6 +1715,18 @@ pub fn grade_task_output(id: &str, parsed: &ParsedFullOutput, raw_text: &str) ->
             },
             None => (false, "missing ```rust code block".into()),
         },
+        "GK1_thermo_carnot" => {
+            let ans = extract_boxed_or_final_int(body);
+            (ans == Some(15900), format!("got={ans:?}, expected=Some(15900)"))
+        }
+        "GK2_chem_stoich" => {
+            let ans = extract_boxed_or_final_int(body);
+            (ans == Some(45), format!("got={ans:?}, expected=Some(45)"))
+        }
+        "GK3_genetics_bayes" => {
+            let ans = extract_boxed_or_final_int(body);
+            (ans == Some(331), format!("got={ans:?}, expected=Some(331)"))
+        }
         other => (false, format!("unknown task id {other}")),
     }
 }
@@ -1591,19 +1748,22 @@ pub fn build_eval_lock_summary(base: &ModelEvalRun, cand: &ModelEvalRun) -> Eval
     let (s_p, s_t) = pillar_counts(cand, EvalPillar::ReverseEngSecurity);
     let (p_p, p_t) = pillar_counts(cand, EvalPillar::PiToolHarness);
     let (lc_p, lc_t) = pillar_counts(cand, EvalPillar::LongContextPi);
+    let (gk_p, gk_t) = pillar_counts(cand, EvalPillar::GeneralKnowledge);
     let (br_p, _) = pillar_counts(base, EvalPillar::Reasoning);
+    let (bgk_p, _) = pillar_counts(base, EvalPillar::GeneralKnowledge);
     let base_tot_pass = base.tasks.iter().filter(|t| t.passed).count();
-    let cand_core_pass = r_p + c_p + s_p + p_p;
+    let cand_tot_pass = r_p + c_p + s_p + p_p + lc_p + gk_p;
 
     let n = cand.tasks.len().max(1) as f64;
     let avg_tps = cand.tasks.iter().map(|t| t.decode_tps).sum::<f64>() / n;
     let avg_mtp = 100.0 * cand.tasks.iter().map(|t| t.mtp_accept_rate).sum::<f64>() / n;
 
-    // Parity gate: zero reasoning drop vs base, >= 85% core task retention, 100% Long-Ctx anti-regurgitation pass, and < 0.35 nats JSD
+    // Parity gate: zero reasoning or general-STEM drop vs base, >= 85% total task retention, 100% Long-Ctx anti-regurgitation pass, and < 0.35 nats JSD
     let lc_ok = lc_t == 0 || lc_p == lc_t;
     let parity_ok = r_p >= br_p
+        && gk_p >= bgk_p
         && lc_ok
-        && (base_tot_pass == 0 || cand_core_pass * 100 >= base_tot_pass * 85)
+        && (base_tot_pass == 0 || cand_tot_pass * 100 >= base_tot_pass * 85)
         && kl.js_divergence_nats < 0.35;
 
     EvalSummaryLock {
@@ -1624,6 +1784,8 @@ pub fn build_eval_lock_summary(base: &ModelEvalRun, cand: &ModelEvalRun) -> Eval
         pi_tool_total: p_t,
         long_ctx_passed: lc_p,
         long_ctx_total: lc_t,
+        general_passed: gk_p,
+        general_total: gk_t,
         avg_decode_tps: avg_tps,
         avg_mtp_accept_pct: avg_mtp,
         parity_gate_passed: parity_ok,
@@ -1682,8 +1844,8 @@ pub fn render_scorecard_markdown(base: &ModelEvalRun, candidates: &[ModelEvalRun
 
     if !base.tasks.is_empty() {
         md.push_str("\n## 2. Layer-2 Deterministic End-to-End Pillar Summary (`0` LLM-as-Judge)\n\n");
-        md.push_str("| Model | Reasoning (`AIME`/Bitvec) | Rust Systems (`rustc -Dwarnings`) | Security & Stripped-ELF RE (`-O2` ASM) | `pi` Agentic Tool Harness | `10K` `pi` Long-Ctx | Total Pass | Natural `</think>` | Verdict |\n");
-        md.push_str("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n");
+        md.push_str("| Model | Reasoning (`AIME`/Bitvec) | Rust Systems (`rustc -Dwarnings`) | Security & Stripped-ELF RE (`-O2` ASM) | `pi` Agentic Tool Harness | `10K` `pi` Long-Ctx | STEM & World | Total Pass | Natural `</think>` | Verdict |\n");
+        md.push_str("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n");
 
         for (idx, run) in all_runs.iter().enumerate() {
             let (r_p, r_t) = pillar_counts(run, EvalPillar::Reasoning);
@@ -1691,8 +1853,9 @@ pub fn render_scorecard_markdown(base: &ModelEvalRun, candidates: &[ModelEvalRun
             let (s_p, s_t) = pillar_counts(run, EvalPillar::ReverseEngSecurity);
             let (p_p, p_t) = pillar_counts(run, EvalPillar::PiToolHarness);
             let (lc_p, lc_t) = pillar_counts(run, EvalPillar::LongContextPi);
-            let tot_p = r_p + c_p + s_p + p_p + lc_p;
-            let tot_t = r_t + c_t + s_t + p_t + lc_t;
+            let (gk_p, gk_t) = pillar_counts(run, EvalPillar::GeneralKnowledge);
+            let tot_p = r_p + c_p + s_p + p_p + lc_p + gk_p;
+            let tot_t = r_t + c_t + s_t + p_t + lc_t + gk_t;
             let nat_thk = run.tasks.iter().filter(|t| t.natural_think_close).count();
             let verdict = if idx == 0 {
                 "BASELINE"
@@ -1702,13 +1865,14 @@ pub fn render_scorecard_markdown(base: &ModelEvalRun, candidates: &[ModelEvalRun
                 "NEEDS HEAL (Stage 5)"
             };
             md.push_str(&format!(
-                "| **{}** | `{}/{}` | `{}/{}` | `{}/{}` | `{}/{}` | `{}/{}` | **`{}/{}` (`{:.0}%`)** | `{}/{}` | **{}** |\n",
+                "| **{}** | `{}/{}` | `{}/{}` | `{}/{}` | `{}/{}` | `{}/{}` | `{}/{}` | **`{}/{}` (`{:.0}%`)** | `{}/{}` | **{}** |\n",
                 run.label,
                 r_p, r_t,
                 c_p, c_t,
                 s_p, s_t,
                 p_p, p_t,
                 lc_p, lc_t,
+                gk_p, gk_t,
                 tot_p, tot_t,
                 100.0 * (tot_p as f64) / (tot_t.max(1) as f64),
                 nat_thk, tot_t,

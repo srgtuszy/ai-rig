@@ -31,7 +31,7 @@ fn test_nodes_toml_and_colab_circuit_breaker() {
         cfg.gateway.default_model,
         "deepseek-v4.1-flash-1214-arex-iq2"
     );
-    assert_eq!(cfg.models.len(), 5);
+    assert_eq!(cfg.models.len(), 6);
     let q4 = cfg
         .find_local_model("qwen4-35b-a3b")
         .expect("resolve qwen4 alias");
@@ -61,6 +61,11 @@ fn test_nodes_toml_and_colab_circuit_breaker() {
     assert_eq!(dsv.spec_min_p, Some(0.30));
     assert_eq!(dsv.kv_pages, Some(16384));
     assert_eq!(dsv.recr_slots, Some(1));
+    let dsv_v1 = cfg
+        .find_local_model("dsv41-harex-v1")
+        .expect("resolve dsv41-harex-v1 alias");
+    assert_eq!(dsv_v1.id, "deepseek-v4.1-flash-1214-harex-h100-v1");
+    assert_eq!(dsv_v1.shards.len(), 5);
     assert_eq!(cfg.nodes.len(), 5);
     assert!(cfg.nodes[0].enabled);
     assert_eq!(cfg.nodes[0].id, "local-r9700-0");

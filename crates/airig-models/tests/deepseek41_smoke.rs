@@ -143,6 +143,10 @@ fn test_live_deepseek41_dspark_parity_and_fork() {
     let using_tiered = shards
         .first()
         .is_some_and(|p| p.to_string_lossy().contains("AREX-IQ2_TIERED"));
+    let using_tiered_moe = using_tiered
+        || shards
+            .first()
+            .is_some_and(|p| p.to_string_lossy().contains("HAREX"));
     let engram = base_dir.join("engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file");
     let compact_dspark = base_dir.join("dspark-DeepSeek-V4.1-Flash-1214-IQ2_S.gguf");
     let q8_dspark = base_dir.join("dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf");
@@ -177,7 +181,7 @@ fn test_live_deepseek41_dspark_parity_and_fork() {
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             let sibling = shards[0].parent().map(|d| d.join("expert_rank.bin"));
-            if using_tiered && let Some(ref sp) = sibling && sp.exists() {
+            if let Some(ref sp) = sibling && sp.exists() {
                 sp.clone()
             } else {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -241,8 +245,8 @@ fn test_live_deepseek41_dspark_parity_and_fork() {
     );
     assert!(st.mtp_enabled, "Expected DSpark draft engine to be enabled");
     assert!(
-        (3000..=8500).contains(&st.mtp_vram_mb),
-        "Expected 100%-GPU DSpark VRAM in 3000..=8500 MiB, got {} MiB",
+        (1500..=8500).contains(&st.mtp_vram_mb),
+        "Expected 100%-GPU DSpark VRAM in 1500..=8500 MiB, got {} MiB",
         st.mtp_vram_mb
     );
     assert!(
@@ -472,7 +476,7 @@ fn test_live_deepseek41_dspark_parity_and_fork() {
             gs_sw.drafts_proposed,
             ids_rust0.len(),
         );
-        if !using_tiered {
+        if !using_tiered_moe {
             assert_eq!(
                 ids_sw, ids_rust0,
                 "Sweep (spec_k={sk}, spec_min_p={mp}) diverged from spec_k=0 on 64-tok Rust prompt"

@@ -9,7 +9,7 @@ pub mod vision;
 
 pub use backend::{EngineBackend, EngineCheckpoint};
 pub use common::{ModelError, ReapLayerProfile};
-pub use deepseek41::{DeepSeekV41Checkpoint, DeepSeekV41Engine};
+pub use deepseek41::{DeepSeekV41Checkpoint, DeepSeekV41Engine, Dsv41CalibTapOut};
 pub use glm5next::{
     Glm5NextEngine, GlmLayerHealSample, GlmStudentLayerEval, GlmTeacherHealCapture,
 };

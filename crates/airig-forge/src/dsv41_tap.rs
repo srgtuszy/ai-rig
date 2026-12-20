@@ -1,0 +1,914 @@
+use crate::surgeon::discover_gguf_shards_in_dir;
+use airig_gguf::BpeTokenizer;
+use airig_models::{DeepSeekV41Engine, EngineConfig};
+use airig_router::dsv41_chat::{Dsv41PromptOptions, DSV41_EOS, format_dsv41_prompt};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TapShardRecord {
+    pub filename: String,
+    pub kind: String,
+    pub batch_idx: usize,
+    pub split: String,
+    pub seq_start: usize,
+    pub n_seqs: usize,
+    pub seq_len: usize,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Dsv41TapManifest {
+    pub format_version: u32,
+    pub teacher_dir: String,
+    pub n_seqs: usize,
+    pub seq_len: usize,
+    pub batch_seqs: usize,
+    pub train_batches: Vec<usize>,
+    pub val_batches: Vec<usize>,
+    pub top_k_logits: usize,
+    pub engram_cols_dim: usize,
+    pub parity_top1_matches: usize,
+    pub parity_checked: usize,
+    pub parity_max_logprob_diff: f32,
+    pub capture_wall_seconds: f64,
+    pub shards: Vec<TapShardRecord>,
+}
+
+pub struct SafetensorSpec<'a> {
+    pub name: &'a str,
+    pub dtype: &'a str,
+    pub shape: Vec<usize>,
+    pub bytes: &'a [u8],
+}
+
+#[inline]
+fn slice_as_le_bytes<T: Copy>(s: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+}
+
+/// Write a standard `.safetensors` file (directly loadable via `safetensors.torch.load_file`)
+/// and return `(total_bytes, sha256_hex)`.
+pub fn write_safetensors_file(
+    path: &Path,
+    tensors: &[SafetensorSpec<'_>],
+) -> Result<(u64, String), String> {
+    let mut header_map = Map::new();
+    let mut offset = 0usize;
+    for t in tensors {
+        let end = offset + t.bytes.len();
+        let mut entry = Map::new();
+        entry.insert("dtype".into(), Value::String(t.dtype.to_owned()));
+        entry.insert(
+            "shape".into(),
+            Value::Array(t.shape.iter().map(|&d| json!(d)).collect()),
+        );
+        entry.insert("data_offsets".into(), json!([offset, end]));
+        header_map.insert(t.name.to_owned(), Value::Object(entry));
+        offset = end;
+    }
+    let mut hdr_bytes =
+        serde_json::to_vec(&Value::Object(header_map)).map_err(|e| format!("json header: {e}"))?;
+    while !hdr_bytes.len().is_multiple_of(8) {
+        hdr_bytes.push(b' ');
+    }
+
+    let file = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::with_capacity(8 * 1024 * 1024, file);
+    let mut hasher = Sha256::new();
+
+    let len_le = (hdr_bytes.len() as u64).to_le_bytes();
+    w.write_all(&len_le)
+        .map_err(|e| format!("write hdr len: {e}"))?;
+    hasher.update(len_le);
+
+    w.write_all(&hdr_bytes)
+        .map_err(|e| format!("write hdr: {e}"))?;
+    hasher.update(&hdr_bytes);
+
+    let mut total = 8u64 + (hdr_bytes.len() as u64);
+    for t in tensors {
+        w.write_all(t.bytes)
+            .map_err(|e| format!("write tensor {}: {e}", t.name))?;
+        hasher.update(t.bytes);
+        total += t.bytes.len() as u64;
+    }
+    w.flush().map_err(|e| format!("flush {}: {e}", path.display()))?;
+    let digest = format!("{:x}", hasher.finalize());
+    Ok((total, digest))
+}
+
+fn dsv41_sample_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a line slice from a workspace file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "start_line": { "type": "integer" },
+                        "end_line": { "type": "integer" }
+                    },
+                    "required": ["path", "start_line", "end_line"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "grep_search",
+                "description": "Search workspace source files for an exact or regex pattern.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string" },
+                        "directory": { "type": "string" }
+                    },
+                    "required": ["pattern", "directory"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "run_check",
+                "description": "Execute a non-destructive compiler or unit-test verification command.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string" },
+                        "timeout_sec": { "type": "integer" }
+                    },
+                    "required": ["command"]
+                }
+            }
+        }),
+    ]
+}
+
+fn build_multi_turn_dsv41_doc(
+    system: &str,
+    turns: &[(&str, &str, &str)],
+    with_tools: bool,
+    budget: u32,
+) -> String {
+    let opts = Dsv41PromptOptions {
+        tools: if with_tools {
+            dsv41_sample_tools()
+        } else {
+            Vec::new()
+        },
+        enable_thinking: true,
+        reasoning_budget: budget,
+        drop_thinking: false,
+    };
+    let mut msgs = Vec::new();
+    if !system.is_empty() {
+        msgs.push(json!({ "role": "system", "content": system }));
+    }
+    let mut rendered = String::with_capacity(6144);
+    for (idx, &(user, think, answer)) in turns.iter().enumerate() {
+        if idx == 0 {
+            msgs.push(json!({ "role": "user", "content": user }));
+            let pfx = format_dsv41_prompt(&msgs, &opts, true);
+            rendered.push_str(&pfx);
+            rendered.push_str(think);
+            rendered.push_str("\n</think>\n");
+            rendered.push_str(answer);
+            rendered.push_str(DSV41_EOS);
+        } else {
+            rendered.push_str("<｜User｜>");
+            rendered.push_str(user);
+            rendered.push_str("<｜Assistant｜><think>");
+            rendered.push_str(think);
+            rendered.push_str("\n</think>\n");
+            rendered.push_str(answer);
+            rendered.push_str(DSV41_EOS);
+        }
+    }
+    rendered
+}
+
+/// Build `n_seqs` (`default 64`) stratified, BOS-anchored `seq_len`-token (`default 512`) calibration
+/// sequences with strictly `0%` overlap with `eval.rs` and `deepseek41_fidelity.rs`.
+/// Every group of 8 sequences contains 2 Code, 2 `<think>` Math/Algo, 2 STEM/World, and 2 `｜DSML｜` Tool traces.
+pub fn build_dsv41_calibration_sequences(
+    repo_root: &Path,
+    tok: &BpeTokenizer,
+    n_seqs: usize,
+    seq_len: usize,
+) -> Result<Vec<Vec<u32>>, String> {
+    // 1. Safe non-benchmark workspace source excerpts for realistic code analysis dialogues
+    let safe_files = [
+        "README.md",
+        "DESIGN.md",
+        "docs/HOW_IT_WORKS.md",
+        "docs/API_AND_CLI.md",
+        "docs/OPERATIONS_AND_TUNING.md",
+        "crates/airig-gguf/src/gguf.rs",
+        "crates/airig-gguf/src/writer.rs",
+        "crates/airig-gguf/src/tokenizer.rs",
+        "crates/airig-grammar/src/dfa.rs",
+        "crates/airig-scheduler/src/radix_kv.rs",
+        "crates/airig-scheduler/src/batch.rs",
+        "crates/airig-router/src/server.rs",
+        "crates/airig-router/src/config.rs",
+        "crates/airig-cpu/src/pool.rs",
+        "crates/airig-cpu/src/ple.rs",
+        "crates/airig-models/src/common.rs",
+    ];
+    let mut code_snippets: Vec<(String, String)> = Vec::with_capacity(16);
+    for rel in safe_files {
+        let p = repo_root.join(rel);
+        let raw = fs::read_to_string(&p).unwrap_or_else(|_| {
+            "pub struct MatrixTile { pub rows: usize, pub cols: usize, pub ld: usize }\n".repeat(40)
+        });
+        let excerpt: String = raw.lines().take(95).collect::<Vec<_>>().join("\n");
+        code_snippets.push((rel.to_owned(), excerpt));
+    }
+
+    let polyglot_followups: [(&str, &str, &str); 4] = [
+        (
+            "Provide an equivalent Python 3.12 dataclass + memoryview header parser with bounds checks and O(1) slicing.",
+            "We avoid copying payload bytes by wrapping the underlying buffer in `memoryview` and unpacking fixed little-endian fields via `struct.unpack_from`. Validate `offset + size <= len(mv)` before returning each view.",
+            "```python\nfrom dataclasses import dataclass\nimport struct\n\n@dataclass(slots=True, frozen=True)\nclass TensorView:\n    name: str\n    shape: tuple[int, ...]\n    payload: memoryview\n\ndef slice_checked(buf: memoryview, offset: int, length: int) -> memoryview:\n    if offset < 0 or length < 0 or offset + length > len(buf):\n        raise ValueError('slice out of bounds')\n    return buf[offset:offset + length]\n```",
+        ),
+        (
+            "Now show a C++20 `std::span<const std::byte>` SIMD-aligned chunk iterator without heap allocations.",
+            "Using `std::span<const std::byte>` keeps iteration zero-copy. Check pointer alignment via `reinterpret_cast<std::uintptr_t>(sp.data()) % Align == 0` and step in fixed `BlockBytes` increments.",
+            "```cpp\n#include <cstddef>\n#include <cstdint>\n#include <span>\n\ntemplate <std::size_t BlockBytes>\nstruct BlockCursor {\n    std::span<const std::byte> data;\n    std::size_t pos = 0;\n    constexpr std::span<const std::byte> next() noexcept {\n        if (pos + BlockBytes > data.size()) return {};\n        auto out = data.subspan(pos, BlockBytes);\n        pos += BlockBytes;\n        return out;\n    }\n};\n```",
+        ),
+        (
+            "Write a strict TypeScript streaming SSE frame splitter that handles arbitrary UTF-8 chunk boundaries and `\\r\\n\\r\\n` or `\\n\\n` delimiters.",
+            "Use `TextDecoder` with `{ stream: true }` so split multi-byte UTF-8 sequences buffer cleanly across `Uint8Array` chunks, then split completed events on double-newline boundaries while retaining the trailing partial line.",
+            "```typescript\nexport class SseFrameDecoder {\n  private decoder = new TextDecoder('utf-8');\n  private carry = '';\n  push(chunk: Uint8Array): string[] {\n    this.carry += this.decoder.decode(chunk, { stream: true }).replace(/\\r\\n/g, '\\n');\n    const parts = this.carry.split('\\n\\n');\n    this.carry = parts.pop() ?? '';\n    return parts;\n  }\n}\n```",
+        ),
+        (
+            "Analyze asymptotic time/space complexity and cache-line locality under 64-byte Zen 4 L1D lines.",
+            "Sequential linear scans touch each 64-byte cache line once, letting the L1D hardware stream prefetcher hide DRAM latency. Keeping hot metadata <= 16 bytes per entry packs 4 descriptors per cache line and eliminates pointer-chasing TLB misses.",
+            "Time complexity is `O(N)` with `1` sequential pass and `O(1)` auxiliary workspace; packing contiguous descriptors yields 4 entries per 64-byte L1D line and avoids random page walks.",
+        ),
+    ];
+
+    let math_topics: [(&str, &str, &str); 16] = [
+        (
+            "Derive the closed-form sum S_n = sum_{k=1}^n k^2 * 2^k and verify n = 5.",
+            "Start from f(x) = sum_{k=0}^n x^k = (x^{n+1} - 1)/(x - 1). Apply the differential operator (x d/dx)^2: first x f'(x) = sum_{k=1}^n k x^k = [n x^{n+2} - (n+1)x^{n+1} + x] / (x - 1)^2. Differentiate again and multiply by x, then evaluate at x = 2 where (x - 1) = 1. At x = 2, sum_{k=1}^n k * 2^k = (n - 1)2^{n+1} + 2. Applying the recurrence via summation by parts on k^2 * 2^k gives (n^2 - 2n + 3)2^{n+1} - 6. Check n = 1: (1 - 2 + 3)*4 - 6 = 2. Check n = 2: (4 - 4 + 3)*8 - 6 = 18 = 2 + 16. Check n = 5: (25 - 10 + 3)*64 - 6 = 18*64 - 6 = 1146.",
+            "Using the operator `(x d/dx)^2` on the finite geometric series evaluated at `x = 2`, we obtain `S_n = (n^2 - 2n + 3) * 2^{n+1} - 6`. At `n = 5`, `S_5 = 18 * 64 - 6 = 1146` (matching `2 + 16 + 72 + 256 + 800 = 1146`).",
+        ),
+        (
+            "Prove the Spectral Theorem for real symmetric n x n matrices A = A^T and explain why eigenvectors for distinct eigenvalues are orthogonal.",
+            "If A u = lambda u and A v = mu v with lambda != mu, compute <A u, v> = lambda <u, v>. Since A = A^T is real symmetric, <A u, v> = <u, A^T v> = <u, A v> = mu <u, v>. Subtracting gives (lambda - mu)<u, v> = 0, forcing <u, v> = 0. By the Fundamental Theorem of Algebra and self-adjointness on C^n, all eigenvalues are real (lambda * ||z||^2 = z^* A z = (z^* A z)^* = bar(lambda) ||z||^2), and A maps the orthogonal complement of any eigenvector into itself, allowing induction on dimension n.",
+            "For real symmetric `A = A^T`, all eigenvalues are real because `z^* A z` equals its conjugate transpose, and `A` preserves the orthogonal complement `span(v)^perp` of every eigenvector `v`. By induction on `n`, `R^n` admits an orthonormal eigenbasis `Q` such that `A = Q Lambda Q^T`.",
+        ),
+        (
+            "Analyze Dinic's maximum-flow algorithm on unit-capacity networks and prove the O(E sqrt(V)) time bound.",
+            "Each phase builds the shortest-path level graph via BFS in O(E) and finds a blocking flow in O(E) since every traversed edge is either saturated (removed) or dead-ended. After k = ceil(sqrt(V)) phases, the s-t shortest-path distance in the residual network is at least sqrt(V). Partitioning V into distance layers L_0, L_1, ..., L_d with d >= sqrt(V), by pigeonhole there exist two consecutive layers L_i, L_{i+1} with |L_i| + |L_{i+1}| <= 2V / sqrt(V) = 2 sqrt(V), or more tightly sum |L_i|^2 trick bounds cut capacity by O(sqrt(V)) on simple unit networks and O(V^{2/3}) on general unit-capacity multi-edge graphs.",
+            "On unit-capacity networks with simple vertices or bounded cut layers, each blocking-flow phase takes `O(E)` time and strictly increases `dist(s, t)` by at least `1`. After `O(sqrt(V))` phases (or `O(E^{1/2})` / `O(V^{2/3})` for general unit-edge graphs), residual flow is bounded by the narrowest level cut, yielding `O(E * min(V^{2/3}, E^{1/2}))` total runtime.",
+        ),
+        (
+            "Solve the second-order linear inhomogeneous ODE y'' - 4y' + 4y = (x + 1)e^{2x} with y(0) = 1, y'(0) = 3.",
+            "Characteristic polynomial r^2 - 4r + 4 = (r - 2)^2 = 0 has double root r = 2, so y_h = (C_1 + C_2 x)e^{2x}. Writing y(x) = u(x)e^{2x}, we get y' = (u' + 2u)e^{2x} and y'' = (u'' + 4u' + 4u)e^{2x}, reducing the ODE directly to u''(x) = x + 1! Integrating twice: u'(x) = x^2/2 + x + C_2 and u(x) = x^3/6 + x^2/2 + C_2 x + C_1. Apply initial conditions: y(0) = u(0) = C_1 = 1. Next y'(0) = u'(0) + 2u(0) = C_2 + 2 = 3 => C_2 = 1.",
+            "Substituting `y(x) = u(x) e^{2x}` collapses `(D - 2)^2 y = (x + 1)e^{2x}` into `u''(x) = x + 1`, giving `u(x) = x^3 / 6 + x^2 / 2 + C_2 x + C_1`. Enforcing `y(0) = 1` and `y'(0) = 3` yields `C_1 = 1, C_2 = 1`, so `y(x) = (1 + x + x^2 / 2 + x^3 / 6) e^{2x}`.",
+        ),
+        (
+            "Compute the expected number of coupon draws needed to collect all N = 10 distinct coupons under uniform sampling with replacement.",
+            "Once k distinct coupons have been seen, the waiting time T_k for the (k+1)-th new coupon follows a geometric distribution with success probability p_k = (N - k)/N, so E[T_k] = N / (N - k). By linearity of expectation, E[T] = N * H_N = 10 * (1 + 1/2 + 1/3 + 1/4 + 1/5 + 1/6 + 1/7 + 1/8 + 1/9 + 1/10). Common denominator LCM(1..10) = 2520: H_10 = (2520 + 1260 + 840 + 630 + 504 + 420 + 360 + 315 + 280 + 252) / 2520 = 7381 / 2520. Multiply by 10: 7381 / 252 ≈ 29.2897.",
+            "By linearity of expectation over geometric waiting stages, `E[T] = 10 * H_10 = 10 * (7381 / 2520) = 7381 / 252 ≈ 29.2897` draws.",
+        ),
+        (
+            "Prove Cayley's formula that there are n^{n-2} labeled spanning trees on n >= 2 vertices via Prufer sequences.",
+            "Construct a bijection between labeled trees on {1, ..., n} and sequences in {1, ..., n}^{n-2}. At each step for n - 2 steps, pick the leaf with smallest label, record its unique neighbor, and delete the leaf. Conversely, given sequence a_1..a_{n-2}, vertex degrees satisfy deg(v) = 1 + count(v in a); iteratively connect the smallest vertex of degree 1 to a_i and decrement both degrees, finally joining the two remaining degree-1 vertices. Because every map step is invertible, the cardinality is n^{n-2}.",
+            "Prufer encoding maps each labeled tree on `n` vertices bijectively to an `(n - 2)`-tuple over `{1, ..., n}` by repeatedly pruning the minimum-label leaf and recording its neighbor; reconstructing via degree tracking `deg(v) = 1 + mult(v)` establishes `|T_n| = n^{n-2}`.",
+        ),
+        (
+            "Find all stationary points of f(x, y) = x^3 + y^3 - 3xy and classify each via the Hessian determinant.",
+            "Compute gradient: f_x = 3x^2 - 3y = 0 => y = x^2; f_y = 3y^2 - 3x = 0 => x^4 - x = x(x^3 - 1) = 0. Over R, x = 0 => (0, 0) and x = 1 => (1, 1). Hessian H = [[6x, -3], [-3, 6y]] with det(H) = 36xy - 9. At (0, 0), det(H) = -9 < 0 (saddle point). At (1, 1), det(H) = 27 > 0 and f_xx = 6 > 0 (strict local minimum with f(1, 1) = -1).",
+            "The real stationary points are `(0, 0)` (saddle point, `det H = -9 < 0`) and `(1, 1)` (strict local minimum with `f(1, 1) = -1`, `det H = 27 > 0, f_xx = 6 > 0`).",
+        ),
+        (
+            "Derive the stationary distribution of a 3-state birth-death Markov chain on {0, 1, 2} with P(0->1)=1/2, P(1->0)=1/3, P(1->2)=1/3, P(2->1)=1/4 (self-loops otherwise).",
+            "Reversible birth-death chains obey detailed balance pi_i P_{i,i+1} = pi_{i+1} P_{i+1,i}. Thus pi_1 = pi_0 * (1/2) / (1/3) = (3/2) pi_0, and pi_2 = pi_1 * (1/3) / (1/4) = (4/3) pi_1 = 2 pi_0. Normalizing pi_0 * (1 + 3/2 + 2) = (9/2) pi_0 = 1 gives pi_0 = 2/9, pi_1 = 3/9 = 1/3, pi_2 = 4/9.",
+            "By detailed balance, `pi_1 = (3/2) pi_0` and `pi_2 = 2 pi_0`. Normalizing `pi_0 + pi_1 + pi_2 = 1` gives `pi = (2/9, 1/3, 4/9)`.",
+        ),
+        (
+            "Evaluate the contour/real integral I = integral_0^{infinity} cos(a x) / (x^2 + b^2) dx for a >= 0, b > 0.",
+            "By evenness, I = (1/2) Re integral_{-infinity}^{infinity} e^{i a z} / (z^2 + b^2) dz. Close in the upper half-plane (Jordan's lemma applies since a >= 0 and e^{i a z} decays for Im z > 0). The sole pole inside the upper contour is z = i b (simple pole) with residue e^{i a (i b)} / (2 i b) = e^{-a b} / (2 i b). Multiplying by 2 pi i * (1/2) yields (pi / (2 b)) e^{-a b}.",
+            "Closing the contour of `e^{i a z} / (z^2 + b^2)` in the upper half-plane picks up the simple pole at `z = i b` with residue `e^{-a b} / (2 i b)`, yielding `I = (pi / (2 b)) e^{-a b}`.",
+        ),
+        (
+            "Design an O(N log N) convex-hull algorithm (Monotone Chain) and explain collinear boundary point handling.",
+            "Sort points lexicographically by (x, y) in O(N log N) and deduplicate identical coordinates. Build the lower hull left-to-right, popping the last point while cross(H[-2], H[-1], p) <= 0 (use `< 0` if keeping interior collinear boundary points, `<= 0` for strict extreme vertices). Symmetrically build the upper hull right-to-left and concatenate without duplicating the two endpoints.",
+            "Andrew's Monotone Chain sorts points in `O(N log N)` and runs two linear stack scans (`O(N)`), popping whenever `cross(o, a, b) <= 0` for strict extreme vertices (or `< 0` to retain collinear edge points).",
+        ),
+        (
+            "Prove the Sherman-Morrison rank-1 inverse update formula (A + u v^T)^{-1} = A^{-1} - (A^{-1} u v^T A^{-1}) / (1 + v^T A^{-1} u).",
+            "Multiply (A + u v^T) on the right by the candidate expression: (A + u v^T)[A^{-1} - A^{-1} u v^T A^{-1} / (1 + s)] where s = v^T A^{-1} u. Expanding gives I - u v^T A^{-1}/(1+s) + u v^T A^{-1} - u (v^T A^{-1} u) v^T A^{-1}/(1+s) = I + u v^T A^{-1} [1 - 1/(1+s) - s/(1+s)] = I, valid whenever 1 + v^T A^{-1} u != 0.",
+            "Direct multiplication shows the cross terms cancel because `1 - (1 + s)/(1 + s) = 0` for `s = v^T A^{-1} u != -1`, confirming exact inversion in `O(n^2)` once `A^{-1}` is known.",
+        ),
+        (
+            "Compute the number of surjections from a 7-element set onto a 4-element set using Inclusion-Exclusion.",
+            "Surjections(m, k) = sum_{j=0}^k (-1)^j * C(k, j) * (k - j)^m. For m = 7, k = 4: C(4,0)*4^7 - C(4,1)*3^7 + C(4,2)*2^7 - C(4,3)*1^7 + 0 = 1*16384 - 4*2187 + 6*128 - 4*1 = 16384 - 8748 + 768 - 4 = 8400.",
+            "By Inclusion-Exclusion, `4! * S(7, 4) = 4^7 - 4 * 3^7 + 6 * 2^7 - 4 * 1^7 = 16384 - 8748 + 768 - 4 = 8400`.",
+        ),
+        (
+            "Prove that in any simple finite graph G, the number of vertices of odd degree is even, and compute max edges in a bipartite graph on n = 13 vertices.",
+            "By the Handshaking Lemma, sum_{v in V} deg(v) = 2|E| is even. Partitioning V into V_even and V_odd, sum_{v in V_odd} deg(v) = 2|E| - sum_{v in V_even} deg(v) is even; a sum of odd integers is even iff the number of terms |V_odd| is even. For a bipartite graph K_{a, 13-a}, |E| = a(13 - a) is maximized at a = 6, b = 7, giving 6 * 7 = 42 edges.",
+            "Summing vertex degrees yields `2|E|`, forcing an even count of odd-degree vertices; a 13-vertex bipartite graph maximizes edges at `K_{6,7}` with `6 * 7 = 42` edges.",
+        ),
+        (
+            "Derive the variance of the Hypergeometric distribution Hypergeom(N, K, n) via indicator variables.",
+            "Let X = sum_{i=1}^n I_i where I_i indicates the i-th draw without replacement is a success. E[I_i] = p = K/N, Var(I_i) = p(1 - p). For i != j, E[I_i I_j] = (K/N)*((K - 1)/(N - 1)), so Cov(I_i, I_j) = p*(K - 1)/(N - 1) - p^2 = -p(1 - p)/(N - 1). Summing n variances and n(n - 1) covariances gives Var(X) = n p(1 - p) * [1 - (n - 1)/(N - 1)] = n (K/N)((N - K)/N)((N - n)/(N - 1)).",
+            "Combining `n` indicator variances `p(1 - p)` with `n(n - 1)` pairwise negative covariances `-p(1 - p)/(N - 1)` yields the finite-population correction `Var(X) = n * (K/N) * ((N - K)/N) * ((N - n)/(N - 1))`.",
+        ),
+        (
+            "Explain Karatsuba's polynomial multiplication reduction from 4 to 3 recursive sub-products and derive its exponent log_2(3).",
+            "Split degree-n polynomials A(x) = A_1 x^m + A_0 and B(x) = B_1 x^m + B_0 with m = n/2. Compute P_0 = A_0 B_0, P_2 = A_1 B_1, and P_1 = (A_0 + A_1)(B_0 + B_1). The middle coefficient block is A_0 B_1 + A_1 B_0 = P_1 - P_2 - P_0, trading one O(m^2) multiplication for O(m) additions. By the Master Theorem on T(n) = 3 T(n/2) + O(n), T(n) = Theta(n^{log_2 3}) ≈ Theta(n^{1.585}).",
+            "Recovering the cross term via `(A_0 + A_1)(B_0 + B_1) - A_1 B_1 - A_0 B_0` yields `T(n) = 3 T(n/2) + O(n)`, solving to `Theta(n^{log_2 3}) ≈ Theta(n^{1.585})`.",
+        ),
+        (
+            "Prove the Cauchy-Schwarz inequality |<u, v>|^2 <= ||u||^2 ||v||^2 in any complex inner-product space and characterize equality.",
+            "If v = 0 both sides vanish. Otherwise set w = u - (<u, v> / ||v||^2) v (assuming linearity in the first argument). Observe <w, v> = <u, v> - (<u, v>/||v||^2)<v, v> = 0. By Pythagoras, ||u||^2 = ||w||^2 + ||(<u, v>/||v||^2)v||^2 = ||w||^2 + |<u, v>|^2 / ||v||^2 >= |<u, v>|^2 / ||v||^2, with equality iff ||w|| = 0, i.e., u and v are linearly dependent.",
+            "Orthogonal projection `w = u - (<u, v>/||v||^2) v` satisfies `||u||^2 = ||w||^2 + |<u, v>|^2 / ||v||^2`, proving `|<u, v>|^2 <= ||u||^2 ||v||^2` with equality iff `u` and `v` are collinear.",
+        ),
+    ];
+
+    let stem_topics: [(&str, &str, &str); 16] = [
+        (
+            "Explain how Maxwell's displacement current term fixes charge conservation in Ampere's law and predicts electromagnetic waves in vacuum.",
+            "Taking the divergence of curl B = mu_0 J gives 0 = mu_0 div J, which contradicts the continuity equation div J = -d(rho)/dt during capacitor charging. Substituting rho = eps_0 div E yields div(J + eps_0 dE/dt) = 0, motivating curl B = mu_0 J + mu_0 eps_0 dE/dt. In source-free vacuum (rho = 0, J = 0), curl(curl E) = grad(div E) - laplacian(E) = -d(curl B)/dt = -mu_0 eps_0 d^2E/dt^2, giving the 3D wave equation with speed c = 1/sqrt(mu_0 eps_0).",
+            "Maxwell's `mu_0 * eps_0 * dE/dt` displacement current restores consistency with `div J + d(rho)/dt = 0`; taking the curl of Faraday's law in vacuum then yields `laplacian(E) = mu_0 eps_0 d^2E/dt^2` propagating at `c = 1 / sqrt(mu_0 eps_0)`.",
+        ),
+        (
+            "Compare the CNO cycle and proton-proton chain in main-sequence stars, explaining the core-temperature crossover around 1.3 solar masses.",
+            "Both fuse 4 ^1H into ^4He + 2 e^+ + 2 nu_e (~26.7 MeV), but pp starts via weak-interaction p + p -> ^2H + e^+ + nu_e with mild Gamow temperature sensitivity (~T^4 at 15 MK), whereas CNO uses ^12C/^14N/^16O catalysts whose highest Coulomb barrier (^14N + p -> ^15O + gamma) scales steeply as ~T^{16..18}. Around T_c ≈ 17-18 MK (stellar mass ~1.3 M_sun), CNO luminosity overtakes pp and drives a convective core due to extreme central energy concentration.",
+            "The `pp` chain (~`T^4`) dominates solar-mass cores (`15 MK`), whereas the steeper `^14N(p, gamma)^15O` Coulomb barrier gives the `CNO` cycle `~T^{17}` scaling, overtaking `pp` above `~1.3 M_sun` and inducing core convection.",
+        ),
+        (
+            "Describe the molecular mechanism of eukaryotic pre-mRNA splicing by the spliceosome via two transesterification reactions.",
+            "U1 snRNP recognizes the 5' GU splice site while U2 binds the branch-point adenosine (A) upstream of the polypyrimidine tract and 3' AG site; U4/U6.U5 tri-snRNP assembly and U1/U4 release activate the catalytic RNA core (U2/U6). First transesterification: the 2'-OH of the branch-point adenosine attacks the 5' splice-site phosphodiester bond, freeing the 5' exon's 3'-OH and forming an intron lariat. Second transesterification: that 3'-OH attacks the 3' splice site, ligating the exons and releasing the lariat without net ATP hydrolysis for bond exchange (ATP drives RNA helicase rearrangements).",
+            "Spliceosomal catalysis proceeds via two `SN2` in-line RNA transesterifications inside the `U2/U6` active site: branch-point `2'-OH` nucleophilic attack at the `5' GU` junction forms a `2'-5'` lariat, followed by `5'-exon 3'-OH` attack at the `3' AG` junction to ligate the exons.",
+        ),
+        (
+            "Explain the MESI cache-coherence state machine on multi-core processors and why the Exclusive (E) state reduces interconnect traffic.",
+            "MESI tracks each 64-byte cache line in Modified (dirty, sole copy), Exclusive (clean, sole copy), Shared (clean, potentially replicated), or Invalid. Without E (i.e., MSI), a core reading a private variable and immediately incrementing it must issue a BusRd (-> S) followed by an invalidation broadcast BusUpgr (-> M) even when no other core holds the line! With E, if no peer snoops hit on BusRd, the line enters E and silently upgrades E -> M on write with zero bus traffic.",
+            "`Exclusive (E)` distinguishes an unshared clean cache line from `Shared (S)`, allowing silent `E -> M` transitions on subsequent writes to thread-local data without broadcasting bus invalidations.",
+        ),
+        (
+            "Analyze the Le Chatelier and thermodynamic response of the Haber-Bosch equilibrium N2(g) + 3 H2(g) <-> 2 NH3(g) (Delta H = -92 kJ/mol) to temperature and pressure.",
+            "Four moles of gas yield two moles (Delta n_gas = -2 < 0) exothermically (Delta H < 0, Delta S < 0). High pressure increases reaction quotient denominator more than numerator, raising equilibrium NH3 mole fraction, while high temperature decreases K_p via van 't Hoff d(ln K)/dT = Delta H / (R T^2) < 0. Industrially, 400-500 C is chosen not for equilibrium yield—which favors low T—but because N≡N triple-bond dissociation over promoted Fe catalysts is kinetically frozen at room temperature, compensated by 150-250 bar pressure and continuous NH3 condensation.",
+            "Thermodynamics favors low temperature (`Delta H = -92 kJ/mol`) and high pressure (`4 -> 2` gas moles), whereas `N≡N` activation kinetics requires `400–500 C` over promoted iron catalysts, balanced industrially by `150–250 bar` pressure and condenser recycling.",
+        ),
+        (
+            "Explain Raft leader election safety and why the Up-to-Date log rule prevents an elected leader from overwriting committed entries.",
+            "Raft avoids transferring missing committed entries to a new leader by restricting votes: a voter grants RequestVote only if the candidate's last log entry has a strictly higher term, or equal term and >= log length. Since every committed entry was replicated to a majority M_1 in term T, and any future leader must win votes from a majority M_2, pigeonhole intersection M_1 cap M_2 != empty contains at least one voter holding that entry, blocking any candidate lacking it.",
+            "Majority quorum intersection between the commit quorum `M_1` and election quorum `M_2` guarantees at least one overlapping voter rejects any candidate whose `(lastLogTerm, lastLogIndex)` lags behind a committed entry.",
+        ),
+        (
+            "Compare SN1 and SN2 nucleophilic substitution kinetics, stereochemistry, and solvent polarity effects in organic chemistry.",
+            "SN2 is concerted bimolecular (rate = k[R-LG][Nu]), proceeding via backside attack through a pentacoordinate transition state with complete Walden inversion, favored by unhindered primary/methyl substrates and polar aprotic solvents (DMSO, DMF) that leave anionic nucleophiles unencumbered by H-bond cages. SN1 is stepwise unimolecular (rate = k[R-LG]), forming a planar sp^2 carbocation intermediate stabilized by tertiary/allylic/benzylic substitution and polar protic solvents, yielding racemization plus partial ion-pair inversion.",
+            "`SN2` exhibits second-order kinetics, concerted backside Walden inversion, and polar-aprotic acceleration on primary substrates; `SN1` exhibits first-order carbocation-limited kinetics, racemization, and polar-protic stabilization on tertiary substrates.",
+        ),
+        (
+            "Explain mid-ocean ridge seafloor spreading, magnetic stripe reversals, and subduction-driven slab pull in plate tectonics.",
+            "Decompression melting of upwelling asthenospheric peridotite at divergent ridges produces basaltic crust; as magma cools below the Curie temperature (~580 C for magnetite), thermoremanent magnetization locks in Earth's ambient geomagnetic polarity, recording symmetric normal/reversed chron stripes on both flanks. As lithosphere conducts heat away over tens of millions of years, it thickens and becomes denser than underlying asthenosphere, making negative buoyancy at convergent subduction zones (slab pull) the primary tectonic driving force over ridge push.",
+            "Symmetric geomagnetic polarity chrons locked below magnetite's Curie point record oceanic crust creation at ridges, while thermal cooling densifies aging lithosphere so negative-buoyancy `slab pull` at subduction trenches dominates plate motion.",
+        ),
+        (
+            "Explain SSA (Static Single Assignment) form, dominance frontiers, and minimal phi-node insertion in optimizing compilers.",
+            "SSA assigns each variable version exactly once so def-use chains become explicit pointers. A join block Y needs a phi function for variable x iff two distinct definitions reach Y along converging paths—formally captured by the iterated dominance frontier DF^+(Defs(x)), where Y in DF(X) means X dominates a predecessor of Y without strictly dominating Y. Cytron's worklist algorithm computes dominator trees and DF sets in near-linear time before Sparse Conditional Constant Propagation and GVN.",
+            "Placing `phi` nodes along the iterated dominance frontier `DF^+(Defs(x))` yields minimal SSA form, turning reaching-definition dataflow graphs into direct `O(1)` def-use edges for SCCP and dead-code elimination.",
+        ),
+        (
+            "Explain the impossible trinity (Mundell-Fleming trilemma) in international macroeconomics with historical regime examples.",
+            "Uncovered interest parity under free capital mobility ties domestic interest rates i to foreign rates i* plus expected depreciation. If a central bank also pegs a fixed exchange rate (expected depreciation = 0), then i must equal i*, forfeiting independent monetary policy to stabilize domestic output/inflation. Bretton Woods maintained fixed pegs + autonomous policy via capital controls; the Eurozone chose fixed rates + free capital (shared ECB policy); floating inflation-targeters (US, UK, Japan) keep free capital + monetary autonomy while letting FX float.",
+            "An open economy can sustain at most two of `{fixed exchange rate, free capital mobility, independent monetary policy}` because arbitrage across open capital markets forces domestic rates to track the anchor currency under a peg.",
+        ),
+        (
+            "Describe action-potential propagation and saltatory conduction along myelinated vertebrate axons.",
+            "Depolarization past threshold (~-55 mV) triggers regenerative voltage-gated Na_v channel opening (Na^+ influx), followed by fast Na_v inactivation and delayed rectifier K_v opening (K^+ efflux) restoring the resting potential (~-70 mV). Myelin sheaths wrapped by Schwann cells or oligodendrocytes drastically lower membrane capacitance C_m and raise transverse resistance R_m, increasing the electrotonic length constant lambda = sqrt(r_m / r_i) so passive current spreads rapidly between dense Na_v clusters at Nodes of Ranvier.",
+            "Myelination slashes membrane capacitance `C_m` and raises transverse resistance `R_m`, lengthening the space constant `lambda` so depolarization leaps electrotonically between `Na_v`-rich Nodes of Ranvier (`saltatory conduction`).",
+        ),
+        (
+            "Explain Grimm's Law and Verner's Law in Indo-European historical phonology.",
+            "Grimm's First Germanic Sound Shift systematically rotated Proto-Indo-European stops: voiceless *p, *t, *k -> voiceless fricatives *f, *th, *h (pater -> father); voiced *b, *d, *g -> voiceless *p, *t, *k (decem -> ten); voiced aspirates *bh, *dh, *gh -> voiced stops/fricatives *b, *d, *g. Apparent exceptions (*pater -> PGmc *fader with voiced *d rather than *th) were solved by Karl Verner (1875): medial voiceless fricatives voiced whenever the preceding PIE syllable did NOT carry the mobile pitch accent.",
+            "Grimm's Law rotates PIE `{voiceless -> fricative, voiced -> voiceless, aspirate -> voiced}`, while Verner's Law explains medial voicing (`*t -> *d` in `*fader`) as conditioned by the absence of PIE accent on the immediately preceding syllable.",
+        ),
+        (
+            "Explain elliptic-curve scalar multiplication over F_p, point doubling formulas, and why Montgomery ladders resist timing/power side channels.",
+            "On short Weierstrass y^2 = x^3 + a x + b (mod p), chord-and-tangent addition branches differently for P + Q (slope (y_2 - y_1)/(x_2 - x_1)), P + P (tangent (3x_1^2 + a)/(2y_1)), and identity O. Naive double-and-add leaks secret scalar bits because additions execute only on '1' bits. Montgomery curves B y^2 = x^3 + A x^2 + x update (R_0, R_1) = (kP, (k+1)P) using identical x-only differential addition + doubling per bit, performing only a constant-time register conditional swap.",
+            "Standard double-and-add leaks scalar bits through data-dependent branches, whereas the `x`-only Montgomery ladder executes one differential add and one double on every bit `(R_0, R_1) = (mP, (m+1)P)` using branchless conditional swaps.",
+        ),
+        (
+            "Explain virtual memory 4-level x86-64 page walks, TLB shootdowns, and why 2 MiB transparent huge pages reduce translation overhead.",
+            "A 48-bit x86-64 canonical virtual address splits into 9-bit indices across PML4, PDPT, PD, and PT plus a 12-bit 4 KiB offset, requiring up to 4 memory accesses on a TLB miss (up to 24 in nested guest/host virtualization). Mapping 32 GiB of model weights with 4 KiB pages spans 8,388,608 PTEs, thrashing ~1,500-entry L2 STLB. Collapsing the final PT level via 2 MiB huge pages (PS=1 in PD) shrinks TLB footprint 512x (16,384 entries) and cuts page-walk depth from 4 to 3 levels.",
+            "Promoting `4 KiB` pages to `2 MiB` huge pages terminates the `x86-64` walk at the Page Directory (`3` levels instead of `4`) and expands each STLB entry's coverage `512x`, slashing page-walk stall cycles on multi-gigabyte tensors.",
+        ),
+        (
+            "Explain Fourier transform convolution theorem, spectral leakage, and Hann windowing in discrete-time signal processing.",
+            "For N-point DFT, circular convolution in time equals pointwise product X[k] H[k] in frequency; zero-padding both signals to >= L_x + L_h - 1 recovers exact linear convolution in O(N log N). Truncating a non-periodic sinusoid to N samples multiplies by a rectangular window whose sinc-like Dirichlet kernel (-13 dB first sidelobe) smears energy across all bins. Applying a raised-cosine Hann window w[n] = 0.5*(1 - cos(2 pi n / (N - 1))) widens the main lobe to 4 bins while suppressing sidelobes below -31.5 dB with 18 dB/octave roll-off.",
+            "Zero-padded FFT computes linear convolution in `O(N log N)`, while Hann windowing trades a `2x` wider main lobe for `-31.5 dB` sidelobe suppression and rapid `18 dB/octave` spectral leakage decay.",
+        ),
+        (
+            "Explain CRISPR-Cas9 PAM recognition, R-loop directional strand invasion, and HNH vs RuvC nuclease cleavage.",
+            "SpCas9 loaded with sgRNA scans duplex DNA via 3D diffusion strictly for NGG PAM motifs on the non-target strand before attempting unwinding; PAM binding bends the duplex and initiates directional seed-region (bases 1-10 proximal to PAM) R-loop zipping. Only complete base-pairing propagation past base ~16 triggers conformational docking of the HNH domain to cleave the target (complementary) strand 3 bp upstream of PAM while allosterically activating RuvC to cleave the displaced non-target strand, creating a blunt double-strand break.",
+            "`SpCas9` interrogates `5'-NGG-3'` PAM sites first, nucleating unidirectional seed-to-distal `R-loop` zipping that allosterically unlocks concerted `HNH` (target strand) and `RuvC` (non-target strand) cleavage `3 bp` upstream of the PAM.",
+        ),
+    ];
+
+    let tool_targets: [(&str, &str, i32, i32, &str); 16] = [
+        ("crates/airig-gguf/src/gguf.rs", "GgufModelSet", 1, 55, "GGUF v3 multi-shard mmap reader and metadata lookup."),
+        ("crates/airig-gguf/src/writer.rs", "write_gguf_shards_streaming", 1, 60, "Streaming aligned GGUF v3 shard writer with zero full-file buffering."),
+        ("crates/airig-grammar/src/dfa.rs", "SchemaDfa", 1, 55, "Byte-level JSON Schema to deterministic finite automaton compiler."),
+        ("crates/airig-scheduler/src/radix_kv.rs", "SwarmStatePool", 1, 60, "Copy-on-Write refcounted paged FP8 KV session manager."),
+        ("crates/airig-scheduler/src/batch.rs", "CoalescingBatcher", 1, 50, "Arrival-window request coalescer for batched prefill and decode."),
+        ("crates/airig-router/src/server.rs", "TelemetrySnapshot", 1, 60, "Lock-free status snapshot served independently of the GPU owner thread."),
+        ("crates/airig-router/src/config.rs", "GatewayConfig", 1, 55, "TOML node and hot-swappable model registry loader."),
+        ("crates/airig-cpu/src/pool.rs", "PinnedPool", 1, 60, "Zen 4 physical-core pinned worker pool with spin-barrier dispatch."),
+        ("crates/airig-cpu/src/ple.rs", "PleGatherer", 1, 60, "Seqlock-cached per-layer embedding and MXFP8 Engram n-gram gatherer."),
+        ("crates/airig-models/src/common.rs", "ScreenedLmHead", 1, 60, "2-bit Lloyd-Max WMMA vocabulary screening with Top-512 exact rescoring."),
+        ("crates/airig-models/src/lora.rs", "GpuLoraRegistry", 1, 55, "Low-rank GPU adapter upload and fused GEMM accumulation."),
+        ("crates/airig-hip/src/runtime.rs", "PinnedHostBuffer", 1, 60, "Driver-owned ROCm GTT pinned memory wrapper."),
+        ("crates/airig-hip/src/ops.rs", "HipKernels", 1, 60, "gfx1201 HSACO kernel function table and typed launch wrappers."),
+        ("bins/airig-serve/src/main.rs", "main", 1, 55, "Local HTTP/SSE inference gateway CLI entrypoint."),
+        ("docs/HOW_IT_WORKS.md", "Prefill", 1, 60, "End-to-end prefill, speculative verification, and CoW fork pipeline."),
+        ("docs/OPERATIONS_AND_TUNING.md", "AREX", 1, 60, "Linux kernel, TTM, IRQ, and AREX rank calibration procedures."),
+    ];
+
+    let mut seqs = Vec::with_capacity(n_seqs);
+    for seq_idx in 0..n_seqs {
+        let batch_slot = seq_idx % 8;
+        let item_idx = ((seq_idx / 8) * 2 + (batch_slot % 2)) % 16;
+
+        let mut doc = match batch_slot / 2 {
+            // Stratum 0: Systems & Polyglot Code (2 per 8-seq batch)
+            0 => {
+                let (ref rel, ref excerpt) = code_snippets[item_idx];
+                let (fu_q, fu_thk, fu_ans) = polyglot_followups[item_idx % polyglot_followups.len()];
+                let u1 = format!(
+                    "Review this excerpt from `{rel}`, summarize its core invariants and data layout, and highlight any subtle bounds or performance considerations:\n```\n{excerpt}\n```"
+                );
+                let t1 = format!(
+                    "Let's inspect the types, memory ownership, and invariants in `{rel}`. We should verify alignment, lifetime/borrowing boundaries, error propagation without panics, and cache-friendly contiguous storage."
+                );
+                let a1 = format!(
+                    "`{rel}` enforces deterministic layout, explicit error propagation, and zero-copy or cache-aligned buffer access so hot paths stay allocation-free and thread-safe."
+                );
+                build_multi_turn_dsv41_doc(
+                    "You are a principal systems and polyglot software engineer. Reason carefully and give exact, production-grade code.",
+                    &[(&u1, &t1, &a1), (fu_q, fu_thk, fu_ans)],
+                    false,
+                    75,
+                )
+            }
+            // Stratum 1: Multi-Step `<think>` Math & Algorithms (2 per 8-seq batch)
+            1 => {
+                let (q1, t1, a1) = math_topics[item_idx];
+                let (q2, t2, a2) = math_topics[(item_idx + 5) % 16];
+                let (q3, t3, a3) = math_topics[(item_idx + 11) % 16];
+                build_multi_turn_dsv41_doc(
+                    "You are a rigorous mathematician and theoretical computer scientist. Derive every step cleanly from first principles.",
+                    &[(q1, t1, a1), (q2, t2, a2), (q3, t3, a3)],
+                    false,
+                    80,
+                )
+            }
+            // Stratum 2: General Non-Coding STEM & World Knowledge (2 per 8-seq batch)
+            2 => {
+                let (q1, t1, a1) = stem_topics[item_idx];
+                let (q2, t2, a2) = stem_topics[(item_idx + 7) % 16];
+                let (q3, t3, a3) = stem_topics[(item_idx + 13) % 16];
+                build_multi_turn_dsv41_doc(
+                    "You are an encyclopedic scientific and scholarly assistant. Explain underlying mechanisms accurately and clearly.",
+                    &[(q1, t1, a1), (q2, t2, a2), (q3, t3, a3)],
+                    false,
+                    70,
+                )
+            }
+            // Stratum 3: `｜DSML｜` Multi-Turn Agentic Tool Trajectories (2 per 8-seq batch)
+            _ => {
+                let (path, sym, s_line, e_line, summary) = tool_targets[item_idx];
+                let (_, ref excerpt) = code_snippets[item_idx];
+                let snippet_short: String = excerpt.lines().take(32).collect::<Vec<_>>().join("\n");
+                let opts = Dsv41PromptOptions {
+                    tools: dsv41_sample_tools(),
+                    enable_thinking: true,
+                    reasoning_budget: 65,
+                    drop_thinking: false,
+                };
+                let msgs = vec![
+                    json!({
+                        "role": "system",
+                        "content": "You are an autonomous software engineering agent. Inspect files via tools before answering and verify changes cleanly."
+                    }),
+                    json!({
+                        "role": "user",
+                        "content": format!("Locate `{sym}` inside `{path}`, read lines {s_line}..{e_line}, and explain its responsibility and verification check.")
+                    }),
+                    json!({
+                        "role": "assistant",
+                        "reasoning_content": format!("First search `{path}` or read lines {s_line}..{e_line} directly with `read_file` to inspect `{sym}` without guessing."),
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json!({
+                                    "path": path,
+                                    "start_line": s_line,
+                                    "end_line": e_line
+                                }).to_string()
+                            }
+                        }]
+                    }),
+                    json!({
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": snippet_short
+                    }),
+                ];
+                let pfx = format_dsv41_prompt(&msgs, &opts, true);
+                let mut s = pfx;
+                s.push_str(&format!(
+                    "We inspected lines {s_line}..{e_line} of `{path}`. `{sym}` handles: {summary} Next let's invoke `run_check` to compile-verify the crate with zero warnings.\n</think>\n\
+                     <｜DSML｜function_calls>\n<｜DSML｜invoke name=\"run_check\">\n<｜DSML｜parameter name=\"command\" string=\"true\">cargo check --workspace</｜DSML｜parameter>\n<｜DSML｜parameter name=\"timeout_sec\" string=\"false\">60</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>{DSV41_EOS}\
+                     <｜User｜><tool_result>Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s (0 warnings)</tool_result><｜Assistant｜><think>Workspace check succeeded cleanly with zero warnings; summarize findings concisely.\n</think>\n\
+                     `{sym}` in `{path}` implements: {summary} Workspace compilation check passed with 0 warnings.{DSV41_EOS}"
+                ));
+                s
+            }
+        };
+
+        // Pad deterministically with an additional domain turn if needed to reach `seq_len` tokens.
+        let mut ids = tok.encode(&doc, true);
+        let mut pad_round = 0usize;
+        while ids.len() < seq_len {
+            let (pq, pt, pa) = stem_topics[(item_idx + pad_round * 3) % 16];
+            doc.push_str("<｜User｜>");
+            doc.push_str(pq);
+            doc.push_str("<｜Assistant｜><think>");
+            doc.push_str(pt);
+            doc.push_str("\n</think>\n");
+            doc.push_str(pa);
+            doc.push_str(DSV41_EOS);
+            ids = tok.encode(&doc, true);
+            pad_round += 1;
+        }
+        ids.truncate(seq_len);
+        seqs.push(ids);
+    }
+    Ok(seqs)
+}
+
+/// Run the read-only Mega-Slab teacher tapper against `teacher_dir` (`AREX-MXFP4_LOSSLESS`) and emit
+/// chunked `<= 165 MiB` `.safetensors` shards (`dspark`, `pilot`, and `full40`) + `manifest.json`.
+pub fn capture_dsv41_teacher_bundles(
+    repo_root: &Path,
+    teacher_dir: &Path,
+    out_dir: &Path,
+    n_seqs: usize,
+    seq_len: usize,
+    batch_seqs: usize,
+    top_k_logits: usize,
+) -> Result<Dsv41TapManifest, String> {
+    if n_seqs == 0 || !n_seqs.is_multiple_of(batch_seqs) || batch_seqs == 0 {
+        return Err(format!(
+            "n_seqs ({n_seqs}) must be a positive multiple of batch_seqs ({batch_seqs})"
+        ));
+    }
+    if seq_len == 0 || !seq_len.is_multiple_of(2) || seq_len > 1024 {
+        return Err(format!("seq_len ({seq_len}) must be even and <= 1024"));
+    }
+
+    let shards = discover_gguf_shards_in_dir(teacher_dir)?;
+    let rank_path = teacher_dir.join("expert_rank.bin");
+    let engram_path = teacher_dir
+        .parent()
+        .map(|p| p.join("engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file"))
+        .filter(|p| p.exists());
+
+    // Disable H-AREX fast-tier companion during teacher capture so 100% lossless MXFP4 weights run!
+    unsafe {
+        std::env::set_var("AIRIG_DISABLE_HAREX", "1");
+    }
+
+    let cfg = EngineConfig {
+        model_shards: shards,
+        mtp_path: None,
+        engram_path,
+        expert_rank_path: rank_path.exists().then_some(rank_path),
+        kv_pages: 16384,
+        page_size: 16,
+        recr_slots: 1,
+        max_chunk_tokens: seq_len.max(512),
+        enable_mtp: false,
+        spec_k: 0,
+        spec_min_p: 0.0,
+        ..EngineConfig::default()
+    };
+
+    let t0 = Instant::now();
+    println!(
+        "dsv41-tap: loading lossless teacher from {} (enable_mtp=false, AIRIG_DISABLE_HAREX=1)...",
+        teacher_dir.display()
+    );
+    let mut engine =
+        DeepSeekV41Engine::load(cfg).map_err(|e| format!("load teacher DeepSeekV41Engine: {e}"))?;
+    let st = engine.stats();
+    println!(
+        "dsv41-tap: teacher loaded in {:.2}s | GPU MoE={}/{} | free_vram={} MiB",
+        t0.elapsed().as_secs_f64(),
+        st.moe_gpu_experts,
+        st.moe_total_experts,
+        st.free_vram_mb,
+    );
+
+    let seqs = build_dsv41_calibration_sequences(repo_root, &engine.tokenizer, n_seqs, seq_len)?;
+    println!(
+        "dsv41-tap: built {} BOS-anchored sequences x {} tokens = {} total tokens; running Mega-Slab capture...",
+        seqs.len(),
+        seq_len,
+        seqs.len() * seq_len,
+    );
+
+    let t_cap = Instant::now();
+    let tap = engine
+        .capture_calibration_slab(&seqs, seq_len, top_k_logits)
+        .map_err(|e| format!("capture_calibration_slab: {e}"))?;
+    let cap_secs = t_cap.elapsed().as_secs_f64();
+    println!(
+        "dsv41-tap: captured {} tokens in {:.2}s ({:.1} tok/s) | eval_tail_logits parity: {}/{} Top-1 (max |Δlogp| = {:.5})",
+        n_seqs * seq_len,
+        cap_secs,
+        (n_seqs * seq_len) as f64 / cap_secs.max(1e-6),
+        tap.parity_top1_matches,
+        tap.parity_checked,
+        tap.parity_max_logprob_diff,
+    );
+    if tap.parity_checked > 0 && tap.parity_top1_matches + 2 < tap.parity_checked {
+        return Err(format!(
+            "independent Mega-Slab parity check failed: only {}/{} Top-1 matches (max |Δlogp|={})",
+            tap.parity_top1_matches, tap.parity_checked, tap.parity_max_logprob_diff
+        ));
+    }
+
+    // Drop engine immediately to free all 32 GiB R9700 VRAM while writing disk bundles!
+    drop(engine);
+    unsafe {
+        std::env::remove_var("AIRIG_DISABLE_HAREX");
+    }
+
+    fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+    let n_batches = n_seqs / batch_seqs;
+    let b_toks = batch_seqs * seq_len;
+    let cols_dim = tap.engram_cols_dim;
+    let tk = tap.top_k_logits;
+
+    let mut shard_records = Vec::with_capacity(n_batches * 3);
+    let mut train_batches = Vec::new();
+    let mut val_batches = Vec::new();
+
+    for b in 0..n_batches {
+        let is_val = n_batches >= 2 && b + 1 == n_batches;
+        let split = if is_val { "val" } else { "train" };
+        if is_val {
+            val_batches.push(b);
+        } else {
+            train_batches.push(b);
+        }
+        let t0_off = b * b_toks;
+        let t1_off = t0_off + b_toks;
+
+        let tok_sl = &tap.token_ids[t0_off..t1_off];
+        let top_ids_sl = &tap.topk_ids[t0_off * tk..t1_off * tk];
+        let top_lps_sl = &tap.topk_logprobs[t0_off * tk..t1_off * tk];
+
+        // 1. DSpark bundle (`~122 MiB` per 8x512 batch)
+        let dsp_name = format!("dspark_batch_{b:02}.safetensors");
+        let dsp_path = out_dir.join(&dsp_name);
+        let tap0_sl = &tap.dspark_taps[0][t0_off * 5120..t1_off * 5120];
+        let tap1_sl = &tap.dspark_taps[1][t0_off * 5120..t1_off * 5120];
+        let tap2_sl = &tap.dspark_taps[2][t0_off * 5120..t1_off * 5120];
+        let (dsp_bytes, dsp_sha) = write_safetensors_file(
+            &dsp_path,
+            &[
+                SafetensorSpec {
+                    name: "token_ids",
+                    dtype: "I32",
+                    shape: vec![batch_seqs, seq_len],
+                    bytes: slice_as_le_bytes(tok_sl),
+                },
+                SafetensorSpec {
+                    name: "dspark_tap_l37",
+                    dtype: "BF16",
+                    shape: vec![batch_seqs, seq_len, 5120],
+                    bytes: slice_as_le_bytes(tap0_sl),
+                },
+                SafetensorSpec {
+                    name: "dspark_tap_l38",
+                    dtype: "BF16",
+                    shape: vec![batch_seqs, seq_len, 5120],
+                    bytes: slice_as_le_bytes(tap1_sl),
+                },
+                SafetensorSpec {
+                    name: "dspark_tap_l39",
+                    dtype: "BF16",
+                    shape: vec![batch_seqs, seq_len, 5120],
+                    bytes: slice_as_le_bytes(tap2_sl),
+                },
+                SafetensorSpec {
+                    name: "teacher_topk_ids",
+                    dtype: "I32",
+                    shape: vec![batch_seqs, seq_len, tk],
+                    bytes: slice_as_le_bytes(top_ids_sl),
+                },
+                SafetensorSpec {
+                    name: "teacher_topk_logprobs",
+                    dtype: "F32",
+                    shape: vec![batch_seqs, seq_len, tk],
+                    bytes: slice_as_le_bytes(top_lps_sl),
+                },
+            ],
+        )?;
+        shard_records.push(TapShardRecord {
+            filename: dsp_name,
+            kind: "dspark".into(),
+            batch_idx: b,
+            split: split.into(),
+            seq_start: b * batch_seqs,
+            n_seqs: batch_seqs,
+            seq_len,
+            bytes: dsp_bytes,
+            sha256: dsp_sha,
+        });
+
+        // 2. Pilot L36..L39 exact-KL bundle (`~165 MiB` per 8x512 batch)
+        let pil_name = format!("pilot_batch_{b:02}.safetensors");
+        let pil_path = out_dir.join(&pil_name);
+        let ckv_fp8_sl = &tap.comp_kv_20_fp8[t0_off * 512..t1_off * 512];
+        let ckv_sc_sl = &tap.comp_kv_20_scale[t0_off..t1_off];
+        let idx_fp8_sl = &tap.idx_k_20_fp8[t0_off * 128..t1_off * 128];
+        let idx_sc_sl = &tap.idx_k_20_scale[t0_off..t1_off];
+        let pre35_sl = &tap.hc_pre_ffn_35[t0_off * 4..t1_off * 4];
+        let xhc36_sl = &tap.x_hc_36[t0_off * 20480..t1_off * 20480];
+        let (pil_bytes, pil_sha) = write_safetensors_file(
+            &pil_path,
+            &[
+                SafetensorSpec {
+                    name: "token_ids",
+                    dtype: "I32",
+                    shape: vec![batch_seqs, seq_len],
+                    bytes: slice_as_le_bytes(tok_sl),
+                },
+                SafetensorSpec {
+                    name: "comp_kv_20_fp8",
+                    dtype: "U8",
+                    shape: vec![batch_seqs, seq_len, 512],
+                    bytes: ckv_fp8_sl,
+                },
+                SafetensorSpec {
+                    name: "comp_kv_20_scale",
+                    dtype: "F32",
+                    shape: vec![batch_seqs, seq_len],
+                    bytes: slice_as_le_bytes(ckv_sc_sl),
+                },
+                SafetensorSpec {
+                    name: "idx_k_20_fp8",
+                    dtype: "U8",
+                    shape: vec![batch_seqs, seq_len, 128],
+                    bytes: idx_fp8_sl,
+                },
+                SafetensorSpec {
+                    name: "idx_k_20_scale",
+                    dtype: "F32",
+                    shape: vec![batch_seqs, seq_len],
+                    bytes: slice_as_le_bytes(idx_sc_sl),
+                },
+                SafetensorSpec {
+                    name: "hc_pre_ffn_35",
+                    dtype: "F32",
+                    shape: vec![batch_seqs, seq_len, 4],
+                    bytes: slice_as_le_bytes(pre35_sl),
+                },
+                SafetensorSpec {
+                    name: "x_hc_36",
+                    dtype: "BF16",
+                    shape: vec![batch_seqs, seq_len, 20480],
+                    bytes: slice_as_le_bytes(xhc36_sl),
+                },
+                SafetensorSpec {
+                    name: "teacher_topk_ids",
+                    dtype: "I32",
+                    shape: vec![batch_seqs, seq_len, tk],
+                    bytes: slice_as_le_bytes(top_ids_sl),
+                },
+                SafetensorSpec {
+                    name: "teacher_topk_logprobs",
+                    dtype: "F32",
+                    shape: vec![batch_seqs, seq_len, tk],
+                    bytes: slice_as_le_bytes(top_lps_sl),
+                },
+            ],
+        )?;
+        shard_records.push(TapShardRecord {
+            filename: pil_name,
+            kind: "pilot".into(),
+            batch_idx: b,
+            split: split.into(),
+            seq_start: b * batch_seqs,
+            n_seqs: batch_seqs,
+            seq_len,
+            bytes: pil_bytes,
+            sha256: pil_sha,
+        });
+
+        // 3. Full 40-layer sweep bundle (`~98 MiB` per 8x512 batch)
+        let f40_name = format!("full40_batch_{b:02}.safetensors");
+        let f40_path = out_dir.join(&f40_name);
+        let eng1_sl = &tap.engram_in_l1[t0_off * cols_dim..t1_off * cols_dim];
+        let eng14_sl = &tap.engram_in_l14[t0_off * cols_dim..t1_off * cols_dim];
+        let (f40_bytes, f40_sha) = write_safetensors_file(
+            &f40_path,
+            &[
+                SafetensorSpec {
+                    name: "token_ids",
+                    dtype: "I32",
+                    shape: vec![batch_seqs, seq_len],
+                    bytes: slice_as_le_bytes(tok_sl),
+                },
+                SafetensorSpec {
+                    name: "engram_in_l1",
+                    dtype: "BF16",
+                    shape: vec![batch_seqs, seq_len, cols_dim],
+                    bytes: slice_as_le_bytes(eng1_sl),
+                },
+                SafetensorSpec {
+                    name: "engram_in_l14",
+                    dtype: "BF16",
+                    shape: vec![batch_seqs, seq_len, cols_dim],
+                    bytes: slice_as_le_bytes(eng14_sl),
+                },
+                SafetensorSpec {
+                    name: "teacher_topk_ids",
+                    dtype: "I32",
+                    shape: vec![batch_seqs, seq_len, tk],
+                    bytes: slice_as_le_bytes(top_ids_sl),
+                },
+                SafetensorSpec {
+                    name: "teacher_topk_logprobs",
+                    dtype: "F32",
+                    shape: vec![batch_seqs, seq_len, tk],
+                    bytes: slice_as_le_bytes(top_lps_sl),
+                },
+            ],
+        )?;
+        shard_records.push(TapShardRecord {
+            filename: f40_name,
+            kind: "full40".into(),
+            batch_idx: b,
+            split: split.into(),
+            seq_start: b * batch_seqs,
+            n_seqs: batch_seqs,
+            seq_len,
+            bytes: f40_bytes,
+            sha256: f40_sha,
+        });
+    }
+
+    let manifest = Dsv41TapManifest {
+        format_version: 1,
+        teacher_dir: teacher_dir.to_string_lossy().into_owned(),
+        n_seqs,
+        seq_len,
+        batch_seqs,
+        train_batches,
+        val_batches,
+        top_k_logits: tk,
+        engram_cols_dim: cols_dim,
+        parity_top1_matches: tap.parity_top1_matches,
+        parity_checked: tap.parity_checked,
+        parity_max_logprob_diff: tap.parity_max_logprob_diff,
+        capture_wall_seconds: cap_secs,
+        shards: shard_records,
+    };
+    let manifest_path = out_dir.join("manifest.json");
+    let mf_json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    fs::write(&manifest_path, mf_json)
+        .map_err(|e| format!("write {}: {e}", manifest_path.display()))?;
+    println!(
+        "dsv41-tap: wrote {} chunked safetensors shards + {}",
+        manifest.shards.len(),
+        manifest_path.display()
+    );
+    Ok(manifest)
+}

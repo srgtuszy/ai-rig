@@ -1312,6 +1312,893 @@ fn execute_blend_arex(
     Ok(())
 }
 
+struct SafetensorsEntry {
+    dtype: String,
+    shape: Vec<usize>,
+    start: usize,
+    end: usize,
+}
+
+struct SafetensorsFile {
+    raw: Vec<u8>,
+    data_base: usize,
+    tensors: BTreeMap<String, SafetensorsEntry>,
+}
+
+impl SafetensorsFile {
+    fn open(path: &Path) -> Result<Self, String> {
+        let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if raw.len() < 8 {
+            return Err(format!("safetensors file too short: {}", path.display()));
+        }
+        let hdr_len = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
+        let data_base = 8usize
+            .checked_add(hdr_len)
+            .filter(|&end| end <= raw.len())
+            .ok_or_else(|| format!("invalid safetensors header length in {}", path.display()))?;
+        let hdr_val: serde_json::Value = serde_json::from_slice(&raw[8..data_base])
+            .map_err(|e| format!("parse safetensors JSON {}: {e}", path.display()))?;
+        let obj = hdr_val
+            .as_object()
+            .ok_or_else(|| format!("safetensors header not object in {}", path.display()))?;
+        let mut tensors = BTreeMap::new();
+        for (k, v) in obj {
+            if k == "__metadata__" {
+                continue;
+            }
+            let tobj = v
+                .as_object()
+                .ok_or_else(|| format!("invalid tensor entry {k} in {}", path.display()))?;
+            let dtype = tobj
+                .get("dtype")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| format!("missing dtype for {k}"))?
+                .to_string();
+            let shape: Vec<usize> = tobj
+                .get("shape")
+                .and_then(|x| x.as_array())
+                .ok_or_else(|| format!("missing shape for {k}"))?
+                .iter()
+                .map(|d| d.as_u64().unwrap_or(0) as usize)
+                .collect();
+            let offs = tobj
+                .get("data_offsets")
+                .and_then(|x| x.as_array())
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| format!("missing data_offsets for {k}"))?;
+            let start = offs[0].as_u64().unwrap_or(0) as usize;
+            let end = offs[1].as_u64().unwrap_or(0) as usize;
+            if start > end || data_base + end > raw.len() {
+                return Err(format!("out-of-bounds offsets for {k} in {}", path.display()));
+            }
+            tensors.insert(
+                k.clone(),
+                SafetensorsEntry {
+                    dtype,
+                    shape,
+                    start,
+                    end,
+                },
+            );
+        }
+        Ok(Self {
+            raw,
+            data_base,
+            tensors,
+        })
+    }
+
+    fn read_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>), String> {
+        let ent = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("missing tensor '{name}' in safetensors"))?;
+        let bytes = &self.raw[self.data_base + ent.start..self.data_base + ent.end];
+        let numel: usize = ent.shape.iter().product();
+        let out: Vec<f32> = match ent.dtype.as_str() {
+            "F32" => {
+                if bytes.len() != numel * 4 {
+                    return Err(format!("F32 size mismatch on '{name}'"));
+                }
+                bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect()
+            }
+            "BF16" => {
+                if bytes.len() != numel * 2 {
+                    return Err(format!("BF16 size mismatch on '{name}'"));
+                }
+                bytes
+                    .chunks_exact(2)
+                    .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+                    .collect()
+            }
+            "F16" => {
+                if bytes.len() != numel * 2 {
+                    return Err(format!("F16 size mismatch on '{name}'"));
+                }
+                bytes
+                    .chunks_exact(2)
+                    .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+                    .collect()
+            }
+            other => return Err(format!("unsupported safetensors dtype '{other}' on '{name}'")),
+        };
+        Ok((ent.shape.clone(), out))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MoeProjKind {
+    Gate,
+    Up,
+    Down,
+}
+
+struct PhaseBLayerDelta {
+    gate_inp: Vec<f32>,
+    exp_probs_b: Vec<f32>,
+    gate_shexp: Vec<f32>,
+    up_shexp: Vec<f32>,
+    down_shexp: Vec<f32>,
+    lora_gate_a: Vec<f32>,
+    lora_gate_b: Vec<f32>,
+    lora_up_a: Vec<f32>,
+    lora_up_b: Vec<f32>,
+    lora_down_a: Vec<f32>,
+    lora_down_b: Vec<f32>,
+    k_lora: usize,
+    lora_rank: usize,
+    lora_scale: f32,
+    hit_counts: Vec<f32>,
+    post_order: Vec<usize>,
+    n_embd: usize,
+    n_ff: usize,
+}
+
+impl PhaseBLayerDelta {
+    fn load(path: &Path, n_expert: usize, n_embd: usize, n_ff: usize) -> Result<Self, String> {
+        let st = SafetensorsFile::open(path)?;
+        let (gi_sh, gate_inp) = st.read_f32("ffn_gate_inp.weight")?;
+        if gi_sh != [n_expert, n_embd] {
+            return Err(format!(
+                "ffn_gate_inp.weight shape {:?} != [{n_expert}, {n_embd}] in {}",
+                gi_sh,
+                path.display()
+            ));
+        }
+        let (eb_sh, exp_probs_b) = st.read_f32("exp_probs_b.bias")?;
+        if eb_sh != [n_expert] {
+            return Err(format!("exp_probs_b.bias shape {:?} != [{n_expert}]", eb_sh));
+        }
+        let (gs_sh, gate_shexp) = st.read_f32("ffn_gate_shexp.weight")?;
+        let (us_sh, up_shexp) = st.read_f32("ffn_up_shexp.weight")?;
+        let (ds_sh, down_shexp) = st.read_f32("ffn_down_shexp.weight")?;
+        if gs_sh != [n_ff, n_embd] || us_sh != [n_ff, n_embd] || ds_sh != [n_embd, n_ff] {
+            return Err(format!(
+                "unexpected shared expert shapes in {}: {:?} {:?} {:?}",
+                path.display(),
+                gs_sh,
+                us_sh,
+                ds_sh
+            ));
+        }
+
+        let (lga_sh, lora_gate_a) = st.read_f32("lora_gate_A")?;
+        let (lgb_sh, lora_gate_b) = st.read_f32("lora_gate_B")?;
+        let (lua_sh, lora_up_a) = st.read_f32("lora_up_A")?;
+        let (lub_sh, lora_up_b) = st.read_f32("lora_up_B")?;
+        let (lda_sh, lora_down_a) = st.read_f32("lora_down_A")?;
+        let (ldb_sh, lora_down_b) = st.read_f32("lora_down_B")?;
+        if lga_sh.len() != 3 || lgb_sh.len() != 3 {
+            return Err(format!("invalid LoRA rank dims in {}", path.display()));
+        }
+        let k_lora = lga_sh[0];
+        let lora_rank = lga_sh[1];
+        if k_lora > n_expert
+            || lga_sh != [k_lora, lora_rank, n_embd]
+            || lgb_sh != [k_lora, n_ff, lora_rank]
+            || lua_sh != [k_lora, lora_rank, n_embd]
+            || lub_sh != [k_lora, n_ff, lora_rank]
+            || lda_sh != [k_lora, lora_rank, n_ff]
+            || ldb_sh != [k_lora, n_embd, lora_rank]
+        {
+            return Err(format!("LoRA tensor shape mismatch in {}", path.display()));
+        }
+        let (_, sc_vec) = st.read_f32("lora_scale")?;
+        let lora_scale = sc_vec.first().copied().unwrap_or(1.0 / (lora_rank as f32).sqrt());
+        let (hc_sh, hit_counts) = st.read_f32("expert_hit_counts")?;
+        if hc_sh != [n_expert] {
+            return Err(format!("expert_hit_counts shape {:?} != [{n_expert}]", hc_sh));
+        }
+
+        // Preserve the 3.24M-token AREX intra-layer coordinate system `0..n_expert` that Phase B
+        // trained against so 100% of Rank-64 LoRA-healed `[0..k_lora)` experts remain inside
+        // `exps_hot.weight` Bank A and 0 general-purpose warm DDR5 experts get evicted to NVMe
+        // due to 32K-token sample sparsity.
+        let post_order: Vec<usize> = (0..n_expert).collect();
+
+        Ok(Self {
+            gate_inp,
+            exp_probs_b,
+            gate_shexp,
+            up_shexp,
+            down_shexp,
+            lora_gate_a,
+            lora_gate_b,
+            lora_up_a,
+            lora_up_b,
+            lora_down_a,
+            lora_down_b,
+            k_lora,
+            lora_rank,
+            lora_scale,
+            hit_counts,
+            post_order,
+            n_embd,
+            n_ff,
+        })
+    }
+
+    fn lora_slices(&self, src_e: usize, kind: MoeProjKind) -> Option<(&[f32], &[f32])> {
+        if src_e >= self.k_lora || self.lora_scale == 0.0 {
+            return None;
+        }
+        let r = self.lora_rank;
+        let (a_all, b_all, in_d, out_d) = match kind {
+            MoeProjKind::Gate => (&self.lora_gate_a, &self.lora_gate_b, self.n_embd, self.n_ff),
+            MoeProjKind::Up => (&self.lora_up_a, &self.lora_up_b, self.n_embd, self.n_ff),
+            MoeProjKind::Down => (&self.lora_down_a, &self.lora_down_b, self.n_ff, self.n_embd),
+        };
+        let a_stride = r * in_d;
+        let b_stride = out_d * r;
+        let a_sl = &a_all[src_e * a_stride..(src_e + 1) * a_stride];
+        let b_sl = &b_all[src_e * b_stride..(src_e + 1) * b_stride];
+        if b_sl.iter().any(|&v| v != 0.0) {
+            Some((a_sl, b_sl))
+        } else {
+            None
+        }
+    }
+}
+
+fn load_phase_b_deltas_dir(
+    deltas_dir: &Path,
+    hp: &DeepSeekV41HyperParams,
+) -> Result<BTreeMap<usize, PhaseBLayerDelta>, String> {
+    let mut map = BTreeMap::new();
+    for il in 0..hp.n_layer {
+        let p = deltas_dir.join(format!("layer_{il:02}_delta.safetensors"));
+        if p.is_file() {
+            let d = PhaseBLayerDelta::load(&p, hp.n_expert, hp.n_embd, hp.n_ff_exp)?;
+            map.insert(il, d);
+        }
+    }
+    if map.is_empty() {
+        return Err(format!(
+            "no layer_XX_delta.safetensors found in {}",
+            deltas_dir.display()
+        ));
+    }
+    Ok(map)
+}
+
+fn default_rig_tiered_moe_quant(il: usize, kind: MoeProjKind, fallback: QuantType) -> QuantType {
+    match kind {
+        MoeProjKind::Gate | MoeProjKind::Up => match il {
+            0..=14 => QuantType::IQ2_S,
+            _ => QuantType::IQ2_XXS,
+        },
+        MoeProjKind::Down => match il {
+            0..=1 => QuantType::IQ3_S,
+            2..=4 | 14..=24 | 37..=39 => QuantType::IQ2_S,
+            5..=13 | 25..=36 => QuantType::IQ2_XXS,
+            _ => fallback,
+        },
+    }
+}
+
+fn parse_moe_exps_suffix(suffix: &str) -> Option<(MoeProjKind, bool, &'static str)> {
+    match suffix {
+        "ffn_gate_exps.weight" => Some((MoeProjKind::Gate, false, "ffn_gate_exps.weight")),
+        "ffn_up_exps.weight" => Some((MoeProjKind::Up, false, "ffn_up_exps.weight")),
+        "ffn_down_exps.weight" => Some((MoeProjKind::Down, false, "ffn_down_exps.weight")),
+        "ffn_gate_exps_hot.weight" => Some((MoeProjKind::Gate, true, "ffn_gate_exps.weight")),
+        "ffn_up_exps_hot.weight" => Some((MoeProjKind::Up, true, "ffn_up_exps.weight")),
+        "ffn_down_exps_hot.weight" => Some((MoeProjKind::Down, true, "ffn_down_exps.weight")),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_phase_b_merge(
+    model: &GgufModelSet,
+    shard_paths: &[PathBuf],
+    hp: &DeepSeekV41HyperParams,
+    deltas_dir: &Path,
+    fast_tail_opt: Option<&GgufModelSet>,
+    base_arex_opt: Option<&Path>,
+    imat: Option<&GgufFile>,
+    emit_harex_hot: usize,
+    exclude_engram: bool,
+    out_dir: Option<&Path>,
+    max_shard_gb: usize,
+    dry_run: bool,
+) -> Result<(), String> {
+    let deltas = load_phase_b_deltas_dir(deltas_dir, hp)?;
+    let k_hot_emit = emit_harex_hot.min(hp.n_expert);
+
+    if let Some(tail) = fast_tail_opt {
+        for il in 0..hp.n_layer {
+            let b_name = format!("blk.{il}.exp_probs_b.bias");
+            let g_name = format!("blk.{il}.ffn_gate_inp.weight");
+            let pb = model.req_tensor(&b_name).map_err(|e| format!("{e}"))?;
+            let cb = tail.req_tensor(&b_name).map_err(|e| format!("fast-tail {e}"))?;
+            let pg = model.req_tensor(&g_name).map_err(|e| format!("{e}"))?;
+            let cg = tail.req_tensor(&g_name).map_err(|e| format!("fast-tail {e}"))?;
+            if pb.as_bytes() != cb.as_bytes() || pg.as_bytes() != cg.as_bytes() {
+                return Err(format!(
+                    "--fast-tail-shards router/AREX mismatch vs --shards at layer {il}"
+                ));
+            }
+        }
+    }
+
+    let base_orders: Vec<Vec<usize>> = if let Some(bp) = base_arex_opt {
+        let (nl, _, entries) = load_arex_table(bp)?;
+        if nl != hp.n_layer {
+            return Err(format!("--base-arex layer count {nl} != {}", hp.n_layer));
+        }
+        per_layer_expert_order(hp.n_layer, hp.n_expert, &entries)
+    } else {
+        vec![(0..hp.n_expert).collect(); hp.n_layer]
+    };
+    let is_src_arex_sorted = model
+        .shards
+        .iter()
+        .any(|s| matches!(s.metadata.get("deepseek41.arex_sorted"), Some(MetaValue::Bool(true))));
+    if imat.is_some()
+        && is_src_arex_sorted
+        && hp.n_expert > 4
+        && base_orders
+            .iter()
+            .all(|row| row.iter().enumerate().all(|(idx, &v)| idx == v))
+    {
+        return Err(
+            "--shards has deepseek41.arex_sorted=true, so --base-arex must point to the original pre-AREX permutation table (e.g. config/expert_rank_deepseek41_coding.bin), not an already-permuted identity expert_rank.bin".to_string(),
+        );
+    }
+
+    let post_orders: Vec<Vec<usize>> = (0..hp.n_layer)
+        .map(|il| {
+            deltas
+                .get(&il)
+                .map_or_else(|| (0..hp.n_expert).collect(), |d| d.post_order.clone())
+        })
+        .collect();
+
+    let mut planned = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+    let mut total_src_bytes = 0u64;
+    let mut total_dst_bytes = 0u64;
+
+    for shard in &model.shards {
+        for desc in &shard.tensors {
+            if exclude_engram && desc.name == "per_layer_token_embd.weight" {
+                continue;
+            }
+            if desc.name.ends_with("_exps_hot.weight") {
+                continue;
+            }
+            if !seen_names.insert(desc.name.clone()) {
+                continue;
+            }
+            total_src_bytes += desc.byte_len as u64;
+
+            if let Some((il, suffix)) = parse_blk_layer_suffix(&desc.name)
+                && il < hp.n_layer
+            {
+                if let Some((kind, false, _)) = parse_moe_exps_suffix(suffix) {
+                    if k_hot_emit > 0 {
+                        let hot_name = match kind {
+                            MoeProjKind::Gate => format!("blk.{il}.ffn_gate_exps_hot.weight"),
+                            MoeProjKind::Up => format!("blk.{il}.ffn_up_exps_hot.weight"),
+                            MoeProjKind::Down => format!("blk.{il}.ffn_down_exps_hot.weight"),
+                        };
+                        let hot_dims = vec![desc.dims[0], desc.dims[1], k_hot_emit as u64];
+                        let hot_qt = if matches!(
+                            desc.quant,
+                            QuantType::MXFP4 | QuantType::IQ4_XS | QuantType::IQ4_NL
+                        ) {
+                            desc.quant
+                        } else {
+                            QuantType::MXFP4
+                        };
+                        total_dst_bytes += hot_qt.tensor_bytes(&hot_dims) as u64;
+                        planned.push(PlannedWriteTensor::new(&hot_name, hot_dims, hot_qt));
+                    }
+
+                    let dst_qt = if let Some(tail) = fast_tail_opt {
+                        let tt = tail
+                            .req_tensor(&desc.name)
+                            .map_err(|e| format!("fast-tail {e}"))?;
+                        if deltas.contains_key(&il) && tt.desc.quant == QuantType::IQ2_XS {
+                            // `quantize_row_with_imatrix` encodes IQ2_S (higher fidelity than IQ2_XS)
+                            QuantType::IQ2_S
+                        } else {
+                            tt.desc.quant
+                        }
+                    } else if k_hot_emit > 0 {
+                        default_rig_tiered_moe_quant(il, kind, desc.quant)
+                    } else if desc.quant == QuantType::IQ2_XS && deltas.contains_key(&il) {
+                        QuantType::IQ2_S
+                    } else {
+                        desc.quant
+                    };
+                    total_dst_bytes += dst_qt.tensor_bytes(&desc.dims) as u64;
+                    planned.push(PlannedWriteTensor::new(&desc.name, desc.dims.clone(), dst_qt));
+                    continue;
+                }
+
+                if matches!(
+                    suffix,
+                    "ffn_gate_shexp.weight" | "ffn_up_shexp.weight" | "ffn_down_shexp.weight"
+                ) && deltas.contains_key(&il)
+                {
+                    let sh_qt = if should_quant_bf16_dense_to_q8(desc)
+                        || desc.quant == QuantType::BF16
+                    {
+                        QuantType::Q8_0
+                    } else {
+                        desc.quant
+                    };
+                    total_dst_bytes += sh_qt.tensor_bytes(&desc.dims) as u64;
+                    planned.push(PlannedWriteTensor::new(&desc.name, desc.dims.clone(), sh_qt));
+                    continue;
+                }
+            }
+
+            let out_qt = if should_quant_bf16_dense_to_q8(desc) {
+                QuantType::Q8_0
+            } else {
+                desc.quant
+            };
+            total_dst_bytes += out_qt.tensor_bytes(&desc.dims) as u64;
+            planned.push(PlannedWriteTensor::new(&desc.name, desc.dims.clone(), out_qt));
+        }
+    }
+
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    let avg_hot_hit_pct: f64 = if deltas.is_empty() || k_hot_emit == 0 {
+        0.0
+    } else {
+        deltas
+            .values()
+            .map(|d| {
+                let tot: f64 = d.hit_counts.iter().map(|&v| v.max(0.0) as f64).sum::<f64>().max(1.0);
+                let hot: f64 = d.hit_counts[..k_hot_emit.min(d.hit_counts.len())]
+                    .iter()
+                    .map(|&v| v.max(0.0) as f64)
+                    .sum();
+                100.0 * hot / tot
+            })
+            .sum::<f64>()
+            / (deltas.len() as f64)
+    };
+    println!(
+        "Phase B Merge Plan: {} layers modified | k_hot_emit={} (avg_hot_hit={:.1}%) | {} tensors | src={:.2} GiB -> planned={:.2} GiB | dry_run={dry_run}",
+        deltas.len(),
+        k_hot_emit,
+        avg_hot_hit_pct,
+        planned.len(),
+        (total_src_bytes as f64) / gib,
+        (total_dst_bytes as f64) / gib,
+    );
+    if dry_run {
+        return Ok(());
+    }
+
+    let out_dir =
+        out_dir.ok_or_else(|| "missing --out-dir when not using --dry-run".to_string())?;
+    let mut meta = collect_merged_metadata(model);
+    meta.insert("deepseek41.arex_sorted".into(), MetaValue::Bool(true));
+    if k_hot_emit > 0 {
+        meta.insert(
+            "deepseek41.harex_hot_experts".into(),
+            MetaValue::U32(k_hot_emit as u32),
+        );
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .min(16);
+    let max_shard_bytes = (max_shard_gb.max(1) as u64) * 1024 * 1024 * 1024;
+    let file_stem = "DeepSeek-V4.1-Flash-1214-HAREX";
+
+    let emit_paths = write_gguf_shards_streaming(
+        out_dir,
+        file_stem,
+        &meta,
+        planned,
+        max_shard_bytes,
+        32,
+        |pt, w| {
+            let io_err = |e: std::io::Error| GgufError::Io {
+                path: out_dir.to_path_buf(),
+                source: e,
+            };
+
+            if let Some((il, suffix)) = parse_blk_layer_suffix(&pt.name)
+                && il < hp.n_layer
+            {
+                let order = &post_orders[il];
+                let delta_opt = deltas.get(&il);
+
+                if suffix == "exp_probs_b.bias" && pt.quant == QuantType::F32 {
+                    let src_vec = if let Some(d) = delta_opt {
+                        d.exp_probs_b.clone()
+                    } else {
+                        f32_from_tensor_bytes(&model.req_tensor(&pt.name)?)
+                    };
+                    let mut buf = Vec::with_capacity(hp.n_expert * 4);
+                    for &src_e in order {
+                        buf.extend_from_slice(&src_vec[src_e].to_le_bytes());
+                    }
+                    w.write_all(&buf).map_err(io_err)?;
+                    return Ok(buf.len());
+                }
+
+                if suffix == "exp_probs_b_vl.bias" && pt.quant == QuantType::F32 {
+                    let src_vec = f32_from_tensor_bytes(&model.req_tensor(&pt.name)?);
+                    let mut buf = Vec::with_capacity(hp.n_expert * 4);
+                    for &src_e in order {
+                        buf.extend_from_slice(&src_vec[src_e].to_le_bytes());
+                    }
+                    w.write_all(&buf).map_err(io_err)?;
+                    return Ok(buf.len());
+                }
+
+                if suffix == "ffn_gate_inp.weight" && pt.quant == QuantType::F32 {
+                    let cols = hp.n_embd;
+                    if let Some(d) = delta_opt {
+                        let mut buf = Vec::with_capacity(hp.n_expert * cols * 4);
+                        for &src_e in order {
+                            for &v in &d.gate_inp[src_e * cols..(src_e + 1) * cols] {
+                                buf.extend_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                        w.write_all(&buf).map_err(io_err)?;
+                        return Ok(buf.len());
+                    } else {
+                        let tref = model.req_tensor(&pt.name)?;
+                        let rb = tref.desc.quant.row_bytes(cols);
+                        let raw = tref.as_bytes();
+                        let mut written = 0usize;
+                        for &src_e in order {
+                            w.write_all(&raw[src_e * rb..(src_e + 1) * rb])
+                                .map_err(io_err)?;
+                            written += rb;
+                        }
+                        return Ok(written);
+                    }
+                }
+
+                if matches!(
+                    suffix,
+                    "ffn_gate_shexp.weight" | "ffn_up_shexp.weight" | "ffn_down_shexp.weight"
+                ) && let Some(d) = delta_opt
+                {
+                    let (src_f32, cols, rows) = match suffix {
+                        "ffn_gate_shexp.weight" => (&d.gate_shexp, hp.n_embd, hp.n_ff_exp),
+                        "ffn_up_shexp.weight" => (&d.up_shexp, hp.n_embd, hp.n_ff_exp),
+                        _ => (&d.down_shexp, hp.n_ff_exp, hp.n_embd),
+                    };
+                    let dst_qt = pt.quant;
+                    let dst_rb = dst_qt.row_bytes(cols);
+                    let imat_row = build_dense_imatrix_row(imat, &pt.name, cols);
+                    let imat_ref = imat_row.as_deref();
+                    let mut dst_buf = vec![0u8; rows * dst_rb];
+                    let dst_ptr = dst_buf.as_mut_ptr() as usize;
+                    scope_par(rows, n_threads, |r0, r1| {
+                        for r in r0..r1 {
+                            let row_sl = &src_f32[r * cols..(r + 1) * cols];
+                            let out_sl = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (dst_ptr as *mut u8).add(r * dst_rb),
+                                    dst_rb,
+                                )
+                            };
+                            quantize_row_with_imatrix(dst_qt, row_sl, imat_ref, out_sl)
+                                .expect("quantize Phase B shared expert row");
+                        }
+                    });
+                    w.write_all(&dst_buf).map_err(io_err)?;
+                    return Ok(dst_buf.len());
+                }
+
+                if let Some((kind, is_hot_bank, base_suffix)) = parse_moe_exps_suffix(suffix) {
+                    let base_name = format!("blk.{il}.{base_suffix}");
+                    let src_tref = model.req_tensor(&base_name)?;
+                    let tail_tref = if !is_hot_bank {
+                        fast_tail_opt.and_then(|tm| tm.tensor(&base_name))
+                    } else {
+                        None
+                    };
+                    let cols = src_tref.desc.ne0();
+                    let rows_per_exp = src_tref.desc.dims[1] as usize;
+                    let n_emit = pt.dims[2] as usize;
+                    let src_qt = src_tref.desc.quant;
+                    let dst_qt = pt.quant;
+                    let src_rb = src_qt.row_bytes(cols);
+                    let dst_rb = dst_qt.row_bytes(cols);
+                    let src_exp_bytes = rows_per_exp * src_rb;
+                    let dst_exp_bytes = rows_per_exp * dst_rb;
+                    let src_raw = src_tref.as_bytes();
+
+                    // Lazily build imatrix vector only if at least one expert in `0..n_emit` needs quantization.
+                    let any_needs_quant = (0..n_emit).any(|new_e| {
+                        let src_e = order[new_e];
+                        let has_lora = delta_opt
+                            .and_then(|d| d.lora_slices(src_e, kind))
+                            .is_some();
+                        if has_lora {
+                            return true;
+                        }
+                        if is_hot_bank {
+                            src_qt != dst_qt
+                        } else if let Some(ref tt) = tail_tref {
+                            tt.desc.quant != dst_qt && src_qt != dst_qt
+                        } else {
+                            src_qt != dst_qt
+                        }
+                    });
+
+                    let imat_scaled: Option<Vec<f32>> = if any_needs_quant {
+                        eprintln!(
+                            "  [L{il:02}] encoding {} ({n_emit} experts -> {dst_qt:?})...",
+                            pt.name
+                        );
+                        imat.and_then(|im| extract_imatrix_vector(im, &base_name))
+                            .and_then(|(sum2, counts)| {
+                                if sum2.len() == cols * hp.n_expert {
+                                    let mut v = vec![0.0f32; cols * hp.n_expert];
+                                    for e in 0..hp.n_expert {
+                                        let inv =
+                                            1.0f32 / counts.get(e).copied().unwrap_or(1.0).max(1.0);
+                                        let s_sl = &sum2[e * cols..(e + 1) * cols];
+                                        let d_sl = &mut v[e * cols..(e + 1) * cols];
+                                        for j in 0..cols {
+                                            d_sl[j] = (s_sl[j] * inv).max(1e-8);
+                                        }
+                                    }
+                                    Some(v)
+                                } else {
+                                    None
+                                }
+                            })
+                    } else {
+                        None
+                    };
+
+                    let mut written = 0usize;
+                    let mut one_exp_buf = if any_needs_quant {
+                        vec![0u8; dst_exp_bytes]
+                    } else {
+                        Vec::new()
+                    };
+
+                    for &src_e in &order[..n_emit] {
+                        let lora_opt = delta_opt.and_then(|d| d.lora_slices(src_e, kind));
+                        if lora_opt.is_none() {
+                            if !is_hot_bank
+                                && let Some(ref tt) = tail_tref
+                                && tt.desc.quant == dst_qt
+                            {
+                                let tr = tt.as_bytes();
+                                let s = src_e * dst_exp_bytes;
+                                w.write_all(&tr[s..s + dst_exp_bytes]).map_err(io_err)?;
+                                written += dst_exp_bytes;
+                                continue;
+                            }
+                            if src_qt == dst_qt {
+                                let s = src_e * src_exp_bytes;
+                                w.write_all(&src_raw[s..s + src_exp_bytes])
+                                    .map_err(io_err)?;
+                                written += src_exp_bytes;
+                                continue;
+                            }
+                        }
+
+                        let orig_unsloth_e = base_orders[il][src_e];
+                        let im_slice = imat_scaled
+                            .as_ref()
+                            .map(|v| &v[orig_unsloth_e * cols..(orig_unsloth_e + 1) * cols]);
+                        let im_addr = im_slice.map_or(0usize, |s| s.as_ptr() as usize);
+                        let src_exp_sl =
+                            &src_raw[src_e * src_exp_bytes..(src_e + 1) * src_exp_bytes];
+                        let src_ptr = src_exp_sl.as_ptr() as usize;
+                        let dst_ptr = one_exp_buf.as_mut_ptr() as usize;
+                        let lora_rank = delta_opt.map_or(0, |d| d.lora_rank);
+                        let lora_scale = delta_opt.map_or(0.0, |d| d.lora_scale);
+                        let (a_addr, b_addr) = lora_opt
+                            .map_or((0usize, 0usize), |(a, b)| (a.as_ptr() as usize, b.as_ptr() as usize));
+
+                        scope_par(rows_per_exp, n_threads, |r0, r1| {
+                            let mut f32_row = vec![0.0f32; cols];
+                            for r in r0..r1 {
+                                let s_row = unsafe {
+                                    std::slice::from_raw_parts(
+                                        (src_ptr as *const u8).add(r * src_rb),
+                                        src_rb,
+                                    )
+                                };
+                                dequantize_row(src_qt, s_row, &mut f32_row);
+                                if a_addr != 0 && b_addr != 0 {
+                                    let b_row = unsafe {
+                                        std::slice::from_raw_parts(
+                                            (b_addr as *const f32).add(r * lora_rank),
+                                            lora_rank,
+                                        )
+                                    };
+                                    for (k, &bv) in b_row.iter().enumerate() {
+                                        let bk = bv * lora_scale;
+                                        if bk != 0.0 {
+                                            let a_row = unsafe {
+                                                std::slice::from_raw_parts(
+                                                    (a_addr as *const f32).add(k * cols),
+                                                    cols,
+                                                )
+                                            };
+                                            for c in 0..cols {
+                                                f32_row[c] += bk * a_row[c];
+                                            }
+                                        }
+                                    }
+                                }
+                                let im_ref = if im_addr != 0 {
+                                    Some(unsafe {
+                                        std::slice::from_raw_parts(im_addr as *const f32, cols)
+                                    })
+                                } else {
+                                    None
+                                };
+                                let out_row = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (dst_ptr as *mut u8).add(r * dst_rb),
+                                        dst_rb,
+                                    )
+                                };
+                                quantize_row_with_imatrix(dst_qt, &f32_row, im_ref, out_row)
+                                    .expect("quantize Phase B expert row");
+                            }
+                        });
+                        w.write_all(&one_exp_buf).map_err(io_err)?;
+                        written += one_exp_buf.len();
+                    }
+
+                    if src_tref.desc.byte_len >= (32 << 20) {
+                        src_tref.advise_dontneed();
+                    }
+                    if let Some(ref tt) = tail_tref
+                        && tt.desc.byte_len >= (32 << 20)
+                    {
+                        tt.advise_dontneed();
+                    }
+                    return Ok(written);
+                }
+            }
+
+            let tref = model.req_tensor(&pt.name)?;
+            let src_qt = tref.desc.quant;
+            let dst_qt = pt.quant;
+            if src_qt == dst_qt {
+                let raw = tref.as_bytes();
+                w.write_all(raw).map_err(io_err)?;
+                let len = raw.len();
+                if len >= (32 << 20) {
+                    tref.advise_dontneed();
+                }
+                return Ok(len);
+            }
+
+            let cols = tref.desc.ne0();
+            let rows = tref.desc.rows_total();
+            let src_rb = src_qt.row_bytes(cols);
+            let dst_rb = dst_qt.row_bytes(cols);
+            let raw = tref.as_bytes();
+            let imat_row = build_dense_imatrix_row(imat, &pt.name, cols);
+            let imat_ref = imat_row.as_deref();
+            let mut dst_buf = vec![0u8; rows * dst_rb];
+            let dst_ptr = dst_buf.as_mut_ptr() as usize;
+            scope_par(rows, n_threads, |r0, r1| {
+                let mut f32_row = vec![0.0f32; cols];
+                for r in r0..r1 {
+                    dequantize_row(src_qt, &raw[r * src_rb..(r + 1) * src_rb], &mut f32_row);
+                    let out_sl = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (dst_ptr as *mut u8).add(r * dst_rb),
+                            dst_rb,
+                        )
+                    };
+                    quantize_row_with_imatrix(dst_qt, &f32_row, imat_ref, out_sl)
+                        .expect("quantize dense tensor row");
+                }
+            });
+            w.write_all(&dst_buf).map_err(io_err)?;
+            if tref.desc.byte_len >= (32 << 20) {
+                tref.advise_dontneed();
+            }
+            Ok(dst_buf.len())
+        },
+    )
+    .map_err(|e| format!("write Phase B merged shards: {e}"))?;
+
+    // Build post-Phase-B `expert_rank.bin` preserving strict intra-layer `0..n_expert` monotonicity.
+    let total_exps = hp.n_layer * hp.n_expert;
+    let src_ranks_opt = shard_paths
+        .first()
+        .and_then(|s| s.parent())
+        .map(|d| d.join("expert_rank.bin"))
+        .filter(|p| p.is_file())
+        .and_then(|p| load_arex_table(&p).ok())
+        .filter(|(nl, _, ents)| *nl == hp.n_layer && ents.len() == total_exps);
+
+    let mut base_slot_pos = vec![vec![total_exps; hp.n_expert]; hp.n_layer];
+    if let Some((_, _, ref ents)) = src_ranks_opt {
+        let mut seen_per_l = vec![0usize; hp.n_layer];
+        for (gpos, ent) in ents.iter().enumerate() {
+            let il = ent.layer as usize;
+            if il < hp.n_layer && seen_per_l[il] < hp.n_expert {
+                base_slot_pos[il][seen_per_l[il]] = gpos;
+                seen_per_l[il] += 1;
+            }
+        }
+    } else {
+        for ex in 0..hp.n_expert {
+            for il in 0..hp.n_layer {
+                base_slot_pos[il][ex] = ex * hp.n_layer + il;
+            }
+        }
+    }
+
+    // Preserve the 3.24M-token global AREX rank schedule (`src_ranks_opt`) when present so all
+    // 5,551 VRAM + DDR5 slots match the exact `[0..64)` / `[64..200)` tiers Phase B concentrated into.
+    let out_entries: Vec<ArexEntry> = if let Some((_, _, ents)) = src_ranks_opt {
+        let _ = &deltas;
+        ents
+    } else {
+        let mut slots: Vec<(usize, usize, usize)> = Vec::with_capacity(total_exps);
+        for (il, row) in base_slot_pos.iter().enumerate() {
+            for (new_e, &gpos) in row.iter().enumerate() {
+                slots.push((gpos, new_e, il));
+            }
+        }
+        slots.sort_unstable();
+        slots
+            .into_iter()
+            .map(|(_, new_e, il)| ArexEntry {
+                layer: il as u16,
+                expert: new_e as u16,
+            })
+            .collect()
+    };
+
+    let out_ranks_path = out_dir.join("expert_rank.bin");
+    write_arex_v1(&out_ranks_path, hp.n_layer, hp.n_expert, &out_entries)?;
+    println!(
+        "Wrote post-Phase-B AREX ranks: {} ({} entries)",
+        out_ranks_path.display(),
+        out_entries.len()
+    );
+    println!("Wrote {} shard(s):", emit_paths.len());
+    for p in emit_paths {
+        println!("  {}", p.display());
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut shards_spec: Option<String> = None;
@@ -1330,6 +2217,10 @@ fn main() -> Result<(), String> {
     let mut profile = QuantProfile::TargetGib;
     let mut exclude_engram = true;
     let mut dspark_moe_qt = QuantType::IQ2_S;
+    let mut phase_b_deltas_dir: Option<PathBuf> = None;
+    let mut fast_tail_spec: Option<String> = None;
+    let mut base_arex_path: Option<PathBuf> = None;
+    let mut emit_harex_hot = 0usize;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1409,6 +2300,27 @@ fn main() -> Result<(), String> {
                     .ok_or_else(|| "missing value after --dspark-quant".to_string())?;
                 dspark_moe_qt = parse_dspark_moe_quant(spec)?;
             }
+            "--apply-phase-b-deltas" => {
+                i += 1;
+                phase_b_deltas_dir = args.get(i).map(PathBuf::from);
+            }
+            "--fast-tail-shards" => {
+                i += 1;
+                fast_tail_spec = args.get(i).cloned();
+            }
+            "--base-arex" => {
+                i += 1;
+                base_arex_path = args.get(i).map(PathBuf::from);
+            }
+            "--emit-self-contained-harex" => {
+                i += 1;
+                emit_harex_hot = args
+                    .get(i)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or_else(|| {
+                        "invalid <k_hot> after --emit-self-contained-harex".to_string()
+                    })?;
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
         i += 1;
@@ -1436,14 +2348,45 @@ fn main() -> Result<(), String> {
     if let Some(ref od) = out_dir {
         validate_safe_output_dir(&shard_paths, od)?;
     }
+    let fast_tail_paths = if let Some(ref fts) = fast_tail_spec {
+        let paths = discover_input_shards(fts)?;
+        if let Some(ref od) = out_dir {
+            validate_safe_output_dir(&paths, od)?;
+        }
+        Some(paths)
+    } else {
+        None
+    };
 
     let model = GgufModelSet::open(&shard_paths).map_err(|e| format!("open shards: {e}"))?;
+    let fast_tail_model = if let Some(ref ftp) = fast_tail_paths {
+        Some(GgufModelSet::open(ftp).map_err(|e| format!("open fast-tail shards: {e}"))?)
+    } else {
+        None
+    };
     let hp = DeepSeekV41HyperParams::from_gguf(&model).map_err(|e| format!("hparams: {e}"))?;
     let imat = if let Some(ref p) = imatrix_path {
         Some(GgufFile::open(p).map_err(|e| format!("open imatrix {}: {e}", p.display()))?)
     } else {
         None
     };
+
+    if let Some(ref deltas_dir) = phase_b_deltas_dir {
+        return execute_phase_b_merge(
+            &model,
+            &shard_paths,
+            &hp,
+            deltas_dir,
+            fast_tail_model.as_ref(),
+            base_arex_path.as_deref(),
+            imat.as_ref(),
+            emit_harex_hot,
+            exclude_engram,
+            out_dir.as_deref(),
+            max_shard_gb,
+            dry_run,
+        );
+    }
 
     if let Some(ref cal_path) = calibrate_out {
         let (entries, scores) = calibrate_ranks_dsv41(&model, &hp, imat.as_ref())?;
@@ -1943,6 +2886,244 @@ mod tests {
         }
         let cos = dot / (na.sqrt() * nb.sqrt());
         assert!(cos > 0.9999, "Q8_0 dense cosine={cos}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_phase_b_delta_merge_and_self_contained_harex() {
+        let tmp = std::env::temp_dir().join(format!(
+            "airig_dsv41_phase_b_merge_test_{}",
+            std::process::id()
+        ));
+        let src_dir = tmp.join("src");
+        let deltas_dir = tmp.join("deltas");
+        let dst_dir = tmp.join("dst_harex");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&deltas_dir).unwrap();
+
+        let n_embd = 256usize;
+        let n_ff = 256usize;
+        let n_exp = 3usize;
+        let n_layer = 2usize;
+
+        let mut meta = BTreeMap::new();
+        meta.insert("general.architecture".into(), MetaValue::Str("deepseek41".into()));
+        meta.insert("deepseek41.arex_sorted".into(), MetaValue::Bool(true));
+        meta.insert("deepseek41.block_count".into(), MetaValue::U32(n_layer as u32));
+        meta.insert("deepseek41.embedding_length".into(), MetaValue::U32(n_embd as u32));
+        meta.insert("deepseek41.attention.head_count".into(), MetaValue::U32(4));
+        meta.insert("deepseek41.expert_feed_forward_length".into(), MetaValue::U32(n_ff as u32));
+        meta.insert("deepseek41.expert_count".into(), MetaValue::U32(n_exp as u32));
+        meta.insert("deepseek41.expert_used_count".into(), MetaValue::U32(1));
+        meta.insert(
+            "deepseek41.attention.compress_ratios".into(),
+            MetaValue::Array(vec![MetaValue::I32(0); n_layer]),
+        );
+        meta.insert("deepseek41.engram.token_map".into(), MetaValue::Array(vec![MetaValue::I32(0)]));
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(v.len() * 4);
+            for &x in v {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+            b
+        };
+        let quant_rows = |qt: QuantType, cols: usize, f32_all: &[f32]| -> Vec<u8> {
+            let rows = f32_all.len() / cols;
+            let rb = qt.row_bytes(cols);
+            let mut out = vec![0u8; rows * rb];
+            for r in 0..rows {
+                quantize_row_with_imatrix(
+                    qt,
+                    &f32_all[r * cols..(r + 1) * cols],
+                    None,
+                    &mut out[r * rb..(r + 1) * rb],
+                )
+                .unwrap();
+            }
+            out
+        };
+
+        let base_gate_f32: Vec<f32> = (0..(n_embd * n_ff * n_exp))
+            .map(|i| ((i as f32) * 0.031).sin() * 0.5)
+            .collect();
+        let base_mxfp4 = quant_rows(QuantType::MXFP4, n_embd, &base_gate_f32);
+        let shexp_q8 = quant_rows(QuantType::Q8_0, n_embd, &vec![0.1f32; n_embd * n_ff]);
+
+        let mut planned = Vec::new();
+        let mut payloads: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for l in 0..n_layer {
+            for (nm, dims, qt, data) in [
+                (
+                    format!("blk.{l}.ffn_gate_inp.weight"),
+                    vec![n_embd as u64, n_exp as u64],
+                    QuantType::F32,
+                    f32_bytes(&vec![0.25f32; n_embd * n_exp]),
+                ),
+                (
+                    format!("blk.{l}.exp_probs_b.bias"),
+                    vec![n_exp as u64],
+                    QuantType::F32,
+                    f32_bytes(&[0.1, 0.2, 0.3]),
+                ),
+                (
+                    format!("blk.{l}.ffn_gate_shexp.weight"),
+                    vec![n_embd as u64, n_ff as u64],
+                    QuantType::Q8_0,
+                    shexp_q8.clone(),
+                ),
+                (
+                    format!("blk.{l}.ffn_up_shexp.weight"),
+                    vec![n_embd as u64, n_ff as u64],
+                    QuantType::Q8_0,
+                    shexp_q8.clone(),
+                ),
+                (
+                    format!("blk.{l}.ffn_down_shexp.weight"),
+                    vec![n_ff as u64, n_embd as u64],
+                    QuantType::Q8_0,
+                    shexp_q8.clone(),
+                ),
+                (
+                    format!("blk.{l}.ffn_gate_exps.weight"),
+                    vec![n_embd as u64, n_ff as u64, n_exp as u64],
+                    QuantType::MXFP4,
+                    base_mxfp4.clone(),
+                ),
+                (
+                    format!("blk.{l}.ffn_up_exps.weight"),
+                    vec![n_embd as u64, n_ff as u64, n_exp as u64],
+                    QuantType::MXFP4,
+                    base_mxfp4.clone(),
+                ),
+                (
+                    format!("blk.{l}.ffn_down_exps.weight"),
+                    vec![n_ff as u64, n_embd as u64, n_exp as u64],
+                    QuantType::MXFP4,
+                    base_mxfp4.clone(),
+                ),
+            ] {
+                planned.push(PlannedWriteTensor::new(&nm, dims, qt));
+                payloads.insert(nm, data);
+            }
+        }
+        let src_paths = write_gguf_shards_streaming(&src_dir, "synth", &meta, planned, 1 << 24, 32, |pt, w| {
+            let b = &payloads[&pt.name];
+            w.write_all(b).unwrap();
+            Ok(b.len())
+        })
+        .unwrap();
+
+        // Write a synthetic Phase B delta ONLY for layer 1 (`Pilot`-style window) where expert 1 becomes hottest!
+        let k_lora = 2usize;
+        let r = 4usize;
+        let mut st_hdr = serde_json::Map::new();
+        let mut st_data = Vec::<u8>::new();
+        let mut push_f32 = |name: &str, shape: &[usize], vals: &[f32]| {
+            let start = st_data.len();
+            st_data.extend_from_slice(&f32_bytes(vals));
+            let end = st_data.len();
+            st_hdr.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": "F32",
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        };
+        let mut new_gi = vec![0.0f32; n_exp * n_embd];
+        for e in 0..n_exp {
+            for c in 0..n_embd {
+                new_gi[e * n_embd + c] = (e + 10) as f32;
+            }
+        }
+        push_f32("ffn_gate_inp.weight", &[n_exp, n_embd], &new_gi);
+        push_f32("exp_probs_b.bias", &[n_exp], &[-0.5, 1.25, -0.1]);
+        push_f32("ffn_gate_shexp.weight", &[n_ff, n_embd], &vec![0.4f32; n_ff * n_embd]);
+        push_f32("ffn_up_shexp.weight", &[n_ff, n_embd], &vec![0.3f32; n_ff * n_embd]);
+        push_f32("ffn_down_shexp.weight", &[n_embd, n_ff], &vec![0.2f32; n_embd * n_ff]);
+        let mut lg_a = vec![0.0f32; k_lora * r * n_embd];
+        let mut lg_b = vec![0.0f32; k_lora * n_ff * r];
+        // Give expert 1 a distinct rank-1 LoRA boost `+0.5` across all entries
+        for c in 0..n_embd {
+            lg_a[(1 * r) * n_embd + c] = 1.0;
+        }
+        for row in 0..n_ff {
+            lg_b[(1 * n_ff + row) * r] = 1.0;
+        }
+        push_f32("lora_gate_A", &[k_lora, r, n_embd], &lg_a);
+        push_f32("lora_gate_B", &[k_lora, n_ff, r], &lg_b);
+        push_f32("lora_up_A", &[k_lora, r, n_embd], &vec![0.0; k_lora * r * n_embd]);
+        push_f32("lora_up_B", &[k_lora, n_ff, r], &vec![0.0; k_lora * n_ff * r]);
+        push_f32("lora_down_A", &[k_lora, r, n_ff], &vec![0.0; k_lora * r * n_ff]);
+        push_f32("lora_down_B", &[k_lora, n_embd, r], &vec![0.0; k_lora * n_embd * r]);
+        push_f32("lora_scale", &[1], &[0.5]);
+        // Hit counts make expert 1 hottest (`900`), then expert 2 (`50`), then expert 0 (`10`) -> post_order = [1, 2, 0]
+        push_f32("expert_hit_counts", &[n_exp], &[10.0, 900.0, 50.0]);
+
+        let hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(st_hdr)).unwrap();
+        let mut st_file = Vec::with_capacity(8 + hdr_bytes.len() + st_data.len());
+        st_file.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        st_file.extend_from_slice(&hdr_bytes);
+        st_file.extend_from_slice(&st_data);
+        fs::write(deltas_dir.join("layer_01_delta.safetensors"), &st_file).unwrap();
+
+        let src_model = GgufModelSet::open(&src_paths).unwrap();
+        let hp = DeepSeekV41HyperParams::from_gguf(&src_model).unwrap();
+        execute_phase_b_merge(
+            &src_model,
+            &src_paths,
+            &hp,
+            &deltas_dir,
+            None,
+            None,
+            None,
+            2, // emit 2 hot MXFP4 experts/layer (`ffn_*_exps_hot.weight`)
+            false,
+            Some(&dst_dir),
+            1,
+            false,
+        )
+        .unwrap();
+
+        let out_shards = discover_input_shards(dst_dir.to_str().unwrap()).unwrap();
+        let merged = GgufModelSet::open(&out_shards).unwrap();
+        // Verify hot companion tensor exists with `dims = [256, 256, 2]` in `MXFP4`
+        let l1_hot = merged.req_tensor("blk.1.ffn_gate_exps_hot.weight").unwrap();
+        assert_eq!(l1_hot.desc.quant, QuantType::MXFP4);
+        assert_eq!(l1_hot.desc.dims, vec![n_embd as u64, n_ff as u64, 2]);
+        // Verify layer 1 biases preserved exact intra-layer `[0..k_lora)` tier alignment `[-0.5, 1.25, -0.1]`
+        // (never evicting LoRA-healed expert 0 out of `exps_hot.weight` behind un-LoRA'd expert 2!)
+        let l1_b = f32_from_tensor_bytes(&merged.req_tensor("blk.1.exp_probs_b.bias").unwrap());
+        assert_eq!(l1_b, vec![-0.5, 1.25, -0.1]);
+        // Verify layer 1 expert 1 (`hot_deq[1]`) absorbed the `+0.5` LoRA shift while expert 0 stayed untouched!
+        let src_deq = src_model
+            .req_tensor("blk.1.ffn_gate_exps.weight")
+            .unwrap()
+            .dequantize_all_f32();
+        let hot_deq = l1_hot.dequantize_all_f32();
+        let exp_elems = n_embd * n_ff;
+        let orig_e0_mean: f32 =
+            src_deq[0..exp_elems].iter().sum::<f32>() / (exp_elems as f32);
+        let merged_e0_mean: f32 =
+            hot_deq[0..exp_elems].iter().sum::<f32>() / (exp_elems as f32);
+        assert!(
+            (merged_e0_mean - orig_e0_mean).abs() < 0.02,
+            "Untouched hot expert 0 drifted: orig={orig_e0_mean} merged={merged_e0_mean}"
+        );
+        let orig_e1_mean: f32 =
+            src_deq[exp_elems..2 * exp_elems].iter().sum::<f32>() / (exp_elems as f32);
+        let merged_e1_mean: f32 =
+            hot_deq[exp_elems..2 * exp_elems].iter().sum::<f32>() / (exp_elems as f32);
+        assert!(
+            (merged_e1_mean - (orig_e1_mean + 0.5)).abs() < 0.08,
+            "LoRA fold mismatch: orig_e1_mean={orig_e1_mean} merged_e1_mean={merged_e1_mean}"
+        );
+        // Verify untouched layer 0 biases stayed `[0.1, 0.2, 0.3]`
+        let l0_b = f32_from_tensor_bytes(&merged.req_tensor("blk.0.exp_probs_b.bias").unwrap());
+        assert_eq!(l0_b, vec![0.1, 0.2, 0.3]);
 
         let _ = fs::remove_dir_all(&tmp);
     }

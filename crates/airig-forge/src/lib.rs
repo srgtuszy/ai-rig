@@ -1,4 +1,5 @@
 pub mod corpus;
+pub mod dsv41_tap;
 pub mod eval;
 pub mod heal;
 pub mod ingest;
@@ -7,6 +8,10 @@ pub mod recipe;
 pub mod surgeon;
 
 pub use corpus::{BUILTIN_RUST_SECRE_DOMAIN_CORPUS, BUILTIN_THINK_REASONING_CORPUS};
+pub use dsv41_tap::{
+    Dsv41TapManifest, SafetensorSpec, TapShardRecord, build_dsv41_calibration_sequences,
+    capture_dsv41_teacher_bundles, write_safetensors_file,
+};
 pub use eval::{
     EvalConfig, EvalPillar, KlDomain, KlParityReport, ModelEvalRun, ModelKlSnapshot,
     TaskEvalResult, build_anonymized_o2_disassembly, build_eval_lock_summary, capture_kl_snapshot,

@@ -83,6 +83,25 @@ recr_slots = 1
 spec_k = 4
 spec_min_p = 0.0
 
+[[models]]
+id = "deepseek-v4.1-flash-1214-harex-h100-v1"
+aliases = ["deepseek-v4.1-harex-v1", "dsv41-harex-v1"]
+shards = [
+    "/path/to/models/deepseek-v4.1-flash-1214/AREX-HAREX_H100_V1/DeepSeek-V4.1-Flash-1214-HAREX-00001-of-00005.gguf",
+    "/path/to/models/deepseek-v4.1-flash-1214/AREX-HAREX_H100_V1/DeepSeek-V4.1-Flash-1214-HAREX-00002-of-00005.gguf",
+    "/path/to/models/deepseek-v4.1-flash-1214/AREX-HAREX_H100_V1/DeepSeek-V4.1-Flash-1214-HAREX-00003-of-00005.gguf",
+    "/path/to/models/deepseek-v4.1-flash-1214/AREX-HAREX_H100_V1/DeepSeek-V4.1-Flash-1214-HAREX-00004-of-00005.gguf",
+    "/path/to/models/deepseek-v4.1-flash-1214/AREX-HAREX_H100_V1/DeepSeek-V4.1-Flash-1214-HAREX-00005-of-00005.gguf",
+]
+mtp_path = "/path/to/models/deepseek-v4.1-flash-1214/forge_h100_work/dspark_36e/dspark-DeepSeek-V4.1-Flash-1214-H100-36E-MXFP4.gguf"
+# mmproj_path = "/path/to/models/deepseek-v4.1-flash-1214/mmproj-BF16.gguf"
+engram_path = "/path/to/models/deepseek-v4.1-flash-1214/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file"
+expert_rank_path = "/path/to/models/deepseek-v4.1-flash-1214/AREX-HAREX_H100_V1/expert_rank.bin"
+kv_pages = 16384
+recr_slots = 1
+spec_k = 4
+spec_min_p = 0.0
+
 [[nodes]]
 id = "local-r9700-0"
 enabled = true

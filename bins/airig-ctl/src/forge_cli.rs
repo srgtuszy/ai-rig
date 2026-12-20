@@ -1,8 +1,9 @@
 use airig_forge::{
     EvalConfig, ForgeLock, ForgeRecipe, HealConfig, ModelEvalRun, ProfileMode,
-    build_eval_lock_summary, build_verified_stripped_re_pairs, discover_gguf_shards_in_dir,
-    evaluate_shard_dir, execute_carve_recipe, heal_glm5_specialist, ingest_repository_to_jsonl,
-    merge_airw_into_gguf, render_scorecard_markdown, verify_rust_snippet_standalone,
+    build_eval_lock_summary, build_verified_stripped_re_pairs, capture_dsv41_teacher_bundles,
+    discover_gguf_shards_in_dir, evaluate_shard_dir, execute_carve_recipe, heal_glm5_specialist,
+    ingest_repository_to_jsonl, merge_airw_into_gguf, render_scorecard_markdown,
+    verify_rust_snippet_standalone,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -19,8 +20,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         Some("learn") => run_learn(&args[1..]),
         Some("heal") => run_heal(&args[1..]),
         Some("eval") => run_eval(&args[1..]),
+        Some("dsv41-tap") => run_dsv41_tap(&args[1..]),
         _ => Err(
-            "Usage: airig-ctl forge <build|prune|heal|merge|ingest|verify-rust|re-factory|learn|eval> [OPTIONS]\n\
+            "Usage: airig-ctl forge <build|prune|heal|merge|ingest|verify-rust|re-factory|learn|eval|dsv41-tap> [OPTIONS]\n\
              \n\
              Subcommands:\n\
                build <Forgefile.toml> [--mode gpu|cpu] [--out-dir DIR]   Run reproducible Forgefile recipe\n\
@@ -31,7 +33,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                verify-rust --src FILE.rs [--test]                        Run deterministic rustc -Dwarnings gate\n\
                re-factory --symbol NAME --src FILE.rs --out RE.jsonl     Build stripped-ASM <-> source RE pairs\n\
                learn --repo DIR --out PACK.airw [--offline-synth]        End-to-end repo weight-encoding pipeline\n\
-               eval --base-dir DIR --forged-dir DIR [--baseline-cache F] Head-to-head KL + 4-pillar parity bench"
+               eval --base-dir DIR --forged-dir DIR [--baseline-cache F] Head-to-head KL + 6-pillar parity bench\n\
+               dsv41-tap --teacher-dir DIR --out-dir DIR [--n-seqs 64]   Capture chunked DeepSeek-V4.1 teacher taps"
                 .into(),
         ),
     }
@@ -496,6 +499,14 @@ fn run_eval(args: &[String]) -> Result<(), String> {
                 eval_cfg.task_filter = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--mtp-path" if i + 1 < args.len() => {
+                eval_cfg.mtp_override = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--no-mtp" => {
+                eval_cfg.disable_mtp = true;
+                i += 1;
+            }
             other => return Err(format!("unknown forge eval argument: {other}")),
         }
     }
@@ -579,5 +590,72 @@ fn run_eval(args: &[String]) -> Result<(), String> {
         fs::write(rp, &scorecard).map_err(|e| format!("write report {}: {e}", rp.display()))?;
         println!("forge eval: wrote scorecard -> {}", rp.display());
     }
+    Ok(())
+}
+
+fn run_dsv41_tap(args: &[String]) -> Result<(), String> {
+    let mut repo_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut teacher_dir: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut n_seqs = 64usize;
+    let mut seq_len = 512usize;
+    let mut batch_seqs = 8usize;
+    let mut top_k = 64usize;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" if i + 1 < args.len() => {
+                repo_root = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--teacher-dir" if i + 1 < args.len() => {
+                teacher_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--out-dir" if i + 1 < args.len() => {
+                out_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--n-seqs" if i + 1 < args.len() => {
+                n_seqs = args[i + 1].parse().map_err(|_| "invalid --n-seqs")?;
+                i += 2;
+            }
+            "--seq-len" if i + 1 < args.len() => {
+                seq_len = args[i + 1].parse().map_err(|_| "invalid --seq-len")?;
+                i += 2;
+            }
+            "--batch-seqs" if i + 1 < args.len() => {
+                batch_seqs = args[i + 1].parse().map_err(|_| "invalid --batch-seqs")?;
+                i += 2;
+            }
+            "--top-k" if i + 1 < args.len() => {
+                top_k = args[i + 1].parse().map_err(|_| "invalid --top-k")?;
+                i += 2;
+            }
+            other => return Err(format!("unknown forge dsv41-tap argument: {other}")),
+        }
+    }
+
+    let tdir = teacher_dir.ok_or("missing --teacher-dir")?;
+    let odir = out_dir.ok_or("missing --out-dir")?;
+    let mf = capture_dsv41_teacher_bundles(
+        &repo_root,
+        &tdir,
+        &odir,
+        n_seqs,
+        seq_len,
+        batch_seqs,
+        top_k,
+    )?;
+    println!(
+        "dsv41-tap complete: {} sequences x {} tokens ({:.1}s) | parity {}/{} Top-1 | shards={}",
+        mf.n_seqs,
+        mf.seq_len,
+        mf.capture_wall_seconds,
+        mf.parity_top1_matches,
+        mf.parity_checked,
+        mf.shards.len(),
+    );
     Ok(())
 }

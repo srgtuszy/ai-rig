@@ -110,6 +110,10 @@ pub struct EvalSummaryLock {
     pub long_ctx_passed: usize,
     #[serde(default)]
     pub long_ctx_total: usize,
+    #[serde(default)]
+    pub general_passed: usize,
+    #[serde(default)]
+    pub general_total: usize,
     pub avg_decode_tps: f64,
     pub avg_mtp_accept_pct: f64,
     pub parity_gate_passed: bool,
