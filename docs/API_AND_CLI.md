@@ -9,7 +9,7 @@ Default local bind address: `http://127.0.0.1:8091` (configured via `[gateway].l
 ### `GET /v1/status` and `GET /health`
 Non-blocking read of the latest `TelemetrySnapshot` (never locks the GPU or stalls active batches).
 
-Returns `status`, `engine`, `arch` (`deepseek41` / `qwen4exp` / `glm5-next`), `model`, `default_model`, `available_models` (with `id`, `aliases`, `loaded`), `swapping_to`, `gpu` (`total_vram_mb`, `free_vram_mb`, `dense_vram_mb`, `moe_vram_mb`, `mtp_vram_mb`, `kv_state_vram_mb`, `moe_gpu_experts`, `moe_total_experts`, `qsa_enabled`), `moe` (`hits`, `lookups`, `hit_rate`), `speculative` (`default_spec_k`, `drafts_proposed`, `drafts_accepted`, `accept_rate`), and `scheduler` (`kv_pages_used`, `kv_pages_total`, `kv_page_size`, `max_context_tokens`, `active_sessions`, `active_decode_slots`, `max_active_slots`, `max_recr_slots`, `cpu_pinned_workers`).
+Returns `status`, `engine`, `arch` (`deepseek41` / `qwen4exp` / `glm5-next`), `model`, `default_model`, `available_models` (with `id`, `aliases`, `loaded`), `swapping_to`, `gpu` (`total_vram_mb`, `free_vram_mb`, `dense_vram_mb`, `moe_vram_mb`, `mtp_vram_mb`, `kv_state_vram_mb`, `moe_gpu_experts`, `moe_total_experts`, `qsa_enabled`), `moe` (`hits`, `lookups`, `hit_rate`), `speculative` (`default_spec_k`, `drafts_proposed`, `drafts_accepted`, `accept_rate`), `vision` (`enabled`, `mmproj`, `projector_type`, `cache_hits`, `cache_misses`), and `scheduler` (`kv_pages_used`, `kv_pages_total`, `kv_page_size`, `max_context_tokens`, `active_sessions`, `active_decode_slots`, `max_active_slots`, `max_recr_slots`, `cpu_pinned_workers`).
 
 ### `GET /v1/models`
 Returns registered models and aliases from `config/nodes.toml` (plus `default`, `architect`, `worker`).
@@ -20,13 +20,19 @@ Triggers an in-place GPU model hot-swap (`EngineCmd::SwapModel`) to any model ID
 ### `GET /metrics`
 Non-blocking Prometheus text exposition (`airig_vram_*`, `airig_kv_pages_*`, `airig_active_*`, `airig_moe_*`, `airig_mtp_*`, `airig_requests_total`, `airig_tokens_generated_total`, `airig_forks_total`).
 
+### `POST /v1/files`, `GET /v1/files`, `GET /v1/files/{id}`, and `DELETE /v1/files/{id}`
+Content-addressed local attachment store (`file_<sha256>`) persisted under `${AIRIG_FILE_STORE_DIR:-~/.cache/ai-rig/files/}` (bounded by `AIRIG_FILE_STORE_MB`, default `2048 MiB`). Supports:
+- **`POST /v1/files`**: Accepts `multipart/form-data` (`file`, optional `purpose`), `application/json` (`{"filename": "...", "data": "<base64 or data: URI>", "purpose": "user_data", "mime_type": "..."}`), or raw binary uploads with `Content-Type` + optional `X-File-Name` / `X-File-Purpose` headers (up to `AIRIG_MAX_BODY_MB`, default `128 MiB`; oversized requests return `413 Payload Too Large`). Returns `{"id": "file_<sha256>", "object": "file", "bytes": N, "created_at": TS, "filename": "...", "purpose": "...", "mime_type": "..."}`.
+- **`GET /v1/files`** / **`GET /v1/files/{id}`**: List stored file metadata or retrieve one entry by ID.
+- **`DELETE /v1/files/{id}`**: Delete stored payload + metadata (`{"id": "file_...", "object": "file", "deleted": true}`).
+
 ### `POST /v1/chat/completions`
-Local HTTP/SSE chat completions endpoint supporting:
+Local HTTP/SSE chat completions endpoint supporting text and multimodal inputs (`messages[].content` string or block arrays):
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `model` | `string` | `default_model` | Registered model ID or alias (auto-hot-swaps if different from loaded model) |
-| `messages` | `array` | `[]` | Chat messages (`system`, `user`, `assistant`, `tool`; preserves `reasoning_content` for DeepSeek-V4.1 prefix hits) |
+| `messages` | `array` | `[]` | Chat messages (`system`, `developer`, `user`, `assistant`, `tool`; preserves `reasoning_content` for DeepSeek-V4.1 prefix hits). Content arrays accept OpenAI (`text`, `image_url`, `input_image`, `file`, `input_file`) and Anthropic/Pi (`image`, `document` with `base64`/`text`/`file_id`) blocks. |
 | `tools` | `array` | `[]` | Tool definitions formatted natively (`｜DSML｜` for `deepseek41`, `<tool_call>` for `qwen4exp`/`glm5-next`) |
 | `max_tokens` | `integer` | role-based | Max completion tokens (`0` = prefill-only leader priming) |
 | `temperature`, `top_k`, `top_p`, `min_p` | `number` | model defaults | Sampling parameters (`temperature = 0.0` = greedy) |
@@ -40,7 +46,13 @@ Local HTTP/SSE chat completions endpoint supporting:
 Responses include `usage` (with `prompt_tokens_details.cached_tokens`) and `airig_stats` (`prefill_ms`, `decode_ms`, `decode_tok_s`, `draft_accept_rate`, `moe_hit_rate`).
 
 ### `POST /v1/messages`
-Alternate local messages endpoint accepting `model`, `system`, `messages`, `max_tokens`, `temperature`, and streaming/non-streaming responses.
+Alternate local messages endpoint accepting `model`, `system` (string or multimodal content blocks), `messages` (text or multimodal `image` / `document` / `image_url` / `file` blocks), `max_tokens`, and `temperature`.
+
+**Multimodal Attachment Blocks** (see [`docs/MULTIMODAL.md`](MULTIMODAL.md) for ViT/M-RoPE details):
+- **Images & SVG**: `PNG`, `JPEG` (EXIF auto-orient), `WebP`, `GIF`, `BMP`, `TIFF`, and `SVG` via `data:` URI, base64 (`source.data` / `data`), or uploaded `file_<sha256>` (`file_id` / `url`).
+- **PDFs**: `{"type": "file", "file": {"file_id": "file_...", "filename": "paper.pdf", "pages": "1-8,12", "pdf_mode": "hybrid", "max_visual_pages": 16}}` (`pdf_mode`: `hybrid` [default], `vision`, or `text`).
+- **Documents & Spreadsheets**: `.docx`, `.pptx`, `.odt`, `.odp`, `.epub` (extracts structured text/tables **and inline embedded images**), `.xlsx`, `.xls`, `.ods`, `.csv`, `.tsv`, `.html`, `.rtf`, `.md`, and plain text/code.
+- **SSRF Guard**: Remote `http(s)://` media URLs are rejected; `file://` URLs require `AIRIG_ALLOW_LOCAL_FILE_URLS=1`. Use `data:` URIs or `POST /v1/files`.
 
 ### `POST /v1/swarm/fork` and `POST /v1/swarm/release`
 - **`fork`**: `{"parent_session_id": "...", "child_session_id": "..."}` → returns `child_session_id`, `fork_latency_us`, and `inherited_tokens`.
@@ -63,6 +75,8 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 | `--model <ID_OR_ALIAS>` | `default_model` | Select which `[[models]]` entry loads on startup |
 | `--shard <PATH>` | from model entry / auto-discover | Explicit GGUF shard path(s) (repeatable) |
 | `--mtp <PATH>` | from model entry | MTP / `DSpark` draft sidecar GGUF path |
+| `--mmproj <PATH>` | auto-discovered | Explicit multimodal `clip` projector GGUF path (overrides `AIRIG_MMPROJ_PATH`) |
+| `--no-mmproj` | enabled | Disable multimodal vision projector discovery/loading |
 | `--engram <PATH>` | from model entry | DeepSeek-V4.1 `MXFP8` Engram lookup file |
 | `--expert-ranks <PATH>` | from model entry | Calibrated `AREX` hot-expert rank table |
 | `--adapter <PATH>` | `None` | Optional LoRA adapter path |
@@ -75,7 +89,8 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 | `--calibrate-experts <OUT>` | `None` | Run built-in calibration corpus, write `AREX` ranks to `<OUT>`, and exit |
 
 **Environment Variables**:
-- `AIRIG_DATA_DIR`, `AIRIG_MODEL_SHARDS`, `AIRIG_MTP_PATH`, `AIRIG_DSPARK_PATH`, `AIRIG_ENGRAM_PATH`, `AIRIG_EXPERT_RANK_PATH`, `AIRIG_DSV41_DIR`: Shard/sidecar discovery overrides.
+- `AIRIG_DATA_DIR`, `AIRIG_MODEL_SHARDS`, `AIRIG_MTP_PATH`, `AIRIG_MMPROJ_PATH`, `AIRIG_DISABLE_VISION`, `AIRIG_DSPARK_PATH`, `AIRIG_ENGRAM_PATH`, `AIRIG_EXPERT_RANK_PATH`, `AIRIG_DSV41_DIR`: Shard/sidecar/`mmproj` discovery overrides.
+- `AIRIG_VISION_LRU_MB`, `AIRIG_FILE_STORE_DIR`, `AIRIG_FILE_STORE_MB`, `AIRIG_MAX_BODY_MB`, `AIRIG_MAX_PDF_VISUAL_PAGES`, `AIRIG_ALLOW_LOCAL_FILE_URLS`: Host BF16 vision embedding LRU size (`64` MiB), local `/v1/files` dir (`~/.cache/ai-rig/files`) & cap (`2048` MiB), HTTP upload cap (`128` MiB), default PDF visual page cap (`16`), and opt-in `file://` URL reads (`1`).
 - `AIRIG_CACHE_DIR`: Base cache dir (default `~/.cache/ai-rig`) storing `sessions/*.airs`, `dsv41_cold_v1_*.{bin,idx}`, and `dsv41_radix_kv_v1/*.{rkv,swa}`.
 - `AIRIG_RADIX_KV_DIR`: Override DeepSeek-V4.1 persistent NVMe Radix KV directory.
 - `AIRIG_DISK_CACHE_MB`: `.airs` LRU cap in MiB (default `16384`; `0` disables).
@@ -88,9 +103,11 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 
 ### `airig-ctl` (`bins/airig-ctl`)
 ```bash
-./target/release/airig-ctl [--addr 127.0.0.1:8091] <status|models|chat|fork|release|bench|repack-glm5>
+./target/release/airig-ctl [--addr 127.0.0.1:8091] <status|models|upload|chat|fork|release|bench|repack-glm5>
 ```
-- `status`, `models`, `chat <PROMPT...>`, `fork <PARENT> <CHILD>`, `release <--all | SESSION_ID>`, `repack-glm5`, and `bench` (5-phase gated benchmark verifying placement, prefill, solo MTP decode, `SchemaDfa` JSON, `4×` CoW forks, 4-agent barrier swarm, SSE chunks, and zero-leak cleanup).
+- `status`, `models`, `fork <PARENT> <CHILD>`, `release <--all | SESSION_ID>`, `repack-glm5`, and `bench` (5-phase gated benchmark verifying placement, prefill, solo MTP decode, `SchemaDfa` JSON, `4×` CoW forks, 4-agent barrier swarm, SSE chunks, and zero-leak cleanup).
+- `upload <FILE>`: Uploads a binary file to `POST /v1/files` (auto-detecting MIME from extension) and prints the `file_<sha256>` JSON receipt.
+- `chat [--image IMG] [--file DOC] [--pages RANGE] [--pdf-mode hybrid|vision|text] [--max-tokens N] <PROMPT...>`: Sends text or multimodal queries (`< 1 MiB` images inline via `data:` URI; `>= 1 MiB` images & `--file` documents uploaded once via `POST /v1/files`).
 
 ### `airig-dsv41-quant` (`crates/airig-gguf/src/bin/airig-dsv41-quant.rs`) & `scripts/fetch_and_pack_dsv41_path1.sh`
 Offline DeepSeek-V4.1 tiered repacker, Path 1 / Option A streaming quantizer, and `AREX` tool:

@@ -53,7 +53,7 @@ Recalibrate on a model via `airig-serve --calibrate-experts <OUT>`, or blend/per
 | `qwen3.8-flash-next-abliterated-iq3_s` | `qwen3.8-flash-next`, `qwen3.8` | `8192` | `5` | `4` | `131K` |
 | `huihui-glm-5.3-flash-abliterated-iq2` | `glm-5.3-flash`, `glm5` | `8192` | `5` | `4` | `131K` |
 
-Optional secondary/remote `[[nodes]]` entries in `config/nodes.toml` are disabled by default (`enabled = false`).
+Optional secondary/remote `[[nodes]]` entries in `config/nodes.toml` are disabled by default (`enabled = false`). Add optional `mmproj_path = "/path/to/mmproj-BF16.gguf"` to any `[[models]]` block (or let `discover_mmproj_for_shards` auto-detect a matching `mmproj*.gguf` in the shard directory).
 
 ---
 
@@ -62,8 +62,9 @@ Optional secondary/remote `[[nodes]]` entries in `config/nodes.toml` are disable
 | Cache Path | Contents | Lifecycle |
 | :--- | :--- | :--- |
 | `~/.cache/ai-rig/dsv41_cold_v1_*_s0.bin` + `.idx` & `/var/tmp/ai-rig-1000/..._s1.bin` (`86.5 GiB` on `IQ2_TIERED`; `217.6 GiB` on `MXFP4_Q8_DENSE`) | 4K-aligned `5:1` dual-NVMe cold-expert sidecar (`rank >= hot_skip_ranks`) | Auto-built once from read-only GGUF shards; zero-bounce Linux `io_uring` (`IORING_SETUP_COOP_TASKRUN`) 1 MiB SQE `O_DIRECT` reads |
-| `~/.cache/ai-rig/dsv41_radix_kv_v1/*.{rkv,swa}` | Persistent `128`-token content-addressed DeepSeek-V4.1 Radix KV blocks | Survives server restarts (`1.55 s` `16.5K` TTFT); override via `AIRIG_RADIX_KV_DIR` |
-| `~/.cache/ai-rig/sessions/g_<geom>/*.airs` | Atomic `AIRS` v1/v2 session & `__syscache__` snapshots | Bounded by `AIRIG_DISK_CACHE_MB` (default `16384` MiB; `0` disables); `release --all` retains `__syscache__` |
+| `~/.cache/ai-rig/dsv41_radix_kv_v1/*.{rkv,swa}` | Persistent `128`-token content-addressed DeepSeek-V4.1 Radix KV blocks (incorporates overlapping `MediaSpanMeta` hashes) | Survives server restarts (`1.55 s` `16.5K` TTFT); override via `AIRIG_RADIX_KV_DIR` |
+| `~/.cache/ai-rig/sessions/g_<geom>/*.airs` | Atomic `AIRS` v1/v2 session & `__syscache__` snapshots (with optional `AIRSMM01` multimodal trailer) | Bounded by `AIRIG_DISK_CACHE_MB` (default `16384` MiB; `0` disables); `release --all` retains `__syscache__` |
+| `~/.cache/ai-rig/files/file_<sha256>.{bin,json}` | Content-addressed local `/v1/files` attachment uploads (images, PDFs, Office documents) | Bounded by `AIRIG_FILE_STORE_MB` (default `2048` MiB); override via `AIRIG_FILE_STORE_DIR` |
 
 ---
 

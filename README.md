@@ -4,9 +4,9 @@
 
 # ai-rig
 
-**Run frontier Mixture-of-Experts models — up to 748B parameters — fast on a single AMD workstation.**
+**Run frontier Mixture-of-Experts models — up to 748B parameters, with native vision & document understanding — fast on a single AMD workstation.**
 
-A from-scratch LLM inference engine and multi-agent API server written in pure Rust, raw AMD RDNA4 (`gfx1201`) HIP/WMMA kernels, and Zen 4 AVX-512 SIMD. Zero `llama.cpp`. Zero Python in the hot path.
+A from-scratch multimodal LLM inference engine and multi-agent API server written in pure Rust, raw AMD RDNA4 (`gfx1201`) HIP/WMMA kernels, and Zen 4 AVX-512 SIMD. Zero `llama.cpp`. Zero Python in the hot path.
 
 <p>
   <a href="#what-is-ai-rig">Overview</a> &bull;
@@ -39,6 +39,7 @@ Still, general-purpose local runtimes struggle on a single **32 GB GPU + 64 GB R
 - **Warm experts** stay pinned in **DDR5 RAM** and run on **7 dedicated Zen 4 AVX-512 cores** in parallel with the GPU.
 - **Cold experts** stream straight from **dual PCIe 4.0 NVMe SSDs** using zero-bounce `O_DIRECT` reads — without evicting warm RAM.
 - **Shared conversation prefixes** persist on NVMe across server restarts and fork across coding agents in **< 0.5 ms**.
+- **Native Multimodal & Document Understanding** streams `mmproj-*.gguf` vision towers (`DeepSeek-V4.1-Flash-1214` `deepseek41v` & `Qwen4`/`Qwen3.8` `qwen3vl_merger`) through dormant prefill scratch with **0 B permanent VRAM cost**, paired with pure-Rust raster/EXIF/SVG, hybrid `hayro`+`lopdf` PDF, and Office (`.docx`/`.pptx`/`.xlsx`/`.odt`/`.epub`) ingestion (`POST /v1/files`, `/v1/chat/completions`, `/v1/messages`, and `airig-ctl chat --image/--file`).
 
 On top of the engine sits a **local HTTP/SSE server** (`airig-serve`, bound to `127.0.0.1:8091`) with streaming tool calling, reasoning budgets, JSON schema-constrained output, hot model swapping, and multi-agent batching.
 
@@ -50,6 +51,7 @@ On top of the engine sits a **local HTTP/SSE server** (`airig-serve`, bound to `
 | **`Q8_0`-trunk `748B` (`H-AREX` MoE)** | **`22.98–28.98 tok/s`** (`27.1` warm smoke, `20.5` `<think>` Rust, `100% Q8_0` attention+shared-expert trunk + `15,360` MoE experts, **`3.51–3.84` PPL**) |
 | **Context window** | Up to **`256K` All-VRAM** / **`1M` Pinned-UVA** (persistent NVMe Radix KV cache) |
 | **Agent session fork latency** | **`259–640 µs`** Copy-on-Write (KV + recurrent state) |
+| **Multimodal & Document I/O** | **Images, SVG, Hybrid PDF, DOCX/PPTX/XLSX** (`0 B` permanent VRAM `mmproj` + Pure-Rust `airig-media`) |
 
 ---
 
@@ -109,12 +111,12 @@ DeepSeek-V4.1-Flash-1214 is a **748B sparse MoE** (`40` layers × `384` routed e
 
 `airig-serve` automatically detects the model architecture from each GGUF file's `general.architecture` metadata and can hot-swap models in place over HTTP.
 
-| Architecture | Tested Model | Footprint | Context | Best For |
-| :--- | :--- | :--- | :--- | :--- |
-| **`qwen4exp`** | `Qwen4-35B-A3B` (`UD-Q5_K_XL`) | `40.2 GiB` | `229K` | Ultra-fast daily coding & 4-agent swarms (`140–221 tok/s`) |
-| **`qwen4exp`** | `Qwen3.8-Flash-Next` (`IQ3_S` + PLE) | `78.1 GiB` | `131K` | High-speed large MoE with persistent `.airs` prefixes (`72.6 tok/s`) |
-| **`deepseek41`** | `DeepSeek-V4.1-Flash-1214` (`H-AREX` `Q8_0`-Trunk MoE / `AREX-IQ2_TIERED`) | `142.4–277.5 GiB` + Engram | `256K` / `1M` | Frontier `748B` sparse MoE (`23.0–29.9 tok/s`), `｜DSML｜` tools & huge context |
-| **`glm5-next`** | `GLM-5.3-Flash` (repacked `IQ2`) | `89.1 GiB` | `131K` | Sparse MLA + Kimi Delta Attention (KDA) |
+| Architecture | Tested Model | Footprint | Context | Multimodal (`mmproj`) | Best For |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`qwen4exp`** | `Qwen4-35B-A3B` (`UD-Q5_K_XL`) | `40.2 GiB` | `229K` | `qwen3vl_merger` (`2048`d) | Ultra-fast daily coding & 4-agent swarms (`140–221 tok/s`) |
+| **`qwen4exp`** | `Qwen3.8-Flash-Next` (`IQ3_S` + PLE) | `78.1 GiB` | `131K` | `qwen3vl_merger` (`2560`d) | High-speed large MoE with persistent `.airs` prefixes (`72.6 tok/s`) |
+| **`deepseek41`** | `DeepSeek-V4.1-Flash-1214` (`H-AREX` `Q8_0`-Trunk MoE / `AREX-IQ2_TIERED`) | `142.4–277.5 GiB` + Engram | `256K` / `1M` | **`deepseek41v` (`927 MiB` BF16, `5120`d)** | Frontier `748B` sparse MoE (`23.0–29.9 tok/s`), `｜DSML｜` tools, vision & huge context |
+| **`glm5-next`** | `GLM-5.3-Flash` (repacked `IQ2`) | `89.1 GiB` | `131K` | Text / docs | Sparse MLA + Kimi Delta Attention (KDA) |
 
 ---
 
@@ -133,6 +135,7 @@ Instead of wrapping an existing C++ engine, `ai-rig` combines five custom system
 3. **Dual-Engine cIOD PCIe Split-Join + Zen 4 AVX-512 + `io_uring` Dual-NVMe `O_DIRECT`** — Splits ready misses across cIOD PCIe x16 (`h2d_stream` up to 6-expert bank-planar `gate+up` vs `down` split-join from the `1,440`-slot / `12.79 GiB` zero-copy GTT tail cache) and 7 pinned Zen 4 cores (`vpshufb`/`vpermb` + `vpdpbusd` `P=1..=5`), overlapped with 1 MiB SQE `io_uring` (`IORING_SETUP_COOP_TASKRUN`) zero-bounce `O_DIRECT` reads across two NVMe drives.
 4. **Offload-Aware Speculative Draft Pruning (`OASD-5` on `MTP` / `DSpark`)** — Zero-SDMA `head_argmax_512` Top-1 softmax confidence prunes doomed low-confidence tail drafts before they pull cold NVMe I/O while unlocking `DSpark`'s free 5th block-diffusion slot (`d_5`) on high-confidence steps, delivering `23.0–29.9 tok/s` with 100% exact greedy parity.
 5. **Persistent Radix KV & Sub-Millisecond Forks** — Repeated prompts and system tool schemas are content-hashed in `128`-token blocks on NVMe (`.rkv`/`.swa` and `.airs`), surviving restarts so multi-turn chats skip expensive re-prefills. Forking an agent session only refcounts KV pages and clones the small recurrent state (`259–296 µs`).
+6. **Zero-Permanent-VRAM Vision (`mmproj`) & Pure-Rust Document Pipeline** — `StreamedVisionEncoder` streams `deepseek41v` (`DeepSeek-V4.1-Flash-1214`) and `qwen3vl_merger` (`Qwen4`/`Qwen3.8`) ViT layers from read-only `mmap` directly into dormant prefill scratch pools using isolated RDNA4 WMMA vision & 3D M-RoPE kernels (`0.0%` baseline HSACO drift, `64 MiB` host BF16 LRU, `MADV_DONTNEED` on `>= 100 GiB` packs), paired with off-`PinnedPool` Pure-Rust decoding for images, SVGs, hybrid PDFs, and Office documents (`docs/MULTIMODAL.md`).
 
 ```mermaid
 flowchart LR
@@ -146,7 +149,7 @@ flowchart LR
 
 ### Hardware Target & When *Not* to Use `ai-rig`
 - **Built for:** Linux with **AMD RDNA4 (`gfx1201`: Radeon AI PRO R9700 32 GiB, RX 9070 / 9070 XT 16 GiB)**, ROCm `7.x`, and an x86_64 CPU with AVX-512 (AVX2 fallback included).
-- **Use something else if:** you need CUDA, Metal, Vulkan, Windows/macOS support, vision `mmproj` pipelines, or arbitrary Hugging Face architectures. For broad portability, [`llama.cpp`](https://github.com/ggml-org/llama.cpp), [`vLLM`](https://github.com/vllm-project/vllm), [`SGLang`](https://github.com/sgl-project/sglang), and [`mistral.rs`](https://github.com/EricLBuehler/mistral.rs) are better choices.
+- **Use something else if:** you need CUDA, Metal, Vulkan, Windows/macOS support, or arbitrary Hugging Face architectures outside `deepseek41`, `qwen4exp`, and `glm5-next`. For broad cross-vendor portability, [`llama.cpp`](https://github.com/ggml-org/llama.cpp), [`vLLM`](https://github.com/vllm-project/vllm), [`SGLang`](https://github.com/sgl-project/sglang), and [`mistral.rs`](https://github.com/EricLBuehler/mistral.rs) are better choices.
 
 ---
 
@@ -167,7 +170,7 @@ export LD_LIBRARY_PATH="$ROCM_PATH/lib:${LD_LIBRARY_PATH:-}"
 cargo build --release --workspace
 
 # Fast unit/config tests (GPU-free crates)
-cargo test --release -p airig-gguf -p airig-cpu -p airig-grammar -p airig-router -- --nocapture
+cargo test --release -p airig-media -p airig-gguf -p airig-cpu -p airig-grammar -p airig-router -- --nocapture
 
 # GPU kernel, scheduler, and live model smoke tests (requires gfx1201 GPU + weights)
 cargo test --release -p airig-hip -p airig-scheduler -p airig-models -- --nocapture
@@ -190,6 +193,8 @@ In another terminal:
 ./target/release/airig-ctl status
 ./target/release/airig-ctl models
 ./target/release/airig-ctl chat "Implement a lock-free SPSC ring buffer in Rust."
+./target/release/airig-ctl chat --image diagram.png "Explain the architecture in this diagram."
+./target/release/airig-ctl chat --file paper.pdf --pages 1-6 --pdf-mode hybrid "Summarize key tables."
 ./target/release/airig-ctl bench
 
 # Or local HTTP / SSE
@@ -218,13 +223,14 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 | :--- | :--- |
 | `bins/airig-serve/` | Local HTTP + SSE inference server (`127.0.0.1:8091`) |
 | `bins/airig-ctl/` | Zero-dependency CLI client, 5-phase benchmark, and shard repacker |
-| `crates/airig-gguf/` | Zero-copy mmap GGUF v3 loader, tokenizers, and `airig-dsv41-quant` tiered repacker |
+| `crates/airig-gguf/` | Zero-copy mmap GGUF v3 loader, `mmproj` discovery/metadata, tokenizers, and `airig-dsv41-quant` tiered repacker |
+| `crates/airig-media/` | Pure-Rust image/EXIF, `resvg` SVG, hybrid `hayro`+`lopdf` PDF, Office (`.docx`/`.pptx`/`.xlsx`/`.odt`/`.epub`) & `mmproj` preprocessors |
 | `crates/airig-cpu/` | Zero-stall Zen 4 AVX-512 VBMI/VNNI/BMI2 kernels, `PinnedPool`, PLE/Engram, `AREX` ranks |
-| `crates/airig-hip/` | Raw `libamdhip64` FFI + `gfx1201` HIP/WMMA kernels (`ScreenedLmHead`, FP8 FA/MLA, mHC) |
+| `crates/airig-hip/` | Raw `libamdhip64` FFI + `gfx1201` HIP/WMMA kernels (`ScreenedLmHead`, FP8 FA/MLA, mHC, isolated `gfx1201_vision.hiph`) |
 | `crates/airig-grammar/` | Byte-level JSON Schema → DFA compiler & cached vocab bitmask |
-| `crates/airig-scheduler/` | Paged FP8 GQA/MLA KV pools, CoW forks, and `.airs` NVMe swap |
-| `crates/airig-models/` | `DeepSeekV41Engine`, `Qwen4ExpEngine` + `MtpDraftEngine`, `Glm5NextEngine` + `GlmMtpEngine` |
-| `crates/airig-router/` | Dedicated GPU worker, continuous batching, DSML/Qwen/GLM chat & stream parsers, trajectory SSE API |
+| `crates/airig-scheduler/` | Paged FP8 GQA/MLA KV pools, 3D M-RoPE/media spans, CoW forks, and `.airs` (`AIRSMM01`) NVMe swap |
+| `crates/airig-models/` | `DeepSeekV41Engine`, `Qwen4ExpEngine` + `MtpDraftEngine`, `Glm5NextEngine` + `GlmMtpEngine`, `StreamedVisionEncoder` |
+| `crates/airig-router/` | Dedicated GPU worker, `/v1/files`, multimodal ingestion, coalescing batcher, `｜DSML｜`/Qwen/GLM parsers, trajectory SSE API |
 | `crates/airig-trace/` | Unified-clock 6-lane trajectory profiler, `SOL%` analyzer, 9-class bottleneck detector, Perfetto exporter |
 | `crates/airig-forge/` | MoE surgery, exact-FP8 healing, and GGUF quantization tooling |
 | `autopilot/` | Always-on `:8092` Control Plane, Pi SDK 3-phase self-improving loop, HSACO/code intelligence, Model Scout |
@@ -239,7 +245,8 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 | :--- | :--- |
 | [DESIGN.md](DESIGN.md) | Deep architecture notes, VRAM budgets, hybrid MoE regimes, and scheduler design |
 | [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) | End-to-end walkthrough of prefill, batched decode, speculative rollback, and SSE |
-| [docs/API_AND_CLI.md](docs/API_AND_CLI.md) | Every HTTP endpoint, server flag, CLI subcommand, and model repacker option |
+| [docs/MULTIMODAL.md](docs/MULTIMODAL.md) | Pure-Rust image/PDF/Office ingestion, `mmproj` (`deepseek41v` & `qwen3vl_merger`), 3D M-RoPE, and `0 B` VRAM ViT architecture |
+| [docs/API_AND_CLI.md](docs/API_AND_CLI.md) | Every HTTP endpoint (`/v1/files`, `/v1/chat/completions`, `/v1/messages`), server flag, CLI subcommand, and repacker option |
 | [docs/OPERATIONS_AND_TUNING.md](docs/OPERATIONS_AND_TUNING.md) | Kernel tuning, `AREX` calibration, `nodes.toml`, and `rocprofv3` |
 | [docs/SELF_IMPROVING_LOOP.md](docs/SELF_IMPROVING_LOOP.md) | 6-lane trajectory profiler, `:8092` dashboard, sandboxed Pi SDK nightly loop & quant gates |
 | [FEATURE_CHECKLIST.md](FEATURE_CHECKLIST.md) | What is verified vs. experimental vs. planned |

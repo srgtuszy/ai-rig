@@ -1,6 +1,6 @@
 # AI-Rig Architecture & System Design (`DESIGN.md`)
 
-AI-Rig is a vertically integrated pure-Rust + raw AMD RDNA4 (`gfx1201`) HIP/WMMA + Zen 4 AVX-512 inference runtime and local HTTP/SSE multi-agent gateway (`v0.1.0`, MIT License). It is built to run frontier sparse Mixture-of-Experts (MoE) models — from **`100%`-VRAM `Qwen4-35B-A3B`** (`140.6 tok/s` solo, `220.6 agg tok/s` 4-agent swarm) up to **`748B` `DeepSeek-V4.1-Flash-1214`** (**`29.9 tok/s` warm / `23.9 tok/s` cold** on `AREX-IQ2_TIERED`, **`23.0–29.0 tok/s`** on `100% Q8_0`-dense **`H-AREX`** Dual-Bank with `3.51–3.84` held-out PPL, `3.13` PPL on uniform `277.5 GiB` `AREX-MXFP4_Q8_DENSE`, `332 tok/s` cold Mega-Slab prefill, `256K` All-VRAM / `1M` Pinned-UVA) — on a single **32 GiB R9700 GPU + 64 GiB DDR5-6000 host + dual PCIe 4.0 NVMe**.
+AI-Rig is a vertically integrated pure-Rust + raw AMD RDNA4 (`gfx1201`) HIP/WMMA + Zen 4 AVX-512 multimodal inference runtime and local HTTP/SSE multi-agent gateway (`v0.1.0`, MIT License). It is built to run frontier sparse Mixture-of-Experts (MoE) models — from **`100%`-VRAM `Qwen4-35B-A3B`** (`140.6 tok/s` solo, `220.6 agg tok/s` 4-agent swarm) up to **`748B` `DeepSeek-V4.1-Flash-1214`** (**`29.9 tok/s` warm / `23.9 tok/s` cold** on `AREX-IQ2_TIERED`, **`23.0–29.0 tok/s`** on `100% Q8_0`-dense **`H-AREX`** Dual-Bank with `3.51–3.84` held-out PPL, `3.13` PPL on uniform `277.5 GiB` `AREX-MXFP4_Q8_DENSE`, `332 tok/s` cold Mega-Slab prefill, `256K` All-VRAM / `1M` Pinned-UVA) alongside zero-permanent-VRAM `mmproj` vision & Pure-Rust PDF/Office ingestion — on a single **32 GiB R9700 GPU + 64 GiB DDR5-6000 host + dual PCIe 4.0 NVMe**.
 
 ---
 
@@ -11,39 +11,43 @@ flowchart TD
     Clients["Local Clients / Pi Coding Agent / airig-ctl"]
 
     subgraph Gateway["crates/airig-router (Tokio Multi-Thread HTTP/1.1 + SSE on 127.0.0.1:8091)"]
-        HTTP["Async HTTP + SSE Handlers\n/v1/chat/completions · /v1/messages\n/v1/swarm/fork · /v1/swarm/release · /v1/models/load"]
+        HTTP["Async HTTP + SSE Handlers\n/v1/chat/completions · /v1/messages · /v1/files\n/v1/swarm/fork · /v1/swarm/release · /v1/models/load"]
+        Media["media_router + airig-media\nPure-Rust Image/SVG · Hybrid hayro/lopdf PDF · Office XML"]
         Parsers["Model-Specific Templates & Parsers\ndsv41_chat (｜DSML｜) · qwen_chat · glm_chat"]
         Telem["Lock-Free Read Telemetry\n/v1/status · /health · /metrics\n(Arc<RwLock<TelemetrySnapshot>>)"]
     end
 
     subgraph Worker["Dedicated OS Thread: airig-engine-worker (HIP-Bound Once)"]
-        Sched["Continuous Batch Loop (MAX_ACTIVE_SLOTS = 4)\n5 ms Coalesce · Hot Swap · Adaptive spec_k · LRU/Disk Swap"]
+        Sched["Continuous Batch Loop (MAX_ACTIVE_SLOTS = 4)\n5 ms Coalesce · Interleaved ViT · Hot Swap · Adaptive spec_k"]
     end
 
     subgraph Engine["crates/airig-models (EngineBackend Dispatch)"]
         DSV41["DeepSeekV41Engine (40L, 15,360 Experts)\nMLA+SWA+Indexer · 32K BF16 Mega-Slab · DSpark · Engram"]
-        Qwen["Qwen4ExpEngine (Qwen4-35B-A3B / Qwen3.8)\nGDN + GQA DKQ=256 + PLE + MtpDraftEngine"]
+        Qwen["Qwen4ExpEngine (Qwen4-35B-A3B / Qwen3.8)\nGDN + GQA DKQ=256 + 3D M-RoPE + PLE + MtpDraftEngine"]
         GLM["Glm5NextEngine (glm5-next)\nSinkhorn mHC + KDA + MLA/KPool + GlmMtpEngine"]
+        Vis["StreamedVisionEncoder (0 B Permanent VRAM)\ndeepseek41v & qwen3vl_merger + 64 MiB BF16 LRU"]
         Head["ScreenedLmHead (2-bit iu8 WMMA + Top-512 Rescore)"]
     end
 
     subgraph Core["Low-Level Crates"]
-        Pool["airig-scheduler\nPaged FP8 GQA/MLA KV + CoW Forks + .airs Swap"]
+        Pool["airig-scheduler\nPaged FP8 GQA/MLA KV · 3D M-RoPE · CoW Forks · .airs (AIRSMM01)"]
         Radix["Persistent NVMe Radix KV Store\n~/.cache/ai-rig/dsv41_radix_kv_v1/*.{rkv,swa}"]
         Gram["airig-grammar\nSchemaDfa Byte-Level Logit Bitmask"]
-        HIP["airig-hip\nlibamdhip64 FFI + gfx1201_ops.hsaco (WMMA, FP8, mHC)"]
+        HIP["airig-hip\nlibamdhip64 FFI + gfx1201_ops.hsaco (WMMA, FP8, mHC, vision.hiph)"]
         CPU["airig-cpu\nZero-Stall Zen 4 AVX-512 VBMI/VNNI + Dual-NVMe O_DIRECT + Engram/PLE"]
-        GGUF["airig-gguf\nZero-Copy Multi-Shard mmap GGUF v3 + airig-dsv41-quant"]
+        GGUF["airig-gguf\nZero-Copy Multi-Shard mmap GGUF v3 + mmproj + airig-dsv41-quant"]
     end
 
     Clients --> HTTP
     Clients --> Telem
-    HTTP --> Parsers
+    HTTP --> Media --> Parsers
     Parsers -->|"mpsc::Sender<EngineCmd>"| Sched
     Sched -->|"Refresh"| Telem
     Sched --> DSV41
     Sched --> Qwen
     Sched --> GLM
+    DSV41 --> Vis
+    Qwen --> Vis
     DSV41 --> Head
     Qwen --> Head
     DSV41 --> Radix
@@ -80,6 +84,9 @@ flowchart TD
 - **`Qwen4-35B-A3B` (`UD-Q5_K_XL`, `40.2 GiB`)**: `40/40` layers, **`10,240 / 10,240` GPU experts**, embedded MTP (`680 MiB`), `ScreenedLmHead`, `14,336` FP8 + QSA KV pages (`229,376` tok), `recr_slots = 8`, `810 MiB` free VRAM → **`140.63 tok/s` solo**, **`220.59 agg tok/s` 4-agent swarm**, **`2,496.0 tok/s` prefill**, **`258.5 µs` avg CoW fork**.
 - **`Qwen3.8-Flash-Next` (`IQ3_S`, `~84 GB` 2-shard + `947 MiB` `mtp-q2_0.gguf`)**: `48/48` layers (`11,628–11,915 / 24,576` GPU experts at `8,192` KV pages, `524–530 MiB` free VRAM), `5` GDN/Conv1d/PLE slots, 3-regime hybrid MoE (`ColdMoeGpu` + 3-thread SMT packer on CPUs `14, 15` + 7-core AVX-512 on Cores `1..=7`) → **`72.61 tok/s` solo**, **`114.01 agg tok/s` swarm**, **`1,408–1,475 tok/s` prefill**, **`398 ms` `.airs` cold-restart `6.7K` TTFT**.
 
+- **DeepSeek-V4.1 `H-AREX` Dual-Bank `Q8_0` Dense / `AREX-IQ2_TIERED` / `AREX-MXFP4_Q8_DENSE`** (`748B`): Includes native `deepseek41v` `mmproj-BF16.gguf` support (`927 MiB`, `32`-layer RMSNorm+SwiGLU ViT, `3×3` `F.unfold`, ERF-GELU aligner, `[img_start, (row..., image_newline)*H, img_end]` sentinels, `DSV41_ENGRAM_DEAD (-1)` placeholder suppression on `<｜deepseek_image｜>`, and content-hashed Radix `.rkv`/`.swa` prefix keys).
+- **`qwen4exp`** (`Qwen4-35B-A3B` / `Qwen3.8-Flash-Next`): Includes `qwen3vl_merger` support (`27`-layer LayerNorm+GELU ViT, dual-frame still Conv3D sum, bilinear `ALIGN_CORNERS` positional embedding, `2×2` merger, 3D Interleaved M-RoPE on GQA/MTP with 1D KV-slot isolation for `qsa_prep_iq_rope`, and optional `AIRSMM01` `.airs` trailers). See [`docs/MULTIMODAL.md`](docs/MULTIMODAL.md).
+
 ### 2.3 `glm5-next` — `GLM-5.3-Flash` (`320B / 18B` Active)
 - Auto-dispatched via `EngineBackend` on `general.architecture = "glm5-next"`, using Sinkhorn-20 mHC, BF16 Kimi Delta Attention (KDA), NoPE FP8 MLA + causal `KPool` indexer (`mla_kv.rs`), `AIRS` v2 NVMe swap, and `glm_chat.rs`. Repacked offline via `airig-ctl repack-glm5`.
 
@@ -87,7 +94,8 @@ flowchart TD
 
 ## 3. Custom RDNA4 (`gfx1201`) & Zen 4 AVX-512 Kernels
 
-### 3.1 RDNA4 HIP/WMMA (`crates/airig-hip/kernels/gfx1201_ops.hip`)
+### 3.1 RDNA4 HIP/WMMA (`crates/airig-hip/kernels/gfx1201_ops.hip` + `gfx1201_vision.hiph`)
+- **Isolated Vision & 3D M-RoPE Kernels (`gfx1201_vision.hiph`)**: 9 zero-spill RDNA4 kernels (`vision_patch_linear_f32`, `vision_add_bias_f32`, `vision_gelu_f32`, `vision_qwen3_pos_embd_add_f32`, `vision_qkv_split_rope2d_f32`, Wave32 BF16 WMMA `vision_full_attn_wmma_gfx12` at `5,888 B` LDS / `87` VGPRs, `vision_unfold_pad_f32`, `vision_dsv41_frame_tokens_f32`, and `qkv_prep_mrope3d_kv_fp8_f32`) with verified **0.0% baseline drift across all 227 LLM kernels**.
 - **2-Bit Lloyd-Max `iu8` WMMA `ScreenedLmHead`**: `pack_w2bit_quant_gfx12`, `quant_q8_1_screen_f32`, `head_screen_2bit_wmma_gfx12` (`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12`), `head_pick_top4x128_f32` (128 WG Top-512), and `head_rescore_rows_f32` — cuts LM head latency/VRAM dramatically across `Qwen4-35B-A3B` and `DeepSeek-V4.1`.
 - **19-Type Quantized GEMM/WMMA, 4-Bit `IU8` WMMA MoE & Bucketed MoE**: On-the-fly register/LDS dequant for `F32..Q2_0` (including `IQ*` and `MXFP4`/`MXFP8`), native RDNA4 `iu8` WMMA (`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12`) for 4-bit `MXFP4`/`IQ4_XS` `gate+up` and clamped `MXFP4` `down` (`rel_l2 = 3.43e-4`), `IQ4_XS` bucketed/WMMA `down`, and static LDS capped at `<= 16,384 B` (4 WG/WGP) in `moe_wmma_down_q_impl` with XOR-swizzled `out[64][64]`.
 - **DeepSeek-V4.1 FP8 MLA/Indexer, Zero-SDMA Dual-Write & Fused Top-K/Buckets**: `dsv41_compressor_pool_r2_fp8_f32`, `dsv41_store_kv_fp8`, `dsv41_indexer_score_fp8_f32`, `dsv41_mla_attn_512_fp8_f32` (using single-element `__builtin_amdgcn_cvt_f32_fp8`, avoiding `SWDEV-532959`), `dsv41_hc_apply_pre_f32` VGPR->VRAM+GTT dual-write (eliminating 40 ROCm SDMA DtoH calls/step), 1-block 8-warp fused `moe_topk_sqrtsoftplus_buckets_pack_f32` (`6,212 B` LDS), `nt > 256` ring guard in `dsv41_store_kv_fp16`, and 512-element bitonic sort in `dsv41_radix_topk_i32`.
@@ -110,7 +118,7 @@ flowchart TD
 
 ## 5. Local Router & Pi Coding Agent Integration
 
-- **Dedicated Engine Thread (`crates/airig-router/src/server.rs`)**: `EngineBackend` lives exclusively on `"airig-engine-worker"` (`5 ms` arrival coalescing, `MAX_ACTIVE_SLOTS = 4`, model hot-swap via `EngineCmd::SwapModel`, TCP disconnect cancellation via `wait_client_disconnect`, non-blocking `/v1/status`, `/health`, and `/metrics`).
+- **Dedicated Engine Thread & Multimodal HTTP Gateway (`crates/airig-router/src/{server,media_router}.rs`)**: `EngineBackend` lives exclusively on `"airig-engine-worker"` (`5 ms` arrival coalescing, `MAX_ACTIVE_SLOTS = 4`, model hot-swap via `EngineCmd::SwapModel`, per-image `EngineCmd::EncodeVisionImage` interleaving between decode steps, `POST/GET/DELETE /v1/files`, `64 KiB` chunked/streaming reader up to `AIRIG_MAX_BODY_MB`, bounded 2-permit off-`PinnedPool` Pure-Rust media/PDF/Office ingestion with SSRF guards, TCP disconnect cancellation, and non-blocking `/v1/status`, `/health`, and `/metrics`).
 - **Native Chat & Tool Parsers**:
   - `dsv41_chat.rs`: Exact DeepSeek-V4.1 `｜DSML｜` template, `<tool_result>` reordering, incremental `Dsv41StreamParser`, and effort-aware `<think>` token ceilings (`minimal: 128`, `low: 256`, `medium: 640`).
   - `qwen_chat.rs` & `glm_chat.rs`: Streaming `<think>` + `<tool_call>` parsing and `tools.*` codemode name normalization.

@@ -8,7 +8,7 @@ Status legend:
 ---
 
 ## 1. Model Loader, Quantization & Tiered Packing (`crates/airig-gguf`, `crates/airig-forge`)
-- [x] Zero-copy `mmap` multi-shard GGUF v3 parser (`GgufModelSet`, `MADV_DONTNEED` + `POSIX_FADV_DONTNEED` deduplication, XDG discovery)
+- [x] Zero-copy `mmap` multi-shard GGUF v3 parser (`GgufModelSet`, `MADV_DONTNEED` + `POSIX_FADV_DONTNEED` deduplication, XDG discovery) & `clip` vision projector metadata (`mmproj.rs`: `deepseek41v` + `qwen3vl_merger`, auto-discovery by `projection_dim == n_embd`)
 - [x] Quantization support across `F32..Q2_0`, `IQ1_S..IQ4_XS`, `MXFP4`, `MXFP8`, `Q5_1`
 - [x] Native metadata & tokenizers for `deepseek41` (JoyAI/DeepSeek-V4.1, vendored `dsv41_oracle.json` parity fixture), `qwen4exp` (ChatML/Qwen3.8/Qwen4), and `glm5-next` (`glm4` pretokenizer)
 - [x] `airig-dsv41-quant`: `--rig-tiered` (`185.9 → 142.4 GiB`), Path 1 / Option A profiles (`--arex-lossless`, `--arex-lossless-q8` `277.5 GiB` in `14.0 s` via O(1) unchanged-shard hardlinking, `--path1-hybrid`, `--path1-fast`, `--exclude-engram`), imatrix `IQ4_XS` (`22.75 dB` SQNR) & `IQ3_XXS` (`14.81 dB` SQNR) encoders, streaming `MADV_DONTNEED`/`POSIX_FADV_DONTNEED`, `--dspark-compact` (`Q8_0 → IQ2_S` / `IQ2_XXS` with double-quant guard), `--blend-arex`, and `--sort-experts-by-arex`
@@ -23,6 +23,7 @@ Status legend:
 - [x] DeepSeek-V4.1 `FP8 E4M3` compressed MLA + Lightning Indexer kernels, `BF16` UVA casts, `nt > 256` SWA ring guard, deterministic 512-element bitonic Radix top-k, zero-SDMA `dsv41_hc_apply_pre_dual`, and 1-block 8-warp fused `moe_topk_sqrtsoftplus_buckets_pack_f32` (`6,212 B` LDS)
 - [x] Gated DeltaNet (`GDN`), Kimi Delta Attention (`KDA`), Sinkhorn-20 mHC, QSA sparse attention, and GQA-8/12 Split-KV FP8 Flash-Decoding (`__builtin_amdgcn_cvt_f32_fp8`)
 - [x] 2-stage GPU `topk_logits` (`< 1 KB` D2H) & compact-vocab speculative argmax
+- [x] Isolated RDNA4 vision & 3D M-RoPE kernels (`gfx1201_vision.hiph`: `vision_patch_linear_f32`, `vision_full_attn_wmma_gfx12` `5,888 B` LDS / `0` spill, `vision_qkv_split_rope2d_f32`, `vision_unfold_pad_f32`, `vision_dsv41_frame_tokens_f32`, `qkv_prep_mrope3d_kv_fp8_f32` — `0.0%` baseline drift across all 227 LLM kernels)
 - [ ] Hand-scheduled RDNA4 ISA (`s_waitcnt` / `ds_load_b128`) for VRAM-bound `Qwen4-35B-A3B` prefill
 - [ ] Full HIP Graph capture of decode verify windows
 
@@ -37,24 +38,26 @@ Status legend:
 
 ## 4. Model Engines (`crates/airig-models`)
 - [x] `EngineBackend` unified dispatch across `deepseek41`, `qwen4exp`, and `glm5-next`
-- [x] **`DeepSeekV41Engine` (`748B`, `H-AREX` Dual-Bank `Q8_0` Dense, `AREX-IQ2_TIERED` & Uniform `AREX-MXFP4_Q8_DENSE`)**: `256K` All-VRAM / `1M` Pinned-UVA FP8 MLA+indexer KV (`+21 MiB`), `32K` single-sweep `BF16` Mega-Slab (`309–332 tok/s`), `H-AREX` Dual-Bank GPU MoE (`380` pinned Native `MXFP4` Bank A + `1,267–1,364` dynamic `ClassLRU` Bank B + `40/40` AREX companion fast-tier auto-mount, `0` extra disk bytes), **`OASD-5`** zero-SDMA Top-1 softmax confidence draft pruning & free 5th block-diffusion slot, `5:1` dual-NVMe `io_uring` `O_DIRECT` cold sidecar, `1,440`-slot (`12.79 GiB`) zero-copy GTT `Dsv41DecodeTailCache` (`VmSwap = 0`), Regime B Dual-Engine 6-expert cIOD PCIe Split-Join + VRAM D2D promotion + Zen 4 AVX-512 split → **`22.98–28.98 tok/s`** on `100% Q8_0`-dense `H-AREX` (`27.12` warm smoke, `20.54` `fenwick_tree`, `3.512–3.838` Agg PPL), **`23.85–29.92 tok/s`** on `AREX-IQ2_TIERED` (`84.0%` hit), **`6.15–7.57 tok/s`** uniform `277.5 GiB` `MXFP4` (`3.129` Agg PPL)
-- [x] **`Qwen4ExpEngine` — `Qwen4-35B-A3B` (`UD-Q5_K_XL`, `100%` VRAM)**: `10,240/10,240` GPU experts, `229K` FP8+QSA KV, `ScreenedLmHead` + embedded MTP → **`140.63 tok/s`** solo, **`220.59 agg tok/s`** 4-agent swarm, **`2,496.0 tok/s`** prefill, **`258.5 µs`** CoW fork
-- [x] **`Qwen4ExpEngine` — `Qwen3.8-Flash-Next` (`IQ3_S`)**: `48/48` layers, 3-regime MoE + `ColdMoeGpu`, `MtpDraftEngine`, exact greedy parity, QSA + GPU penalties
+- [x] **`DeepSeekV41Engine` (`748B`, `H-AREX` Dual-Bank `Q8_0` Dense, `AREX-IQ2_TIERED` & Uniform `AREX-MXFP4_Q8_DENSE`)**: `256K` All-VRAM / `1M` Pinned-UVA FP8 MLA+indexer KV (`+21 MiB`), `32K` single-sweep `BF16` Mega-Slab (`309–332 tok/s`), `H-AREX` Dual-Bank GPU MoE (`380` pinned Native `MXFP4` Bank A + `1,267–1,364` dynamic `ClassLRU` Bank B + `40/40` AREX companion fast-tier auto-mount, `0` extra disk bytes), **`OASD-5`** zero-SDMA Top-1 softmax confidence draft pruning & free 5th block-diffusion slot, `5:1` dual-NVMe `io_uring` `O_DIRECT` cold sidecar, `1,440`-slot (`12.79 GiB`) zero-copy GTT `Dsv41DecodeTailCache` (`VmSwap = 0`), Regime B Dual-Engine 6-expert cIOD PCIe Split-Join + VRAM D2D promotion + Zen 4 AVX-512 split, and zero-permanent-VRAM `deepseek41v` `mmproj` vision (`DSV41_ENGRAM_DEAD` `<｜deepseek_image｜>` masking + Mega-Slab/chunk embedding injection) → **`22.98–28.98 tok/s`** on `100% Q8_0`-dense `H-AREX` (`27.12` warm smoke, `20.54` `fenwick_tree`, `3.512–3.838` Agg PPL), **`23.85–29.92 tok/s`** on `AREX-IQ2_TIERED` (`84.0%` hit), **`6.15–7.57 tok/s`** uniform `277.5 GiB` `MXFP4` (`3.129` Agg PPL)
+- [x] **`Qwen4ExpEngine` — `Qwen4-35B-A3B` (`UD-Q5_K_XL`, `100%` VRAM)**: `10,240/10,240` GPU experts, `229K` FP8+QSA KV, `ScreenedLmHead` + embedded MTP + `qwen3vl_merger` `mmproj` & 3D Interleaved M-RoPE → **`140.63 tok/s`** solo, **`220.59 agg tok/s`** 4-agent swarm, **`2,496.0 tok/s`** prefill, **`258.5 µs`** CoW fork
+- [x] **`Qwen4ExpEngine` — `Qwen3.8-Flash-Next` (`IQ3_S`)**: `48/48` layers, 3-regime MoE + `ColdMoeGpu`, `MtpDraftEngine`, `qwen3vl_merger` `mmproj` & 3D Interleaved M-RoPE (1D KV-slot isolation on `qsa_prep_iq_rope`), exact greedy parity, QSA + GPU penalties
 - [x] **`Glm5NextEngine` (`glm5-next`)**: Sinkhorn mHC, KDA, MLA/KPool, `GlmMtpEngine`
+- [x] **Multimodal Engine (`crates/airig-media` & `crates/airig-models/src/vision.rs`)**: Zero-permanent-VRAM `StreamedVisionEncoder` borrowing dormant trunk prefill scratch, `64 MiB` host BF16 LRU, `MADV_DONTNEED` page-cache drop (`>= 100 GiB`), pure-Rust raster/EXIF/`resvg` SVG, hybrid `hayro`+`lopdf` PDF (`Hybrid`/`Vision`/`Text` + `PageRange`), `.docx`/`.pptx`/`.xlsx`/`.odt`/`.odp`/`.ods`/`.epub`/`.csv`/`.html`/`.rtf` extraction (with inline Office media)
 - [x] Exact speculative verification, residual rejection sampling (`sample_or_verify_topk`), and 4-gram suffix extension
 - [ ] Elastic runtime `KV ↔ MoE` VRAM borrowing (dynamically lend unused KV slots to GPU experts during short turns)
 - [ ] Multi-GPU pipeline split (`--layer-split` across 2× R9700)
 
 ## 5. Scheduling, Persistent Radix KV & Grammar (`crates/airig-scheduler`, `crates/airig-grammar`)
-- [x] `SwarmStatePool` (`radix_kv.rs`) & `MlaSwarmStatePool` (`mla_kv.rs`): paged FP8 KV, refcounted CoW `fork_session` (`258.5–426.5 µs`), exact `rollback_tail`
-- [x] Persistent `128`-token content-addressed NVMe Radix KV block store (`dsv41_radix_kv_v1/*.{rkv,swa}`): **`1.55 s`** cross-restart `16.5K` TTFT (**`10,642 eff tok/s`**), **`16/16` lockstep parity**
-- [x] Atomic NVMe `.airs` v1/v2 session & `__syscache__` snapshots (`DiskSessionCache`, bounded `AIRIG_DISK_CACHE_MB` LRU)
+- [x] `SwarmStatePool` (`radix_kv.rs`) & `MlaSwarmStatePool` (`mla_kv.rs`): paged FP8 KV, `MediaSpanMeta` + `mrope_pos_delta` tracking, refcounted CoW `fork_session` (`258.5–426.5 µs`), exact `rollback_tail`
+- [x] Persistent `128`-token content-addressed NVMe Radix KV block store (`dsv41_radix_kv_v1/*.{rkv,swa}`) with `mix_media_spans_into_hash`: **`1.55 s`** cross-restart `16.5K` TTFT (**`10,642 eff tok/s`**), **`16/16` lockstep parity**
+- [x] Atomic NVMe `.airs` v1/v2 session & `__syscache__` snapshots (`DiskSessionCache`, bounded `AIRIG_DISK_CACHE_MB` LRU, backward-compatible `AIRSMM01` media trailer)
 - [x] Byte-level JSON Schema → DFA (`SchemaDfa`, `compact_v1` 283 states, **`22.6 µs`** cached vocab mask)
 
 ## 6. Local HTTP/SSE Server, CLI & Pi Integration (`crates/airig-router`, `bins/`, `pi-extension/`, `sys/`)
 - [x] Dedicated `"airig-engine-worker"` OS thread + non-blocking `TelemetrySnapshot` (`/v1/status`, `/health`, `/metrics`)
 - [x] Local HTTP/SSE serving on `127.0.0.1:8091` with continuous batching (`5 ms` coalescing, `MAX_ACTIVE_SLOTS = 4`), model hot-swap, disconnect cancellation (`wait_client_disconnect`), and `POST /v1/swarm/{fork,release}`
 - [x] Native streaming tool & thinking parsers: `dsv41_chat.rs` (`｜DSML｜` + effort-aware `<think>` ceilings), `qwen_chat.rs` (`tools.*` normalization), `glm_chat.rs`
-- [x] `airig-ctl` (`status`, `models`, `fork`, `release`, `chat`, `repack-glm5`, 5-phase gated `bench`)
+- [x] `LocalFileStore` & multimodal gateway (`crates/airig-router/src/media_router.rs`): `POST/GET/DELETE /v1/files`, `64 KiB` chunked/streaming HTTP reader (`AIRIG_MAX_BODY_MB`, `413` guard), OpenAI/Anthropic/Pi image & document blocks, SSRF guards, per-image `EngineCmd::EncodeVisionImage` decode interleaving, prefix media-span reconciliation, & `/v1/status` `vision` telemetry
+- [x] `airig-ctl` (`status`, `models`, `fork`, `release`, `upload`, `chat [--image/--file/--pages/--pdf-mode]`, `repack-glm5`, 5-phase gated `bench`) & `airig-serve --mmproj / --no-mmproj`
 - [x] `sys/rig-tune.sh` & `sys/install-root.sh` (9-domain Linux/RDNA4/Zen 4 tuning + `ai-rig-serve.service`)
 - [x] `pi-extension/` (`npm run check` 14/14 passing): prefix-safe `context_trash` (`isSubagent` disabled, `< 75%` window append-only, `160K` auto-compact on `256K`), tightened subagent caps (`5 KB`/`8 KB`, `10/14/28` turns), loop-guard v2 (no recurring swarm nudges or `AIRIG_EXECUTION_DISCIPLINE` injection), and telemetry-clamped subagent helpers

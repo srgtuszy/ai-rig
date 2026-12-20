@@ -15,7 +15,10 @@ This file defines repository-specific architecture invariants, build/test comman
   - Do **not** run GPU-allocating tests (`airig-hip`, `airig-models`, `airig-scheduler`) while `ai-rig-serve.service` holds the 32 GiB R9700 VRAM; use `cargo test --release --workspace --no-run` to compile-check GPU test binaries without contention.
   - After live standalone tests or benchmarks, remove temporary logs (e.g., `/tmp/airig_*.log`) and verify `amd-smi metric -g 0 -m` shows `USED_VRAM < 200 MB` before finishing (unless leaving `ai-rig-serve.service` running for Pi).
 - **Tooling**: Use `uv` for Python helpers, `podman` (never `docker`), and never execute `sudo` commands without explicit user confirmation.
-- **Git Hygiene**: Never commit `/target/`, `/backups/`, `.rocprofv3/`, or `/tmp/` artifacts. Do not create git commits automatically unless requested.
+- **Mandatory Self-Updated Docs, Merge & Push to `main`**: Whenever finishing any verified code, kernel, API, CLI, configuration, or benchmark change (unless the user explicitly requested a plan/audit/review-only task or no-commit mode), future coding agents MUST before concluding:
+  1. **Self-Update All Docs**: Update `README.md`, `AGENTS.md` (benchmarks/gates, hardware invariants, subsystem map), `DESIGN.md`, `FEATURE_CHECKLIST.md`, and affected guides under `docs/` (`API_AND_CLI.md`, `HOW_IT_WORKS.md`, `OPERATIONS_AND_TUNING.md`, `MULTIMODAL.md`, `SELF_IMPROVING_LOOP.md`) / `knowledge/` to accurately reflect the live implementation and verified results.
+  2. **Pass All Verification Gates**: Verify `cargo build --release --workspace` (`0` warnings), `cargo test --release --workspace --no-run` (`0` warnings), non-GPU unit/router tests, `(cd pi-extension && npm run check)`, and HSACO/GPU checks when safe (`USED_VRAM` uncontended).
+  3. **Commit, Merge & Push to `main`**: Never commit `/target/`, `/backups/`, `.rocprofv3/`, `/tmp/`, `.pi/`, `config/nodes.toml`, or temporary symlinks. Commit clean changes on the working branch, merge cleanly into `main` (re-verifying after integrating any upstream `main` commits), and push `main` to `origin/main`. *(Note: the unattended nightly `autopilot/` service stays sandboxed on `autopilot/staging` by design.)*
 
 ---
 
@@ -38,7 +41,8 @@ cargo build --release --workspace
 cargo test --release --workspace --no-run
 
 # Fast unit & router config checks (no GPU model load)
-cargo test --release -p airig-gguf -p airig-cpu -p airig-grammar -p airig-router -- --nocapture
+cargo test --release -p airig-media -p airig-gguf -p airig-cpu -p airig-grammar -p airig-router -- --nocapture
+cargo test --release -p airig-scheduler --lib -- --nocapture
 
 # Pi extension typecheck & tests (Node v24 from ~/.nvm)
 (cd pi-extension && npm run check)
@@ -119,6 +123,14 @@ Do **not** break these empirically proven RDNA4 (`gfx1201`) + Zen 4 (`Ryzen 7 77
    - Preserve DeepSeek-V4.1 effort-aware `<think>` token ceilings (`minimal: 128`, `low: 256`, `medium: 640`).
 9. **Pi Extension Prefix Invariance** (`pi-extension/`):
    - Do **not** re-enable mid-history `context_edit` trashing inside disposable subagents (`isSubagent`) or below 75% context window on local AI-Rig sessions (`resolveLiveContextTrashPolicy`), and do **not** reintroduce recurring swarm-nudge prompts (`AIRIG_EXECUTION_DISCIPLINE`, `[AI-RIG SWARM NUDGE]`, parent `airig-checkpoint`). Keep `dsv41_oracle.json` vendored at `crates/airig-gguf/tests/fixtures/dsv41_oracle.json` (overridable via `AIRIG_DSV41_ORACLE`).
+10. **Zero-Regression Multimodal Vision (`mmproj`), `gfx1201_vision.hiph` & 3D M-RoPE** (`crates/airig-media/`, `crates/airig-hip/kernels/gfx1201_vision.hiph`, `crates/airig-models/src/vision.rs`, `crates/airig-router/src/media_router.rs`):
+   - Keep `mmproj` and document/PDF pipelines 100% Pure Rust + raw `gfx1201` HIP (`image`, `resvg`, `hayro`, `lopdf`, `zip`, `quick-xml`, `calamine` — no Poppler/PDFium/MuPDF/llama.cpp wrappers).
+   - Keep all 9 vision and 3D M-RoPE HIP kernels isolated in `crates/airig-hip/kernels/gfx1201_vision.hiph` with `vision_full_attn_wmma_gfx12` keeping static LDS `<= 16,384 B` (`5,888 B`) and `.private_segment_fixed_size: 0` via `#pragma unroll` over `D_TILES`. Any `.hip`/`.hiph` edit must verify 0 VGPR/SGPR/LDS/spill drift on all 227 baseline LLM kernels (`clang-offload-bundler` + `llvm-readelf --notes`).
+   - Keep `StreamedVisionEncoder` borrowing dormant trunk prefill scratch (`0 B` permanent VRAM, `0` dynamic `hipHostMalloc`/`hipHostFree` so `amdkfd` `munmap()` MMU-notifier stalls stay absent), using `MADV_DONTNEED` on `>= 100 GiB` packs (`VmSwap = 0`).
+   - Keep `<｜deepseek_image｜>` (`129_264`) masked as `DSV41_ENGRAM_DEAD (-1)` in `compute_engram_indices` and zeroed in `gather_token_engram_f32_into`.
+   - Keep `qsa_prep_iq_rope` on 1D KV cache slot positions (`start_pos + i`) in `Qwen4ExpEngine` and `MtpDraftEngine`, while routing 3D Interleaved M-RoPE (`qkv_prep_mrope3d_kv_fp8_strided`) / `mrope_pos_delta` strictly to GQA RoPE.
+   - Keep `mix_media_spans_into_hash` a zero-cost no-op when `spans.is_empty()` and keep `.airs` `AIRSMM01` trailers strictly optional/backward compatible.
+   - Keep HTTP `read_http_request` bounded (`AIRIG_MAX_BODY_MB`), SSRF-guarded (`http(s)://` blocked, `file://` opt-in via `AIRIG_ALLOW_LOCAL_FILE_URLS=1`), and media/document ingestion on a 2-permit `spawn_blocking` semaphore off `PinnedPool` cores `1..=7` and off Core 0.
 
 ---
 
@@ -126,15 +138,17 @@ Do **not** break these empirically proven RDNA4 (`gfx1201`) + Zen 4 (`Ryzen 7 77
 
 | If you need to change… | Start here |
 | :--- | :--- |
-| GGUF shard parsing, quant blocks, `deepseek41`/`qwen4exp`/`glm5next` metadata, tokenizers | `crates/airig-gguf/src/{gguf,quant,deepseek41,qwen4exp,tokenizer}.rs` |
+| GGUF shard parsing, `mmproj` discovery/metadata, quant blocks, `deepseek41`/`qwen4exp`/`glm5next` metadata, tokenizers | `crates/airig-gguf/src/{gguf,mmproj,quant,deepseek41,qwen4exp,tokenizer}.rs` |
+| Pure-Rust image/EXIF, `resvg` SVG, `hayro`+`lopdf` PDF, Office/spreadsheet ingestion, `deepseek41v`/`qwen3vl_merger` preprocessors | `crates/airig-media/src/{lib,pdf,office,preprocess}.rs` |
 | DeepSeek-V4.1 tiered mixed-precision quantizer, `DSpark` compactor, AREX permutation | `crates/airig-gguf/src/bin/airig-dsv41-quant.rs` |
-| Zen 4 AVX-512 zero-stall VBMI/VNNI `IQ*` dots, AoS async cold MoE, PLE/Engram, `PinnedPool`, `AREX` | `crates/airig-cpu/src/{kernels,ple,pool}.rs` |
-| RDNA4 HIP/WMMA kernels (`ScreenedLmHead`, FP8 FA/MLA, Sinkhorn mHC, bitonic Radix top-k) | `crates/airig-hip/kernels/gfx1201_ops.hip`, `crates/airig-hip/src/{ops,runtime,ffi}.rs` |
+| Zen 4 AVX-512 zero-stall VBMI/VNNI `IQ*` dots, AoS async cold MoE, PLE/Engram (`129_264` mask), `PinnedPool`, `AREX` | `crates/airig-cpu/src/{kernels,ple,pool}.rs` |
+| RDNA4 HIP/WMMA kernels (`ScreenedLmHead`, FP8 FA/MLA, Sinkhorn mHC, bitonic Radix top-k, isolated vision & 3D M-RoPE kernels) | `crates/airig-hip/kernels/{gfx1201_ops.hip,gfx1201_vision.hiph}`, `crates/airig-hip/src/{ops,runtime,ffi}.rs` |
 | JSON Schema DFA compilation, `compact_v1_schema`, vocab bitmask | `crates/airig-grammar/src/dfa.rs` |
-| Paged FP8 KV cache (GQA & MLA/KDA/KPool), CoW `fork_session`, `.airs` NVMe swap, rollback | `crates/airig-scheduler/src/{radix_kv,mla_kv,batch}.rs` |
-| `EngineBackend`, `DeepSeekV41Engine`, `Qwen4ExpEngine` + `MtpDraftEngine`, `Glm5NextEngine`, `ScreenedLmHead` | `crates/airig-models/src/{backend,deepseek41,qwen4exp,glm5next,mtp,common}.rs` |
+| Paged FP8 KV cache (GQA & MLA/KDA/KPool), 3D M-RoPE & `MediaSpanMeta`, CoW `fork_session`, `.airs` (`AIRSMM01`) NVMe swap, rollback | `crates/airig-scheduler/src/{radix_kv,mla_kv,batch}.rs` |
+| `EngineBackend`, `DeepSeekV41Engine`, `Qwen4ExpEngine` + `MtpDraftEngine`, `Glm5NextEngine`, `ScreenedLmHead`, `StreamedVisionEncoder` | `crates/airig-models/src/{backend,deepseek41,qwen4exp,glm5next,mtp,common,vision}.rs` |
 | MoE surgery, exact-FP8 healing, GGUF quant tooling | `crates/airig-forge/src/` |
-| Local HTTP/SSE server, coalescing batcher, `｜DSML｜`/Qwen/GLM parsers, `TelemetrySnapshot`, `/v1/trajectories*` | `crates/airig-router/src/{server,dsv41_chat,qwen_chat,glm_chat,config}.rs` |
+| Local HTTP/SSE server, `/v1/files`, multimodal ingestion, coalescing batcher, `｜DSML｜`/Qwen/GLM parsers, `TelemetrySnapshot`, `/v1/trajectories*` | `crates/airig-router/src/{server,media_router,dsv41_chat,qwen_chat,glm_chat,config}.rs` |
+| Architecture, API, operations, multimodal, & self-improving loop docs | `docs/{API_AND_CLI,HOW_IT_WORKS,MULTIMODAL,OPERATIONS_AND_TUNING,SELF_IMPROVING_LOOP}.md` |
 | 6-lane `CLOCK_MONOTONIC_RAW` trajectory profiler, `SOL%` analyzer, bottleneck classifier, `SysfsSampler` | `crates/airig-trace/src/{lib,analyzer,sysfs,store}.rs` |
 | `:8092` Control Plane, Realtime Dashboard, Pi SDK self-improving loop, HSACO & Rust↔HIP intel, Model Scout | `autopilot/src/*.ts`, `autopilot/src/intel/*.ts`, `dashboard/{index.html,styles.css,app.js}`, `config/autopilot_goals.toml` |
 | RDNA4/Zen4/H-AREX silicon playbooks, official ISA audits, `experiments.jsonl`, CLI tools | `knowledge/{*.md,experiments.jsonl}`, `.pi/skills/ai-rig-engineering/SKILL.md`, `scripts/airig-tools.mjs` |
