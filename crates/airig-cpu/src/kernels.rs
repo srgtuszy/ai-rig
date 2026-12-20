@@ -2729,6 +2729,9 @@ struct MissScratch {
     active_toks: Vec<usize>,
     exp_to_group: Vec<usize>,
     group_ranges: Vec<(usize, usize)>,
+    work_chunks: Vec<(usize, usize, usize)>,
+    tok_pair_offs: Vec<usize>,
+    tok_pair_idxs: Vec<usize>,
     write_cursor: Vec<usize>,
     flat_pairs: Vec<(usize, f32)>,
     x_q8: Vec<BlockQ8F>,
@@ -4248,7 +4251,6 @@ where
         sc.unique_exps.sort_unstable_by(|&a, &b| {
             sc.counts[b].cmp(&sc.counts[a]).then_with(|| a.cmp(&b))
         });
-        let n_groups = sc.unique_exps.len();
         sc.exp_to_group.resize(512, 0);
         sc.group_ranges.clear();
         sc.write_cursor.clear();
@@ -4327,23 +4329,47 @@ where
             sc.pair_outs.resize(need_po, 0.0);
         }
 
+        // Partition groups into L3-friendly `(exp, sub_start, sub_end)` chunks (`<= 8` pairs = `2 x P=4`,
+        // optimal on Zen 4 where `P=4` uses 8 `zmm` accumulators at `49.7 us/tok`) so heavy outlier
+        // experts load-balance across all Zen 4 cores without straggler skew while sharing the 32 MiB L3.
+        sc.work_chunks.clear();
+        for (gi, &exp) in sc.unique_exps.iter().enumerate() {
+            let (start, end) = sc.group_ranges[gi];
+            let m = end - start;
+            if m <= 9 {
+                sc.work_chunks.push((exp, start, end));
+            } else {
+                let mut cur = start;
+                while end - cur > 12 {
+                    sc.work_chunks.push((exp, cur, cur + 8));
+                    cur += 8;
+                }
+                let rem = end - cur;
+                if rem > 9 {
+                    let half = rem / 2;
+                    sc.work_chunks.push((exp, cur, cur + half));
+                    sc.work_chunks.push((exp, cur + half, end));
+                } else if rem > 0 {
+                    sc.work_chunks.push((exp, cur, end));
+                }
+            }
+        }
+
         let xq_addr = sc.x_q8.as_ptr() as usize;
         let g_addr = w_gate.as_ptr() as usize;
         let u_addr = w_up.as_ptr() as usize;
         let d_addr = w_down.as_ptr() as usize;
-        let exp_addr = sc.unique_exps.as_ptr() as usize;
-        let range_addr = sc.group_ranges.as_ptr() as usize;
+        let chunk_addr = sc.work_chunks.as_ptr() as usize;
+        let n_chunks = sc.work_chunks.len();
         let pair_addr = sc.flat_pairs.as_ptr() as usize;
         let hid_addr = sc.hiddens.as_mut_ptr() as usize;
         let hq_addr = sc.h_q8_all.as_mut_ptr() as usize;
         let po_addr = sc.pair_outs.as_mut_ptr() as usize;
 
         let host_res = pool.run_while_host(
-            n_groups,
-            |gi| {
-                let exp = unsafe { *(exp_addr as *const usize).add(gi) };
-                let (start, end) = unsafe { *(range_addr as *const (usize, usize)).add(gi) };
-                let m = end - start;
+            n_chunks,
+            |wi| {
+                let (exp, start, end) = unsafe { *(chunk_addr as *const (usize, usize, usize)).add(wi) };
                 let pairs =
                     unsafe { std::slice::from_raw_parts(pair_addr as *const (usize, f32), missed_count) };
                 let xq_all = unsafe {
@@ -4358,83 +4384,284 @@ where
                 let d_exp = unsafe {
                     std::slice::from_raw_parts((d_addr as *const u8).add(exp * down_exp_bytes), down_exp_bytes)
                 };
-                let hid = unsafe {
-                    std::slice::from_raw_parts_mut((hid_addr as *mut f32).add(start * n_ff), m * n_ff)
+                let h_ptr = hid_addr as *mut f32;
+
+                let mut off = start;
+                while end - off > 5 {
+                    let x_idxs = [
+                        pairs[off].0,
+                        pairs[off + 1].0,
+                        pairs[off + 2].0,
+                        pairs[off + 3].0,
+                    ];
+                    unsafe {
+                        eval_gu_range::<4, CLAMPED>(
+                            qt_gate, qt_up, g_exp, u_exp, grb, urb, 0, n_ff,
+                            xq_all, x_blocks, x_idxs, off, h_ptr, n_ff, swiglu_limit,
+                        );
+                    }
+                    off += 4;
+                }
+                match end - off {
+                    1 => unsafe {
+                        eval_gu_range::<1, CLAMPED>(
+                            qt_gate, qt_up, g_exp, u_exp, grb, urb, 0, n_ff,
+                            xq_all, x_blocks, [pairs[off].0], off, h_ptr, n_ff, swiglu_limit,
+                        );
+                    },
+                    2 => unsafe {
+                        eval_gu_range::<2, CLAMPED>(
+                            qt_gate, qt_up, g_exp, u_exp, grb, urb, 0, n_ff,
+                            xq_all, x_blocks, [pairs[off].0, pairs[off + 1].0],
+                            off, h_ptr, n_ff, swiglu_limit,
+                        );
+                    },
+                    3 => unsafe {
+                        eval_gu_range::<3, CLAMPED>(
+                            qt_gate, qt_up, g_exp, u_exp, grb, urb, 0, n_ff,
+                            xq_all, x_blocks,
+                            [pairs[off].0, pairs[off + 1].0, pairs[off + 2].0],
+                            off, h_ptr, n_ff, swiglu_limit,
+                        );
+                    },
+                    4 => unsafe {
+                        eval_gu_range::<4, CLAMPED>(
+                            qt_gate, qt_up, g_exp, u_exp, grb, urb, 0, n_ff,
+                            xq_all, x_blocks,
+                            [pairs[off].0, pairs[off + 1].0, pairs[off + 2].0, pairs[off + 3].0],
+                            off, h_ptr, n_ff, swiglu_limit,
+                        );
+                    },
+                    5 => unsafe {
+                        eval_gu_range::<5, CLAMPED>(
+                            qt_gate, qt_up, g_exp, u_exp, grb, urb, 0, n_ff,
+                            xq_all, x_blocks,
+                            [
+                                pairs[off].0,
+                                pairs[off + 1].0,
+                                pairs[off + 2].0,
+                                pairs[off + 3].0,
+                                pairs[off + 4].0,
+                            ],
+                            off, h_ptr, n_ff, swiglu_limit,
+                        );
+                    },
+                    _ => {}
+                }
+
+                for p in start..end {
+                    let hs = unsafe {
+                        std::slice::from_raw_parts((hid_addr as *const f32).add(p * n_ff), n_ff)
+                    };
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (hq_addr as *mut BlockQ8F).add(p * h_blocks),
+                            h_blocks,
+                        )
+                    };
+                    quantize_q8_f32_into(hs, dst);
+                }
+
+                let hq_all = unsafe {
+                    std::slice::from_raw_parts(hq_addr as *const BlockQ8F, missed_count * h_blocks)
                 };
-                let h_q8 = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        (hq_addr as *mut BlockQ8F).add(start * h_blocks),
-                        m * h_blocks,
-                    )
-                };
-
-                for r in 0..n_ff {
-                    let gr = &g_exp[r * grb..(r + 1) * grb];
-                    let ur = &u_exp[r * urb..(r + 1) * urb];
-                    for pi in 0..m {
-                        let tc = pairs[start + pi].0;
-                        let xq = &xq_all[tc * x_blocks..(tc + 1) * x_blocks];
-                        let (g, u) = if qt_gate == qt_up {
-                            vec_dot2_q8_fast(qt_gate, gr, ur, xq)
-                        } else {
-                            (
-                                vec_dot_q8_fast(qt_gate, gr, xq),
-                                vec_dot_q8_fast(qt_up, ur, xq),
-                            )
-                        };
-                        hid[pi * n_ff + r] = eval_swiglu_ct::<CLAMPED>(g, u, swiglu_limit);
+                let po_ptr = po_addr as *mut f32;
+                let mut doff = start;
+                while end - doff > 5 {
+                    let wts = [
+                        pairs[doff].1,
+                        pairs[doff + 1].1,
+                        pairs[doff + 2].1,
+                        pairs[doff + 3].1,
+                    ];
+                    unsafe {
+                        eval_pair_outs_down_chunk::<4>(
+                            qt_down, d_exp, drb, n_embd, hq_all, h_blocks, doff, wts, po_ptr,
+                        );
                     }
+                    doff += 4;
                 }
-
-                for pi in 0..m {
-                    quantize_q8_f32_into(
-                        &hid[pi * n_ff..(pi + 1) * n_ff],
-                        &mut h_q8[pi * h_blocks..(pi + 1) * h_blocks],
-                    );
-                }
-
-                let mut r = 0usize;
-                while r + 1 < n_embd {
-                    let d_row0 = &d_exp[r * drb..(r + 1) * drb];
-                    let d_row1 = &d_exp[(r + 1) * drb..(r + 2) * drb];
-                    for pi in 0..m {
-                        let p = start + pi;
-                        let wt = pairs[p].1;
-                        let hq = &h_q8[pi * h_blocks..(pi + 1) * h_blocks];
-                        let (v0, v1) = vec_dot2_q8_fast(qt_down, d_row0, d_row1, hq);
-                        unsafe {
-                            let out_p = (po_addr as *mut f32).add(p * n_embd);
-                            *out_p.add(r) = wt * v0;
-                            *out_p.add(r + 1) = wt * v1;
-                        }
-                    }
-                    r += 2;
-                }
-                if r < n_embd {
-                    let d_row = &d_exp[r * drb..(r + 1) * drb];
-                    for pi in 0..m {
-                        let p = start + pi;
-                        let wt = pairs[p].1;
-                        let hq = &h_q8[pi * h_blocks..(pi + 1) * h_blocks];
-                        let v0 = vec_dot_q8_fast(qt_down, d_row, hq);
-                        unsafe {
-                            *((po_addr as *mut f32).add(p * n_embd + r)) = wt * v0;
-                        }
-                    }
+                match end - doff {
+                    1 => unsafe {
+                        eval_pair_outs_down_chunk::<1>(
+                            qt_down, d_exp, drb, n_embd, hq_all, h_blocks, doff, [pairs[doff].1], po_ptr,
+                        );
+                    },
+                    2 => unsafe {
+                        eval_pair_outs_down_chunk::<2>(
+                            qt_down,
+                            d_exp,
+                            drb,
+                            n_embd,
+                            hq_all,
+                            h_blocks,
+                            doff,
+                            [pairs[doff].1, pairs[doff + 1].1],
+                            po_ptr,
+                        );
+                    },
+                    3 => unsafe {
+                        eval_pair_outs_down_chunk::<3>(
+                            qt_down,
+                            d_exp,
+                            drb,
+                            n_embd,
+                            hq_all,
+                            h_blocks,
+                            doff,
+                            [pairs[doff].1, pairs[doff + 1].1, pairs[doff + 2].1],
+                            po_ptr,
+                        );
+                    },
+                    4 => unsafe {
+                        eval_pair_outs_down_chunk::<4>(
+                            qt_down,
+                            d_exp,
+                            drb,
+                            n_embd,
+                            hq_all,
+                            h_blocks,
+                            doff,
+                            [pairs[doff].1, pairs[doff + 1].1, pairs[doff + 2].1, pairs[doff + 3].1],
+                            po_ptr,
+                        );
+                    },
+                    5 => unsafe {
+                        eval_pair_outs_down_chunk::<5>(
+                            qt_down,
+                            d_exp,
+                            drb,
+                            n_embd,
+                            hq_all,
+                            h_blocks,
+                            doff,
+                            [
+                                pairs[doff].1,
+                                pairs[doff + 1].1,
+                                pairs[doff + 2].1,
+                                pairs[doff + 3].1,
+                                pairs[doff + 4].1,
+                            ],
+                            po_ptr,
+                        );
+                    },
+                    _ => {}
                 }
             },
             host_fn,
         );
 
-        out_rows[..nt_active * n_embd].fill(0.0);
-        for (p, &(tc, _)) in sc.flat_pairs[..missed_count].iter().enumerate() {
-            let dst = &mut out_rows[tc * n_embd..(tc + 1) * n_embd];
-            let src = &sc.pair_outs[p * n_embd..(p + 1) * n_embd];
-            for d in 0..n_embd {
-                dst[d] += src[d];
+        if nt_active >= 16 && missed_count >= 32 {
+            // Build per-active-token CSR index in ascending `p = 0..missed_count` order so
+            // 8-core parallel reduction preserves 0-ULP bit-identical IEEE-754 sum order.
+            sc.tok_pair_offs.resize(nt_active + 1, 0);
+            sc.tok_pair_offs.fill(0);
+            for &(tc, _) in &sc.flat_pairs[..missed_count] {
+                sc.tok_pair_offs[tc + 1] += 1;
+            }
+            for tc in 0..nt_active {
+                sc.tok_pair_offs[tc + 1] += sc.tok_pair_offs[tc];
+            }
+            sc.write_cursor.resize(nt_active, 0);
+            sc.write_cursor[..nt_active].copy_from_slice(&sc.tok_pair_offs[..nt_active]);
+            sc.tok_pair_idxs.resize(missed_count, 0);
+            for (p, &(tc, _)) in sc.flat_pairs[..missed_count].iter().enumerate() {
+                let pos = sc.write_cursor[tc];
+                sc.tok_pair_idxs[pos] = p;
+                sc.write_cursor[tc] = pos + 1;
+            }
+            let offs_addr = sc.tok_pair_offs.as_ptr() as usize;
+            let idxs_addr = sc.tok_pair_idxs.as_ptr() as usize;
+            let po_caddr = sc.pair_outs.as_ptr() as usize;
+            let out_addr = out_rows.as_mut_ptr() as usize;
+            pool.dispatch(nt_active, |tc| {
+                let p0 = unsafe { *(offs_addr as *const usize).add(tc) };
+                let p1 = unsafe { *(offs_addr as *const usize).add(tc + 1) };
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((out_addr as *mut f32).add(tc * n_embd), n_embd)
+                };
+                if p0 >= p1 {
+                    dst.fill(0.0);
+                    return;
+                }
+                let first_p = unsafe { *(idxs_addr as *const usize).add(p0) };
+                let first_src = unsafe {
+                    std::slice::from_raw_parts((po_caddr as *const f32).add(first_p * n_embd), n_embd)
+                };
+                dst.copy_from_slice(first_src);
+                for idx in (p0 + 1)..p1 {
+                    let p = unsafe { *(idxs_addr as *const usize).add(idx) };
+                    let src = unsafe {
+                        std::slice::from_raw_parts((po_caddr as *const f32).add(p * n_embd), n_embd)
+                    };
+                    for d in 0..n_embd {
+                        dst[d] += src[d];
+                    }
+                }
+            });
+        } else {
+            out_rows[..nt_active * n_embd].fill(0.0);
+            for (p, &(tc, _)) in sc.flat_pairs[..missed_count].iter().enumerate() {
+                let dst = &mut out_rows[tc * n_embd..(tc + 1) * n_embd];
+                let src = &sc.pair_outs[p * n_embd..(p + 1) * n_embd];
+                for d in 0..n_embd {
+                    dst[d] += src[d];
+                }
             }
         }
 
         (nt_active, host_res)
     })
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_pair_outs_down_chunk<const P: usize>(
+    qt_down: QuantType,
+    d_exp: &[u8],
+    drb: usize,
+    n_embd: usize,
+    hq_all: &[BlockQ8F],
+    h_blocks: usize,
+    p_base: usize,
+    wts: [f32; P],
+    po_ptr: *mut f32,
+) {
+    let hqs: [&[BlockQ8F]; P] = std::array::from_fn(|t| {
+        let p = p_base + t;
+        &hq_all[p * h_blocks..(p + 1) * h_blocks]
+    });
+    let mut r = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512 = has_avx512_vnni_bmi2();
+    while r + 1 < n_embd {
+        let d_row0 = &d_exp[r * drb..(r + 1) * drb];
+        let d_row1 = &d_exp[(r + 1) * drb..(r + 2) * drb];
+        #[cfg(target_arch = "x86_64")]
+        let res = if use_avx512 {
+            unsafe { vec_dot2_multi_q8_avx512_vnni::<P>(qt_down, d_row0, d_row1, hqs) }
+        } else {
+            vec_dot2_multi_q8_fast::<P>(qt_down, d_row0, d_row1, hqs)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let res = vec_dot2_multi_q8_fast::<P>(qt_down, d_row0, d_row1, hqs);
+        for (t, &(v0, v1)) in res.iter().enumerate() {
+            let wt = wts[t];
+            unsafe {
+                let out_p = po_ptr.add((p_base + t) * n_embd);
+                *out_p.add(r) = wt * v0;
+                *out_p.add(r + 1) = wt * v1;
+            }
+        }
+        r += 2;
+    }
+    if r < n_embd {
+        let d_row = &d_exp[r * drb..(r + 1) * drb];
+        for (t, &hq) in hqs.iter().enumerate() {
+            let v0 = vec_dot_q8_fast(qt_down, d_row, hq);
+            unsafe {
+                *po_ptr.add((p_base + t) * n_embd + r) = wts[t] * v0;
+            }
+        }
+    }
 }

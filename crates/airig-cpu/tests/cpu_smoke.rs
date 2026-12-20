@@ -1407,3 +1407,140 @@ fn test_moe_ffn_cpu_missed_async_cold_phase2a_overlap_parity() {
         }
     }
 }
+
+#[test]
+fn test_moe_ffn_cpu_sparse_compact_multi_vnni_parity() {
+    use airig_cpu::moe_ffn_cpu_sparse_compact_with_host_clamped;
+
+    let pool = PinnedPool::default_ryzen7700();
+    let n_embd = 512usize;
+    let n_ff = 256usize;
+    let n_exp = 16usize;
+    let top_k = 4usize;
+
+    for qt in [
+        QuantType::IQ2_XXS,
+        QuantType::IQ2_S,
+        QuantType::IQ3_S,
+        QuantType::MXFP4,
+    ] {
+        let grb = qt.row_bytes(n_embd);
+        let drb = qt.row_bytes(n_ff);
+        let w_gate: Vec<u8> = (0..n_exp * n_ff * grb)
+            .map(|i| ((i.wrapping_mul(131).wrapping_add(17)) & 0x3f) as u8)
+            .collect();
+        let w_up: Vec<u8> = (0..n_exp * n_ff * grb)
+            .map(|i| ((i.wrapping_mul(73).wrapping_add(29)) & 0x3f) as u8)
+            .collect();
+        let w_down: Vec<u8> = (0..n_exp * n_embd * drb)
+            .map(|i| ((i.wrapping_mul(197).wrapping_add(43)) & 0x3f) as u8)
+            .collect();
+
+        // `is_cpu_exp` selects odd experts (1, 3, 5, 7, 9, 11, 13, 15); expert 1 gets > 20 hits
+        // to exercise sub-group chunking (`m > 14`), `m == 6` (`3+3`), and 8-core CSR reduction (`nt_active >= 16`).
+        let mut is_cpu_exp = [false; 512];
+        let mut exp_to_gpu = vec![0i32; n_exp];
+        for e in 0..n_exp {
+            if e % 2 == 1 {
+                is_cpu_exp[e] = true;
+                exp_to_gpu[e] = -1;
+            }
+        }
+
+        for nt in [6usize, 36usize] {
+            let x: Vec<f32> = (0..nt * n_embd)
+                .map(|i| (((i * 19 + 7) as f32) * 0.017).sin() * 0.75)
+                .collect();
+            let mut ids = vec![0i32; nt * top_k];
+            let mut wts = vec![0.0f32; nt * top_k];
+            for t in 0..nt {
+                ids[t * top_k] = if t % 3 != 0 { 1 } else { 2 };
+                ids[t * top_k + 1] = ((t * 3 + 3) % n_exp) as i32;
+                ids[t * top_k + 2] = if t < 6 { 5 } else { ((t * 5 + 7) % n_exp) as i32 };
+                ids[t * top_k + 3] = ((t * 7 + 11) % n_exp) as i32;
+                // Deduplicate experts within each token
+                for k in 1..top_k {
+                    while ids[t * top_k..t * top_k + k].contains(&ids[t * top_k + k]) {
+                        ids[t * top_k + k] = (ids[t * top_k + k] + 1) % (n_exp as i32);
+                    }
+                }
+                for k in 0..top_k {
+                    wts[t * top_k + k] = 0.15 + 0.08 * (k as f32);
+                }
+            }
+
+            let mut ref_dense = vec![0.0f32; nt * n_embd];
+            let _ = moe_ffn_cpu_missed_aos_clamped(
+                &x,
+                &ids,
+                &wts,
+                &exp_to_gpu,
+                nt,
+                top_k,
+                qt,
+                &w_gate,
+                qt,
+                &w_up,
+                qt,
+                &w_down,
+                n_embd,
+                n_ff,
+                &pool,
+                &mut ref_dense,
+                None,
+                None,
+                10.0,
+            );
+
+            let mut out_tok_ids = vec![-1i32; nt];
+            let mut out_rows = vec![0.0f32; nt * n_embd];
+            let mut host_ran = false;
+            let (n_act, hres) = moe_ffn_cpu_sparse_compact_with_host_clamped(
+                &x,
+                &ids,
+                &wts,
+                &is_cpu_exp,
+                nt,
+                top_k,
+                qt,
+                &w_gate,
+                qt,
+                &w_up,
+                qt,
+                &w_down,
+                n_embd,
+                n_ff,
+                &pool,
+                &mut out_tok_ids,
+                &mut out_rows,
+                10.0,
+                || {
+                    host_ran = true;
+                    42usize
+                },
+            );
+            assert!(host_ran);
+            assert_eq!(hres, 42);
+
+            let mut got_dense = vec![0.0f32; nt * n_embd];
+            for tc in 0..n_act {
+                let orig_t = out_tok_ids[tc] as usize;
+                got_dense[orig_t * n_embd..(orig_t + 1) * n_embd]
+                    .copy_from_slice(&out_rows[tc * n_embd..(tc + 1) * n_embd]);
+            }
+
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for (&r, &g) in ref_dense.iter().zip(got_dense.iter()) {
+                let diff = (r - g) as f64;
+                num += diff * diff;
+                den += (r as f64) * (r as f64);
+            }
+            let rel_l2 = (num / den.max(1e-24)).sqrt();
+            assert!(
+                rel_l2 < 1e-5,
+                "sparse_compact multi-VNNI parity mismatch on {qt:?} nt={nt}: rel_l2={rel_l2}"
+            );
+        }
+    }
+}

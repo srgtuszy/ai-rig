@@ -3089,6 +3089,8 @@ struct DSparkDraftEngine {
     layers: Vec<DSparkLayer>,
     d_draft_tokens: DeviceBuffer<i32>,
     d_draft_pos: DeviceBuffer<i32>,
+    h_draft_tokens: PinnedHostBuffer<i32>,
+    h_draft_pos: PinnedHostBuffer<i32>,
     d_draft_argmax: DeviceBuffer<i32>,
     h_draft_argmax: PinnedHostBuffer<i32>,
     h_draft_id_prob: PinnedHostBuffer<u32>,
@@ -3097,6 +3099,7 @@ struct DSparkDraftEngine {
     oasd_enabled: bool,
     oasd_min_p: f32,
     d_inj_pos: DeviceBuffer<i32>,
+    h_inj_pos: PinnedHostBuffer<i32>,
     d_inj_acc: DeviceBuffer<f32>,
     d_inj_tmp: DeviceBuffer<f32>,
     d_inj_norm: DeviceBuffer<f32>,
@@ -4679,6 +4682,7 @@ struct Dsv41Scratch {
     h_pen_cnts: PinnedHostBuffer<u32>,
     h_token_ids: PinnedHostBuffer<i32>,
     h_pos_ids: PinnedHostBuffer<i32>,
+    h_idx_pos_tmp: PinnedHostBuffer<i32>,
     h_engram_in: [PinnedHostBuffer<f32>; 2],
     vram_bytes: usize,
 }
@@ -4901,6 +4905,7 @@ impl Dsv41Scratch {
             h_pen_cnts: PinnedHostBuffer::alloc(max_out_logits * 1024)?,
             h_token_ids: PinnedHostBuffer::alloc(max_t.max(1))?,
             h_pos_ids: PinnedHostBuffer::alloc(max_t.max(1))?,
+            h_idx_pos_tmp: PinnedHostBuffer::alloc((KV_SRC_COUNT * max_t).max(16))?,
             h_engram_in: [
                 PinnedHostBuffer::alloc(engram_in_elems)?,
                 PinnedHostBuffer::alloc(engram_in_elems)?,
@@ -5438,6 +5443,8 @@ impl DSparkDraftEngine {
         let bsz = dhp.block_size.max(5);
         let d_draft_tokens = DeviceBuffer::alloc(bsz)?;
         let d_draft_pos = DeviceBuffer::alloc(bsz)?;
+        let h_draft_tokens = PinnedHostBuffer::alloc(bsz.max(8))?;
+        let h_draft_pos = PinnedHostBuffer::alloc(bsz.max(8))?;
         let d_draft_argmax = DeviceBuffer::alloc(bsz)?;
         let h_draft_argmax = PinnedHostBuffer::alloc(bsz)?;
         let h_draft_id_prob = PinnedHostBuffer::alloc(2 * bsz)?;
@@ -5450,6 +5457,7 @@ impl DSparkDraftEngine {
             .and_then(|s| s.trim().parse::<f32>().ok())
             .unwrap_or(0.22);
         let d_inj_pos = DeviceBuffer::alloc(max_t)?;
+        let h_inj_pos = PinnedHostBuffer::alloc(max_t.max(8))?;
         let d_inj_acc = DeviceBuffer::alloc(max_t * N_EMBD)?;
         let d_inj_tmp = DeviceBuffer::alloc(max_t * N_EMBD)?;
         let d_inj_norm = DeviceBuffer::alloc(max_t * N_EMBD)?;
@@ -5478,6 +5486,8 @@ impl DSparkDraftEngine {
             layers,
             d_draft_tokens,
             d_draft_pos,
+            h_draft_tokens,
+            h_draft_pos,
             d_draft_argmax,
             h_draft_argmax,
             h_draft_id_prob,
@@ -5486,6 +5496,7 @@ impl DSparkDraftEngine {
             oasd_enabled,
             oasd_min_p,
             d_inj_pos,
+            h_inj_pos,
             d_inj_acc,
             d_inj_tmp,
             d_inj_norm,
@@ -5511,8 +5522,14 @@ impl DSparkDraftEngine {
         if n_inj == 0 {
             return Ok(());
         }
-        let pos_vec: Vec<i32> = (0..n_inj).map(|i| (start_pos + i) as i32).collect();
-        self.d_inj_pos.copy_chunk_from_host(0, &pos_vec, stream)?;
+        {
+            let h_pos = &mut self.h_inj_pos.as_mut_slice()[..n_inj];
+            for (i, dst) in h_pos.iter_mut().enumerate() {
+                *dst = (start_pos + i) as i32;
+            }
+        }
+        self.d_inj_pos
+            .copy_chunk_from_host(0, &self.h_inj_pos.as_slice()[..n_inj], stream)?;
 
         let p0 = unsafe { dspark_tap[0].as_ptr().add(tap_row_off * N_EMBD) };
         let p1 = unsafe { dspark_tap[1].as_ptr().add(tap_row_off * N_EMBD) };
@@ -5640,16 +5657,20 @@ impl DSparkDraftEngine {
             .recr_slot;
         let slot = &pool.slots[recr_slot];
 
-        let mut h_toks = [self.dhp.noise_token_id as i32; 8];
-        let mut h_pos = [0i32; 8];
-        h_toks[0] = anchor_tok as i32;
-        for i in 0..bsz {
-            h_pos[i] = (anchor_pos + i) as i32;
+        {
+            let noise_i = self.dhp.noise_token_id as i32;
+            let h_toks = &mut self.h_draft_tokens.as_mut_slice()[..bsz];
+            let h_pos = &mut self.h_draft_pos.as_mut_slice()[..bsz];
+            h_toks.fill(noise_i);
+            h_toks[0] = anchor_tok as i32;
+            for i in 0..bsz {
+                h_pos[i] = (anchor_pos + i) as i32;
+            }
         }
         self.d_draft_tokens
-            .copy_chunk_from_host(0, &h_toks[..bsz], stream)?;
+            .copy_chunk_from_host(0, &self.h_draft_tokens.as_slice()[..bsz], stream)?;
         self.d_draft_pos
-            .copy_chunk_from_host(0, &h_pos[..bsz], stream)?;
+            .copy_chunk_from_host(0, &self.h_draft_pos.as_slice()[..bsz], stream)?;
 
         let nt_i = bsz as i32;
         let nt_u = bsz as u32;
@@ -7899,26 +7920,51 @@ impl DeepSeekV41Engine {
                         n_embd_i,
                         nt_u,
                     )?;
-                    k.moe_topk_sqrtsoftplus_bias(
-                        stream,
-                        self.scratch.router_logits.as_ptr(),
-                        layer.exp_probs_b.as_f32_ptr(),
-                        self.scratch.probe_top_idx.as_mut_ptr(),
-                        self.scratch.probe_top_wts.as_mut_ptr(),
-                        nt_i,
-                        n_exp_i,
-                        top_k_i,
-                        self.hp.expert_weights_norm,
-                        self.hp.expert_weights_scale,
-                    )?;
-                    k.moe_pack_meta_d2h(
-                        stream,
-                        self.scratch.d_miss.as_ptr(),
-                        self.scratch.probe_top_idx.as_ptr(),
-                        self.scratch.probe_top_wts.as_ptr(),
-                        self.scratch.h_probe_xfer.as_mut_ptr(),
-                        topk_len as i32,
-                    )?;
+                    if self.hp.n_expert <= 512
+                        && self.hp.n_expert_used <= 16
+                        && let Some(ref gm) = layer.gpu_moe
+                    {
+                        k.moe_topk_sqrtsoftplus_buckets_pack(
+                            stream,
+                            self.scratch.router_logits.as_ptr(),
+                            layer.exp_probs_b.as_f32_ptr(),
+                            gm.exp_to_slot.as_ptr(),
+                            self.scratch.probe_top_idx.as_mut_ptr(),
+                            self.scratch.probe_top_wts.as_mut_ptr(),
+                            self.scratch.act_slots.as_mut_ptr(),
+                            self.scratch.bkt_offs.as_mut_ptr(),
+                            self.scratch.bkt_assigns.as_mut_ptr(),
+                            self.scratch.d_n_act.as_mut_ptr(),
+                            self.scratch.d_miss.as_mut_ptr(),
+                            self.scratch.h_probe_xfer.as_mut_ptr(),
+                            n_exp_i,
+                            top_k_i,
+                            self.hp.expert_weights_norm,
+                            self.hp.expert_weights_scale,
+                            nt_i,
+                        )?;
+                    } else {
+                        k.moe_topk_sqrtsoftplus_bias(
+                            stream,
+                            self.scratch.router_logits.as_ptr(),
+                            layer.exp_probs_b.as_f32_ptr(),
+                            self.scratch.probe_top_idx.as_mut_ptr(),
+                            self.scratch.probe_top_wts.as_mut_ptr(),
+                            nt_i,
+                            n_exp_i,
+                            top_k_i,
+                            self.hp.expert_weights_norm,
+                            self.hp.expert_weights_scale,
+                        )?;
+                        k.moe_pack_meta_d2h(
+                            stream,
+                            self.scratch.d_miss.as_ptr(),
+                            self.scratch.probe_top_idx.as_ptr(),
+                            self.scratch.probe_top_wts.as_ptr(),
+                            self.scratch.h_probe_xfer.as_mut_ptr(),
+                            topk_len as i32,
+                        )?;
+                    }
                     self.probe_ev.record(stream)?;
                 }
                 let pre_prev = if has_prev {
@@ -8122,10 +8168,20 @@ impl DeepSeekV41Engine {
                                     self.hp.rms_norm_eps,
                                     n_new_blocks as i32,
                                 )?;
-                                let blk_pos: Vec<i32> = (0..n_new_blocks)
-                                    .map(|j| ((old_blocks + j) * 2) as i32)
-                                    .collect();
-                                self.scratch.idx_pos_tmp.copy_chunk_from_host(0, &blk_pos, stream)?;
+                                let pos_base = kv_idx * self.scratch.max_t + sl.row_off;
+                                {
+                                    let h_blk = &mut self.scratch.h_idx_pos_tmp.as_mut_slice()
+                                        [pos_base..pos_base + n_new_blocks];
+                                    for (j, dst) in h_blk.iter_mut().enumerate() {
+                                        *dst = ((old_blocks + j) * 2) as i32;
+                                    }
+                                }
+                                self.scratch.idx_pos_tmp.copy_chunk_from_host(
+                                    0,
+                                    &self.scratch.h_idx_pos_tmp.as_slice()
+                                        [pos_base..pos_base + n_new_blocks],
+                                    stream,
+                                )?;
                                 k.gemm_quant(
                                     stream,
                                     kv_prod.idx_attn_k.as_u8_ptr(),
@@ -11938,6 +11994,12 @@ impl DeepSeekV41Engine {
                     if prep.has_cpu_exps {
                         let cur_len_tot = total_nt * N_EMBD;
                         let topk_len_tot = total_nt * top_k_u;
+                        if ws.sparse_toks.len() < total_nt {
+                            ws.sparse_toks.resize(total_nt, 0);
+                        }
+                        if ws.sparse_out.len() < cur_len_tot {
+                            ws.sparse_out.resize(cur_len_tot, 0.0);
+                        }
                         let (n_act_rows, host_res) = moe_ffn_cpu_sparse_compact_with_host_clamped(
                             &ws.cur_norm.as_slice()[..cur_len_tot],
                             &ws.top_idx.as_slice()[..topk_len_tot],
@@ -12277,6 +12339,15 @@ impl DeepSeekV41Engine {
                 )?;
                 t_off += slice_nt;
             }
+        }
+
+        if ws.sparse_toks.capacity() > 4096 {
+            ws.sparse_toks.truncate(2048);
+            ws.sparse_toks.shrink_to(2048);
+        }
+        if ws.sparse_out.capacity() > 4096 * N_EMBD {
+            ws.sparse_out.truncate(2048 * N_EMBD);
+            ws.sparse_out.shrink_to(2048 * N_EMBD);
         }
 
         Ok(last_sub_nt)
@@ -14376,25 +14447,35 @@ fn prepare_cold_moe_layer(
     tc_warm_missed.sort_by(|&a, &b| miss_freq[b].cmp(&miss_freq[a]).then_with(|| a.cmp(&b)));
     tail_missed.sort_unstable();
     let total_missed = ddr_warm_missed.len() + tc_warm_missed.len() + tail_missed.len();
+    let sub_total_nt: usize = sub_chunks.iter().map(|s| s.nt).sum();
     let est_io_us =
         tail_missed.len() * 1100 + (ddr_warm_missed.len() + tc_warm_missed.len()) * 280;
-    let max_cpu_pairs = ((est_io_us * 7 / 10).saturating_sub(400) / 585).min(128);
-    let max_cpu_exps = if tail_missed.is_empty() {
-        (ddr_warm_missed.len() / 2).min(64)
+    // On slabs (`sub_total_nt > 384`), keeping `cpu_exps` empty unlocks 8-core parallel
+    // `pack_warm_items` (`Some(&cpu_pool)`) + R9700 `64x64` BF16 WMMA instead of forcing
+    // single-core `memcpy` on Core 0. On `17..=384` short/medium prefills, multi-token Zen 4
+    // VNNI (`320 + 55*f` us) overlaps NVMe `O_DIRECT` + PCIe H2D.
+    let cpu_budget_us = if sub_total_nt <= 384 {
+        ((est_io_us * 65 / 100).saturating_sub(350)).min(28_000)
     } else {
-        ddr_warm_missed.len().min(64)
+        0
+    };
+    let max_cpu_exps = if tail_missed.is_empty() {
+        (ddr_warm_missed.len() / 2).min(56)
+    } else {
+        ddr_warm_missed.len().min(56)
     };
     let mut cpu_exps: Vec<usize> = Vec::new();
-    if total_missed > 12 && max_cpu_pairs > 0 && !ddr_warm_missed.is_empty() {
-        let mut used_pairs = 0usize;
+    if total_missed > 10 && cpu_budget_us > 0 && !ddr_warm_missed.is_empty() {
+        let mut used_cpu_us = 0usize;
         while cpu_exps.len() < max_cpu_exps
             && let Some(&cand_ex) = ddr_warm_missed.last()
         {
             let f = (miss_freq[cand_ex] as usize).max(1);
-            if used_pairs + f > max_cpu_pairs {
+            let exp_cost_us = 320 + 55 * f;
+            if used_cpu_us + exp_cost_us > cpu_budget_us {
                 break;
             }
-            used_pairs += f;
+            used_cpu_us += exp_cost_us;
             cpu_exps.push(ddr_warm_missed.pop().unwrap());
         }
     }
@@ -15344,6 +15425,10 @@ fn start_prestaged_regime_b(
     //      (prioritizing opposite physical NVMe stripes `nvme0` + `nvme1` so both drives
     //      overlap GPU Attention + Bank B/A + Zen 4 Phase 1a/2a; delta misses append
     //      onto the live `io_uring` ring post-attention without blocking).
+    // P2a: Up to 2 high-confidence (`>90%` precision) cold NVMe reads when `nt >= 2`
+    //      (prioritizing opposite physical NVMe stripes `nvme0` + `nvme1` so both drives
+    //      overlap GPU Attention + Bank B/A + Zen 4 Phase 1a/2a; loosening to 3-way / `0.145`
+    //      added `+1.33 MB/visit` false-positive NVMe reads and `+524 ms` wait).
     let nvme_skip_w = if is_decode { dsv41_nvme_tail_skip_w() } else { 0.0 };
     if cold_moe.tail_cache.is_some() {
         let mut best_cold: Option<(u8, f32, usize, bool, u8)> = None;
@@ -15526,8 +15611,6 @@ fn start_prestaged_regime_b(
 
             let first = ready_pci_cands[0];
             let other_work = total_ready_pred.saturating_sub(1) + usize::from(has_nvme_io);
-            // Only pre-stream unpinned DDR5 (`!zc`) when `first` is promotable OR `nt >= 2` with parallel CPU/NVMe work;
-            // on `nt == 1`, a non-promoting unpinned solo DDR5 miss evaluates faster directly on 8-core Zen 4 AVX-512 (`140 us`).
             let allow_first = first.0
                 || (first.1 && (other_work >= 1 || nt >= 2))
                 || (!first.1 && nt >= 2 && other_work >= 1);
@@ -15543,8 +15626,6 @@ fn start_prestaged_regime_b(
                     (s.1 || total_ready_pred >= 4) && (s.0 || s.2 >= 2 || max_rel_w[s.5] >= 0.21)
                 };
 
-                // Avoid locking a 4+-miss unpinned layer to 1 PCIe expert if we couldn't pick 2;
-                // let post-attention Step 2+3 perform its exact 2-PCIe + 2-CPU split instead!
                 let skip_single_on_wide_unpinned =
                     !second_ok && !first.0 && !first.1 && total_ready_pred >= 4;
 
