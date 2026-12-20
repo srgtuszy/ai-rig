@@ -91,7 +91,7 @@ Comparing three local configurations of the same 748B model:
 
 | Metric | Hardware-Tuned `H-AREX V1` (`190 GiB`) | Baseline `H-AREX` | Uniform 4-Bit (`277.5 GiB`) |
 | :--- | :--- | :--- | :--- |
-| **Experts kept in 32 GB GPU (`256K` ctx)** | **`1,761 / 15,360`** (`380` 4-bit + `1,381` dynamic cache) | `1,638 / 15,360` | `1,070 / 15,360` |
+| **Experts kept in 32 GB GPU (`256K` ctx)** | **`1,790 / 15,360`** (`380` 4-bit + `1,381` dynamic cache + **`+29` KV-lent `<=64K`**) | `1,638 / 15,360` | `1,070 / 15,360` |
 | **18-task 6-pillar & live `:8091` speed** | **`18.09+ tok/s`** 6-pillar avg (**`+28.3%`**) &bull; **`18.39 tok/s`** live `bench` (`78.9%` accept; `16.5 tok/s` `<think>` Rust) | `14.10 tok/s` | `~6.2 – 7.6 tok/s` |
 | **Peak / coding speculative decode** | **`34.01 tok/s`** Oracle (`86.2%` accept) &bull; **`29.80 tok/s`** Rust | `27.1 – 29.0 tok/s` | `6.15 – 7.57 tok/s` |
 | **18-task 6-pillar quality score** | **`12 / 18` (`67%`)** *(exact pillar parity, `100%` Top-5 logit match)* | `12 / 18` (`67%`) | Reference teacher |

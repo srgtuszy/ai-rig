@@ -4,6 +4,7 @@ use crate::common::{
 };
 use crate::lora::GpuLoraRegistry;
 use crate::mtp::{MtpDraftEngine, MtpKvWorkBufs, assert_valid_kv_meta, reserve_meta_offset};
+use crate::spec_verify::{TopKDist, verify_chain_traversal};
 use crate::vision::{
     EncodedImageEmbeddings, PromptMediaSpan, StreamedVisionEncoder, VisionScratchPools,
     overwrite_chunk_media_spans,
@@ -79,7 +80,11 @@ impl Default for EngineConfig {
             max_gpu_moe_layers: None,
             enable_mtp: true,
             enable_vision: std::env::var("AIRIG_DISABLE_VISION").ok().as_deref() != Some("1"),
-            spec_k: 4,
+            spec_k: std::env::var("AIRIG_SPEC_K")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(4)
+                .min(7),
             spec_min_p: 0.45,
             enable_qsa: true,
         }
@@ -930,8 +935,19 @@ impl Qwen4ExpEngine {
             mtp_has_qsa,
         )?;
         let scratch = ScratchBuffers::alloc(&hp, cfg.max_chunk_tokens, cfg.kv_pages, state_pool.any_qsa)?;
+        // For all-VRAM Qwen4-35B-A3B (`<= 40` layers, `<= 256` experts), unlock adaptive `spec_k` up to 6
+        // (or explicit `AIRIG_SPEC_K` up to 7); keep larger offloaded models (`Qwen3.8`) at `cfg.spec_k`
+        // so extra GDN snapshots don't displace GPU MoE slots.
+        let eff_spec_k_default = if std::env::var("AIRIG_SPEC_K").is_ok() {
+            cfg.spec_k.min(7)
+        } else if cfg.spec_k == 4 && hp.block_count <= 40 && hp.expert_count <= 256 {
+            6
+        } else {
+            cfg.spec_k.min(7)
+        };
+        let max_snaps = eff_spec_k_default.clamp(4, 7);
         let spec_snaps = SpecSnapBuffers::alloc(
-            4,
+            max_snaps,
             n_recr_layers,
             gdn_elems,
             conv_elems,
@@ -1525,7 +1541,7 @@ impl Qwen4ExpEngine {
             vision,
             active_prefill_spans: Vec::new(),
             max_chunk_tokens: cfg.max_chunk_tokens,
-            spec_k_default: cfg.spec_k,
+            spec_k_default: eff_spec_k_default,
             spec_min_p: cfg.spec_min_p,
             enable_qsa: cfg.enable_qsa,
             calib_stats: None,
@@ -6166,6 +6182,7 @@ impl Qwen4ExpEngine {
 
         // 1. Draft speculative tokens per session using batched step0 MTP (for k=1) or per-item MTP + suffix extension
         let mut drafts_per_item: Vec<Vec<u32>> = Vec::with_capacity(b_cnt);
+        let mut draft_dists_per_item: Vec<Option<Vec<TopKDist>>> = Vec::with_capacity(b_cnt);
         let mut tokens_per_item: Vec<Vec<u32>> = Vec::with_capacity(b_cnt);
         let mut snap_offsets: Vec<Option<usize>> = Vec::with_capacity(b_cnt);
         let mut step0_drafted: Vec<bool> = Vec::with_capacity(b_cnt);
@@ -6196,7 +6213,7 @@ impl Qwen4ExpEngine {
                 })?
                 .tokens
                 .len();
-            if k_budget == 1 && item.grammar.is_none() {
+            if k_budget == 1 && item.grammar.is_none() && item.temperature <= 0.0 {
                 batch_step0_idxs.push(bi);
             }
             k_budgets.push(k_budget);
@@ -6231,17 +6248,29 @@ impl Qwen4ExpEngine {
             let k_budget = k_budgets[bi];
             let pos0 = pos0s[bi];
 
-            let (mut dvec, ran_step0) = if let Some(pre) = step0_map[bi].take() {
-                (pre, true)
+            let (mut dvec, mut d_dists, ran_step0) = if let Some(pre) = step0_map[bi].take() {
+                (pre, None, true)
             } else if k_budget > 0 && self.mtp.is_some() {
+                let item_sp = SamplingParams {
+                    max_tokens: item.max_new_tokens,
+                    temperature: item.temperature,
+                    top_k: item.top_k,
+                    top_p: item.top_p,
+                    min_p: item.min_p,
+                    presence_penalty: item.presence_penalty,
+                    frequency_penalty: item.frequency_penalty,
+                    repetition_penalty: item.repetition_penalty,
+                    penalty_tokens: Vec::new(),
+                };
                 let mtp_eng = self.mtp.as_mut().unwrap();
-                let dv = mtp_eng.draft_tokens(
+                let res = mtp_eng.draft_tokens(
                     &item.session_id,
                     item.anchor_tok,
                     pos0,
                     k_budget,
                     self.spec_min_p,
                     eos,
+                    (item.temperature > 0.0 && item.grammar.is_none()).then_some(&item_sp),
                     &self.tok_embd,
                     &self.output,
                     self.screened_head.as_mut(),
@@ -6253,13 +6282,14 @@ impl Qwen4ExpEngine {
                     &self.kernels,
                     &self.stream,
                 )?;
-                (dv, true)
+                (res.tokens, res.dists, true)
             } else {
-                (Vec::new(), false)
+                (Vec::new(), None, false)
             };
             step0_drafted.push(ran_step0);
 
-            if dvec.len() < k_budget
+            if d_dists.is_none()
+                && dvec.len() < k_budget
                 && item.grammar.is_none()
                 && (item.temperature <= 0.0 || (dvec.is_empty() && item.temperature <= 0.25))
             {
@@ -6308,7 +6338,11 @@ impl Qwen4ExpEngine {
             let mut vtoks = Vec::with_capacity(1 + dvec.len());
             vtoks.push(item.anchor_tok);
             vtoks.extend_from_slice(&dvec);
+            if d_dists.as_ref().is_some_and(|dd| dd.len() != dvec.len()) {
+                d_dists = None;
+            }
             drafts_per_item.push(dvec);
+            draft_dists_per_item.push(d_dists);
             tokens_per_item.push(vtoks);
         }
 
@@ -6400,10 +6434,15 @@ impl Qwen4ExpEngine {
             let mut next_anchor = 0u32;
             let mut finished = false;
 
-            for idx in 0..w_len {
-                let draft_cand = (idx < k_len).then(|| dvec[idx]);
-                let pred = if item_needs_logits {
-                    match head_mode {
+            if item.temperature > 0.0
+                && item.grammar.is_none()
+                && k_len > 0
+                && let Some(ref q_dists) = draft_dists_per_item[bi]
+                && q_dists.len() == k_len
+            {
+                let mut target_dists = Vec::with_capacity(w_len);
+                for idx in 0..w_len {
+                    let td = match head_mode {
                         HeadOutMode::TopK(k_stride) => {
                             let k_top = k_stride.clamp(1, airig_hip::ops::TOPK_LOGITS_MAX_K);
                             let k_item = if sp.top_k == 0 {
@@ -6412,55 +6451,115 @@ impl Qwen4ExpEngine {
                                 sp.top_k.min(k_top)
                             };
                             let base = (row_off + idx) * k_top;
-                            sample_or_verify_topk(
+                            TopKDist::from_topk_logits(
                                 &self.scratch.h_topk_ids.as_slice()[base..base + k_item],
                                 &self.scratch.h_topk_vals.as_slice()[base..base + k_item],
-                                draft_cand,
                                 &sp,
-                                &self.vocab_bytes,
+                                eos,
                             )
                         }
                         _ => {
                             let row_start = (row_off + idx) * vocab_sz;
-                            verify_or_sample_from_logits(
-                                &mut self.scratch.h_logits.as_mut_slice()
-                                    [row_start..row_start + vocab_sz],
-                                draft_cand,
+                            TopKDist::from_full_logits(
+                                &self.scratch.h_logits.as_slice()[row_start..row_start + vocab_sz],
                                 &sp,
-                                item.grammar.as_deref_mut(),
-                                &self.vocab_bytes,
+                                eos,
                             )
                         }
-                    }
-                } else {
-                    greedy_all[row_off + idx]
-                };
-
-                if pred == eos {
-                    next_anchor = eos;
-                    finished = true;
-                    break;
+                    };
+                    target_dists.push(td);
                 }
-                emitted.push(pred);
-                if let Some(g) = item.grammar.as_deref_mut() {
-                    let ok = g.advance_token(&self.vocab_bytes, pred);
-                    if !ok || g.is_finished() {
-                        next_anchor = pred;
+                let (a_raw, next_tok) =
+                    verify_chain_traversal(dvec, q_dists, &target_dists, &mut next_u01);
+                for &dtok in &dvec[..a_raw] {
+                    if dtok == eos {
+                        next_anchor = eos;
                         finished = true;
-                        if idx < k_len && pred == dvec[idx] {
-                            a += 1;
-                        }
+                        break;
+                    }
+                    emitted.push(dtok);
+                    a += 1;
+                    if emitted.len() >= item.max_new_tokens {
+                        next_anchor = dtok;
+                        finished = true;
                         break;
                     }
                 }
-                if idx < k_len && pred == dvec[idx] {
-                    a += 1;
-                } else {
-                    next_anchor = pred;
-                    if emitted.len() >= item.max_new_tokens {
+                if !finished {
+                    if next_tok == eos {
+                        next_anchor = eos;
                         finished = true;
+                    } else {
+                        emitted.push(next_tok);
+                        next_anchor = next_tok;
+                        if emitted.len() >= item.max_new_tokens {
+                            finished = true;
+                        }
                     }
-                    break;
+                }
+            } else {
+                for idx in 0..w_len {
+                    let draft_cand = (idx < k_len).then(|| dvec[idx]);
+                    let pred = if item_needs_logits {
+                        match head_mode {
+                            HeadOutMode::TopK(k_stride) => {
+                                let k_top = k_stride.clamp(1, airig_hip::ops::TOPK_LOGITS_MAX_K);
+                                let k_item = if sp.top_k == 0 {
+                                    k_top
+                                } else {
+                                    sp.top_k.min(k_top)
+                                };
+                                let base = (row_off + idx) * k_top;
+                                sample_or_verify_topk(
+                                    &self.scratch.h_topk_ids.as_slice()[base..base + k_item],
+                                    &self.scratch.h_topk_vals.as_slice()[base..base + k_item],
+                                    draft_cand,
+                                    &sp,
+                                    &self.vocab_bytes,
+                                )
+                            }
+                            _ => {
+                                let row_start = (row_off + idx) * vocab_sz;
+                                verify_or_sample_from_logits(
+                                    &mut self.scratch.h_logits.as_mut_slice()
+                                        [row_start..row_start + vocab_sz],
+                                    draft_cand,
+                                    &sp,
+                                    item.grammar.as_deref_mut(),
+                                    &self.vocab_bytes,
+                                )
+                            }
+                        }
+                    } else {
+                        greedy_all[row_off + idx]
+                    };
+
+                    if pred == eos {
+                        next_anchor = eos;
+                        finished = true;
+                        break;
+                    }
+                    emitted.push(pred);
+                    if let Some(g) = item.grammar.as_deref_mut() {
+                        let ok = g.advance_token(&self.vocab_bytes, pred);
+                        if !ok || g.is_finished() {
+                            next_anchor = pred;
+                            finished = true;
+                            if idx < k_len && pred == dvec[idx] {
+                                a += 1;
+                            }
+                            break;
+                        }
+                    }
+                    if idx < k_len && pred == dvec[idx] {
+                        a += 1;
+                    } else {
+                        next_anchor = pred;
+                        if emitted.len() >= item.max_new_tokens {
+                            finished = true;
+                        }
+                        break;
+                    }
                 }
             }
 
@@ -6695,7 +6794,7 @@ impl Qwen4ExpEngine {
 }
 
 #[inline]
-fn next_u01() -> f32 {
+pub(crate) fn next_u01() -> f32 {
     static RNG_STATE: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0x9E37_79B9_7F4A_7C15);
     let mut z = RNG_STATE

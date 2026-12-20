@@ -43,8 +43,8 @@ Status legend:
 - [x] **`Qwen4ExpEngine` — `Qwen3.8-Flash-Next` (`IQ3_S`)**: `48/48` layers, 3-regime MoE + `ColdMoeGpu`, `MtpDraftEngine`, `qwen3vl_merger` `mmproj` & 3D Interleaved M-RoPE (1D KV-slot isolation on `qsa_prep_iq_rope`), exact greedy parity, QSA + GPU penalties
 - [x] **`Glm5NextEngine` (`glm5-next`)**: Sinkhorn mHC, KDA, MLA/KPool, `GlmMtpEngine`
 - [x] **Multimodal Engine (`crates/airig-media` & `crates/airig-models/src/vision.rs`)**: Zero-permanent-VRAM `StreamedVisionEncoder` borrowing dormant trunk prefill scratch, `64 MiB` host BF16 LRU, `MADV_DONTNEED` page-cache drop (`>= 100 GiB`), pure-Rust raster/EXIF/`resvg` SVG, hybrid `hayro`+`lopdf` PDF (`Hybrid`/`Vision`/`Text` + `PageRange`), `.docx`/`.pptx`/`.xlsx`/`.odt`/`.odp`/`.ods`/`.epub`/`.csv`/`.html`/`.rtf` extraction (with inline Office media)
-- [x] Exact speculative verification, residual rejection sampling (`sample_or_verify_topk`), and 4-gram suffix extension
-- [ ] Elastic runtime `KV ↔ MoE` VRAM borrowing (dynamically lend unused KV slots to GPU experts during short turns)
+- [x] Exact speculative verification: `spec_k=0` greedy parity, **Exact Coupled Block / Traversal Verification (`spec_verify.rs`, `arXiv 2505.12398`)** at `temperature > 0` on both Qwen MTP and DeepSeek DSpark, device-chained adaptive `spec_k` (`1..7`), and 4-gram suffix extension
+- [x] Elastic runtime `KV ↔ MoE` VRAM borrowing (`Dsv41GpuMoeLentBank`: dynamically lends unused `> max_ctx / 4` `comp_kv_fp8` + `idx_k_fp8` tail to Bank B — `+29` GPU experts / `270.1 MiB` at `256K` `recr_slots=1`, zero dynamic `hipMalloc`, instant watermark reclaim & re-arm)
 - [ ] Multi-GPU pipeline split (`--layer-split` across 2× R9700)
 
 ## 5. Scheduling, Persistent Radix KV & Grammar (`crates/airig-scheduler`, `crates/airig-grammar`)

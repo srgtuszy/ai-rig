@@ -5,6 +5,7 @@ pub mod glm5next;
 pub mod lora;
 pub mod mtp;
 pub mod qwen4exp;
+pub mod spec_verify;
 pub mod vision;
 
 pub use backend::{EngineBackend, EngineCheckpoint};

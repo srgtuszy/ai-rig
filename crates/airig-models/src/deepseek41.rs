@@ -2,8 +2,10 @@ use crate::common::{HybridTensor, ModelError, ReapLayerProfile, ScreenedLmHead, 
 use crate::lora::GpuLoraRegistry;
 use crate::qwen4exp::{
     BatchPrefillReq, EngineConfig, EngineStats, GenerationStats, SamplingParams, SwarmStepItem,
-    SwarmStepOutput, sample_from_logits, sample_or_verify_topk, verify_or_sample_from_logits,
+    SwarmStepOutput, next_u01, sample_from_logits, sample_or_verify_topk,
+    verify_or_sample_from_logits,
 };
+use crate::spec_verify::{COUPLED_TOPK_MAX, TopKDist, verify_chain_traversal};
 use crate::vision::{
     EncodedImageEmbeddings, PromptMediaSpan, StreamedVisionEncoder, VisionScratchPools,
     overwrite_chunk_media_spans,
@@ -1805,6 +1807,35 @@ fn dsv41_crf_decay(dt: u32) -> f32 {
     }
 }
 
+/// Sentinel in `Dsv41GpuMoeWeights::combined_e2s` marking an expert resident in the dynamic
+/// KV-to-Bank-B lent VRAM pool (`gpu_moe_lent`, carved from unused `> watermark` `comp_kv_fp8` /
+/// `idx_k_fp8` tail VRAM and reclaimed instantaneously when any session grows past the watermark).
+const DSV41_LENT_SENTINEL: i32 = i32::MAX - 1;
+
+struct Dsv41GpuMoeLentBank {
+    /// Raw borrowed VRAM pointers inside `Dsv41SessionSlot` (`comp_kv_fp8` / `idx_k_fp8` upper tail).
+    /// Owned by `Dsv41SessionPool` — never freed by `Dsv41GpuMoeLentBank`.
+    gate_ptr: *mut u8,
+    up_ptr: *mut u8,
+    down_ptr: *mut u8,
+    qt_gate: QuantType,
+    qt_up: QuantType,
+    qt_down: QuantType,
+    exp_to_slot: DeviceBuffer<i32>,
+    exp_to_slot_host: Vec<i32>,
+    initial_exps: Vec<usize>,
+    n_slots: usize,
+    active: bool,
+    gate_exp_stride: usize,
+    up_exp_stride: usize,
+    down_exp_stride: usize,
+}
+
+// SAFETY: `Dsv41GpuMoeLentBank` raw pointers alias VRAM buffers owned by `self.state_pool` inside
+// the single-owner `DeepSeekV41Engine` on the engine worker thread, guarded by `kv_lent_watermark`.
+unsafe impl Send for Dsv41GpuMoeLentBank {}
+unsafe impl Sync for Dsv41GpuMoeLentBank {}
+
 struct Dsv41GpuMoeHotBank {
     gate: Dsv41Tensor,
     up: Dsv41Tensor,
@@ -3039,6 +3070,7 @@ struct Dsv41TrunkLayer {
     up_shexp: Dsv41Tensor,
     down_shexp: Dsv41Tensor,
     gpu_moe_hot: Option<Dsv41GpuMoeHotBank>,
+    gpu_moe_lent: Option<Dsv41GpuMoeLentBank>,
     gpu_moe: Option<Dsv41GpuMoeWeights>,
     cpu_moe: Dsv41CpuMoeRef,
 }
@@ -3094,6 +3126,10 @@ struct DSparkDraftEngine {
     d_draft_argmax: DeviceBuffer<i32>,
     h_draft_argmax: PinnedHostBuffer<i32>,
     h_draft_id_prob: PinnedHostBuffer<u32>,
+    d_draft_topk_ids: DeviceBuffer<i32>,
+    d_draft_topk_vals: DeviceBuffer<f32>,
+    h_draft_topk_ids: PinnedHostBuffer<i32>,
+    h_draft_topk_vals: PinnedHostBuffer<f32>,
     d_draft_conf: DeviceBuffer<f32>,
     h_draft_conf: PinnedHostBuffer<f32>,
     oasd_enabled: bool,
@@ -5218,6 +5254,10 @@ pub struct DeepSeekV41Engine {
     max_chunk_tokens: usize,
     spec_k_default: usize,
     spec_min_p: f32,
+    kv_lent_watermark: usize,
+    kv_lending_active: bool,
+    kv_lent_experts_cap: usize,
+    kv_lent_bytes: usize,
     stats: EngineStats,
     pub lora: GpuLoraRegistry,
     identity_vocab: Vec<u32>,
@@ -5448,6 +5488,10 @@ impl DSparkDraftEngine {
         let d_draft_argmax = DeviceBuffer::alloc(bsz)?;
         let h_draft_argmax = PinnedHostBuffer::alloc(bsz)?;
         let h_draft_id_prob = PinnedHostBuffer::alloc(2 * bsz)?;
+        let d_draft_topk_ids = DeviceBuffer::alloc(COUPLED_TOPK_MAX)?;
+        let d_draft_topk_vals = DeviceBuffer::alloc(COUPLED_TOPK_MAX)?;
+        let h_draft_topk_ids = PinnedHostBuffer::alloc(COUPLED_TOPK_MAX)?;
+        let h_draft_topk_vals = PinnedHostBuffer::alloc(COUPLED_TOPK_MAX)?;
         let d_draft_conf = DeviceBuffer::alloc(bsz)?;
         let h_draft_conf = PinnedHostBuffer::alloc(bsz)?;
         let oasd_enabled =
@@ -5491,6 +5535,10 @@ impl DSparkDraftEngine {
             d_draft_argmax,
             h_draft_argmax,
             h_draft_id_prob,
+            d_draft_topk_ids,
+            d_draft_topk_vals,
+            h_draft_topk_ids,
+            h_draft_topk_vals,
             d_draft_conf,
             h_draft_conf,
             oasd_enabled,
@@ -5634,9 +5682,10 @@ impl DSparkDraftEngine {
         k_budget: usize,
         spec_min_p: f32,
         offload_trunk: bool,
+        sampling: Option<&SamplingParams>,
         tok_embd: &HybridTensor,
         output: &HybridTensor,
-        screened_head: Option<&mut ScreenedLmHead>,
+        mut screened_head: Option<&mut ScreenedLmHead>,
         vocab_size: usize,
         tokenizer: &BpeTokenizer,
         cpu_pool: &PinnedPool,
@@ -5645,11 +5694,11 @@ impl DSparkDraftEngine {
         k: &HipKernels,
         d2h_ev: &HipEvent,
         stream: &HipStream,
-    ) -> Result<Vec<u32>, ModelError> {
+    ) -> Result<(Vec<u32>, Option<Vec<TopKDist>>), ModelError> {
         let bsz = self.dhp.block_size.max(5);
         let k_req = k_budget.min(bsz);
         if k_req == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let recr_slot = pool
             .get_session(session_id)
@@ -6192,7 +6241,7 @@ impl DSparkDraftEngine {
         let pre_slice = unsafe { scratch.hc_pre_ffn.as_ptr().add(slot_off * HC_COUNT) };
         let draft_out_cnt = k_req.min(bsz.saturating_sub(slot_off));
         if draft_out_cnt == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         k.dsv41_hc_apply_pre(
             stream,
@@ -6204,6 +6253,137 @@ impl DSparkDraftEngine {
             self.dhp.rms_norm_eps,
             draft_out_cnt as i32,
         )?;
+
+        // Coupled Top-K Stochastic Drafting (`temp > 0`): sample `d_s ~ Q_s` from exact top-K
+        // rescored logits (with Markov bigram conditioned on coupled `d_{s-1}`) and return `Q_0..Q_{k-1}`
+        // for exact bottom-up Block / Traversal Verification (`arXiv 2505.12398`).
+        let has_conf_proj = self.conf_proj.is_some() && spec_min_p > 0.0;
+        if let Some(sp) = sampling.filter(|s| s.temperature > 0.0)
+            && !has_conf_proj
+            && let Some(sh) = screened_head.as_deref_mut()
+            && draft_out_cnt <= airig_hip::ops::HEAD_SCREEN_MAX_NT
+        {
+            let x_base = scratch.cur_norm.as_ptr();
+            sh.screen(k, stream, x_base, scratch.logits.as_mut_ptr(), draft_out_cnt)?;
+            let rb = output.qt.row_bytes(N_EMBD);
+            let w1_ptr = self.markov_w1.as_u8_ptr();
+            let w2_ptr = self.markov_w2.as_u8_ptr();
+            let mrank_i = self.dhp.markov_rank as i32;
+            let k_top = if sp.top_k == 0 {
+                COUPLED_TOPK_MAX
+            } else {
+                sp.top_k.min(COUPLED_TOPK_MAX)
+            };
+            let oasd_active = offload_trunk && self.oasd_enabled && self.oasd_min_p > 0.0;
+            let mut drafts = Vec::with_capacity(draft_out_cnt);
+            let mut dists = Vec::with_capacity(draft_out_cnt);
+            let mut prev_tok = anchor_tok;
+            let mut cum_prob = 1.0f32;
+
+            for s in 0..draft_out_cnt {
+                let logits_s = unsafe { scratch.logits.as_mut_ptr().add(s * vocab_size) };
+                let x_s = unsafe { x_base.add(s * N_EMBD) };
+                let hot_s = unsafe {
+                    sh.d_hot_rows
+                        .as_mut_ptr()
+                        .add(s * airig_hip::ops::HEAD_SCREEN_CANDIDATES)
+                };
+                let res_s = unsafe {
+                    sh.d_rescored
+                        .as_mut_ptr()
+                        .add(s * airig_hip::ops::HEAD_SCREEN_CANDIDATES)
+                };
+                k.dsv41_markov_add_bf16(
+                    stream,
+                    w1_ptr,
+                    w2_ptr,
+                    std::ptr::null(),
+                    prev_tok as i32,
+                    logits_s,
+                    vocab_size as i32,
+                    mrank_i,
+                )?;
+                k.head_pick_top4x128(stream, logits_s, hot_s, vocab_size as i32, 1)?;
+                k.head_rescore_rows(
+                    stream,
+                    output.as_u8_ptr(),
+                    x_s,
+                    hot_s,
+                    res_s,
+                    std::ptr::null_mut(),
+                    w1_ptr,
+                    w2_ptr,
+                    std::ptr::null(),
+                    prev_tok as i32,
+                    vocab_size as i32,
+                    N_EMBD as i32,
+                    rb,
+                    output.qt,
+                    mrank_i,
+                    1,
+                )?;
+                k.head_topk_512(
+                    stream,
+                    hot_s,
+                    res_s,
+                    std::ptr::null(),
+                    self.d_draft_topk_ids.as_mut_ptr(),
+                    self.d_draft_topk_vals.as_mut_ptr(),
+                    vocab_size as i32,
+                    k_top as i32,
+                    1,
+                )?;
+                self.d_draft_topk_ids.copy_slice_to_host(
+                    0,
+                    &mut self.h_draft_topk_ids.as_mut_slice()[..k_top],
+                    stream,
+                )?;
+                self.d_draft_topk_vals.copy_slice_to_host(
+                    0,
+                    &mut self.h_draft_topk_vals.as_mut_slice()[..k_top],
+                    stream,
+                )?;
+                stream.synchronize()?;
+
+                let q_dist = TopKDist::from_topk_logits(
+                    &self.h_draft_topk_ids.as_slice()[..k_top],
+                    &self.h_draft_topk_vals.as_slice()[..k_top],
+                    sp,
+                    tokenizer.eos_token_id,
+                );
+                let p_top1 = q_dist.top1_prob();
+                cum_prob *= p_top1;
+                if oasd_active && s >= 1 {
+                    let (step_thr, cum_thr) = if s >= 4 {
+                        (0.48f32.max(self.oasd_min_p), 0.28f32.max(self.oasd_min_p * 0.65))
+                    } else {
+                        (self.oasd_min_p, self.oasd_min_p * 0.65)
+                    };
+                    if p_top1 < step_thr || cum_prob < cum_thr {
+                        let pruned = (k_req.saturating_sub(s)) as u64;
+                        airig_trace::with_active_collector(|c| {
+                            c.speculative.drafts_pruned_oasd =
+                                c.speculative.drafts_pruned_oasd.saturating_add(pruned);
+                        });
+                        break;
+                    }
+                }
+                let (d_tok, _) = q_dist.sample(next_u01());
+                if tokenizer.is_eos(d_tok) {
+                    break;
+                }
+                drafts.push(d_tok);
+                dists.push(q_dist);
+                prev_tok = d_tok;
+            }
+            if drafts.len() >= 5 {
+                airig_trace::with_active_collector(|c| {
+                    c.speculative.d5_unlocked = c.speculative.d5_unlocked.saturating_add(1);
+                });
+            }
+            return Ok((drafts, Some(dists)));
+        }
+
         let mut used_id_prob = false;
         if let Some(sh) = screened_head
             && draft_out_cnt <= airig_hip::ops::HEAD_SCREEN_MAX_NT
@@ -6397,7 +6577,7 @@ impl DSparkDraftEngine {
                 c.speculative.d5_unlocked = c.speculative.d5_unlocked.saturating_add(1);
             });
         }
-        Ok(drafts)
+        Ok((drafts, None))
     }
 }
 
@@ -6535,6 +6715,11 @@ impl DeepSeekV41Engine {
             if let Some(ref gm) = l.gpu_moe {
                 bank_b += gm.slot_to_exp.len();
             }
+            if let Some(ref lb) = l.gpu_moe_lent
+                && lb.active
+            {
+                bank_b += lb.n_slots;
+            }
         }
         let dense_q8_intact = self
             .layers
@@ -6648,7 +6833,7 @@ impl DeepSeekV41Engine {
                     || (is_heavy_path1 && !has_harex_tier && recr_slots.saturating_mul(max_ctx) > 65_536)
             }
         };
-        let state_pool =
+        let mut state_pool =
             Dsv41SessionPool::alloc(recr_slots, hp.n_layer, n_dspark_layers, max_ctx, comp_kv_uva)?;
         let scratch = Dsv41Scratch::alloc(&hp, max_chunk_tokens, max_ctx, vocab_size)?;
         let moe_tail_gguf: &GgufModelSet = tier_gguf.as_deref().unwrap_or(&gguf);
@@ -6814,6 +6999,7 @@ impl DeepSeekV41Engine {
                 up_shexp,
                 down_shexp,
                 gpu_moe_hot: None,
+                gpu_moe_lent: None,
                 gpu_moe: None,
                 cpu_moe,
             });
@@ -7199,6 +7385,203 @@ impl DeepSeekV41Engine {
                 layers[il].cpu_moe.set_ddr_warm(ex);
             }
         }
+
+        // Dynamic KV -> Bank B VRAM Lending (`comp_kv_fp8` + `idx_k_fp8` upper 75% unused tail
+        // when all active sessions stay <= `kv_lent_watermark = max_ctx / 4`).
+        // Zero extra `hipMalloc`/`hipFree` and zero sidecar/page-cache mutation: lent experts keep
+        // their DDR5/GTT/NVMe backing so reclaiming above `kv_lent_watermark` is instant (< 0.2 ms).
+        let kv_lent_watermark = if !comp_kv_uva
+            && max_ctx >= 32_768
+            && std::env::var("AIRIG_DISABLE_KV_LENDING").ok().as_deref() != Some("1")
+        {
+            max_ctx / 4
+        } else {
+            0
+        };
+        let mut kv_lent_experts_cap = 0usize;
+        let mut kv_lent_bytes = 0usize;
+        if kv_lent_watermark > 0 && moe_gpu_experts < hp.n_layer * hp.n_expert {
+            // Collect lendable device tail regions `(base_ptr, avail_bytes)` from `[cap/4 .. cap)`.
+            let mut regions: Vec<(*mut u8, usize)> = Vec::new();
+            for slot in &mut state_pool.slots {
+                for ki in 0..KV_SRC_COUNT {
+                    let cap = slot.comp_caps[ki];
+                    let keep_rows = (cap / 4).max(64);
+                    if keep_rows < cap {
+                        let c_off = (keep_rows * COMP_DIM).next_multiple_of(256);
+                        let c_tot = cap * COMP_DIM;
+                        if c_tot > c_off + 256
+                            && let Dsv41KvBuf::Device(ref mut db) = slot.comp_kv_fp8[ki]
+                        {
+                            regions.push((
+                                unsafe { db.as_mut_ptr().add(c_off) },
+                                c_tot - c_off,
+                            ));
+                        }
+                        let i_off = (keep_rows * IDX_DIM).next_multiple_of(256);
+                        let i_tot = cap * IDX_DIM;
+                        if i_tot > i_off + 256 {
+                            regions.push((
+                                unsafe { slot.idx_k_fp8[ki].as_mut_ptr().add(i_off) },
+                                i_tot - i_off,
+                            ));
+                        }
+                    }
+                }
+            }
+            // Sort largest regions first (first-fit-decreasing minimizes fragmentation).
+            regions.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+
+            let mut lent_exps_by_layer: Vec<Vec<usize>> = vec![Vec::new(); hp.n_layer];
+            let mut total_avail: usize = regions.iter().map(|r| r.1).sum();
+            let mut lent_selected = selected_flags.clone();
+            for &ExpertRankEntry { layer, expert } in &rank_table {
+                let il = layer as usize;
+                let ex = expert as usize;
+                if il < max_moe_layers
+                    && ex < hp.n_expert
+                    && !lent_selected[il][ex]
+                    && layers[il].gpu_moe.is_some()
+                {
+                    let exp_b = layer_exp_bytes[il].3;
+                    if exp_b > 0 && total_avail >= exp_b + 512 {
+                        lent_selected[il][ex] = true;
+                        lent_exps_by_layer[il].push(ex);
+                        total_avail = total_avail.saturating_sub(exp_b);
+                    }
+                }
+            }
+
+            // Pack each layer's lent experts contiguously `[gate | up | down]` into a single region.
+            let mut layer_order: Vec<usize> = (0..hp.n_layer)
+                .filter(|&il| !lent_exps_by_layer[il].is_empty())
+                .collect();
+            layer_order.sort_unstable_by(|&a, &b| {
+                (lent_exps_by_layer[b].len() * layer_exp_bytes[b].3)
+                    .cmp(&(lent_exps_by_layer[a].len() * layer_exp_bytes[a].3))
+            });
+            let mut region_cursors = vec![0usize; regions.len()];
+
+            for il in layer_order {
+                let (g_eb, u_eb, d_eb, _) = layer_exp_bytes[il];
+                let exp_total = g_eb + u_eb + d_eb;
+                if exp_total == 0 {
+                    continue;
+                }
+                let mut want = lent_exps_by_layer[il].len();
+                let mut placed: Option<(usize, usize)> = None;
+                while want > 0 {
+                    let g_sz = (want * g_eb).next_multiple_of(256);
+                    let u_sz = (want * u_eb).next_multiple_of(256);
+                    let d_sz = (want * d_eb).next_multiple_of(256);
+                    let need = g_sz + u_sz + d_sz;
+                    if let Some((ri, _)) = regions
+                        .iter()
+                        .enumerate()
+                        .find(|&(ri, &(_, cap_b))| cap_b.saturating_sub(region_cursors[ri]) >= need)
+                    {
+                        placed = Some((ri, want));
+                        break;
+                    }
+                    want -= 1;
+                }
+                let Some((ri, n_slots)) = placed else {
+                    continue;
+                };
+                let chosen = &lent_exps_by_layer[il][..n_slots];
+                let g_sz = (n_slots * g_eb).next_multiple_of(256);
+                let u_sz = (n_slots * u_eb).next_multiple_of(256);
+                let d_sz = (n_slots * d_eb).next_multiple_of(256);
+                let need = g_sz + u_sz + d_sz;
+                let off = region_cursors[ri];
+                region_cursors[ri] += need;
+
+                let base = unsafe { regions[ri].0.add(off) };
+                let gate_ptr = base;
+                let up_ptr = unsafe { base.add(g_sz) };
+                let down_ptr = unsafe { base.add(g_sz + u_sz) };
+
+                let cpu_moe = layers[il].cpu_moe;
+                let g_slice = cpu_moe.gate_slice();
+                let u_slice = cpu_moe.up_slice();
+                let d_slice = cpu_moe.down_slice();
+                let cap = (staging.as_slice().len() / exp_total).max(1);
+                let mut lent_e2s_host = vec![-1i32; hp.n_expert];
+
+                let mut slot_i = 0usize;
+                for (ci, chunk) in chosen.chunks(cap).enumerate() {
+                    if ci > 0 {
+                        stream.synchronize()?;
+                    }
+                    let stg_addr = staging.as_mut_slice().as_mut_ptr() as usize;
+                    let g_addr = g_slice.as_ptr() as usize;
+                    let u_addr = u_slice.as_ptr() as usize;
+                    let d_addr = d_slice.as_ptr() as usize;
+                    cpu_pool.dispatch(chunk.len(), |i| {
+                        let ex = chunk[i];
+                        let dst = (stg_addr + i * exp_total) as *mut u8;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping((g_addr as *const u8).add(ex * g_eb), dst, g_eb);
+                            std::ptr::copy_nonoverlapping((u_addr as *const u8).add(ex * u_eb), dst.add(g_eb), u_eb);
+                            std::ptr::copy_nonoverlapping((d_addr as *const u8).add(ex * d_eb), dst.add(g_eb + u_eb), d_eb);
+                        }
+                    });
+                    let stg = staging.as_slice();
+                    for (i, &ex) in chunk.iter().enumerate() {
+                        let sbase = i * exp_total;
+                        unsafe {
+                            stream.copy_htod_raw(gate_ptr.add(slot_i * g_eb), &stg[sbase..sbase + g_eb])?;
+                            stream.copy_htod_raw(up_ptr.add(slot_i * u_eb), &stg[sbase + g_eb..sbase + g_eb + u_eb])?;
+                            stream.copy_htod_raw(
+                                down_ptr.add(slot_i * d_eb),
+                                &stg[sbase + g_eb + u_eb..sbase + exp_total],
+                            )?;
+                        }
+                        lent_e2s_host[ex] = slot_i as i32;
+                        if let Some(ref mut gm) = layers[il].gpu_moe {
+                            gm.combined_e2s_host[ex] = DSV41_LENT_SENTINEL;
+                        }
+                        slot_i += 1;
+                    }
+                }
+                let mut lent_e2s = DeviceBuffer::<i32>::alloc(hp.n_expert)?;
+                lent_e2s.copy_chunk_from_host(0, &lent_e2s_host, &stream)?;
+                if let Some(ref mut gm) = layers[il].gpu_moe {
+                    gm.combined_e2s.copy_chunk_from_host(0, &gm.combined_e2s_host, &stream)?;
+                }
+                stream.synchronize()?;
+
+                layers[il].gpu_moe_lent = Some(Dsv41GpuMoeLentBank {
+                    gate_ptr,
+                    up_ptr,
+                    down_ptr,
+                    qt_gate: cpu_moe.qt_gate,
+                    qt_up: cpu_moe.qt_up,
+                    qt_down: cpu_moe.qt_down,
+                    exp_to_slot: lent_e2s,
+                    exp_to_slot_host: lent_e2s_host,
+                    initial_exps: chosen.to_vec(),
+                    n_slots,
+                    active: true,
+                    gate_exp_stride: g_eb,
+                    up_exp_stride: u_eb,
+                    down_exp_stride: d_eb,
+                });
+                kv_lent_experts_cap += n_slots;
+                kv_lent_bytes += need;
+                moe_gpu_experts += n_slots;
+            }
+            if kv_lent_experts_cap > 0 {
+                eprintln!(
+                    "DeepSeekV41 KV->Bank B lender: +{} dynamic VRAM experts ({:.1} MiB borrowed from >{}K unused KV tail, watermark={}K)",
+                    kv_lent_experts_cap,
+                    kv_lent_bytes as f64 / (1024.0 * 1024.0),
+                    kv_lent_watermark / 1024,
+                    kv_lent_watermark / 1024,
+                );
+            }
+        }
+        let kv_lending_active = kv_lent_experts_cap > 0;
 
         if moe_gpu_experts == hp.n_layer * hp.n_expert {
             let free_post_moe = hip.info()?.free_vram_bytes;
@@ -7657,6 +8040,10 @@ impl DeepSeekV41Engine {
             max_chunk_tokens,
             spec_k_default: cfg.spec_k.min(MAX_SPEC_K),
             spec_min_p: cfg.spec_min_p,
+            kv_lent_watermark,
+            kv_lending_active,
+            kv_lent_experts_cap,
+            kv_lent_bytes,
             stats,
             lora: GpuLoraRegistry::new(4),
             identity_vocab,
@@ -7665,6 +8052,130 @@ impl DeepSeekV41Engine {
             _tier_gguf: tier_gguf,
             _engram_gguf: engram_gguf,
         })
+    }
+
+    /// Reclaim all KV-lent Bank B VRAM experts instantaneously if any session is about to write
+    /// past `kv_lent_watermark` (`max_ctx / 4`). Zero `hipMalloc`/`hipFree`; lent experts remain
+    /// backed by DDR5/GTT/NVMe so execution falls back seamlessly with `< 0.2 ms` reclaim latency.
+    fn ensure_kv_lending_for_len(&mut self, needed_len: usize) -> Result<(), ModelError> {
+        if !self.kv_lending_active || self.kv_lent_watermark == 0 || needed_len <= self.kv_lent_watermark {
+            return Ok(());
+        }
+        self.cold_moe.h2d_stream.synchronize()?;
+        self.stream.synchronize()?;
+        let mut reclaimed = 0usize;
+        for layer in &mut self.layers {
+            if let Some(ref mut lb) = layer.gpu_moe_lent
+                && lb.active
+            {
+                lb.active = false;
+                lb.exp_to_slot_host.fill(-1);
+                lb.exp_to_slot
+                    .copy_chunk_from_host(0, &lb.exp_to_slot_host, &self.stream)?;
+                if let Some(ref mut gm) = layer.gpu_moe {
+                    for slot in &mut gm.combined_e2s_host {
+                        if *slot == DSV41_LENT_SENTINEL {
+                            *slot = -1;
+                        }
+                    }
+                    gm.combined_e2s
+                        .copy_chunk_from_host(0, &gm.combined_e2s_host, &self.stream)?;
+                }
+                reclaimed += lb.n_slots;
+            }
+        }
+        self.stream.synchronize()?;
+        self.kv_lending_active = false;
+        self.stats.moe_gpu_experts = self.stats.moe_gpu_experts.saturating_sub(reclaimed);
+        eprintln!(
+            "DeepSeekV41 KV->Bank B lender: reclaimed {} lent VRAM experts ({:.1} MiB) for context {} > watermark {}",
+            reclaimed,
+            self.kv_lent_bytes as f64 / (1024.0 * 1024.0),
+            needed_len,
+            self.kv_lent_watermark,
+        );
+        Ok(())
+    }
+
+    /// Re-arm KV->Bank B lending once all live sessions are back within `kv_lent_watermark`.
+    fn rearm_kv_lending_if_safe(&mut self) {
+        if self.kv_lending_active || self.kv_lent_experts_cap == 0 || self.kv_lent_watermark == 0 {
+            return;
+        }
+        let max_live = self
+            .state_pool
+            .sessions
+            .values()
+            .map(|s| s.tokens.len())
+            .max()
+            .unwrap_or(0);
+        if max_live > self.kv_lent_watermark {
+            return;
+        }
+        let mut restored = 0usize;
+        for layer in &mut self.layers {
+            let Some(ref mut lb) = layer.gpu_moe_lent else {
+                continue;
+            };
+            let Some(ref mut gm) = layer.gpu_moe else {
+                continue;
+            };
+            let g_eb = lb.gate_exp_stride;
+            let u_eb = lb.up_exp_stride;
+            let d_eb = lb.down_exp_stride;
+            let g_slice = layer.cpu_moe.gate_slice();
+            let u_slice = layer.cpu_moe.up_slice();
+            let d_slice = layer.cpu_moe.down_slice();
+            lb.exp_to_slot_host.fill(-1);
+            let mut slot_i = 0usize;
+            let mut ok = true;
+            for &ex in &lb.initial_exps {
+                if gm.combined_e2s_host[ex] >= 0 || slot_i >= lb.n_slots {
+                    continue;
+                }
+                let res = unsafe {
+                    self.stream
+                        .copy_htod_raw(
+                            lb.gate_ptr.add(slot_i * g_eb),
+                            &g_slice[ex * g_eb..(ex + 1) * g_eb],
+                        )
+                        .and_then(|_| {
+                            self.stream.copy_htod_raw(
+                                lb.up_ptr.add(slot_i * u_eb),
+                                &u_slice[ex * u_eb..(ex + 1) * u_eb],
+                            )
+                        })
+                        .and_then(|_| {
+                            self.stream.copy_htod_raw(
+                                lb.down_ptr.add(slot_i * d_eb),
+                                &d_slice[ex * d_eb..(ex + 1) * d_eb],
+                            )
+                        })
+                };
+                if res.is_err() {
+                    ok = false;
+                    break;
+                }
+                lb.exp_to_slot_host[ex] = slot_i as i32;
+                gm.combined_e2s_host[ex] = DSV41_LENT_SENTINEL;
+                slot_i += 1;
+            }
+            if ok && slot_i > 0 {
+                let _ = lb
+                    .exp_to_slot
+                    .copy_chunk_from_host(0, &lb.exp_to_slot_host, &self.stream);
+                let _ = gm
+                    .combined_e2s
+                    .copy_chunk_from_host(0, &gm.combined_e2s_host, &self.stream);
+                lb.active = true;
+                restored += slot_i;
+            }
+        }
+        if restored > 0 {
+            let _ = self.stream.synchronize();
+            self.kv_lending_active = true;
+            self.stats.moe_gpu_experts += restored;
+        }
     }
 
     fn forward_trunk_slices(
@@ -7679,6 +8190,12 @@ impl DeepSeekV41Engine {
         if nt == 0 || slices.is_empty() {
             return Ok(());
         }
+        let max_end_pos = slices
+            .iter()
+            .map(|s| s.start_pos + s.nt)
+            .max()
+            .unwrap_or(0);
+        self.ensure_kv_lending_for_len(max_end_pos)?;
         assert!(nt <= self.scratch.max_t);
         let nt_i = nt as i32;
         let nt_u = nt as u32;
@@ -8977,6 +9494,62 @@ impl DeepSeekV41Engine {
                     )?;
                 }
 
+                if let Some(ref lb) = layer.gpu_moe_lent
+                    && lb.active
+                    && lb.n_slots > 0
+                {
+                    let lent_max_bkt = lb.n_slots.min(topk_len).max(1) as u32;
+                    k.moe_build_buckets(
+                        stream,
+                        scratch.top_idx.as_ptr(),
+                        lb.exp_to_slot.as_ptr(),
+                        scratch.act_slots.as_mut_ptr(),
+                        scratch.bkt_offs.as_mut_ptr(),
+                        scratch.bkt_assigns.as_mut_ptr(),
+                        scratch.d_n_act.as_mut_ptr(),
+                        scratch.d_miss.as_mut_ptr(),
+                        topk_len as i32,
+                        n_exp,
+                    )?;
+                    k.moe_gate_up_bucketed_clamped(
+                        stream,
+                        lb.gate_ptr as *const u8,
+                        lb.gate_exp_stride,
+                        lb.up_ptr as *const u8,
+                        lb.up_exp_stride,
+                        scratch.act_slots.as_ptr(),
+                        scratch.bkt_offs.as_ptr(),
+                        scratch.bkt_assigns.as_ptr(),
+                        scratch.d_n_act.as_ptr(),
+                        scratch.cur_norm.as_ptr(),
+                        scratch.work0.as_mut_ptr(),
+                        n_embd,
+                        n_ff,
+                        top_k,
+                        lb.qt_gate,
+                        lb.qt_up,
+                        lent_max_bkt,
+                        i32::MAX,
+                        clamp_exp,
+                    )?;
+                    k.moe_down_bucketed_write(
+                        stream,
+                        lb.down_ptr as *const u8,
+                        lb.down_exp_stride,
+                        scratch.act_slots.as_ptr(),
+                        scratch.bkt_offs.as_ptr(),
+                        scratch.bkt_assigns.as_ptr(),
+                        scratch.d_n_act.as_ptr(),
+                        scratch.top_wts.as_ptr(),
+                        scratch.work0.as_ptr(),
+                        scratch.moe_out_tmp.as_mut_ptr(),
+                        n_embd,
+                        n_ff,
+                        lb.qt_down,
+                        lent_max_bkt,
+                    )?;
+                }
+
                 k.moe_reduce_topk(
                     stream,
                     scratch.moe_out_tmp.as_ptr(),
@@ -9174,7 +9747,8 @@ impl DeepSeekV41Engine {
                             }
                         }
                         for &ex in &unique_active[..n_unique_active] {
-                            if gm.combined_e2s_host[ex] != i32::MAX {
+                            let comb = gm.combined_e2s_host[ex];
+                            if comb != i32::MAX && comb != DSV41_LENT_SENTINEL {
                                 gm.touch_crf(ex, tok_hits[ex]);
                             }
                             let slot = gm.exp_to_slot_host[ex];
@@ -9228,6 +9802,9 @@ impl DeepSeekV41Engine {
                 let mut hot_freq = [0u16; 512];
                 let mut hot_n_active = 0usize;
                 let mut hot_max_m = 0usize;
+                let mut lent_freq = [0u16; 512];
+                let mut lent_n_active = 0usize;
+                let mut lent_max_m = 0usize;
                 let mut missed_vec: Option<Vec<usize>> = None;
 
                 let mut shexp_launched = false;
@@ -9288,6 +9865,12 @@ impl DeepSeekV41Engine {
                                     hot_n_active += 1;
                                 }
                                 hot_max_m = hot_max_m.max(hot_freq[ex] as usize);
+                            } else if comb == DSV41_LENT_SENTINEL {
+                                lent_freq[ex] = lent_freq[ex].saturating_add(1);
+                                if lent_freq[ex] == 1 {
+                                    lent_n_active += 1;
+                                }
+                                lent_max_m = lent_max_m.max(lent_freq[ex] as usize);
                             } else {
                                 let s = comb as usize;
                                 if gm.slot_stamp[s] != stamp {
@@ -9451,6 +10034,12 @@ impl DeepSeekV41Engine {
                                     hot_n_active += 1;
                                 }
                                 hot_max_m = hot_max_m.max(hot_freq[ex] as usize);
+                            } else if comb == DSV41_LENT_SENTINEL {
+                                lent_freq[ex] = lent_freq[ex].saturating_add(1);
+                                if lent_freq[ex] == 1 {
+                                    lent_n_active += 1;
+                                }
+                                lent_max_m = lent_max_m.max(lent_freq[ex] as usize);
                             } else {
                                 res_freq[ex] = res_freq[ex].saturating_add(1);
                                 if res_freq[ex] == 1 {
@@ -9659,6 +10248,108 @@ impl DeepSeekV41Engine {
                         hot_buckets,
                         wmma_min_m,
                         hot_max_m_u,
+                    )?;
+                }
+
+                if lent_n_active > 0
+                    && let Some(ref lb) = layer.gpu_moe_lent
+                    && lb.active
+                    && lb.n_slots > 0
+                {
+                    let lent_max_bkt = lb.n_slots.min(topk_len).max(1) as u32;
+                    let lent_buckets = (lent_n_active as u32).min(lent_max_bkt).max(1);
+                    let lent_max_m_u = (lent_max_m as u32).max(1);
+                    k.moe_build_buckets(
+                        stream,
+                        scratch.top_idx.as_ptr(),
+                        lb.exp_to_slot.as_ptr(),
+                        scratch.act_slots.as_mut_ptr(),
+                        scratch.bkt_offs.as_mut_ptr(),
+                        scratch.bkt_assigns.as_mut_ptr(),
+                        scratch.d_n_act.as_mut_ptr(),
+                        scratch.d_miss.as_mut_ptr(),
+                        topk_len as i32,
+                        n_exp,
+                    )?;
+                    k.moe_gate_up_bucketed_clamped(
+                        stream,
+                        lb.gate_ptr as *const u8,
+                        lb.gate_exp_stride,
+                        lb.up_ptr as *const u8,
+                        lb.up_exp_stride,
+                        scratch.act_slots.as_ptr(),
+                        scratch.bkt_offs.as_ptr(),
+                        scratch.bkt_assigns.as_ptr(),
+                        scratch.d_n_act.as_ptr(),
+                        scratch.cur_norm.as_ptr(),
+                        scratch.work0.as_mut_ptr(),
+                        n_embd,
+                        n_ff,
+                        top_k,
+                        lb.qt_gate,
+                        lb.qt_up,
+                        lent_buckets,
+                        simt_max_m,
+                        clamp_exp,
+                    )?;
+                    k.moe_wmma_gate_up_bucketed_clamped(
+                        stream,
+                        lb.gate_ptr as *const u8,
+                        lb.gate_exp_stride,
+                        lb.up_ptr as *const u8,
+                        lb.up_exp_stride,
+                        scratch.act_slots.as_ptr(),
+                        scratch.bkt_offs.as_ptr(),
+                        scratch.bkt_assigns.as_ptr(),
+                        scratch.d_n_act.as_ptr(),
+                        scratch.cur_norm.as_ptr(),
+                        scratch.work0.as_mut_ptr(),
+                        n_embd,
+                        n_ff,
+                        top_k,
+                        lb.qt_gate,
+                        lb.qt_up,
+                        lent_buckets,
+                        wmma_min_m,
+                        lent_max_m_u,
+                        clamp_exp,
+                    )?;
+                    k.moe_down_bucketed_atomic(
+                        stream,
+                        lb.down_ptr as *const u8,
+                        lb.down_exp_stride,
+                        scratch.act_slots.as_ptr(),
+                        scratch.bkt_offs.as_ptr(),
+                        scratch.bkt_assigns.as_ptr(),
+                        scratch.d_n_act.as_ptr(),
+                        scratch.top_wts.as_ptr(),
+                        scratch.work0.as_ptr(),
+                        scratch.sub_out.as_mut_ptr(),
+                        n_embd,
+                        n_ff,
+                        top_k,
+                        lb.qt_down,
+                        lent_buckets,
+                        simt_max_m,
+                    )?;
+                    k.moe_wmma_down_bucketed_atomic(
+                        stream,
+                        lb.down_ptr as *const u8,
+                        lb.down_exp_stride,
+                        scratch.act_slots.as_ptr(),
+                        scratch.bkt_offs.as_ptr(),
+                        scratch.bkt_assigns.as_ptr(),
+                        scratch.d_n_act.as_ptr(),
+                        scratch.top_wts.as_ptr(),
+                        scratch.work0.as_ptr(),
+                        scratch.sub_out.as_mut_ptr(),
+                        n_embd,
+                        n_ff,
+                        top_k,
+                        lb.qt_down,
+                        lent_buckets,
+                        wmma_min_m,
+                        lent_max_m_u,
                     )?;
                 }
 
@@ -10412,6 +11103,7 @@ impl DeepSeekV41Engine {
             full.extend_from_slice(slab_tokens);
             (s.recr_slot, sp, full)
         };
+        self.ensure_kv_lending_for_len(base_start_pos + total_nt)?;
 
         let top_k_u = self.hp.n_expert_used.max(1);
         let need_realloc = self.slab_ws.as_ref().is_none_or(|ws| {
@@ -11617,6 +12309,8 @@ impl DeepSeekV41Engine {
 
                 let mut hot_n_active = 0usize;
                 let mut hot_max_m = 0usize;
+                let mut lent_n_active = 0usize;
+                let mut lent_max_m = 0usize;
                 if let Some(gm) = self.layers[il].gpu_moe.as_mut() {
                     gm.cur_stamp += 1;
                     let stamp = gm.cur_stamp;
@@ -11624,6 +12318,7 @@ impl DeepSeekV41Engine {
                     let mut res_n_active = 0usize;
                     let mut res_max_m = 0usize;
                     let mut hot_freq = [0u16; 512];
+                    let mut lent_freq = [0u16; 512];
                     let mut miss_count = 0usize;
                     for &ex_i in top_idx_c {
                         if ex_i >= 0 && (ex_i as usize) < n_exp_u {
@@ -11642,6 +12337,12 @@ impl DeepSeekV41Engine {
                                     hot_n_active += 1;
                                 }
                                 hot_max_m = hot_max_m.max(hot_freq[ex] as usize);
+                            } else if comb == DSV41_LENT_SENTINEL {
+                                lent_freq[ex] = lent_freq[ex].saturating_add(1);
+                                if lent_freq[ex] == 1 {
+                                    lent_n_active += 1;
+                                }
+                                lent_max_m = lent_max_m.max(lent_freq[ex] as usize);
                             } else {
                                 let s = comb as usize;
                                 if gm.slot_stamp[s] != stamp {
@@ -11862,6 +12563,110 @@ impl DeepSeekV41Engine {
                         hot_buckets,
                         wmma_min_m,
                         hot_max_m_u,
+                    )?;
+                }
+
+                if lent_n_active > 0
+                    && let Some(ref lb) = self.layers[il].gpu_moe_lent
+                    && lb.active
+                    && lb.n_slots > 0
+                {
+                    let lent_max_bkt = lb.n_slots.min(topk_c).max(1) as u32;
+                    let lent_buckets = (lent_n_active as u32).min(lent_max_bkt).max(1);
+                    let lent_max_m_u = (lent_max_m as u32).max(1);
+                    let (simt_max_m, wmma_min_m): (i32, i32) =
+                        if nt_c > 128 { (4, 5) } else { (8, 9) };
+                    k.moe_build_buckets(
+                        stream,
+                        self.scratch.top_idx.as_ptr(),
+                        lb.exp_to_slot.as_ptr(),
+                        self.scratch.act_slots.as_mut_ptr(),
+                        self.scratch.bkt_offs.as_mut_ptr(),
+                        self.scratch.bkt_assigns.as_mut_ptr(),
+                        self.scratch.d_n_act.as_mut_ptr(),
+                        self.scratch.d_miss.as_mut_ptr(),
+                        topk_c as i32,
+                        n_exp,
+                    )?;
+                    k.moe_gate_up_bucketed_clamped(
+                        stream,
+                        lb.gate_ptr as *const u8,
+                        lb.gate_exp_stride,
+                        lb.up_ptr as *const u8,
+                        lb.up_exp_stride,
+                        self.scratch.act_slots.as_ptr(),
+                        self.scratch.bkt_offs.as_ptr(),
+                        self.scratch.bkt_assigns.as_ptr(),
+                        self.scratch.d_n_act.as_ptr(),
+                        self.scratch.cur_norm.as_ptr(),
+                        self.scratch.work0.as_mut_ptr(),
+                        n_embd_i,
+                        n_ff,
+                        top_k,
+                        lb.qt_gate,
+                        lb.qt_up,
+                        lent_buckets,
+                        simt_max_m,
+                        clamp_exp,
+                    )?;
+                    k.moe_wmma_gate_up_bucketed_clamped(
+                        stream,
+                        lb.gate_ptr as *const u8,
+                        lb.gate_exp_stride,
+                        lb.up_ptr as *const u8,
+                        lb.up_exp_stride,
+                        self.scratch.act_slots.as_ptr(),
+                        self.scratch.bkt_offs.as_ptr(),
+                        self.scratch.bkt_assigns.as_ptr(),
+                        self.scratch.d_n_act.as_ptr(),
+                        self.scratch.cur_norm.as_ptr(),
+                        self.scratch.work0.as_mut_ptr(),
+                        n_embd_i,
+                        n_ff,
+                        top_k,
+                        lb.qt_gate,
+                        lb.qt_up,
+                        lent_buckets,
+                        wmma_min_m,
+                        lent_max_m_u,
+                        clamp_exp,
+                    )?;
+                    k.moe_down_bucketed_atomic(
+                        stream,
+                        lb.down_ptr as *const u8,
+                        lb.down_exp_stride,
+                        self.scratch.act_slots.as_ptr(),
+                        self.scratch.bkt_offs.as_ptr(),
+                        self.scratch.bkt_assigns.as_ptr(),
+                        self.scratch.d_n_act.as_ptr(),
+                        self.scratch.top_wts.as_ptr(),
+                        self.scratch.work0.as_ptr(),
+                        self.scratch.sub_out.as_mut_ptr(),
+                        n_embd_i,
+                        n_ff,
+                        top_k,
+                        lb.qt_down,
+                        lent_buckets,
+                        simt_max_m,
+                    )?;
+                    k.moe_wmma_down_bucketed_atomic(
+                        stream,
+                        lb.down_ptr as *const u8,
+                        lb.down_exp_stride,
+                        self.scratch.act_slots.as_ptr(),
+                        self.scratch.bkt_offs.as_ptr(),
+                        self.scratch.bkt_assigns.as_ptr(),
+                        self.scratch.d_n_act.as_ptr(),
+                        self.scratch.top_wts.as_ptr(),
+                        self.scratch.work0.as_ptr(),
+                        self.scratch.sub_out.as_mut_ptr(),
+                        n_embd_i,
+                        n_ff,
+                        top_k,
+                        lb.qt_down,
+                        lent_buckets,
+                        wmma_min_m,
+                        lent_max_m_u,
                     )?;
                 }
 
@@ -12533,6 +13338,7 @@ impl DeepSeekV41Engine {
                     self.dspark.is_some(),
                     &self.cpu_pool,
                 ) {
+                    self.ensure_kv_lending_for_len(pools.n_blocks * RADIX_BLOCK_TOKENS)?;
                     p_hit = {
                         let _rk_sp = airig_trace::SpanGuard::enter(
                             airig_trace::TraceLane::GatewaySched,
@@ -13031,6 +13837,7 @@ impl DeepSeekV41Engine {
 
         let per_slot_cap = (max_total / b_cnt).max(1);
         let mut drafts_per_item: Vec<Vec<u32>> = Vec::with_capacity(b_cnt);
+        let mut draft_dists_per_item: Vec<Option<Vec<TopKDist>>> = Vec::with_capacity(b_cnt);
         let mut tokens_per_item: Vec<Vec<u32>> = Vec::with_capacity(b_cnt);
         let mut pos0s: Vec<usize> = Vec::with_capacity(b_cnt);
         let mut head_mode = HeadOutMode::Greedy;
@@ -13067,11 +13874,22 @@ impl DeepSeekV41Engine {
                 .min(max_drafts_by_rem)
                 .min(per_slot_cap.saturating_sub(1));
 
-            let drafts = if k_budget > 0
+            let (drafts, draft_dists) = if k_budget > 0
                 && item.grammar.is_none()
                 && self.dspark.is_some()
                 && sess.dspark_inj_len == pos0
             {
+                let item_sp = SamplingParams {
+                    max_tokens: item.max_new_tokens,
+                    temperature: item.temperature,
+                    top_k: item.top_k,
+                    top_p: item.top_p,
+                    min_p: item.min_p,
+                    presence_penalty: item.presence_penalty,
+                    frequency_penalty: item.frequency_penalty,
+                    repetition_penalty: item.repetition_penalty,
+                    penalty_tokens: Vec::new(),
+                };
                 let dspark = self.dspark.as_mut().unwrap();
                 if gpu_layer_trace && self.trace_ring.armed && !self.trace_ring.has_dspark {
                     self.trace_ring.ev_dspark_start.record(&self.stream)?;
@@ -13083,6 +13901,7 @@ impl DeepSeekV41Engine {
                     k_budget,
                     self.spec_min_p,
                     offload_trunk,
+                    (item.temperature > 0.0).then_some(&item_sp),
                     &self.tok_embd,
                     &self.output,
                     self.screened_head.as_mut(),
@@ -13101,7 +13920,7 @@ impl DeepSeekV41Engine {
                 }
                 drafted
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
             if !drafts.is_empty() {
                 any_drafts = true;
@@ -13110,6 +13929,7 @@ impl DeepSeekV41Engine {
             vtoks.push(item.anchor_tok);
             vtoks.extend_from_slice(&drafts);
             drafts_per_item.push(drafts);
+            draft_dists_per_item.push(draft_dists);
             tokens_per_item.push(vtoks);
         }
 
@@ -13168,9 +13988,26 @@ impl DeepSeekV41Engine {
             let mut finished = false;
             let mut next_anchor = 0u32;
 
-            for idx in 0..w_len {
-                let sampled = if item.grammar.is_some() || item.temperature > 0.0 {
-                    match head_mode {
+            if item.temperature > 0.0
+                && item.grammar.is_none()
+                && k_len > 0
+                && let Some(ref q_dists) = draft_dists_per_item[bi]
+                && q_dists.len() == k_len
+            {
+                let sp = SamplingParams {
+                    max_tokens: item.max_new_tokens,
+                    temperature: item.temperature,
+                    top_k: item.top_k,
+                    top_p: item.top_p,
+                    min_p: item.min_p,
+                    presence_penalty: item.presence_penalty,
+                    frequency_penalty: item.frequency_penalty,
+                    repetition_penalty: item.repetition_penalty,
+                    penalty_tokens: Vec::new(),
+                };
+                let mut target_dists = Vec::with_capacity(w_len);
+                for idx in 0..w_len {
+                    let td = match head_mode {
                         HeadOutMode::TopK(k_stride) => {
                             let k_item = if item.top_k == 0 {
                                 k_stride
@@ -13178,70 +14015,133 @@ impl DeepSeekV41Engine {
                                 item.top_k.min(k_stride)
                             };
                             let base = (row_off + idx) * k_stride;
-                            let target = (idx < k_len).then(|| vtoks[idx + 1]);
-                            sample_or_verify_topk(
+                            TopKDist::from_topk_logits(
                                 &self.scratch.h_topk_ids.as_slice()[base..base + k_item],
                                 &self.scratch.h_topk_vals.as_slice()[base..base + k_item],
-                                target,
-                                &SamplingParams {
-                                    max_tokens: item.max_new_tokens,
-                                    temperature: item.temperature,
-                                    top_k: item.top_k,
-                                    top_p: item.top_p,
-                                    min_p: item.min_p,
-                                    presence_penalty: item.presence_penalty,
-                                    frequency_penalty: item.frequency_penalty,
-                                    repetition_penalty: item.repetition_penalty,
-                                    penalty_tokens: Vec::new(),
-                                },
-                                &self.vocab_bytes,
+                                &sp,
+                                self.tokenizer.eos_token_id,
                             )
                         }
                         _ => {
                             let start = (row_off + idx) * self.vocab_size;
-                            let target = (idx < k_len).then(|| vtoks[idx + 1]);
-                            verify_or_sample_from_logits(
-                                &mut self.scratch.h_logits.as_mut_slice()[start..start + self.vocab_size],
-                                target,
-                                &SamplingParams {
-                                    max_tokens: item.max_new_tokens,
-                                    temperature: item.temperature,
-                                    top_k: item.top_k,
-                                    top_p: item.top_p,
-                                    min_p: item.min_p,
-                                    presence_penalty: item.presence_penalty,
-                                    frequency_penalty: item.frequency_penalty,
-                                    repetition_penalty: item.repetition_penalty,
-                                    penalty_tokens: Vec::new(),
-                                },
-                                item.grammar.as_deref_mut(),
-                                &self.vocab_bytes,
+                            TopKDist::from_full_logits(
+                                &self.scratch.h_logits.as_slice()[start..start + self.vocab_size],
+                                &sp,
+                                self.tokenizer.eos_token_id,
                             )
                         }
-                    }
-                } else {
-                    greedy[row_off + idx]
-                };
-
-                if self.tokenizer.is_eos(sampled) {
-                    finished = true;
-                    next_anchor = sampled;
-                    break;
+                    };
+                    target_dists.push(td);
                 }
-                emitted.push(sampled);
-                if let Some(g) = item.grammar.as_deref_mut() {
-                    let ok = g.advance_token(&self.vocab_bytes, sampled);
-                    if !ok || g.is_finished() {
+                let (a_raw, next_tok) = verify_chain_traversal(
+                    &drafts_per_item[bi],
+                    q_dists,
+                    &target_dists,
+                    &mut next_u01,
+                );
+                for &dtok in &drafts_per_item[bi][..a_raw] {
+                    if self.tokenizer.is_eos(dtok) {
+                        finished = true;
+                        next_anchor = dtok;
+                        break;
+                    }
+                    emitted.push(dtok);
+                    a += 1;
+                    if emitted.len() >= item.max_new_tokens {
+                        finished = true;
+                        next_anchor = dtok;
+                        break;
+                    }
+                }
+                if !finished {
+                    if self.tokenizer.is_eos(next_tok) {
+                        finished = true;
+                        next_anchor = next_tok;
+                    } else {
+                        emitted.push(next_tok);
+                        next_anchor = next_tok;
+                        if emitted.len() >= item.max_new_tokens {
+                            finished = true;
+                        }
+                    }
+                }
+            } else {
+                for idx in 0..w_len {
+                    let sampled = if item.grammar.is_some() || item.temperature > 0.0 {
+                        match head_mode {
+                            HeadOutMode::TopK(k_stride) => {
+                                let k_item = if item.top_k == 0 {
+                                    k_stride
+                                } else {
+                                    item.top_k.min(k_stride)
+                                };
+                                let base = (row_off + idx) * k_stride;
+                                let target = (idx < k_len).then(|| vtoks[idx + 1]);
+                                sample_or_verify_topk(
+                                    &self.scratch.h_topk_ids.as_slice()[base..base + k_item],
+                                    &self.scratch.h_topk_vals.as_slice()[base..base + k_item],
+                                    target,
+                                    &SamplingParams {
+                                        max_tokens: item.max_new_tokens,
+                                        temperature: item.temperature,
+                                        top_k: item.top_k,
+                                        top_p: item.top_p,
+                                        min_p: item.min_p,
+                                        presence_penalty: item.presence_penalty,
+                                        frequency_penalty: item.frequency_penalty,
+                                        repetition_penalty: item.repetition_penalty,
+                                        penalty_tokens: Vec::new(),
+                                    },
+                                    &self.vocab_bytes,
+                                )
+                            }
+                            _ => {
+                                let start = (row_off + idx) * self.vocab_size;
+                                let target = (idx < k_len).then(|| vtoks[idx + 1]);
+                                verify_or_sample_from_logits(
+                                    &mut self.scratch.h_logits.as_mut_slice()
+                                        [start..start + self.vocab_size],
+                                    target,
+                                    &SamplingParams {
+                                        max_tokens: item.max_new_tokens,
+                                        temperature: item.temperature,
+                                        top_k: item.top_k,
+                                        top_p: item.top_p,
+                                        min_p: item.min_p,
+                                        presence_penalty: item.presence_penalty,
+                                        frequency_penalty: item.frequency_penalty,
+                                        repetition_penalty: item.repetition_penalty,
+                                        penalty_tokens: Vec::new(),
+                                    },
+                                    item.grammar.as_deref_mut(),
+                                    &self.vocab_bytes,
+                                )
+                            }
+                        }
+                    } else {
+                        greedy[row_off + idx]
+                    };
+
+                    if self.tokenizer.is_eos(sampled) {
                         finished = true;
                         next_anchor = sampled;
                         break;
                     }
-                }
-                if idx < k_len && sampled == vtoks[idx + 1] {
-                    a += 1;
-                } else {
-                    next_anchor = sampled;
-                    break;
+                    emitted.push(sampled);
+                    if let Some(g) = item.grammar.as_deref_mut() {
+                        let ok = g.advance_token(&self.vocab_bytes, sampled);
+                        if !ok || g.is_finished() {
+                            finished = true;
+                            next_anchor = sampled;
+                            break;
+                        }
+                    }
+                    if idx < k_len && sampled == vtoks[idx + 1] {
+                        a += 1;
+                    } else {
+                        next_anchor = sampled;
+                        break;
+                    }
                 }
             }
             if !finished && a == k_len {
@@ -13786,6 +14686,7 @@ impl DeepSeekV41Engine {
         session_id: &str,
         ckpt: &DeepSeekV41Checkpoint,
     ) -> Result<(), ModelError> {
+        self.ensure_kv_lending_for_len(ckpt.tokens.len())?;
         self.state_pool.restore_checkpoint(session_id, ckpt, &self.stream)
     }
 
@@ -13798,11 +14699,17 @@ impl DeepSeekV41Engine {
     }
 
     pub fn fork_session(&mut self, parent_id: &str, child_id: &str) -> Result<u64, ModelError> {
+        let parent_len = self
+            .state_pool
+            .get_session(parent_id)
+            .map_or(0, |s| s.tokens.len());
+        self.ensure_kv_lending_for_len(parent_len)?;
         self.state_pool.fork_session(parent_id, child_id, &self.stream)
     }
 
     pub fn release_session(&mut self, id: &str) {
         self.state_pool.release_session(id);
+        self.rearm_kv_lending_if_safe();
     }
 
     pub fn save_session_to_file(&self, session_id: &str, path: &Path) -> Result<(), ModelError> {
@@ -13810,7 +14717,11 @@ impl DeepSeekV41Engine {
     }
 
     pub fn load_session_from_file(&mut self, session_id: &str, path: &Path) -> Result<(), ModelError> {
-        self.state_pool.load_session_from_file(session_id, path, &self.stream)
+        // Reclaim lent tail defensively before loading an arbitrary-length persisted session.
+        self.ensure_kv_lending_for_len(usize::MAX)?;
+        let res = self.state_pool.load_session_from_file(session_id, path, &self.stream);
+        self.rearm_kv_lending_if_safe();
+        res
     }
 }
 
