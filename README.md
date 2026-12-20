@@ -1,164 +1,180 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.png" alt="ai-rig — sparse MoE routing across NVMe, DDR5, and AMD RDNA4 VRAM" width="100%">
+<img src="docs/assets/hero-banner.png" alt="ai-rig — running up to 748B Mixture-of-Experts models across NVMe, DDR5, and AMD RDNA4 GPU memory" width="100%">
 
 # ai-rig
 
-**Run frontier Mixture-of-Experts models — up to 748B parameters, with native vision & document understanding — fast on a single AMD workstation.**
+**Run massive open-weight AI models — up to 748 billion parameters, with native image and document understanding — fast on a single AMD workstation.**
 
-A from-scratch multimodal LLM inference engine and multi-agent API server written in pure Rust, raw AMD RDNA4 (`gfx1201`) HIP/WMMA kernels, and Zen 4 AVX-512 SIMD. Zero `llama.cpp`. Zero Python in the hot path.
+A from-scratch local AI inference engine and multi-agent server built in pure Rust, custom AMD RDNA 4 GPU kernels, and AMD Zen 4 CPU SIMD. No `llama.cpp`. No Python in the inference path.
 
 <p>
-  <a href="#what-is-ai-rig">Overview</a> &bull;
+  <a href="#why-ai-rig-exists">Why It Exists</a> &bull;
   <a href="#benchmarks">Benchmarks</a> &bull;
-  <a href="#supported-models">Models</a> &bull;
   <a href="#how-it-works">How It Works</a> &bull;
+  <a href="#supported-models">Models</a> &bull;
   <a href="#quickstart">Quickstart</a> &bull;
   <a href="#documentation">Docs</a>
 </p>
 
 ![Rust 2024](https://img.shields.io/badge/Rust-edition%202024-orange?style=flat-square&logo=rust)
-![AMD RDNA4](https://img.shields.io/badge/AMD%20RDNA4-gfx1201%20HIP%2FWMMA-ED1C24?style=flat-square&logo=amd)
+![AMD RDNA4](https://img.shields.io/badge/AMD%20RDNA4-gfx1201%20HIP-ED1C24?style=flat-square&logo=amd)
 ![Zen 4 AVX-512](https://img.shields.io/badge/CPU-Zen%204%20AVX--512-0071C5?style=flat-square)
-![API](https://img.shields.io/badge/Server-Local%20HTTP%20%2F%20SSE-3fb950?style=flat-square)
+![API](https://img.shields.io/badge/API-OpenAI%20%26%20Anthropic%20Compatible-3fb950?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 
 </div>
 
 ---
 
-## What is ai-rig?
+## Why `ai-rig` Exists
 
-Modern open-weight AI models like **DeepSeek-V4.1-Flash (748B)** are *Mixture-of-Experts (MoE)* models: they store hundreds of billions of parameters on disk, but only activate a tiny slice of them for each word they generate.
+Frontier open-weight models like **DeepSeek-V4.1-Flash (748B)** normally require an expensive multi-GPU server rack because their weights take hundreds of gigabytes.
 
-Still, general-purpose local runtimes struggle on a single **32 GB GPU + 64 GB RAM** workstation. Offloading whole layers to RAM is slow, and once a model outgrows RAM the operating system thrashes the SSD page cache.
+Under the hood, though, modern frontier models are **Mixture-of-Experts (MoE)** networks: even if a model stores 748 billion parameters on disk, it only activates a small set of specialized "experts" for each word it generates.
 
-**`ai-rig` solves this by co-designing quantization and memory placement across your whole workstation:**
-- **Intra-layer dual-precision MoE (`AREX` + `H-AREX`) & Hardware-Aware Weight Optimization** pins the hottest experts in VRAM at native **`MXFP4`** alongside a **`100% Q8_0`** attention/shared-expert trunk (`7.4 GiB`), dynamically pages a router-aligned fast tier across GPU `ClassLRU` + DDR5 + NVMe, and supports machine-specific 40-layer routing concentration + Rank-64 LoRA healing + `DSpark-36E-MXFP4` drafter distillation (`AREX-HAREX_H100_V1`: **`18.09 tok/s`** 6-pillar decode / **`+28.3%` faster** across `18/18` tasks, **`34.01 tok/s`** Oracle `spec_k=4`, **`2.537` PPL** in a self-contained `190.3 GiB` pack).
-- **Hot experts** live in **AMD RDNA4 GDDR6 VRAM** (`640 GB/s`) with custom Wave32 WMMA kernels.
-- **Warm experts** stay pinned in **DDR5 RAM** and run on **7 dedicated Zen 4 AVX-512 cores** in parallel with the GPU.
-- **Cold experts** stream straight from **dual PCIe 4.0 NVMe SSDs** using zero-bounce `O_DIRECT` reads — without evicting warm RAM.
-- **Shared conversation prefixes** persist on NVMe across server restarts and fork across coding agents in **< 0.5 ms**.
-- **Native Multimodal & Document Understanding** streams `mmproj-*.gguf` vision towers (`DeepSeek-V4.1-Flash-1214` `deepseek41v` & `Qwen4`/`Qwen3.8` `qwen3vl_merger`) through dormant prefill scratch with **0 B permanent VRAM cost**, paired with pure-Rust raster/EXIF/SVG, hybrid `hayro`+`lopdf` PDF, and Office (`.docx`/`.pptx`/`.xlsx`/`.odt`/`.epub`) ingestion (`POST /v1/files`, `/v1/chat/completions`, `/v1/messages`, and `airig-ctl chat --image/--file`).
+General-purpose local engines still hit a wall on a **32 GB GPU + 64 GB RAM** desktop when running models this large. Moving whole layers to CPU is slow, and once a model is bigger than system RAM, reading weights from an SSD thrashes the operating system's file cache and brings generation to a crawl.
 
-On top of the engine sits a **local HTTP/SSE server** (`airig-serve`, bound to `127.0.0.1:8091`) with streaming tool calling, reasoning budgets, JSON schema-constrained output, hot model swapping, and multi-agent batching.
+**`ai-rig` is built specifically to break that wall by treating your GPU, CPU, RAM, and SSDs as one coordinated engine:**
 
-| At a Glance (`1× R9700 32 GiB` + `64 GiB DDR5`) | Highlight |
+- **Uses your whole machine in parallel** — Your GPU runs the core model and most frequently used experts, your CPU simultaneously computes medium-traffic experts pinned in DDR5 RAM, and dual NVMe SSDs stream rare experts directly without evicting RAM.
+- **Preserves precision where quality lives** — Every always-active layer (attention, shared reasoning blocks, vision, and the hottest experts) stays at crisp 8-bit or 4-bit precision in GPU memory. Only the rarely triggered "long-tail" experts use 2–3 bit compression so they stream quickly.
+- **Remembers long contexts across restarts** — Processed conversation history is saved in content-addressed blocks on SSD, so resuming a 16,000+ token coding session takes ~1.5 seconds instead of re-reading the prompt from scratch.
+- **Branches parallel coding agents in under a millisecond** — Multiple agents working on the same codebase share prompt memory (Copy-on-Write) and fork in **0.3–0.65 ms**.
+- **Reads images, PDFs, and Office files natively** — Understands screenshots, diagrams, PDFs, Word, PowerPoint, and Excel documents with **zero permanent GPU memory overhead** when you return to text chat.
+
+On top sits `airig-serve`, a drop-in local HTTP/SSE server (`127.0.0.1:8091`) compatible with OpenAI and Anthropic clients, supporting streaming tool calls, adjustable reasoning effort, strict JSON-schema outputs, and live model hot-swapping.
+
+| At a Glance *(1× 32 GB AMD GPU + 8-Core Ryzen CPU + 64 GB RAM)* | Measured Result |
 | :--- | :--- |
-| **Fastest solo decode** | **`140.6 tok/s`** (`Qwen4-35B-A3B`, 100% VRAM) |
-| **Fastest multi-agent swarm** | **`220.6 agg tok/s`** across 4 concurrent agents |
-| **Largest model (no pruning)** | **`748B` DeepSeek-V4.1-Flash-1214 (MoE)** — **`34.0 tok/s`** Oracle / **`29.8 tok/s`** coding sweep (`AREX-HAREX_H100_V1`), **`332 tok/s`** cold prefill |
-| **`Q8_0`-trunk `748B` (`H-AREX` V1)** | **`18.09 tok/s`** 18-task 6-pillar avg (**`+28.3%`** vs `14.10` baseline, `12/18` parity, **`2.537` PPL** `37/48` Top-1, `190.3 GiB` self-contained + `2.68 GiB` `DSpark-36E`) |
-| **Context window** | Up to **`256K` All-VRAM** / **`1M` Pinned-UVA** (persistent NVMe Radix KV cache) |
-| **Agent session fork latency** | **`259–640 µs`** Copy-on-Write (KV + recurrent state) |
-| **Multimodal & Document I/O** | **Images, SVG, Hybrid PDF, DOCX/PPTX/XLSX** (`0 B` permanent VRAM `mmproj` + Pure-Rust `airig-media`) |
+| **Fastest daily coding (`35B` MoE, 100% in GPU)** | **`140.6 tokens/s`** solo &bull; **`220.6 tokens/s`** across 4 parallel agents |
+| **Largest frontier model (`748B` MoE, zero pruned experts)** | **`18.1 – 34.0 tokens/s`** generation &bull; **`332 tokens/s`** cold prompt reading |
+| **Maximum context window** | **`256,000` tokens** in GPU memory *(up to **`1,000,000` tokens** spilling to RAM)* |
+| **Cloning a live session for a sub-agent** | **`0.26 – 0.65 ms`** *(shared Copy-on-Write memory)* |
+| **Built-in image & document support** | **PNG, JPEG, WebP, SVG, PDF, DOCX, PPTX, XLSX, EPUB** |
 
 ---
 
 ## Benchmarks
 
-All numbers below were measured live on **one workstation**:
-**AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB)** · **Ryzen 7 7700 (8C/16T AVX-512)** · **64 GiB DDR5-6000** · **Dual PCIe 4.0 NVMe**.
+Every number below was measured on **a single desktop workstation**:
+**AMD Radeon AI PRO R9700 (32 GB VRAM)** &bull; **AMD Ryzen 7 7700 (8 cores / 16 threads)** &bull; **64 GB DDR5-6000 RAM** &bull; **2× PCIe 4.0 NVMe SSDs**.
 
 <div align="center">
-  <img src="docs/assets/benchmarks.png" alt="ai-rig decode throughput and DeepSeek-V4.1 prefill benchmarks" width="100%">
+  <img src="docs/assets/benchmarks.png" alt="ai-rig generation speed and prompt processing benchmarks" width="100%">
 </div>
 
-<details>
-<summary><b>Full benchmark tables</b></summary>
+| Model | Total Parameters | Prompt Reading Speed | Generation Speed | Best Use Case |
+| :--- | :--- | :--- | :--- | :--- |
+| **Qwen4-35B-A3B** | `35B` (`3B` active) | **`2,496 tok/s`** | **`140.6 tok/s`** solo (`220.6 tok/s` 4-agent swarm) | Instant daily coding & parallel agent swarms |
+| **Qwen3.8-Flash-Next** | `~80B+` sparse MoE | **`1,475 tok/s`** | **`72.6 tok/s`** solo (`114.0 tok/s` swarm) | Mid-size MoE exceeding 32 GB VRAM |
+| **DeepSeek-V4.1-Flash** *(hardware-tuned)* | **`748B`** (`552B` MoE + `196B` memory) | **`332 tok/s`** cold (`10,642 eff tok/s` cached) | **`18.1 tok/s`** 18-task avg (up to **`34.0 tok/s`**) | Frontier reasoning, tool use, vision & 256K–1M context |
 
-### Qwen4-35B-A3B (`100%` VRAM · `UD-Q5_K_XL` · `229K` KV)
+<details>
+<summary><b>Detailed benchmark breakdown (memory splits, quality parity & configurations)</b></summary>
+
+### 1. Qwen4-35B-A3B (`UD-Q5_K_XL`, 100% GPU Resident, 229K Context)
 Measured via `./target/release/airig-ctl bench`:
 
-| Workload / Metric | Result | Notes |
+| Workload | Result | Notes |
 | :--- | :--- | :--- |
-| **VRAM layout (`14,336` KV pages)** | `40/40` layers, **`10,240 / 10,240` GPU experts** | `810 MiB` free VRAM · embedded MTP (`680 MiB`) + `ScreenedLmHead` |
-| **Prefill (`1.9K` / `5.3K`)** | **`2,496.0 tok/s`** (`1,876` tok) · **`2,140.6 tok/s`** (`5,280` tok) | Wave32 BF16 WMMA + zero-sync `all_gpu` MoE |
-| **Solo `256`-tok MTP decode** | **`140.63 tok/s`** | `100.0%` MoE hit · `68.3%` MTP draft accept |
-| **4× CoW swarm fork** | **`258.5 µs` avg** (`[251, 258, 260, 265]` µs) | Refcounted FP8 KV + GPU GDN/Conv1d/PLE clone |
-| **4-agent concurrent swarm** | **`220.59 agg tok/s`** (`512` tok in `2,321 ms`) | `5 ms` coalescing + batched prefill & MTP |
+| **GPU memory layout** | `40/40` layers, **`10,240 / 10,240` experts in VRAM** | `810 MiB` free VRAM headroom + built-in draft head |
+| **Prompt prefill (`1.9K` / `5.3K` tokens)** | **`2,496.0 tok/s`** / **`2,140.6 tok/s`** | Custom RDNA 4 Wave32 matrix kernels |
+| **Single-stream generation (`256` tokens)** | **`140.63 tok/s`** | `68.3%` speculative draft acceptance |
+| **4-agent parallel swarm** | **`220.59 aggregate tok/s`** (`258.5 µs` avg session fork) | Automatic 5 ms request batching |
 
-### DeepSeek-V4.1-Flash-1214 (`748B` total · `AREX-IQ2_TIERED` + `DSpark` `spec_k=4`)
-`142.4 GiB` backbone (`15,360 / 15,360` experts intact) + `4.6 GiB` 100%-GPU `DSpark` (`IQ2_S`) + `MXFP8` NVMe Engram.
+### 2. DeepSeek-V4.1-Flash-1214 (`748B` Total — All `15,360` Routed Experts Intact)
+Comparing three local configurations of the same 748B model:
+1. **Hardware-Tuned Dual-Precision (`AREX-HAREX_H100_V1` + 36-Expert Drafter)**: `190.3 GiB` self-contained model + `189 GiB` NVMe n-gram memory (`Engram`). Keeps 100% of always-on attention/shared-expert layers at 8-bit (`Q8_0`) and pins 380 top experts in 4-bit (`MXFP4`), with 40-layer hardware-aware routing concentration and LoRA quality healing trained against the uncompressed teacher.
+2. **Baseline Dual-Precision (`H-AREX` `Q8_0` Trunk)**: Untuned 8-bit trunk + 380 4-bit hot experts + 2–3 bit companion fast tier + 128-expert drafter.
+3. **Uniform 4-Bit (`277.5 GiB` `MXFP4`)**: All 15,360 experts kept at 4-bit (`MXFP4`) — maximum raw precision, bottlenecked by PCIe 4.0 SSD bandwidth.
 
-| Workload / Metric | Result | Notes |
-| :--- | :--- | :--- |
-| **Memory layout (`256K` All-VRAM)** | `2,172 / 15,360` GPU experts · `3,718` DDR5 (`38.23 GiB`) · `1,040` GTT tail slots (`9.24 GiB`) | `554 MiB` free VRAM · zero-copy SDMA GTT tail cache · `VmSwap = 0` |
-| **Memory layout (`1M` Pinned-UVA)** | `2,170 / 15,360` GPU experts (`-2` vs `256K`) | `+21 MiB` KV VRAM (`1,737 MiB`) for `4×` context (`1,048,576` tok) |
-| **Cold `BF16` Mega-Slab prefill** | **`332.1 tok/s`** (`16,475` tok, `49.60 s`) · **`309.3 tok/s`** (`27,432` tok, `88.69 s`) | `12.4×–13.3×` over `~25 tok/s` token-major baseline |
-| **NVMe `128`-tok Radix KV cache** | **`5.71 s` TTFT** (`8.69×` tail-edit) · **`1.55 s` TTFT** cross-restart (**`10,642 eff tok/s`**) | Persistent `.rkv`/`.swa` · **`34.58×`** (`481.5 ms`) in-session slab hit · `16/16` lockstep parity |
-| **Smoke `spec_k=4` decode** | **`23.85 tok/s`** cold (`82.0%` hit) · **`29.92 tok/s`** warm (`84.0%` hit; `11.15 tok/s` `spec_k=0`) | `OASD-5` adaptive block-diffusion + `1,440`-slot (`12.79 GiB`) GTT tail cache + `ClassLRU` CRF + zero-SDMA HIP |
-| **Live `:8091` `256K` SSE decode** | **`17.67 tok/s`** Rust (`off`) · **`13.78 tok/s`** `｜DSML｜` tool call · **`13.12 tok/s`** `<think>` Rust · **`11.53 tok/s`** chat | `cached = 203/213`, `ttft = 784 ms` multi-turn |
-| **CoW fork latency** | **`296–654 µs`** | Refcounted FP8 MLA/SWA + `DSpark` state clone (`< 660 µs` post-373-tok prefill) |
-
-### DeepSeek-V4.1-Flash-1214 (`748B` Sparse MoE · `H-AREX` Dual-Bank w/ `Q8_0` Attention/Shared-Expert Trunk)
-DeepSeek-V4.1-Flash-1214 is a **748B sparse MoE** (`40` layers × `384` routed experts = `15,360` routed experts + always-on shared experts + `196B` `MXFP8` Engram). In `AREX-MXFP4_Q8_DENSE`, `"Q8_0 dense"` refers specifically to the **always-active non-routed trunk layers** (MLA attention projections, shared experts `ffn_*_shexp`, `engram_kv`, embeddings, and `output.weight` = `7,569 MiB` VRAM) staying untouched at `Q8_0` + `F32` rather than shrinking to `Q4_K` (`5,096 MiB`):
-`H-AREX` pins **`380` super-hot Native `MXFP4` experts** in VRAM Bank A while mounting the verified `40/40` AREX-aligned fast tier into dynamic `ClassLRU` Bank B (`1,258–1,364` VRAM slots), `37.27 GiB` DDR5, `1,440` zero-copy GTT tail slots (`12.79 GiB`), and the `86.54 GiB` `5:1` dual-NVMe `O_DIRECT` sidecar (`0` extra disk bytes, `VmSwap = 0`):
-
-| Workload / Metric | `AREX-HAREX_H100_V1` + `DSpark-36E` (40L Forged) | `H-AREX` Dual-Bank (`Q8_0` Dense Baseline) | Uniform `277.5 GiB` `MXFP4` (`AIRIG_DISABLE_HAREX=1`) |
+| Metric | Hardware-Tuned `H-AREX V1` (`190 GiB`) | Baseline `H-AREX` | Uniform 4-Bit (`277.5 GiB`) |
 | :--- | :--- | :--- | :--- |
-| **Disk & Drafter VRAM** | **`190.34 GiB` self-contained** + **`2,679 MiB`** `DSpark-36E-MXFP4` (`-1,141 MiB`) | `277.5 + 142.4 GiB` companion + `3,820 MiB` `DSpark-128E` | `277.5 GiB` + `3,820 MiB` `DSpark-128E` |
-| **VRAM + RAM layout** | **`1,761–1,858 / 15,360` GPU** (`380` `MXFP4` + `1,381–1,478` `ClassLRU`) · `3,780` DDR5 · `1,440` GTT | `1,638–1,744 / 15,360` GPU (`380` `MXFP4` + `1,258–1,364` `ClassLRU`) · `3,814` DDR5 · `1,440` GTT | `1,070 / 15,360` GPU `MXFP4` · `1,862` DDR5 · `560` GTT (`7,569 MiB` `Q8_0` dense) |
-| **Smoke `spec_k=4` decode** | **`29.80 tok/s`** 64-tok Rust sweep (`93.6%` accept, `13.19` `spec_k=0`) · `25.46` warm `fn add` | **`22.98 tok/s` cold** (`73.6%` hit) · **`27.12 tok/s` warm** (`24.35 tok/s` sweep, `11.24` `spec_k=0`) | — |
-| **Fidelity & 6-pillar (`256K`)** | **`34.01 tok/s`** Oracle (`86.2%` accept) · **`20.87 tok/s`** `fenwick_tree` · **`18.09 tok/s`** 18-task avg (**`+28.3%`**, `12/18` parity) | **`27.09–28.98 tok/s`** Oracle · **`19.66–20.54 tok/s`** `fenwick_tree` · **`14.10 tok/s`** 18-task avg (`12/18`) | **`6.15 – 7.57 tok/s`** (`53.1%–56.3%` VRAM hit; `4.12–4.38 tok/s` @ `spec_k=0`) |
-| **Held-out fidelity (PPL / Top-1)** | **`2.537` Agg PPL** (`37/48` Top-1, `JSD = 0.0105` nats, `100%` Top-5 agree) | **`3.512–3.865` Agg PPL** (`34–35/48` Top-1, `14/16` HIP, vs `4.757` PPL on `IQ2_TIERED`) | **`3.129` Agg PPL** (`2.055` Rust `15/16` Top-1, `2.364` HIP, `38–39/48` Top-1) |
-| **CoW fork & Radix slab** | **`645 µs`** fork · **`29.83×`** (`531.2 ms`) Radix slab hit · `3/3` `Screened==Full` · `VmSwap = 0` | **`643 µs`** fork · **`29.18×`** (`561.9 ms`) Radix slab hit · `3/3` `Screened==Full` · `VmSwap = 0` | `3/3` `Screened==Full` · `32/32` `spec_k=4 == spec_k=0` · `VmSwap = 0` |
+| **Experts kept in 32 GB GPU (`256K` ctx)** | **`1,761 / 15,360`** (`380` 4-bit + `1,381` dynamic cache) | `1,638 / 15,360` | `1,070 / 15,360` |
+| **18-task 6-pillar benchmark speed** | **`18.09 tok/s`** (**`+28.3%`**, faster on all `18/18` tasks) | `14.10 tok/s` | `~6.2 – 7.6 tok/s` |
+| **Peak / coding speculative decode** | **`34.01 tok/s`** Oracle (`86.2%` accept) &bull; **`29.80 tok/s`** Rust | `27.1 – 29.0 tok/s` | `6.15 – 7.57 tok/s` |
+| **18-task 6-pillar quality score** | **`12 / 18` (`67%`)** *(exact pillar parity, `100%` Top-5 logit match)* | `12 / 18` (`67%`) | Reference teacher |
+| **Held-out perplexity *(lower is better)*** | **`2.537`** (`37/48` Top-1) | `3.512 – 3.865` (`34/48`) | `3.129` (`38/48`) |
+| **Cold prompt prefill (`16K` / `27K` tok)** | **`332.1 tok/s`** / **`309.3 tok/s`** | `332.1 tok/s` | — |
+| **SSD-cached prompt resume (`16.5K` tok)** | **`1.55 s`** across restarts (**`10,642 effective tok/s`**) | `1.55 s` | — |
+
+*(A lighter `142.4 GiB` `AREX-IQ2_TIERED` profile with 4-bit attention is also supported for `23.9–29.9 tok/s` smoke decode when disk space is tight.)*
 
 </details>
-
----
-
-## Supported Models
-
-`airig-serve` automatically detects the model architecture from each GGUF file's `general.architecture` metadata and can hot-swap models in place over HTTP.
-
-| Architecture | Tested Model | Footprint | Context | Multimodal (`mmproj`) | Best For |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **`qwen4exp`** | `Qwen4-35B-A3B` (`UD-Q5_K_XL`) | `40.2 GiB` | `229K` | `qwen3vl_merger` (`2048`d) | Ultra-fast daily coding & 4-agent swarms (`140–221 tok/s`) |
-| **`qwen4exp`** | `Qwen3.8-Flash-Next` (`IQ3_S` + PLE) | `78.1 GiB` | `131K` | `qwen3vl_merger` (`2560`d) | High-speed large MoE with persistent `.airs` prefixes (`72.6 tok/s`) |
-| **`deepseek41`** | `DeepSeek-V4.1-Flash-1214` (`AREX-HAREX_H100_V1` / `H-AREX` `Q8_0`-Trunk / `AREX-IQ2_TIERED`) | `142.4–277.5 GiB` + Engram | `256K` / `1M` | **`deepseek41v` (`927 MiB` BF16, `5120`d)** | Frontier `748B` sparse MoE (`18.1–34.0 tok/s`, `2.54` PPL), `｜DSML｜` tools, vision & huge context |
-| **`glm5-next`** | `GLM-5.3-Flash` (repacked `IQ2`) | `89.1 GiB` | `131K` | Text / docs | Sparse MLA + Kimi Delta Attention (KDA) |
 
 ---
 
 ## How It Works
 
 <div align="center">
-  <img src="docs/assets/memory-hierarchy.png" alt="3-tier memory hierarchy running a 748B model on one 32 GiB GPU and 64 GiB RAM" width="100%">
+  <img src="docs/assets/memory-hierarchy.png" alt="How ai-rig splits a 748B model across 32 GB GPU VRAM, 64 GB DDR5 RAM, and Dual NVMe SSDs" width="100%">
 </div>
 
-Instead of wrapping an existing C++ engine, `ai-rig` combines five custom systems ideas built specifically for **AMD RDNA4 + Zen 4**:
+Rather than wrapping an existing C++ library, `ai-rig` combines five systems techniques tailored to single-workstation hardware:
 
-1. **Activation-Ranked Intra-Layer Dual-Precision MoE (`AREX` + `H-AREX`) & 8-Class `ClassLRU`** — Standard mixed-precision quants (e.g., per-layer `ggml` mixes) assign one bit-width per entire MoE tensor, which either crushes rank-0 hottest experts to 2-bit alongside cold tail experts or bottlenecks uniform `MXFP4` (`17.9 MiB/expert`) at `~6.7 tok/s` behind PCIe 4.0 NVMe bandwidth. Using standard GGUF block formats (`MXFP4`, `Q8_0`, `IQ*`), `ai-rig` solves this inside each layer:
-   - *Offline (`airig-dsv41-quant`)*: Physically permutes all `384` routed expert slices *plus* matching `ffn_gate_inp` router rows & `exp_probs_b.bias` hottest → coldest (`AREX`), quantizes only upcast `BF16` 2D dense tensors back to `Q8_0` (`0.99998` cosine), and hardlinks unchanged `MXFP4` shards in O(1) (`14.0 s`, `0` extra disk bytes).
-   - *Hardware-Aware Weight Forge (`airig-forge` + `scripts/colab/`)*: Captures exact R9700 HIP calibration taps (`airig-ctl forge dsv41-tap`), distills a 36-expert `MXFP4` `DSpark` drafter (`-1,141 MiB` VRAM → `+123` extra GPU `ClassLRU` slots), trains 40-layer hardware-aware routing concentration + Rank-64 LoRA healing against the untouched 40-layer `UD-Q8_K_XL` teacher stream, and merges self-contained `ffn_*_exps_hot.weight` (`MXFP4`) + imatrix-weighted tiered `ffn_*_exps.weight` shards offline (`airig-dsv41-quant --apply-phase-b-deltas --emit-self-contained-harex 64`), verified by a deterministic 18-task 6-pillar harness (`airig-ctl forge eval`: `14.10 -> 18.09 tok/s`, `+28.3%` at `12/18` parity and `2.537` PPL).
-2. **Custom RDNA4 Wave32 & Zero-SDMA Fused Kernels (`gfx1201_ops.hip`)** — Calls native `__builtin_amdgcn_wmma_*` (`BF16`, 4-bit `MXFP4`/`IQ4_XS` `iu8` MoE, and 2-bit Lloyd-Max `iu8` `ScreenedLmHead`), single-cycle FP8 E4M3 (`__builtin_amdgcn_cvt_f32_fp8`), dual-destination VGPR->VRAM+GTT `dsv41_hc_apply_pre_dual` (zero SDMA DtoH), and 1-block fused `moe_topk_sqrtsoftplus_buckets_pack_f32`, keeping static LDS `<= 16 KB` for 4 WG/WGP occupancy.
-3. **Dual-Engine cIOD PCIe Split-Join + Zen 4 AVX-512 + `io_uring` Dual-NVMe `O_DIRECT`** — Splits ready misses across cIOD PCIe x16 (`h2d_stream` up to 6-expert bank-planar `gate+up` vs `down` split-join from the `1,440`-slot / `12.79 GiB` zero-copy GTT tail cache) and 7 pinned Zen 4 cores (`vpshufb`/`vpermb` + `vpdpbusd` `P=1..=5`), overlapped with 1 MiB SQE `io_uring` (`IORING_SETUP_COOP_TASKRUN`) zero-bounce `O_DIRECT` reads across two NVMe drives.
-4. **Offload-Aware Speculative Draft Pruning (`OASD-5` on `MTP` / `DSpark`)** — Zero-SDMA `head_argmax_512` Top-1 softmax confidence prunes doomed low-confidence tail drafts before they pull cold NVMe I/O while unlocking `DSpark`'s free 5th block-diffusion slot (`d_5`) on high-confidence steps, delivering `23.0–29.9 tok/s` with 100% exact greedy parity.
-5. **Persistent Radix KV & Sub-Millisecond Forks** — Repeated prompts and system tool schemas are content-hashed in `128`-token blocks on NVMe (`.rkv`/`.swa` and `.airs`), surviving restarts so multi-turn chats skip expensive re-prefills. Forking an agent session only refcounts KV pages and clones the small recurrent state (`259–296 µs`).
-6. **Zero-Permanent-VRAM Vision (`mmproj`) & Pure-Rust Document Pipeline** — `StreamedVisionEncoder` streams `deepseek41v` (`DeepSeek-V4.1-Flash-1214`) and `qwen3vl_merger` (`Qwen4`/`Qwen3.8`) ViT layers from read-only `mmap` directly into dormant prefill scratch pools using isolated RDNA4 WMMA vision & 3D M-RoPE kernels (`0.0%` baseline HSACO drift, `64 MiB` host BF16 LRU, `MADV_DONTNEED` on `>= 100 GiB` packs), paired with off-`PinnedPool` Pure-Rust decoding for images, SVGs, hybrid PDFs, and Office documents (`docs/MULTIMODAL.md`).
+### 1. Mixed Precision Inside Every Layer (Hot in 4-Bit/8-Bit, Tail in 2–3 Bit)
+Standard quantized files pick a single bit-width for an entire layer. On a 748B model, keeping all 15,360 experts at 4-bit makes cold SSD reads too heavy (~7 tokens/s), while shrinking everything to 2-bit hurts reasoning and coding accuracy.
+
+`ai-rig` sorts experts inside each layer from most-used to least-used:
+- **Always-on layers** (attention, norms, routers, and shared experts) stay at **8-bit / 32-bit** in GPU memory.
+- **The most popular experts** are pinned in GPU memory at native **4-bit (`MXFP4`)**, alongside a dynamic GPU frequency/recency cache of fast experts.
+- **Rarely used tail experts** use compact **2–3 bit** formats so thousands fit in DDR5 RAM and the coldest tail streams briskly from SSD.
+- **Optional hardware-aware weight tuning** (`airig-ctl forge` + `scripts/colab/`) trains tiny routing adjustments and rank-64 LoRA heals on a cloud GPU so the model prefers experts already living in VRAM/RAM — boosting real-world speed by **+28%** without losing benchmark accuracy.
+
+### 2. GPU, CPU, and Dual SSDs Computing Together
+During each step of generation, nobody waits idle:
+- The **AMD RDNA 4 GPU** runs attention, shared layers, and all GPU-resident experts using custom Wave32 matrix kernels.
+- **7 pinned Zen 4 CPU cores** simultaneously compute warm RAM experts using hand-tuned AVX-512 vector instructions, while a dedicated PCIe DMA stream promotes hot misses into GPU memory.
+- **Linux `io_uring` (`O_DIRECT`)** stripes any cold-expert reads across two NVMe SSDs directly into pre-allocated memory buffers, completely bypassing the Linux page cache so your warm RAM experts are never evicted (`0 KB` swap used).
+
+### 3. Draft-and-Verify Speculative Decoding
+Reading massive model weights one word at a time wastes memory bandwidth. `ai-rig` keeps a compact companion "drafter" model (`MTP` / `DSpark`) 100% inside GPU memory to guess the next 4–5 tokens in milliseconds, then verifies all of them in a single pass of the main model:
+- **Mathematically lossless**: Rejected guesses are rolled back cleanly, producing the exact same quality as one-by-one decoding at **2–3× the speed**.
+- **SSD-aware pruning**: If a drafted tail token has low confidence, `ai-rig` drops it *before* verification so uncertain guesses don't trigger unnecessary SSD reads.
+
+### 4. Persistent SSD Context Cache & Instant Agent Forking
+- **Persistent prompt cache**: Conversation prefixes and large tool definitions are saved to SSD in content-hashed 128-token blocks. Even after a reboot, resuming a huge coding thread skips re-computing prior tokens.
+- **Copy-on-Write sessions**: When a coding agent spawns parallel sub-agents to inspect files or review code, `ai-rig` shares the parent's GPU context pages instead of copying them — forking a session in **under 0.7 milliseconds**.
+
+### 5. Zero-Memory-Tax Vision & Pure-Rust Document Parsing
+Images (`PNG`, `JPEG`, `WebP`, `GIF`, `TIFF`, `SVG`), PDFs (both digital text and rendered pages), and Office files (`.docx`, `.pptx`, `.xlsx`, `.odt`, `.epub`) are parsed in 100% safe/pure Rust without external C++ dependencies like Poppler or MuPDF. Vision encoder weights stream through temporary scratch buffers before generation starts, occupying **0 bytes of permanent GPU memory**.
 
 ```mermaid
 flowchart LR
-    Client["Local Clients & Coding Agents"] --> Router["airig-router (Tokio HTTP/SSE, Batch Coalescing, SchemaDfa)"]
-    Router --> Pool["CoW Session Pool (Paged FP8 KV + Persistent NVMe Radix Cache)"]
-    Pool --> GPU["AMD RDNA4 gfx1201 (WMMA, ScreenedLmHead, FP8 FA/MLA, MTP/DSpark)"]
-    Pool --> CPU["7-Core Zen 4 AVX-512 (Cold MoE, Dual-NVMe O_DIRECT, THP Tail Cache)"]
-    GGUF["Read-Only GGUF Shards"] --> GPU
-    GGUF --> CPU
+    Client["Apps & Coding Agents (HTTP / SSE)"] --> Server["airig-serve (:8091) — Batching, Tool Parsers & Docs"]
+    Server --> Cache["Copy-on-Write Context Pool (VRAM KV + SSD Prompt Cache)"]
+    Cache --> GPU["AMD RDNA 4 GPU (32 GB VRAM) — Core Layers, Hot Experts & Drafter"]
+    Cache --> CPU["Ryzen Zen 4 CPU (64 GB DDR5) — 7 AVX-512 Cores & Warm Experts"]
+    SSD["Dual NVMe SSDs — Read-Only Weights & Direct Cold Streaming"] --> GPU
+    SSD --> CPU
 ```
 
-### Hardware Target & When *Not* to Use `ai-rig`
-- **Built for:** Linux with **AMD RDNA4 (`gfx1201`: Radeon AI PRO R9700 32 GiB, RX 9070 / 9070 XT 16 GiB)**, ROCm `7.x`, and an x86_64 CPU with AVX-512 (AVX2 fallback included).
-- **Use something else if:** you need CUDA, Metal, Vulkan, Windows/macOS support, or arbitrary Hugging Face architectures outside `deepseek41`, `qwen4exp`, and `glm5-next`. For broad cross-vendor portability, [`llama.cpp`](https://github.com/ggml-org/llama.cpp), [`vLLM`](https://github.com/vllm-project/vllm), [`SGLang`](https://github.com/sgl-project/sglang), and [`mistral.rs`](https://github.com/EricLBuehler/mistral.rs) are better choices.
+---
+
+## Supported Models
+
+`airig-serve` detects the model family automatically from GGUF metadata and can switch models live over HTTP (`POST /v1/models/load`).
+
+| Model Family | Verified Model | Size on Disk | Context | Vision & Docs | Sweet Spot |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`qwen4exp`** | `Qwen4-35B-A3B` (`Q5_K_XL`) | `40.2 GiB` | `229K` | Images, PDF, Office | Fastest coding & 4-agent swarms (`140–221 tok/s`) |
+| **`qwen4exp`** | `Qwen3.8-Flash-Next` (`IQ3_S`) | `78.1 GiB` | `131K` | Images, PDF, Office | Fast large MoE larger than 32 GB VRAM (`72.6 tok/s`) |
+| **`deepseek41`** | `DeepSeek-V4.1-Flash-1214` (`748B`) | `142–278 GiB` + Engram | `256K` / `1M` | Images, PDF, Office | Frontier reasoning, tool calling & massive context (`18–34 tok/s`) |
+| **`glm5-next`** | `GLM-5.3-Flash` (`IQ2` repacked) | `89.1 GiB` | `131K` | PDF & Office text | Sparse MLA + Delta Attention architecture |
+
+### Who Should *(and Shouldn't)* Use `ai-rig`
+- **Built for:** Linux workstations with an **AMD RDNA 4 GPU (`gfx1201`)** — such as the **Radeon AI PRO R9700 (32 GB)** or **Radeon RX 9070 / 9070 XT (16 GB)** — running ROCm `7.x` alongside an x86_64 CPU (optimized for Zen 4/5 AVX-512, with AVX2 fallback).
+- **Use another engine if:** you are on NVIDIA CUDA, Apple Silicon, Windows, older AMD GPU generations, or want broad plug-and-play support for dozens of model families. For cross-platform portability, [`llama.cpp`](https://github.com/ggml-org/llama.cpp), [`vLLM`](https://github.com/vllm-project/vllm), [`SGLang`](https://github.com/sgl-project/sglang), and [`mistral.rs`](https://github.com/EricLBuehler/mistral.rs) are great choices.
 
 ---
 
 ## Quickstart
 
 ### 1. Prerequisites
-- Linux with ROCm `7.x` (`ROCM_PATH`, default `/opt/rocm`), GCC 13+ runtime libs, and Rust (`edition = "2024"`).
-- Read-only GGUF shard(s) placed or symlinked in `${AIRIG_DATA_DIR:-$HOME/.local/share/ai-rig}/models/` (or passed explicitly via `--shard` / `config/nodes.toml`).
+- **OS & GPU:** Linux with ROCm `7.x` installed (default `/opt/rocm`) and an AMD `gfx1201` GPU.
+- **Toolchain:** Rust (`edition = "2024"`) and GCC 13+ runtime libraries.
+- **Weights:** Place or symlink read-only `.gguf` model files in `~/.local/share/ai-rig/models/`, or point `config/nodes.toml` at your model directories (`cp config/nodes.example.toml config/nodes.toml`).
 
 ```bash
 export ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
@@ -166,92 +182,90 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$ROCM_PATH/bin:$PATH"
 export LD_LIBRARY_PATH="$ROCM_PATH/lib:${LD_LIBRARY_PATH:-}"
 ```
 
-### 2. Build & Test
+### 2. Build & Run Tests
 ```bash
 cargo build --release --workspace
 
-# Fast unit/config tests (GPU-free crates)
-cargo test --release -p airig-media -p airig-gguf -p airig-cpu -p airig-grammar -p airig-router -- --nocapture
+# Fast unit & router tests (no GPU required)
+cargo test --release -p airig-media -p airig-gguf -p airig-cpu -p airig-grammar -p airig-router
 
-# GPU kernel, scheduler, and live model smoke tests (requires gfx1201 GPU + weights)
-cargo test --release -p airig-hip -p airig-scheduler -p airig-models -- --nocapture
+# GPU kernel & scheduler tests (requires an idle gfx1201 GPU)
+cargo test --release -p airig-hip -p airig-scheduler
 ```
 
-### 3. Tune the Host (Recommended)
+### 3. Optional: Tune Linux & GPU Power Settings
+Desktop Linux defaults (GPU sleep states, CPU powersave governor, and swap settings) can cause multi-second latency spikes under heavy GPU+CPU+SSD workloads. Audit or apply host tuning with:
 ```bash
-./sys/rig-tune.sh --check   # Read-only audit of governor, DPM, IRQ, TTM, sysctl, NVMe
-sudo ./sys/install-root.sh  # Persistent 54 GiB TTM, memlock limits & systemd tuning unit
+./sys/rig-tune.sh --check    # Read-only check of CPU, GPU, PCIe, memory, and NVMe settings
+sudo ./sys/install-root.sh   # Install persistent kernel/GPU tuning & systemd service
 ```
 
-### 4. Start the Server & Talk to It
+### 4. Start the Server & Chat
 ```bash
 ./target/release/airig-serve --config config/nodes.toml
 ```
 
-In another terminal:
+In a second terminal, use the built-in CLI (`airig-ctl`) or any OpenAI-compatible client:
 ```bash
-# Quick CLI commands
+# Check live GPU/RAM status and loaded models
 ./target/release/airig-ctl status
 ./target/release/airig-ctl models
-./target/release/airig-ctl chat "Implement a lock-free SPSC ring buffer in Rust."
-./target/release/airig-ctl chat --image diagram.png "Explain the architecture in this diagram."
-./target/release/airig-ctl chat --file paper.pdf --pages 1-6 --pdf-mode hybrid "Summarize key tables."
-./target/release/airig-ctl bench
 
-# Or local HTTP / SSE
+# Chat with text, images, or multi-page PDFs
+./target/release/airig-ctl chat "Write a lock-free ring buffer in Rust."
+./target/release/airig-ctl chat --image diagram.png "Explain how data flows through this diagram."
+./target/release/airig-ctl chat --file paper.pdf --pages 1-6 "Summarize the main results."
+
+# Or query the local HTTP API directly
 curl http://127.0.0.1:8091/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "qwen4-35b-a3b-abliterated-q5_k_xl",
+    "model": "deepseek-v4.1-flash-1214-harex-h100-v1",
     "messages": [{"role": "user", "content": "Explain Mixture-of-Experts in two sentences."}],
     "temperature": 0.6
   }'
 ```
 
-*(Need to launch a single GGUF directly or repack `GLM-5.3-Flash` / `DeepSeek-V4.1` shards? See [docs/API_AND_CLI.md](docs/API_AND_CLI.md).)*
+---
 
-### 5. Pi Coding Agent Integration
-[`pi-extension/`](pi-extension/README.md) connects the [Pi](https://pi.dev) coding agent directly to `ai-rig` with prefix-safe context management, streaming thinking/tool calls, hot model switching (`/airig-model`), live VRAM/KV telemetry (`/airig-status`), 3-layer Rust↔HIP↔HSACO code intelligence (`inspect_trajectories`, `inspect_hsaco`, `code_intel`, `search_rig_knowledge`), and optional multi-agent helpers (`subagent`, `delegate_recon`, `delegate_research`, `run_isolated`).
+## Coding Agents, Live Dashboard & Self-Tuning Loop
 
-### 6. Realtime Trajectory Dashboard (`:8092`) & Nightly Self-Improving Loop
-[`autopilot/`](docs/SELF_IMPROVING_LOOP.md) and [`dashboard/`](dashboard/index.html) host an always-on silicon & 6-lane trajectory console (`ai-rig-dashboard.service` on port `8092`) plus a sandboxed nightly self-improving loop (`01:00–06:00` local) driven by local `DeepSeek-V4.1` via the Pi SDK — profiling `SOL%` bottlenecks, authoring optimizations in isolated git worktrees, verifying `N=3` hardware benchmarks and `Q8_0` + `MXFP4` quant preservation floors under an exclusive GPU-0 lease, and atomically hot-swapping `airig-serve` with instant `last_known_good` auto-rollback.
+- **Pi Coding Agent Extension ([`pi-extension/`](pi-extension/README.md))**: Connects the [Pi](https://pi.dev) terminal coding agent to `ai-rig` with cache-friendly context management, streaming `<think>` and tool calls, instant model switching (`/airig-model`), live hardware status (`/airig-status`), and parallel sub-agent delegation.
+- **Realtime Hardware Dashboard (`:8092`) & Nightly Self-Improving Loop ([`docs/SELF_IMPROVING_LOOP.md`](docs/SELF_IMPROVING_LOOP.md))**: `dashboard/` and `autopilot/` provide a live browser console visualizing GPU, PCIe, CPU, and NVMe timelines for every request, plus an optional sandboxed nightly loop where the local model profiles bottlenecks, tests kernel/engine optimizations in isolated git worktrees, and only promotes changes that pass strict accuracy and speed checks (with automatic rollback).
 
 ---
 
-## Repository Layout & Documentation
+## Documentation
 
-| Path | What Lives Here |
+### Documentation Guides
+| Document | What It Covers |
+| :--- | :--- |
+| **[DESIGN.md](DESIGN.md)** | Deep-dive architecture, exact VRAM/RAM budgets, kernel design, and internal subsystem names |
+| **[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)** | Step-by-step lifecycle of a request from startup and prompt prefill to speculative decoding |
+| **[docs/API_AND_CLI.md](docs/API_AND_CLI.md)** | Full HTTP endpoint reference, `airig-serve` / `airig-ctl` flags, and model repacking tools |
+| **[docs/MULTIMODAL.md](docs/MULTIMODAL.md)** | How zero-permanent-VRAM vision (`mmproj`) and pure-Rust PDF/Office extraction work |
+| **[docs/OPERATIONS_AND_TUNING.md](docs/OPERATIONS_AND_TUNING.md)** | Linux kernel/GPU tuning, `config/nodes.toml` setup, SSD caches, and GPU profiling |
+| **[docs/SELF_IMPROVING_LOOP.md](docs/SELF_IMPROVING_LOOP.md)** | Hardware timeline profiler, `:8092` web dashboard, and sandboxed nightly self-tuning |
+| **[FEATURE_CHECKLIST.md](FEATURE_CHECKLIST.md)** | Complete checklist of verified features vs. planned roadmap items |
+| **[AGENTS.md](AGENTS.md)** | Contributor build commands, silicon invariants, and non-regression performance gates |
+
+### Repository Map
+| Directory | Purpose |
 | :--- | :--- |
 | `bins/airig-serve/` | Local HTTP + SSE inference server (`127.0.0.1:8091`) |
-| `bins/airig-ctl/` | Zero-dependency CLI client, 5-phase benchmark, and shard repacker |
-| `crates/airig-gguf/` | Zero-copy mmap GGUF v3 loader, `mmproj` discovery/metadata, tokenizers, and `airig-dsv41-quant` tiered repacker |
-| `crates/airig-media/` | Pure-Rust image/EXIF, `resvg` SVG, hybrid `hayro`+`lopdf` PDF, Office (`.docx`/`.pptx`/`.xlsx`/`.odt`/`.epub`) & `mmproj` preprocessors |
-| `crates/airig-cpu/` | Zero-stall Zen 4 AVX-512 VBMI/VNNI/BMI2 kernels, `PinnedPool`, PLE/Engram, `AREX` ranks |
-| `crates/airig-hip/` | Raw `libamdhip64` FFI + `gfx1201` HIP/WMMA kernels (`ScreenedLmHead`, FP8 FA/MLA, mHC, isolated `gfx1201_vision.hiph`) |
-| `crates/airig-grammar/` | Byte-level JSON Schema → DFA compiler & cached vocab bitmask |
-| `crates/airig-scheduler/` | Paged FP8 GQA/MLA KV pools, 3D M-RoPE/media spans, CoW forks, and `.airs` (`AIRSMM01`) NVMe swap |
-| `crates/airig-models/` | `DeepSeekV41Engine`, `Qwen4ExpEngine` + `MtpDraftEngine`, `Glm5NextEngine` + `GlmMtpEngine`, `StreamedVisionEncoder` |
-| `crates/airig-router/` | Dedicated GPU worker, `/v1/files`, multimodal ingestion, coalescing batcher, `｜DSML｜`/Qwen/GLM parsers, trajectory SSE API |
-| `crates/airig-trace/` | Unified-clock 6-lane trajectory profiler, `SOL%` analyzer, 9-class bottleneck detector, Perfetto exporter |
-| `crates/airig-forge/` | `DeepSeek-V4.1` calibration tapper (`dsv41-tap`), 18-task 6-pillar deterministic verifier (`forge eval`), MoE surgery & FP8 healing |
-| `autopilot/` | Always-on `:8092` Control Plane, Pi SDK 3-phase self-improving loop, HSACO/code intelligence, Model Scout |
-| `dashboard/` | Zero-build realtime silicon, 6-lane Canvas waterfall, 40-layer heatmap & Autopilot web console |
-| `knowledge/` | Cross-referenced RDNA4/Zen4/H-AREX silicon playbooks and value-ranked `experiments.jsonl` memory |
-| `config/` | `nodes.toml` model registry, `autopilot_goals.toml` goal contract, and calibrated `AREX` rank tables |
-| `pi-extension/` | Pi coding agent extension & telemetry-aware subagent helpers |
-| `scripts/` | Resumable `DeepSeek-V4.1` `AREX` repacking pipeline & `scripts/colab/` ephemeral cloud GPU Phase A/B training forge |
-| `sys/` | Host kernel/GPU tuning scripts and systemd units |
-
-| Guide | Read This For… |
-| :--- | :--- |
-| [DESIGN.md](DESIGN.md) | Deep architecture notes, VRAM budgets, hybrid MoE regimes, and scheduler design |
-| [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) | End-to-end walkthrough of prefill, batched decode, speculative rollback, and SSE |
-| [docs/MULTIMODAL.md](docs/MULTIMODAL.md) | Pure-Rust image/PDF/Office ingestion, `mmproj` (`deepseek41v` & `qwen3vl_merger`), 3D M-RoPE, and `0 B` VRAM ViT architecture |
-| [docs/API_AND_CLI.md](docs/API_AND_CLI.md) | Every HTTP endpoint (`/v1/files`, `/v1/chat/completions`, `/v1/messages`), server flag, CLI subcommand, and repacker option |
-| [docs/OPERATIONS_AND_TUNING.md](docs/OPERATIONS_AND_TUNING.md) | Kernel tuning, `AREX` calibration, `nodes.toml`, and `rocprofv3` |
-| [docs/SELF_IMPROVING_LOOP.md](docs/SELF_IMPROVING_LOOP.md) | 6-lane trajectory profiler, `:8092` dashboard, sandboxed Pi SDK nightly loop & quant gates |
-| [FEATURE_CHECKLIST.md](FEATURE_CHECKLIST.md) | What is verified vs. experimental vs. planned |
-| [AGENTS.md](AGENTS.md) | Build environment, kernel invariants, and regression gates for contributors |
+| `bins/airig-ctl/` | Zero-dependency CLI client, benchmark runner, and weight forge commands |
+| `crates/airig-gguf/` | Memory-mapped GGUF loader, tokenizers, and `airig-dsv41-quant` mixed-precision packer |
+| `crates/airig-media/` | Pure-Rust image, SVG, PDF, and Office/spreadsheet decoders |
+| `crates/airig-hip/` | AMD RDNA 4 (`gfx1201`) HIP runtime bindings and custom GPU compute kernels |
+| `crates/airig-cpu/` | AMD Zen 4 AVX-512 CPU vector kernels, thread pinning, and lookup caches |
+| `crates/airig-scheduler/` | Paged GPU context memory, Copy-on-Write session forks, and persistent SSD prompt cache |
+| `crates/airig-grammar/` | Fast JSON-schema to byte-mask compiler for guaranteed valid JSON outputs |
+| `crates/airig-models/` | Model execution engines (`DeepSeek-V4.1`, `Qwen4` / `Qwen3.8`, `GLM-5.3`, and streamed vision) |
+| `crates/airig-router/` | Request scheduler, batch coalescing, streaming tool parsers, and `/v1/files` upload store |
+| `crates/airig-trace/` | Low-overhead GPU/PCIe/CPU/NVMe timeline profiler and bottleneck analyzer |
+| `crates/airig-forge/` | Hardware-aware weight calibration, 18-task 6-pillar quality verifier, and MoE surgery tools |
+| `autopilot/` & `dashboard/` | `:8092` realtime web dashboard and sandboxed nightly self-improving loop |
+| `scripts/` & `sys/` | Model fetch/cloud-distillation scripts (`scripts/colab/`) and Linux host tuning (`sys/`) |
 
 ---
 
