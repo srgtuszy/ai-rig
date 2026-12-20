@@ -2136,6 +2136,11 @@ fn admit_chat_batch(
             }
         }
     } else {
+        if prepared.len() > 1 {
+            // BYIELD short-prompt skip-ahead: admit short uncached turns (< 2K tokens) ahead of
+            // multi-second long prefills so interactive clients are not queued behind bulk reads.
+            prepared.sort_by_key(|p| (p.prompt_ids.len() >= 2048, p.prompt_ids.len() / 512));
+        }
         for mut p in prepared {
             if is_request_cancelled(&p.cancel, &p.event_tx) {
                 rollback_or_release_aborted(

@@ -382,7 +382,7 @@ mod linux_uring_dio {
     const IORING_OFF_SQ_RING: i64 = 0;
     const IORING_OFF_CQ_RING: i64 = 0x0800_0000;
     const IORING_OFF_SQES: i64 = 0x1000_0000;
-    const URING_ENTRIES: u32 = 256;
+    const URING_ENTRIES: u32 = 512;
     const URING_SPLIT_BYTES: usize = 1024 * 1024; // 1 MiB per SQE saturates 8-ch PCIe 4.0 NVMe even for 1 expert
     const URING_FIXED_BUF_SLICE_BYTES: usize = 512 * 1024 * 1024; // <= 1 GiB Linux SZ_1G iovec limit
 
@@ -825,7 +825,26 @@ mod linux_uring_dio {
             q0_jobs: &[DirectReadJob],
             q1_jobs: &[DirectReadJob],
         ) -> Result<bool, ModelError> {
-            if !self.in_flight.is_empty() {
+            self.try_submit_or_append_batch(readers, q0_jobs, q1_jobs, false)
+        }
+
+        pub(super) fn try_append_batch(
+            &mut self,
+            readers: &DirectIoReaders,
+            q0_jobs: &[DirectReadJob],
+            q1_jobs: &[DirectReadJob],
+        ) -> Result<bool, ModelError> {
+            self.try_submit_or_append_batch(readers, q0_jobs, q1_jobs, true)
+        }
+
+        fn try_submit_or_append_batch(
+            &mut self,
+            readers: &DirectIoReaders,
+            q0_jobs: &[DirectReadJob],
+            q1_jobs: &[DirectReadJob],
+            append: bool,
+        ) -> Result<bool, ModelError> {
+            if !append && !self.in_flight.is_empty() {
                 self.wait_batch(readers)?;
             }
             if q0_jobs.is_empty() && q1_jobs.is_empty() {
@@ -852,7 +871,9 @@ mod linux_uring_dio {
             if total_chunks == 0 {
                 return Ok(true);
             }
-            if total_chunks > self.sq_entries as usize {
+            let prev_len = if append { self.in_flight.len() } else { 0 };
+            let cq_cap = (self.cq_mask as usize).saturating_add(1);
+            if prev_len.saturating_add(total_chunks) > (self.sq_entries as usize).min(cq_cap) {
                 return Ok(false);
             }
 
@@ -914,7 +935,9 @@ mod linux_uring_dio {
                 return Ok(false);
             }
 
-            self.in_flight.clear();
+            if !append {
+                self.in_flight.clear();
+            }
             let c0_len = self.c0_scratch.len();
             let c1_len = self.c1_scratch.len();
             let mut i0 = 0usize;
@@ -938,7 +961,7 @@ mod linux_uring_dio {
             unsafe {
                 (*self.sq_tail).store(tail, Ordering::Release);
             }
-            let to_submit = self.in_flight.len() as u32;
+            let to_submit = (self.in_flight.len() - prev_len) as u32;
             let mut submitted = 0u32;
             while submitted < to_submit {
                 let ret = unsafe {
@@ -957,8 +980,8 @@ mod linux_uring_dio {
                     if err.raw_os_error() == Some(libc::EINTR) {
                         continue;
                     }
-                    let _ = self.reap_n(readers, submitted as usize);
-                    for idx in (submitted as usize)..self.in_flight.len() {
+                    let _ = self.reap_n(readers, prev_len + submitted as usize);
+                    for idx in (prev_len + submitted as usize)..self.in_flight.len() {
                         let ch = self.in_flight[idx];
                         let dst = unsafe {
                             std::slice::from_raw_parts_mut(ch.dst_addr as *mut u8, ch.len)
@@ -983,8 +1006,8 @@ mod linux_uring_dio {
                 submitted += ret as u32;
             }
             if submitted < to_submit {
-                self.reap_n(readers, submitted as usize)?;
-                for idx in (submitted as usize)..self.in_flight.len() {
+                self.reap_n(readers, prev_len + submitted as usize)?;
+                for idx in (prev_len + submitted as usize)..self.in_flight.len() {
                     let ch = self.in_flight[idx];
                     let dst =
                         unsafe { std::slice::from_raw_parts_mut(ch.dst_addr as *mut u8, ch.len) };
@@ -1415,6 +1438,38 @@ impl Dsv41DirectIoPool {
         ring.sync_registrations(cur_gen, &self.readers, &arenas);
         drop(arenas);
         ring.try_submit_batch(&self.readers, q0_jobs, q1_jobs)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_append_uring_slices(
+        &self,
+        q0_jobs: &[DirectReadJob],
+        q1_jobs: &[DirectReadJob],
+    ) -> Result<bool, ModelError> {
+        if self.uring_disabled || self.fallback_in_flight.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut guard = self.uring.lock().unwrap();
+        let Some(ring) = guard.as_mut() else {
+            return Ok(false);
+        };
+        if !ring.matches_current_thread() {
+            return Ok(false);
+        }
+        let cur_gen = self.reg_gen.load(Ordering::Acquire);
+        let arenas = self.pinned_arenas.lock().unwrap();
+        ring.sync_registrations(cur_gen, &self.readers, &arenas);
+        drop(arenas);
+        ring.try_append_batch(&self.readers, q0_jobs, q1_jobs)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn try_append_uring_slices(
+        &self,
+        _q0_jobs: &[DirectReadJob],
+        _q1_jobs: &[DirectReadJob],
+    ) -> Result<bool, ModelError> {
+        Ok(false)
     }
 
     fn start_batch_slices(
@@ -1929,6 +1984,7 @@ struct Dsv41ColdLookahead {
     hslot: usize,
     exps: Vec<usize>,
     layout: Dsv41ColdMoeChunkLayout,
+    warm_items: Vec<(usize, usize)>,
 }
 
 enum Dsv41TailBacking {
@@ -8509,7 +8565,7 @@ impl DeepSeekV41Engine {
                     || self.layers[il].gpu_moe.is_none()
                     || total_gpu_moe_il < self.hp.n_expert
                     || self.calib_stats.is_some();
-                let dual_write_h_cur = need_h_cur_d2h && nt <= REGIME_B_MAX_T;
+                let dual_write_h_cur = need_h_cur_d2h && nt <= 256;
                 if gpu_layer_trace && self.trace_ring.armed {
                     self.trace_ring.ev_attn_end[il].record(stream)?;
                 }
@@ -9014,9 +9070,9 @@ impl DeepSeekV41Engine {
                         let top_k_u = hp.n_expert_used.max(1);
                         let mut tok_hits = [0u8; 512];
                         let mut anchor_mask = [0u64; 8];
-                        let mut unique_active: [usize; 96] = [0; 96];
+                        let mut unique_active: [usize; 512] = [0; 512];
                         let mut n_unique_active = 0usize;
-                        let mut unique_misses: [usize; 96] = [0; 96];
+                        let mut unique_misses: [usize; 512] = [0; 512];
                         let mut n_unique_misses = 0usize;
                         let mut true_miss_count = 0usize;
 
@@ -9114,9 +9170,41 @@ impl DeepSeekV41Engine {
                 let mut hot_max_m = 0usize;
                 let mut missed_vec: Option<Vec<usize>> = None;
 
+                let mut shexp_launched = false;
                 if nt <= 256 && calib.is_none() {
-                    scratch.top_idx.copy_slice_to_host(0, &mut scratch.h_top_idx.as_mut_slice()[..topk_len], stream)?;
+                    scratch.top_idx.copy_slice_to_host(
+                        0,
+                        &mut scratch.h_top_idx.as_mut_slice()[..topk_len],
+                        stream,
+                    )?;
+                    if cur_d2h_avail {
+                        scratch.top_wts.copy_slice_to_host(
+                            0,
+                            &mut scratch.h_top_wts.as_mut_slice()[..topk_len],
+                            stream,
+                        )?;
+                    }
                     d2h_ev.record(stream)?;
+                    scratch.sub_out.zero_async(stream)?;
+                    let shexp_g = scratch.work1.as_mut_ptr();
+                    let shexp_u = unsafe { shexp_g.add(nt * hp.n_ff_exp) };
+                    let shexp_o = unsafe { shexp_u.add(nt * hp.n_ff_exp) };
+                    run_clamped_shexp_add(
+                        k,
+                        stream,
+                        &layer.gate_shexp,
+                        &layer.up_shexp,
+                        &layer.down_shexp,
+                        &scratch.cur_norm,
+                        shexp_g,
+                        shexp_u,
+                        shexp_o,
+                        scratch.sub_out.as_mut_ptr(),
+                        n_embd,
+                        nt_i,
+                        clamp_sh,
+                    )?;
+                    shexp_launched = true;
                     d2h_ev.synchronize()?;
 
                     gm.cur_stamp += 1;
@@ -9238,30 +9326,29 @@ impl DeepSeekV41Engine {
                         scratch.top_wts.copy_slice_to_host(0, &mut scratch.h_top_wts.as_mut_slice()[..topk_len], stream)?;
                     }
                     d2h_ev.record(stream)?;
-                } else {
-                    scratch.top_wts.copy_slice_to_host(0, &mut scratch.h_top_wts.as_mut_slice()[..topk_len], stream)?;
-                    d2h_ev.record(stream)?;
                 }
 
-                scratch.sub_out.zero_async(stream)?;
-                let shexp_g = scratch.work1.as_mut_ptr();
-                let shexp_u = unsafe { shexp_g.add(nt * hp.n_ff_exp) };
-                let shexp_o = unsafe { shexp_u.add(nt * hp.n_ff_exp) };
-                run_clamped_shexp_add(
-                    k,
-                    stream,
-                    &layer.gate_shexp,
-                    &layer.up_shexp,
-                    &layer.down_shexp,
-                    &scratch.cur_norm,
-                    shexp_g,
-                    shexp_u,
-                    shexp_o,
-                    scratch.sub_out.as_mut_ptr(),
-                    n_embd,
-                    nt_i,
-                    clamp_sh,
-                )?;
+                if !shexp_launched {
+                    scratch.sub_out.zero_async(stream)?;
+                    let shexp_g = scratch.work1.as_mut_ptr();
+                    let shexp_u = unsafe { shexp_g.add(nt * hp.n_ff_exp) };
+                    let shexp_o = unsafe { shexp_u.add(nt * hp.n_ff_exp) };
+                    run_clamped_shexp_add(
+                        k,
+                        stream,
+                        &layer.gate_shexp,
+                        &layer.up_shexp,
+                        &layer.down_shexp,
+                        &scratch.cur_norm,
+                        shexp_g,
+                        shexp_u,
+                        shexp_o,
+                        scratch.sub_out.as_mut_ptr(),
+                        n_embd,
+                        nt_i,
+                        clamp_sh,
+                    )?;
+                }
 
                 let missed = if let Some(m) = missed_vec {
                     m
@@ -9527,7 +9614,7 @@ impl DeepSeekV41Engine {
                             sub_out: cptrs.sub_out,
                             miss_freq: Some(&miss_freq),
                         }];
-                        let allow_lookahead = nt >= 256 && il + 1 < hp.n_layer;
+                        let allow_lookahead = nt > REGIME_B_MAX_T && il + 1 < hp.n_layer;
                         let prep = prepare_cold_moe_layer(
                             k,
                             stream,
@@ -9650,7 +9737,7 @@ impl DeepSeekV41Engine {
                     }
                 } else {
                     cold_moe.drain_lookahead()?;
-                    if nt >= 256 && calib.is_none() && il + 1 < hp.n_layer {
+                    if nt > REGIME_B_MAX_T && calib.is_none() && il + 1 < hp.n_layer {
                         start_lookahead_for_next_layer(il + 1, 0, cold_moe, hp)?;
                     }
                 }
@@ -10433,6 +10520,11 @@ impl DeepSeekV41Engine {
             )?;
         }
 
+        let prompt_skip_enabled = !indep_seqs
+            && calib_tap.is_none()
+            && self.calib_stats.is_none()
+            && std::env::var("AIRIG_DISABLE_PROMPT_SKIP").ok().as_deref() != Some("1");
+
         let mut cap_slot_for_ci: Vec<Option<usize>> = vec![None; n_chunks];
         if let Some((ref mut cap, block_hashes, terminal_end)) = swa_capture {
             let n_layer = self.hp.n_layer;
@@ -10460,11 +10552,36 @@ impl DeepSeekV41Engine {
                 {
                     let block_idx_1 = snap_end / RADIX_BLOCK_TOKENS;
                     if block_idx_1 > 0 && block_idx_1 <= block_hashes.len() {
-                        let cap_idx = cap.end_positions.len();
-                        cap.end_positions.push(snap_end);
-                        cap.hashes.push(block_hashes[block_idx_1 - 1]);
-                        cap.raw_kvs.push(vec![0u16; n_layer * row_elems]);
-                        cap_slot_for_ci[ci] = Some(cap_idx);
+                        let bh = block_hashes[block_idx_1 - 1];
+                        // Preserve first 1K anchor, near-terminal anchors, and periodic 16K anchors
+                        // while letting interior prefix chunks skip layers > 20 outside SWA light cones.
+                        let keep_anchor = !prompt_skip_enabled
+                            || snap_end <= base_start_pos + 1024
+                            || snap_end + 1024 >= terminal_end
+                            || snap_end % 16384 == 0;
+                        if keep_anchor && !self.radix_cache.has_swa(bh) {
+                            let cap_idx = cap.end_positions.len();
+                            cap.end_positions.push(snap_end);
+                            cap.hashes.push(bh);
+                            cap.raw_kvs.push(vec![0u16; n_layer * row_elems]);
+                            cap_slot_for_ci[ci] = Some(cap_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        let last_kv_src_layer = self.hp.kv_source_layers.iter().copied().max().unwrap_or(20);
+        let mut exact_targets_local: Vec<(usize, usize)> = Vec::new();
+        if prompt_skip_enabled {
+            let tail_req_start = tail_tap_start.min(total_nt.saturating_sub(SWA_RING_CAP));
+            exact_targets_local.push((tail_req_start, total_nt));
+            if let Some((ref cap, _, _)) = swa_capture {
+                for &snap_end in &cap.end_positions {
+                    if snap_end > base_start_pos {
+                        let loc_end = (snap_end - base_start_pos).min(total_nt);
+                        let loc_start = loc_end.saturating_sub(RADIX_BLOCK_TOKENS);
+                        exact_targets_local.push((loc_start, loc_end));
                     }
                 }
             }
@@ -10472,6 +10589,7 @@ impl DeepSeekV41Engine {
 
         let mut idx_sel_valid = vec![false; n_chunks];
         let mut sub_miss_freq = vec![[0u16; 512]; n_chunks];
+        let mut active_ci = vec![true; n_chunks];
 
         for il in 0..self.hp.n_layer {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -10484,6 +10602,20 @@ impl DeepSeekV41Engine {
             let clamp_sh = *self.hp.swiglu_clamp_shexp.get(il).unwrap_or(&10.0);
             let layer_ratio = self.hp.compress_ratios[il];
             let has_prev = il > 0;
+
+            if prompt_skip_enabled && il > last_kv_src_layer {
+                let hops = self.hp.n_layer - il;
+                let reach = hops * (SWA_WINDOW - 1);
+                for (ci, &(c_off, nt_c)) in sub_ranges.iter().enumerate() {
+                    let c_end = c_off + nt_c;
+                    active_ci[ci] = exact_targets_local.iter().any(|&(req_start, req_end)| {
+                        let cone_start = req_start.saturating_sub(reach);
+                        c_end > cone_start && c_off < req_end
+                    });
+                }
+            } else {
+                active_ci.fill(true);
+            }
 
             if il == 36
                 && let Some((ref mut tap, base_tok_off)) = calib_tap
@@ -10502,6 +10634,11 @@ impl DeepSeekV41Engine {
 
             // Phase A: Attention + Router + Shared Expert + Resident GPU MoE per causal sub-chunk
             for (ci, &(c_off, nt_c)) in sub_ranges.iter().enumerate() {
+                if !active_ci[ci] {
+                    sub_miss_freq[ci].fill(0);
+                    ws.top_idx.as_mut_slice()[c_off * top_k_u..(c_off + nt_c) * top_k_u].fill(-1);
+                    continue;
+                }
                 let nt_ci = nt_c as i32;
                 let nt_cu = nt_c as u32;
                 let start_pos_c = if indep_seqs { 0 } else { base_start_pos + c_off };
@@ -11725,6 +11862,9 @@ impl DeepSeekV41Engine {
                 ws.cur_norm.as_ptr(),
             );
             for (ci, &(c_off, nt_c)) in sub_ranges.iter().enumerate() {
+                if !active_ci[ci] {
+                    continue;
+                }
                 let (d_cur, cur_is_vram, d_out, d_idx, d_wts) = phase_b_ptrs[ci];
                 k.cvt_bf16_to_f32(
                     stream,
@@ -11765,7 +11905,7 @@ impl DeepSeekV41Engine {
                 .map(|(ci, &(_, nt_c))| {
                     let (d_cur, _, d_out, d_idx, d_wts) = phase_b_ptrs[ci];
                     Dsv41ColdSubChunk {
-                        nt: nt_c,
+                        nt: if active_ci[ci] { nt_c } else { 0 },
                         top_idx: d_idx,
                         cur_norm: d_cur,
                         top_wts: d_wts,
@@ -11918,6 +12058,7 @@ impl DeepSeekV41Engine {
                     next_hslot = (next_hslot + 1) % COLD_HOST_SLOTS;
                     while let Some((ci, started)) = pending.take() {
                         pack_warm_items(
+                            il,
                             started.hslot,
                             &started.warm_items,
                             &layout,
@@ -11971,7 +12112,7 @@ impl DeepSeekV41Engine {
             // Phase C: Apply final mHC post-combine per sub-chunk
             let is_last_layer = il + 1 == self.hp.n_layer;
             for (ci, &(c_off, nt_c)) in sub_ranges.iter().enumerate() {
-                if is_last_layer && calib_tap.is_none() && ci + 1 < n_chunks {
+                if !active_ci[ci] || (is_last_layer && calib_tap.is_none() && ci + 1 < n_chunks) {
                     continue;
                 }
                 let nt_ci = nt_c as i32;
@@ -13835,7 +13976,12 @@ fn start_cold_moe_nvme(
     while i < b {
         let ex = chunk[i];
         let dst_ptr = w_base + i * exp_bytes;
-        if cpu_moe.is_ddr_warm(ex) {
+        let in_tc = cold
+            .tail_cache
+            .as_ref()
+            .and_then(|tc| tc.peek_slot(il, ex))
+            .is_some();
+        if cpu_moe.is_ddr_warm(ex) || in_tc {
             warm_items.push((i, ex));
             i += 1;
             continue;
@@ -13847,7 +13993,12 @@ fn start_cold_moe_nvme(
                 let mut prev_off = ent.abs_off_bytes();
                 while i + run < b {
                     let nex = chunk[i + run];
-                    if cpu_moe.is_ddr_warm(nex) {
+                    let nex_tc = cold
+                        .tail_cache
+                        .as_ref()
+                        .and_then(|tc| tc.peek_slot(il, nex))
+                        .is_some();
+                    if cpu_moe.is_ddr_warm(nex) || nex_tc {
                         break;
                     }
                     let nent = sc.get(il, nex);
@@ -13914,6 +14065,7 @@ fn start_cold_moe_nvme(
 }
 
 fn pack_warm_items(
+    il: usize,
     hslot: usize,
     warm_items: &[(usize, usize)],
     layout: &Dsv41ColdMoeChunkLayout,
@@ -13930,10 +14082,36 @@ fn pack_warm_items(
     let g_eb = layout.g_eb;
     let u_eb = layout.u_eb;
     let d_eb = layout.d_eb;
+    let raw_eb = g_eb + u_eb + d_eb;
     let exp_bytes = layout.exp_bytes;
     let w_base = cold.hslot_base_addr(hslot) + layout.hdr_bytes;
+    let tc_layer: Option<(&[u8], usize, &[i32])> = cold.tail_cache.as_ref().and_then(|tc| {
+        if il < tc.n_layer {
+            let k0 = il * tc.n_expert;
+            Some((
+                tc.layer_slice(il),
+                tc.layer_stride[il],
+                &tc.key_to_slot[k0..k0 + tc.n_expert],
+            ))
+        } else {
+            None
+        }
+    });
     let copy_warm = |i: usize, ex: usize| {
         let dst_ptr = (w_base + i * exp_bytes) as *mut u8;
+        if !cpu_moe.is_ddr_warm(ex)
+            && let Some((l_slice, stride, k2s)) = tc_layer
+            && let Some(&tslot_i) = k2s.get(ex)
+            && tslot_i >= 0
+        {
+            let off = (tslot_i as usize) * stride;
+            if off + raw_eb <= l_slice.len() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(l_slice.as_ptr().add(off), dst_ptr, raw_eb);
+                }
+                return;
+            }
+        }
         unsafe {
             std::ptr::copy_nonoverlapping(g_src.as_ptr().add(ex * g_eb), dst_ptr, g_eb);
             std::ptr::copy_nonoverlapping(u_src.as_ptr().add(ex * u_eb), dst_ptr.add(g_eb), u_eb);
@@ -14109,12 +14287,14 @@ fn start_lookahead_for_next_layer(
         return Ok(());
     }
     let exps = next_exps_all[..take_n].to_vec();
-    let _ = start_cold_moe_nvme(next_il, &next_layout, &exps, hslot, cold_moe, &next_cpu_moe)?;
+    let started =
+        start_cold_moe_nvme(next_il, &next_layout, &exps, hslot, cold_moe, &next_cpu_moe)?;
     cold_moe.lookahead = Some(Dsv41ColdLookahead {
         layer: next_il,
         hslot,
         exps,
         layout: next_layout,
+        warm_items: started.warm_items,
     });
     Ok(())
 }
@@ -14149,48 +14329,78 @@ fn prepare_cold_moe_layer(
                 }
             }
             if has_hit {
+                if !la.warm_items.is_empty() {
+                    let hit_warm: Vec<(usize, usize)> = la
+                        .warm_items
+                        .iter()
+                        .copied()
+                        .filter(|&(_, ex)| miss_freq[ex] > 0 && exp_to_slot_host[ex] < 0)
+                        .collect();
+                    pack_warm_items(
+                        il,
+                        la.hslot,
+                        &hit_warm,
+                        &la.layout,
+                        cold_moe,
+                        cpu_moe,
+                        Some(cpu_pool),
+                    );
+                }
                 fill_hslot_e2s(la.hslot, &la.layout, cold_moe, &la.exps, Some(miss_freq));
                 la_chunk = Some(la);
             }
         }
     }
 
-    let mut warm_missed = Vec::with_capacity(missed.len());
+    let mut ddr_warm_missed = Vec::with_capacity(missed.len());
+    let mut tc_warm_missed = Vec::with_capacity(36);
     let mut tail_missed = Vec::with_capacity(missed.len());
     for &ex in missed {
         if la_handled[ex] {
             continue;
         }
         if cpu_moe.is_ddr_warm(ex) {
-            warm_missed.push(ex);
+            ddr_warm_missed.push(ex);
+        } else if cold_moe
+            .tail_cache
+            .as_ref()
+            .and_then(|tc| tc.peek_slot(il, ex))
+            .is_some()
+        {
+            tc_warm_missed.push(ex);
         } else {
             tail_missed.push(ex);
         }
     }
-    warm_missed.sort_by(|&a, &b| miss_freq[b].cmp(&miss_freq[a]).then_with(|| a.cmp(&b)));
+    ddr_warm_missed.sort_by(|&a, &b| miss_freq[b].cmp(&miss_freq[a]).then_with(|| a.cmp(&b)));
+    tc_warm_missed.sort_by(|&a, &b| miss_freq[b].cmp(&miss_freq[a]).then_with(|| a.cmp(&b)));
     tail_missed.sort_unstable();
-    let total_missed = warm_missed.len() + tail_missed.len();
-    let est_io_us = tail_missed.len() * 1100 + warm_missed.len() * 280;
+    let total_missed = ddr_warm_missed.len() + tc_warm_missed.len() + tail_missed.len();
+    let est_io_us =
+        tail_missed.len() * 1100 + (ddr_warm_missed.len() + tc_warm_missed.len()) * 280;
     let max_cpu_pairs = ((est_io_us * 7 / 10).saturating_sub(400) / 585).min(128);
     let max_cpu_exps = if tail_missed.is_empty() {
-        (warm_missed.len() / 2).min(64)
+        (ddr_warm_missed.len() / 2).min(64)
     } else {
-        warm_missed.len().min(64)
+        ddr_warm_missed.len().min(64)
     };
     let mut cpu_exps: Vec<usize> = Vec::new();
-    if total_missed > 16 && max_cpu_pairs > 0 && !warm_missed.is_empty() {
+    if total_missed > 12 && max_cpu_pairs > 0 && !ddr_warm_missed.is_empty() {
         let mut used_pairs = 0usize;
         while cpu_exps.len() < max_cpu_exps
-            && let Some(&cand_ex) = warm_missed.last()
+            && let Some(&cand_ex) = ddr_warm_missed.last()
         {
             let f = (miss_freq[cand_ex] as usize).max(1);
             if used_pairs + f > max_cpu_pairs {
                 break;
             }
             used_pairs += f;
-            cpu_exps.push(warm_missed.pop().unwrap());
+            cpu_exps.push(ddr_warm_missed.pop().unwrap());
         }
     }
+    let mut warm_missed = ddr_warm_missed;
+    warm_missed.extend_from_slice(&tc_warm_missed);
+    warm_missed.sort_by(|&a, &b| miss_freq[b].cmp(&miss_freq[a]).then_with(|| a.cmp(&b)));
     let mut is_cpu_exp = [false; 512];
     for &ex in &cpu_exps {
         is_cpu_exp[ex] = true;
@@ -14249,7 +14459,7 @@ fn prepare_cold_moe_layer(
             }
             fill_hslot_e2s(next_hslot, &layout, cold_moe, chunk, None);
             let warm_items: Vec<(usize, usize)> = chunk.iter().copied().enumerate().collect();
-            pack_warm_items(next_hslot, &warm_items, &layout, cold_moe, cpu_moe, Some(cpu_pool));
+            pack_warm_items(il, next_hslot, &warm_items, &layout, cold_moe, cpu_moe, Some(cpu_pool));
             upload_hslot_to_gslot(&layout, chunk.len(), next_hslot, next_gslot, cold_moe)?;
             enqueue_cold_moe_chunk_subchunks(
                 k,
@@ -14319,6 +14529,7 @@ fn finish_cold_moe_layer(
 
     while let Some((ci, started)) = pending.take() {
         pack_warm_items(
+            il,
             started.hslot,
             &started.warm_items,
             &prep.layout,
@@ -14404,7 +14615,7 @@ fn run_cold_moe_chunks(
     next_hslot = (next_hslot + 1) % COLD_HOST_SLOTS;
 
     while let Some((ci, started)) = pending.take() {
-        pack_warm_items(started.hslot, &started.warm_items, layout, cold_moe, cpu_moe, cpu_pool);
+        pack_warm_items(il, started.hslot, &started.warm_items, layout, cold_moe, cpu_moe, cpu_pool);
         cold_moe.direct_io.wait_batch()?;
         if ci + 1 < chunks.len() {
             let nxt = start_cold_moe_nvme(il, layout, chunks[ci + 1], next_hslot, cold_moe, cpu_moe)?;
@@ -14579,6 +14790,19 @@ fn push_cold_expert_read_jobs_buf(
     }
 }
 
+#[inline]
+fn dsv41_nvme_tail_skip_w() -> f32 {
+    static SKIP_W: OnceLock<f32> = OnceLock::new();
+    *SKIP_W.get_or_init(|| {
+        std::env::var("AIRIG_NVME_TAIL_SKIP_W")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.0, 0.25))
+            .unwrap_or(0.0)
+    })
+}
+
 fn sort_and_start_cold_read_batch_slices(
     direct_io: &Dsv41DirectIoPool,
     q0_jobs: &mut [DirectReadJob],
@@ -14607,6 +14831,37 @@ fn sort_and_start_cold_read_batch_slices(
         });
     }
     direct_io.start_batch_slices(q0_jobs, q1_jobs)
+}
+
+fn sort_and_append_cold_read_batch_slices(
+    direct_io: &Dsv41DirectIoPool,
+    q0_jobs: &mut [DirectReadJob],
+    q1_jobs: &mut [DirectReadJob],
+) -> Result<bool, ModelError> {
+    q0_jobs.sort_unstable_by_key(|j| {
+        (
+            match j.source {
+                DirectReadSource::GgufShard(s) => s,
+                DirectReadSource::SidecarStripe(_) => usize::MAX,
+            },
+            j.abs_off,
+        )
+    });
+    q1_jobs.sort_unstable_by_key(|j| j.abs_off);
+    let ok = direct_io.try_append_uring_slices(q0_jobs, q1_jobs)?;
+    if ok && airig_trace::trace_enabled() {
+        let b0: u64 = q0_jobs.iter().map(|j| j.len as u64).sum();
+        let b1: u64 = q1_jobs.iter().map(|j| j.len as u64).sum();
+        airig_trace::with_active_collector(|c| {
+            if let Some(il) = c.cur_layer
+                && (il as usize) < c.layers.len()
+            {
+                c.layers[il as usize].nvme0_bytes += b0;
+                c.layers[il as usize].nvme1_bytes += b1;
+            }
+        });
+    }
+    Ok(ok)
 }
 
 fn sort_and_start_cold_read_batch(
@@ -15024,7 +15279,7 @@ fn start_prestaged_regime_b(
     let mut max_rel_w = [0.0f32; 512];
     let mut sum_rel_w = [0.0f32; 512];
     let mut probe_anchor = [0u64; 8];
-    let mut unique_miss = [0usize; 96];
+    let mut unique_miss = [0usize; 512];
     let mut n_unique_miss = 0usize;
 
     for row in 0..nt {
@@ -15085,19 +15340,28 @@ fn start_prestaged_regime_b(
     let mut fetching_mask = [0u64; 8];
     let mut has_nvme_io = false;
 
-    // P2a: Strictly at most 1 high-confidence (`>90%` precision) cold NVMe read,
-    //      matching the single-layer Attention overlap budget (`~280 us` << `1.4-2.6 ms` expert read).
+    // P2a: Up to 2 high-confidence (`>90%` precision) cold NVMe reads when `nt >= 2`
+    //      (prioritizing opposite physical NVMe stripes `nvme0` + `nvme1` so both drives
+    //      overlap GPU Attention + Bank B/A + Zen 4 Phase 1a/2a; delta misses append
+    //      onto the live `io_uring` ring post-attention without blocking).
+    let nvme_skip_w = if is_decode { dsv41_nvme_tail_skip_w() } else { 0.0 };
     if cold_moe.tail_cache.is_some() {
-        let mut best_cold: Option<(u8, f32, usize, bool)> = None;
+        let mut best_cold: Option<(u8, f32, usize, bool, u8)> = None;
+        let mut cold_cands = [(0u8, 0.0f32, 0usize, false, 0u8); 64];
+        let mut n_cold_cands = 0usize;
         {
             let tc = cold_moe.tail_cache.as_ref().unwrap();
+            let sc_opt = cold_moe.sidecar.as_ref();
             for &ex in &unique_miss[..n_unique_miss] {
                 if cpu_moe.is_ddr_warm(ex) || tc.peek_slot(il, ex).is_some() {
                     continue;
                 }
+                let mw = max_rel_w[ex];
+                if nvme_skip_w > 0.0 && mw < nvme_skip_w {
+                    continue;
+                }
                 let hits = probe_hits[ex];
                 let rank = best_rank[ex];
-                let mw = max_rel_w[ex];
                 let sw = sum_rel_w[ex];
                 let confident_cold = (rank == 0 && mw >= 0.185)
                     || (rank == 1 && mw >= 0.215)
@@ -15106,18 +15370,49 @@ fn start_prestaged_regime_b(
                 if !confident_cold {
                     continue;
                 }
+                let stripe = sc_opt.map_or(0u8, |sc| sc.get(il, ex).stripe & 1);
                 let high_val =
                     nt == 1 || hits >= 2 || ((probe_anchor[ex >> 6] >> (ex & 63)) & 1) != 0;
-                let key = (hits.min(2), sw);
-                if best_cold.is_none_or(|(bh, bsw, _, _)| {
-                    key.0 > bh || (key.0 == bh && key.1 > bsw)
+                let key0 = hits.min(2);
+                if best_cold.is_none_or(|(bh, bsw, _, _, _)| {
+                    key0 > bh || (key0 == bh && sw > bsw)
                 }) {
-                    best_cold = Some((key.0, key.1, ex, high_val));
+                    best_cold = Some((key0, sw, ex, high_val, stripe));
+                }
+                if nt >= 2 && n_cold_cands < cold_cands.len() {
+                    let strong_second =
+                        (hits >= 2 && mw >= 0.175) || (rank <= 1 && mw >= 0.20) || mw >= 0.24;
+                    if strong_second {
+                        cold_cands[n_cold_cands] = (key0, sw, ex, high_val, stripe);
+                        n_cold_cands += 1;
+                    }
                 }
             }
         }
 
-        if let Some((_, _, ex_cold, high_val)) = best_cold {
+        if let Some((_, _, ex1, hv1, stripe1)) = best_cold {
+            let mut picked = [(ex1, hv1); 2];
+            let mut n_picked = 1usize;
+            if nt >= 2 && n_cold_cands >= 2 {
+                let mut best2: Option<(bool, u8, f32, usize, bool)> = None;
+                for &(k0, sw, ex, hv, st) in &cold_cands[..n_cold_cands] {
+                    if ex == ex1 {
+                        continue;
+                    }
+                    let diff_drive = st != stripe1;
+                    if best2.is_none_or(|(bd, bk, bsw, _, _)| {
+                        diff_drive > bd
+                            || (diff_drive == bd && (k0 > bk || (k0 == bk && sw > bsw)))
+                    }) {
+                        best2 = Some((diff_drive, k0, sw, ex, hv));
+                    }
+                }
+                if let Some((_, _, _, ex2, hv2)) = best2 {
+                    picked[1] = (ex2, hv2);
+                    n_picked = 2;
+                }
+            }
+
             let mut q0_jobs = Vec::new();
             let mut q1_jobs = Vec::new();
             {
@@ -15129,31 +15424,33 @@ fn start_prestaged_regime_b(
                         tc.mark_stamp(il, s, st);
                     }
                 }
-                let slot = tc.alloc_victim(il, st);
-                let dst_ptr = tc.slot_addr(il, slot);
-                push_cold_expert_read_jobs(
-                    il,
-                    ex_cold,
-                    dst_ptr,
-                    exp_bytes_4k,
-                    g_eb,
-                    u_eb,
-                    d_eb,
-                    gu_stride,
-                    cpu_moe,
-                    cold_moe.sidecar.as_ref(),
-                    &mut q0_jobs,
-                    &mut q1_jobs,
-                );
-                tc.commit_slot(il, slot, ex_cold, st, high_val);
-                let w = ex_cold >> 6;
-                if w < fetching_mask.len() {
-                    fetching_mask[w] |= 1u64 << (ex_cold & 63);
+                for &(ex_cold, high_val) in &picked[..n_picked] {
+                    let slot = tc.alloc_victim(il, st);
+                    let dst_ptr = tc.slot_addr(il, slot);
+                    push_cold_expert_read_jobs(
+                        il,
+                        ex_cold,
+                        dst_ptr,
+                        exp_bytes_4k,
+                        g_eb,
+                        u_eb,
+                        d_eb,
+                        gu_stride,
+                        cpu_moe,
+                        cold_moe.sidecar.as_ref(),
+                        &mut q0_jobs,
+                        &mut q1_jobs,
+                    );
+                    tc.commit_slot(il, slot, ex_cold, st, high_val);
+                    let w = ex_cold >> 6;
+                    if w < fetching_mask.len() {
+                        fetching_mask[w] |= 1u64 << (ex_cold & 63);
+                    }
                 }
             }
             has_nvme_io = !q0_jobs.is_empty() || !q1_jobs.is_empty();
             if has_nvme_io {
-                cold_moe.probe_prefetched += 1;
+                cold_moe.probe_prefetched += n_picked as u64;
                 sort_and_start_cold_read_batch(&mut cold_moe.direct_io, q0_jobs, q1_jobs)?;
             }
         }
@@ -15336,15 +15633,50 @@ fn run_regime_b_dual_engine_missed(
     });
 
     // 1. Reconcile pre-attention `P2a` cold NVMe prefetch with exact post-attention misses,
-    //    protect any `P2b` in-flight `tail_cache` SDMA slots, and fire delta `io_uring` reads.
+    //    protect any `P2a`/`P2b` in-flight `tail_cache` DMA slots, and append delta `io_uring`
+    //    reads without stalling Core 0, PCIe `h2d_stream`, or Zen 4 Phase 1a/2a.
+    let nvme_skip_w = if is_decode { dsv41_nvme_tail_skip_w() } else { 0.0 };
+    let mut skipped_cold_mask = [0u64; 8];
+    let mut post_max_rel_w = [0.0f32; 512];
+    if nvme_skip_w > 0.0 {
+        let top_k_u = hp.n_expert_used.max(1);
+        let h_u32 = scratch.h_moe_xfer.as_slice();
+        let h_top_idx =
+            unsafe { std::slice::from_raw_parts(h_u32[1..].as_ptr() as *const i32, topk_len) };
+        let h_top_wts = unsafe {
+            std::slice::from_raw_parts(h_u32[1 + topk_len..].as_ptr() as *const f32, topk_len)
+        };
+        for row in 0..nt {
+            let base = row * top_k_u;
+            let end = (base + top_k_u).min(topk_len);
+            let mut row_sum = 0.0f32;
+            for &w in &h_top_wts[base..end] {
+                row_sum += w.max(0.0);
+            }
+            let inv = if row_sum > 1e-9 { 1.0 / row_sum } else { 1.0 };
+            for (&ex_i, &w) in h_top_idx[base..end].iter().zip(h_top_wts[base..end].iter()) {
+                if ex_i >= 0 && (ex_i as usize) < n_exp_u {
+                    let ex = ex_i as usize;
+                    let rw = w.max(0.0) * inv;
+                    if rw > post_max_rel_w[ex] {
+                        post_max_rel_w[ex] = rw;
+                    }
+                }
+            }
+        }
+    }
+
     let mut fetching_mask = [0u64; 8];
     let mut cold_fetch_count = 0usize;
     let mut has_io = false;
     let mut prestaged_headstart = false;
+    let mut cold_slot_overflow = false;
     if cold_moe.tail_cache.is_some() {
-        let mut delta_to_fetch = [(0usize, false); 96];
+        let mut delta_to_fetch = [(0usize, false); 512];
         let mut n_delta = 0usize;
         let mut actual_inflight_cold = 0usize;
+        let mut actual_inflight_mask = [0u64; 8];
+        let mut resident_tc_hits = 0usize;
         {
             let tc = cold_moe.tail_cache.as_mut().unwrap();
             let tc_stamp = if pio.tc_stamp != 0 {
@@ -15370,17 +15702,69 @@ fn run_regime_b_dual_engine_missed(
                         tc.mark_stamp(il, s, tc_stamp);
                         tc.exp_to_cold[ex] = s as i32;
                         actual_inflight_cold += 1;
+                        actual_inflight_mask[w] |= bit;
+                    } else if nvme_skip_w > 0.0 && post_max_rel_w[ex] < nvme_skip_w {
+                        skipped_cold_mask[w] |= bit;
                     } else if n_delta < delta_to_fetch.len() {
                         delta_to_fetch[n_delta] = (ex, high_val);
                         n_delta += 1;
                     }
                 } else if let Some(s) = tc.lookup_and_touch(il, ex, tc_stamp, high_val) {
                     tc.exp_to_cold[ex] = s as i32;
+                    resident_tc_hits += 1;
+                } else if nvme_skip_w > 0.0 && post_max_rel_w[ex] < nvme_skip_w {
+                    skipped_cold_mask[w] |= bit;
                 } else if n_delta < delta_to_fetch.len() {
                     delta_to_fetch[n_delta] = (ex, high_val);
                     n_delta += 1;
                 }
             }
+            let pio_inflight_total: usize = pio
+                .fetching_mask
+                .iter()
+                .map(|m| m.count_ones() as usize)
+                .sum();
+            if pio_inflight_total + resident_tc_hits + n_delta > tc.slots_per_layer {
+                cold_slot_overflow = true;
+            }
+        }
+
+        if cold_slot_overflow {
+            if pio.has_nvme_io {
+                cold_moe.direct_io.wait_batch()?;
+            }
+            let h_cur = &scratch.h_cur.as_slice()[..cur_len];
+            let h_u32 = scratch.h_moe_xfer.as_slice();
+            let h_top_idx =
+                unsafe { std::slice::from_raw_parts(h_u32[1..].as_ptr() as *const i32, topk_len) };
+            let h_top_wts = unsafe {
+                std::slice::from_raw_parts(h_u32[1 + topk_len..].as_ptr() as *const f32, topk_len)
+            };
+            let n_eval = eval_regime_b_missed_with_tail_cache(
+                il,
+                cold_moe,
+                cpu_moe,
+                cpu_pool,
+                hp,
+                h_cur,
+                h_top_idx,
+                h_top_wts,
+                &gm.combined_e2s_host,
+                nt,
+                &mut scratch.h_cpu_moe[il & 1].as_mut_slice()[..cur_len],
+                true,
+                clamp_exp,
+            )?;
+            if n_eval > 0 {
+                k.add(
+                    stream,
+                    scratch.sub_out.as_ptr(),
+                    scratch.h_cpu_moe[il & 1].as_ptr(),
+                    scratch.sub_out.as_mut_ptr(),
+                    cur_len as i32,
+                )?;
+            }
+            return Ok(());
         }
 
         if had_prestage {
@@ -15389,18 +15773,16 @@ fn run_regime_b_dual_engine_missed(
         }
 
         if n_delta == 0 {
-            fetching_mask = pio.fetching_mask;
+            fetching_mask = actual_inflight_mask;
             has_io = pio.has_nvme_io;
             cold_fetch_count = actual_inflight_cold;
-            prestaged_headstart = has_io;
+            prestaged_headstart = actual_inflight_cold > 0;
         } else {
-            if pio.has_nvme_io {
-                cold_moe.direct_io.wait_batch()?;
-            }
-            let mut q0_jobs = [ZERO_DIRECT_READ_JOB; 288];
+            let mut q0_jobs = [ZERO_DIRECT_READ_JOB; 512];
             let mut n_q0 = 0usize;
-            let mut q1_jobs = [ZERO_DIRECT_READ_JOB; 96];
+            let mut q1_jobs = [ZERO_DIRECT_READ_JOB; 256];
             let mut n_q1 = 0usize;
+            let mut delta_fetching_mask = [0u64; 8];
             {
                 let tc = cold_moe.tail_cache.as_mut().unwrap();
                 let sc_ref = cold_moe.sidecar.as_ref();
@@ -15408,6 +15790,21 @@ fn run_regime_b_dual_engine_missed(
                 for &(_, opt_ts, _) in &pio.pci_exps {
                     if let Some(ts) = opt_ts {
                         tc.mark_stamp(il, ts, post_stamp);
+                    }
+                }
+                // Protect ALL in-flight `P2a` slots (including any false-positive prefetch)
+                // so `alloc_victim` never reuses a destination slot while `io_uring` is DMAing!
+                for w in 0..pio.fetching_mask.len() {
+                    let mut m = pio.fetching_mask[w];
+                    while m != 0 {
+                        let b = m.trailing_zeros() as usize;
+                        let ex = (w << 6) + b;
+                        if ex < n_exp_u
+                            && let Some(s) = tc.peek_slot(il, ex)
+                        {
+                            tc.mark_stamp(il, s, post_stamp);
+                        }
+                        m &= m - 1;
                     }
                 }
                 for &ex in unique_misses {
@@ -15419,7 +15816,6 @@ fn run_regime_b_dual_engine_missed(
                         tc.exp_to_cold[ex] = s as i32;
                     }
                 }
-                cold_fetch_count = n_delta;
                 delta_to_fetch[..n_delta].sort_unstable_by_key(|&(ex, _)| ex);
                 for &(ex, high_val) in &delta_to_fetch[..n_delta] {
                     let slot = tc.alloc_victim(il, post_stamp);
@@ -15443,18 +15839,47 @@ fn run_regime_b_dual_engine_missed(
                     tc.commit_slot(il, slot, ex, post_stamp, high_val);
                     tc.exp_to_cold[ex] = slot as i32;
                     let w = ex >> 6;
-                    if w < fetching_mask.len() {
-                        fetching_mask[w] |= 1u64 << (ex & 63);
+                    if w < delta_fetching_mask.len() {
+                        delta_fetching_mask[w] |= 1u64 << (ex & 63);
                     }
                 }
             }
-            has_io = n_q0 > 0 || n_q1 > 0;
-            if has_io {
+            let delta_has_jobs = n_q0 > 0 || n_q1 > 0;
+            if pio.has_nvme_io && delta_has_jobs {
+                if sort_and_append_cold_read_batch_slices(
+                    &cold_moe.direct_io,
+                    &mut q0_jobs[..n_q0],
+                    &mut q1_jobs[..n_q1],
+                )? {
+                    for w in 0..8 {
+                        fetching_mask[w] = actual_inflight_mask[w] | delta_fetching_mask[w];
+                    }
+                    cold_fetch_count = actual_inflight_cold + n_delta;
+                    prestaged_headstart = actual_inflight_cold > 0;
+                    has_io = true;
+                } else {
+                    cold_moe.direct_io.wait_batch()?;
+                    cold_moe
+                        .direct_io
+                        .start_batch_slices(&q0_jobs[..n_q0], &q1_jobs[..n_q1])?;
+                    fetching_mask = delta_fetching_mask;
+                    cold_fetch_count = n_delta;
+                    has_io = true;
+                }
+            } else if delta_has_jobs {
                 sort_and_start_cold_read_batch_slices(
                     &cold_moe.direct_io,
                     &mut q0_jobs[..n_q0],
                     &mut q1_jobs[..n_q1],
                 )?;
+                fetching_mask = delta_fetching_mask;
+                cold_fetch_count = n_delta;
+                has_io = true;
+            } else {
+                fetching_mask = actual_inflight_mask;
+                cold_fetch_count = actual_inflight_cold;
+                prestaged_headstart = pio.has_nvme_io && actual_inflight_cold > 0;
+                has_io = pio.has_nvme_io;
             }
         }
     }
@@ -15478,6 +15903,19 @@ fn run_regime_b_dual_engine_missed(
     let mut cpu_e2s = [-1i32; 512];
     let e2s_len = gm.combined_e2s_host.len().min(512);
     cpu_e2s[..e2s_len].copy_from_slice(&gm.combined_e2s_host[..e2s_len]);
+    if nvme_skip_w > 0.0 {
+        for w in 0..skipped_cold_mask.len() {
+            let mut m = skipped_cold_mask[w];
+            while m != 0 {
+                let b = m.trailing_zeros() as usize;
+                let ex = (w << 6) + b;
+                if ex < e2s_len {
+                    cpu_e2s[ex] = 0;
+                }
+                m &= m - 1;
+            }
+        }
+    }
 
     if matched_pre_pci > 0 {
         // P2b Hit: `pio.pci_exps` is ALREADY in-flight / resident in `cold_moe.bufs[gslot]`!
@@ -15545,10 +15983,12 @@ fn run_regime_b_dual_engine_missed(
             .tail_cache
             .as_ref()
             .is_some_and(|tc| tc.is_host_registered());
-        let mut ready_cands = [(0usize, None::<usize>, false); 96];
+        let mut ready_cands = [(0usize, None::<usize>, false); 512];
         let mut n_ready = 0usize;
         for &ex in unique_misses {
-            if ((fetching_mask[ex >> 6] >> (ex & 63)) & 1) != 0 {
+            if ((fetching_mask[ex >> 6] >> (ex & 63)) & 1) != 0
+                || ((skipped_cold_mask[ex >> 6] >> (ex & 63)) & 1) != 0
+            {
                 continue;
             }
             if let Some(ts) = cold_moe
@@ -15588,7 +16028,7 @@ fn run_regime_b_dual_engine_missed(
             let min_crf: f32 = if warmup { 1.15 } else { 1.55 };
             let max_promo: usize = if warmup || n_ready >= 3 { 2 } else { 1 }.min(max_fit);
 
-            let mut promo_cands = [(0.0f32, 0usize, None::<usize>, false); 96];
+            let mut promo_cands = [(0.0f32, 0usize, None::<usize>, false); 512];
             let mut n_promo = 0usize;
             for &(ex, ts, zc) in &ready_cands[..n_ready] {
                 let crf = gm.exp_crf[ex];
@@ -15616,7 +16056,7 @@ fn run_regime_b_dual_engine_missed(
         // 3. Min-Max Makespan Dual-Engine Split: balance cIOD PCIe 4.0 x16 `h2d_stream` (`24.7 GB/s`)
         //    against 8-core Zen 4 AVX-512 (`~27.3 GB/s` multi-token VNNI + Phase 1a/2a NVMe overlap).
         if n_ready > n_gpu_pci && n_gpu_pci < max_fit {
-            let mut rem_ready = [(0usize, None::<usize>, false); 96];
+            let mut rem_ready = [(0usize, None::<usize>, false); 512];
             let mut n_rem = 0usize;
             for &(ex, ts, zc) in &ready_cands[..n_ready] {
                 if ((picked_mask[ex >> 6] >> (ex & 63)) & 1) == 0 {
