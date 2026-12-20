@@ -2,12 +2,21 @@ use crate::common::{
     GpuTensor, HybridTensor, ModelError, QsaIndexerWeights, ScreenedLmHead, run_hc_mix,
     run_hc_mix_opt, run_shared_expert,
 };
+use crate::qwen4exp::{SamplingParams, next_u01};
+use crate::spec_verify::{COUPLED_TOPK_MAX, TopKDist, should_continue_adaptive_draft};
 use crate::vision::{EncodedImageEmbeddings, overwrite_chunk_media_spans};
 use airig_gguf::{GgufModelSet, Qwen4ExpHyperParams};
 use airig_grammar::{CompiledGrammar, VocabBytes};
-use airig_hip::{DeviceBuffer, HipKernels, HipStream, PinnedHostBuffer};
+use airig_hip::{DeviceBuffer, HipEvent, HipKernels, HipStream, PinnedHostBuffer};
 use airig_scheduler::{MediaSpanMeta, SwarmStatePool, compute_qwen_mrope_positions};
 use std::path::Path;
+
+/// Result of speculative MTP drafting: proposed token chain plus optional coupled top-K draft
+/// distributions `Q_0..Q_{k-1}` when `temperature > 0.0` (used for exact Traversal Verification).
+pub struct MtpDraftResult {
+    pub tokens: Vec<u32>,
+    pub dists: Option<Vec<TopKDist>>,
+}
 
 pub(crate) struct MtpKvWorkBufs<'a> {
     pub max_t: usize,
@@ -105,6 +114,12 @@ struct MtpScratch {
     meta_cursor: usize,
     d_draft_out: DeviceBuffer<u32>,
     h_draft_out: PinnedHostBuffer<u32>,
+    d_draft_tok: DeviceBuffer<i32>,
+    d_draft_topk_ids: DeviceBuffer<i32>,
+    d_draft_topk_vals: DeviceBuffer<f32>,
+    h_draft_topk_ids: PinnedHostBuffer<i32>,
+    h_draft_topk_vals: PinnedHostBuffer<f32>,
+    draft_ev: Vec<HipEvent>,
 }
 
 impl MtpScratch {
@@ -171,6 +186,14 @@ impl MtpScratch {
             meta_cursor: 0,
             d_draft_out: DeviceBuffer::alloc(2 * dec_t)?,
             h_draft_out: PinnedHostBuffer::alloc(2 * dec_t)?,
+            d_draft_tok: DeviceBuffer::alloc(dec_t)?,
+            d_draft_topk_ids: DeviceBuffer::alloc(COUPLED_TOPK_MAX)?,
+            d_draft_topk_vals: DeviceBuffer::alloc(COUPLED_TOPK_MAX)?,
+            h_draft_topk_ids: PinnedHostBuffer::alloc(COUPLED_TOPK_MAX)?,
+            h_draft_topk_vals: PinnedHostBuffer::alloc(COUPLED_TOPK_MAX)?,
+            draft_ev: (0..dec_t)
+                .map(|_| HipEvent::new_disable_timing())
+                .collect::<Result<Vec<_>, _>>()?,
         };
         let bytes = s.tok_emb.byte_len()
             + s.res_hc.byte_len()
@@ -247,6 +270,7 @@ impl MtpKvWeights {
         &self,
         work: &mut MtpKvWorkBufs<'_>,
         tokens: &[u32],
+        d_tok_override: Option<*const i32>,
         positions: &[i32],
         pids: &[i32],
         poffs: &[i32],
@@ -319,10 +343,11 @@ impl MtpKvWeights {
         let qsa_arg = (!qsa_tail_ptr.is_null()).then_some(qsa_slice.as_slice());
         let media_overwrites =
             (!active_prefill_spans.is_empty()).then_some((start_pos, active_prefill_spans));
+        let d_tok_use = d_tok_override.unwrap_or(d_tok);
         self.forward_kv_stage_with_ptrs(
             work,
             nt,
-            d_tok,
+            d_tok_use,
             d_mrope_pos,
             mrope_is_3d,
             d_pids,
@@ -1245,6 +1270,46 @@ impl MtpDraftEngine {
         media_spans: &[MediaSpanMeta],
         active_prefill_spans: &[(usize, &EncodedImageEmbeddings)],
     ) -> Result<(), ModelError> {
+        self.forward_layer_ex(
+            tokens,
+            None,
+            positions,
+            pids,
+            poffs,
+            block_tbl,
+            seq_len,
+            start_pos,
+            qsa_tail_ptr,
+            target_tok_embd,
+            state_pool,
+            k,
+            stream,
+            kv_only,
+            media_spans,
+            active_prefill_spans,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layer_ex(
+        &mut self,
+        tokens: &[u32],
+        d_tok_override: Option<*const i32>,
+        positions: &[i32],
+        pids: &[i32],
+        poffs: &[i32],
+        block_tbl: &[i32],
+        seq_len: usize,
+        start_pos: usize,
+        qsa_tail_ptr: *mut f32,
+        target_tok_embd: &HybridTensor,
+        state_pool: &mut SwarmStatePool,
+        k: &HipKernels,
+        stream: &HipStream,
+        kv_only: bool,
+        media_spans: &[MediaSpanMeta],
+        active_prefill_spans: &[(usize, &EncodedImageEmbeddings)],
+    ) -> Result<(), ModelError> {
         let nt = tokens.len();
         assert!(nt > 0 && nt <= self.max_t);
         assert!(kv_only || nt <= self.max_t.min(8));
@@ -1292,6 +1357,7 @@ impl MtpDraftEngine {
             self.kv_w.forward_kv_stage(
                 &mut work,
                 tokens,
+                d_tok_override,
                 positions,
                 pids,
                 poffs,
@@ -1820,6 +1886,7 @@ impl MtpDraftEngine {
                 self.kv_w.forward_kv_stage(
                     work,
                     &tokens[c0..c0 + cnt],
+                    None,
                     &pos_vec,
                     &pids_all[c0..c0 + cnt],
                     &poffs_all[c0..c0 + cnt],
@@ -2251,6 +2318,7 @@ impl MtpDraftEngine {
         spec_k: usize,
         min_p: f32,
         eos_tok: u32,
+        sampling: Option<&SamplingParams>,
         target_tok_embd: &HybridTensor,
         target_output: &HybridTensor,
         mut screened_head: Option<&mut ScreenedLmHead>,
@@ -2261,12 +2329,22 @@ impl MtpDraftEngine {
         state_pool: &mut SwarmStatePool,
         k: &HipKernels,
         stream: &HipStream,
-    ) -> Result<Vec<u32>, ModelError> {
+    ) -> Result<MtpDraftResult, ModelError> {
+        let spec_k = spec_k.min(7);
         if spec_k == 0 {
-            return Ok(Vec::new());
+            return Ok(MtpDraftResult {
+                tokens: Vec::new(),
+                dists: None,
+            });
         }
         let hc_dim = self.hc * self.n_embd;
         let saved_grammar_state = grammar.as_deref().map(|g| g.state());
+        let adaptive_cum_stop = std::env::var("AIRIG_MTP_ADAPTIVE_STOP")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.50f32)
+            .clamp(0.05, 0.99);
+        let step_continue_floor = min_p.max(0.58);
 
         state_pool.align_mtp_kv(session_id, pos0, stream)?;
         let (recr_slot, sess_media_spans) = {
@@ -2279,8 +2357,341 @@ impl MtpDraftEngine {
             (s.recr_slot, spans)
         };
 
+        // Fast Path A: Device-Chained Screened Greedy Drafting (`grammar.is_none()`, `temp <= 0`).
+        // Reads round `s`'s input token directly from device `d_draft_tok[s - 1]` (zero H2D token
+        // bounce), keeps proven `best_prob >= 0.58` stopping for rounds `0..3` (zero wasted rounds),
+        // and gates bonus adaptive rounds `4..7` on cumulative path confidence (`cum_conf >= stop`).
+        let use_chained_greedy = grammar.is_none()
+            && sampling.is_none_or(|sp| sp.temperature <= 0.0)
+            && screened_head.is_some();
+
+        if use_chained_greedy {
+            let sh = screened_head.as_deref_mut().unwrap();
+            let mut drafts = Vec::with_capacity(spec_k);
+            let mut cum_conf = 1.0f32;
+
+            for s in 0..spec_k {
+                if s == 0 {
+                    self.scratch.res_hc.copy_slice_from_device(
+                        0,
+                        &state_pool.recr_slots[recr_slot].mtp_pending_h,
+                        0,
+                        hc_dim,
+                        stream,
+                    )?;
+                }
+                let (pids, poffs, s_pos) = state_pool.prepare_mtp_append(session_id, 1, stream)?;
+                let (mtp_pages, mtp_seq_len) = {
+                    let st = state_pool.get_session(session_id).unwrap();
+                    (st.mtp_kv_pages.clone(), st.mtp_seq_len)
+                };
+                let qsa_tail_ptr = if state_pool.mtp_kv_layer.has_qsa {
+                    if s == 0 {
+                        unsafe {
+                            state_pool.recr_slots[recr_slot]
+                                .qsa_k_tail
+                                .as_mut_ptr()
+                                .add(state_pool.n_attn_layers * 384)
+                        }
+                    } else {
+                        self.scratch.qsa_tentative_tail.as_mut_ptr()
+                    }
+                } else {
+                    std::ptr::null_mut()
+                };
+                let d_tok_ov = if s == 0 {
+                    None
+                } else {
+                    Some(unsafe { self.scratch.d_draft_tok.as_ptr().add(s - 1) })
+                };
+                self.forward_layer_ex(
+                    &[anchor_tok],
+                    d_tok_ov,
+                    &[s_pos as i32],
+                    &pids,
+                    &poffs,
+                    &mtp_pages,
+                    mtp_seq_len,
+                    s_pos,
+                    qsa_tail_ptr,
+                    target_tok_embd,
+                    state_pool,
+                    k,
+                    stream,
+                    false,
+                    &sess_media_spans,
+                    &[],
+                )?;
+                if s == 0 && spec_k > 1 && state_pool.mtp_kv_layer.has_qsa {
+                    self.scratch.qsa_tentative_tail.copy_slice_from_device(
+                        0,
+                        &state_pool.recr_slots[recr_slot].qsa_k_tail,
+                        state_pool.n_attn_layers * 384,
+                        384,
+                        stream,
+                    )?;
+                }
+                run_hc_mix_opt(
+                    k,
+                    stream,
+                    &self.scratch.res_hc,
+                    &self.hc_head_norm,
+                    &self.hc_head_down,
+                    &self.hc_head_up,
+                    None,
+                    &mut self.scratch.xn,
+                    &mut self.scratch.lo,
+                    &mut self.scratch.hc_gate,
+                    &mut self.scratch.cur,
+                    None,
+                    self.n_embd as i32,
+                    self.hc as i32,
+                    1,
+                    self.hp_eps,
+                    true,
+                )?;
+                sh.screen(
+                    k,
+                    stream,
+                    self.scratch.cur.as_ptr(),
+                    target_logits_dev.as_mut_ptr(),
+                    1,
+                )?;
+                sh.pick_and_rescore(
+                    k,
+                    stream,
+                    target_output,
+                    self.scratch.cur.as_ptr(),
+                    target_logits_dev.as_ptr(),
+                    std::ptr::null_mut(),
+                    1,
+                )?;
+                k.head_argmax_512(
+                    stream,
+                    sh.d_hot_rows.as_ptr(),
+                    sh.d_rescored.as_ptr(),
+                    std::ptr::null(),
+                    unsafe { self.scratch.d_draft_tok.as_mut_ptr().add(s) },
+                    unsafe { self.scratch.d_draft_out.as_mut_ptr().add(2 * s) },
+                    self.vocab_size as i32,
+                    1,
+                )?;
+                self.scratch.d_draft_out.copy_slice_to_host(
+                    2 * s,
+                    &mut self.scratch.h_draft_out.as_mut_slice()[2 * s..2 * s + 2],
+                    stream,
+                )?;
+                self.scratch.draft_ev[s].record(stream)?;
+                self.scratch.draft_ev[s].synchronize()?;
+                self.scratch.meta_cursor = 0;
+
+                let raw = &self.scratch.h_draft_out.as_slice()[2 * s..2 * s + 2];
+                let best_tok = raw[0];
+                let best_prob = f32::from_bits(raw[1]);
+                let step_floor = if s == 0 { 0.25 } else { min_p };
+                if best_tok == eos_tok || best_prob < step_floor {
+                    break;
+                }
+                drafts.push(best_tok);
+                cum_conf *= best_prob;
+
+                if s + 1 < spec_k {
+                    if s < 3 {
+                        if best_prob < step_continue_floor {
+                            break;
+                        }
+                    } else if !should_continue_adaptive_draft(
+                        s,
+                        spec_k,
+                        best_prob,
+                        cum_conf,
+                        step_continue_floor.max(0.72),
+                        adaptive_cum_stop,
+                    ) {
+                        break;
+                    }
+                }
+            }
+
+            state_pool.align_mtp_kv(session_id, pos0 + drafts.len().max(1), stream)?;
+            return Ok(MtpDraftResult {
+                tokens: drafts,
+                dists: None,
+            });
+        }
+
+        // Fast Path B: Coupled Top-K Stochastic Drafting (`temp > 0`, `grammar.is_none()`, `screened_head.is_some()`).
+        // Samples each draft token `d_s ~ Q_s` from the exact top-K draft distribution and records `Q_s`
+        // for exact bottom-up Block / Traversal Verification (`arXiv 2505.12398`).
+        if grammar.is_none()
+            && let Some(sp) = sampling.filter(|s| s.temperature > 0.0)
+            && let Some(sh) = screened_head.as_deref_mut()
+        {
+            let mut drafts = Vec::with_capacity(spec_k);
+            let mut dists = Vec::with_capacity(spec_k);
+            let mut cur_tok = anchor_tok;
+            let mut cum_conf = 1.0f32;
+            let k_top = if sp.top_k == 0 {
+                COUPLED_TOPK_MAX
+            } else {
+                sp.top_k.min(COUPLED_TOPK_MAX)
+            };
+
+            for step in 0..spec_k {
+                if step == 0 {
+                    self.scratch.res_hc.copy_slice_from_device(
+                        0,
+                        &state_pool.recr_slots[recr_slot].mtp_pending_h,
+                        0,
+                        hc_dim,
+                        stream,
+                    )?;
+                }
+                let (pids, poffs, s_pos) = state_pool.prepare_mtp_append(session_id, 1, stream)?;
+                let (mtp_pages, mtp_seq_len) = {
+                    let s = state_pool.get_session(session_id).unwrap();
+                    (s.mtp_kv_pages.clone(), s.mtp_seq_len)
+                };
+                let qsa_tail_ptr = if state_pool.mtp_kv_layer.has_qsa {
+                    if step == 0 {
+                        unsafe {
+                            state_pool.recr_slots[recr_slot]
+                                .qsa_k_tail
+                                .as_mut_ptr()
+                                .add(state_pool.n_attn_layers * 384)
+                        }
+                    } else {
+                        self.scratch.qsa_tentative_tail.as_mut_ptr()
+                    }
+                } else {
+                    std::ptr::null_mut()
+                };
+
+                self.forward_layer(
+                    &[cur_tok],
+                    &[s_pos as i32],
+                    &pids,
+                    &poffs,
+                    &mtp_pages,
+                    mtp_seq_len,
+                    s_pos,
+                    qsa_tail_ptr,
+                    target_tok_embd,
+                    state_pool,
+                    k,
+                    stream,
+                    false,
+                    &sess_media_spans,
+                    &[],
+                )?;
+                if step == 0 && spec_k > 1 && state_pool.mtp_kv_layer.has_qsa {
+                    self.scratch.qsa_tentative_tail.copy_slice_from_device(
+                        0,
+                        &state_pool.recr_slots[recr_slot].qsa_k_tail,
+                        state_pool.n_attn_layers * 384,
+                        384,
+                        stream,
+                    )?;
+                }
+                run_hc_mix_opt(
+                    k,
+                    stream,
+                    &self.scratch.res_hc,
+                    &self.hc_head_norm,
+                    &self.hc_head_down,
+                    &self.hc_head_up,
+                    None,
+                    &mut self.scratch.xn,
+                    &mut self.scratch.lo,
+                    &mut self.scratch.hc_gate,
+                    &mut self.scratch.cur,
+                    None,
+                    self.n_embd as i32,
+                    self.hc as i32,
+                    1,
+                    self.hp_eps,
+                    true,
+                )?;
+                sh.screen(
+                    k,
+                    stream,
+                    self.scratch.cur.as_ptr(),
+                    target_logits_dev.as_mut_ptr(),
+                    1,
+                )?;
+                sh.pick_and_rescore(
+                    k,
+                    stream,
+                    target_output,
+                    self.scratch.cur.as_ptr(),
+                    target_logits_dev.as_ptr(),
+                    std::ptr::null_mut(),
+                    1,
+                )?;
+                k.head_topk_512(
+                    stream,
+                    sh.d_hot_rows.as_ptr(),
+                    sh.d_rescored.as_ptr(),
+                    std::ptr::null(),
+                    self.scratch.d_draft_topk_ids.as_mut_ptr(),
+                    self.scratch.d_draft_topk_vals.as_mut_ptr(),
+                    self.vocab_size as i32,
+                    k_top as i32,
+                    1,
+                )?;
+                self.scratch.d_draft_topk_ids.copy_slice_to_host(
+                    0,
+                    &mut self.scratch.h_draft_topk_ids.as_mut_slice()[..k_top],
+                    stream,
+                )?;
+                self.scratch.d_draft_topk_vals.copy_slice_to_host(
+                    0,
+                    &mut self.scratch.h_draft_topk_vals.as_mut_slice()[..k_top],
+                    stream,
+                )?;
+                stream.synchronize()?;
+                self.scratch.meta_cursor = 0;
+
+                let q_dist = TopKDist::from_topk_logits(
+                    &self.scratch.h_draft_topk_ids.as_slice()[..k_top],
+                    &self.scratch.h_draft_topk_vals.as_slice()[..k_top],
+                    sp,
+                    eos_tok,
+                );
+                let (d_tok, _d_prob) = q_dist.sample(next_u01());
+                if d_tok == eos_tok {
+                    break;
+                }
+                let p_top1 = q_dist.top1_prob();
+                drafts.push(d_tok);
+                dists.push(q_dist);
+                cur_tok = d_tok;
+                cum_conf *= p_top1;
+
+                // Ancestor-only cumulative-confidence stopping preserves exactness of Traversal Verification.
+                if !should_continue_adaptive_draft(
+                    step,
+                    spec_k,
+                    p_top1,
+                    cum_conf,
+                    0.20,
+                    adaptive_cum_stop * 0.70,
+                ) {
+                    break;
+                }
+            }
+
+            state_pool.align_mtp_kv(session_id, pos0 + drafts.len().max(1), stream)?;
+            return Ok(MtpDraftResult {
+                tokens: drafts,
+                dists: Some(dists),
+            });
+        }
+
+        // Fallback Path C: Grammar-constrained or unscreened drafting.
         let mut drafts = Vec::with_capacity(spec_k);
         let mut cur_tok = anchor_tok;
+        let mut cum_conf = 1.0f32;
 
         for step in 0..spec_k {
             if step == 0 {
@@ -2362,9 +2773,7 @@ impl MtpDraftEngine {
                 true,
             )?;
 
-            let (best_tok, best_prob) = if grammar.is_none()
-                && let Some(sh) = screened_head.as_deref_mut()
-            {
+            if let Some(sh) = screened_head.as_deref_mut() {
                 sh.screen(
                     k,
                     stream,
@@ -2378,90 +2787,52 @@ impl MtpDraftEngine {
                     target_output,
                     self.scratch.cur.as_ptr(),
                     target_logits_dev.as_ptr(),
-                    std::ptr::null_mut(),
+                    target_logits_dev.as_mut_ptr(),
                     1,
                 )?;
-                k.head_argmax_512(
-                    stream,
-                    sh.d_hot_rows.as_ptr(),
-                    sh.d_rescored.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    self.scratch.d_draft_out.as_mut_ptr(),
-                    self.vocab_size as i32,
-                    1,
-                )?;
-                self.scratch.d_draft_out.copy_slice_to_host(
-                    0,
-                    &mut self.scratch.h_draft_out.as_mut_slice()[..2],
-                    stream,
-                )?;
-                stream.synchronize()?;
-                self.scratch.meta_cursor = 0;
-                let raw = self.scratch.h_draft_out.as_slice();
-                (raw[0], f32::from_bits(raw[1]))
             } else {
-                if let Some(sh) = screened_head.as_deref_mut() {
-                    sh.screen(
-                        k,
-                        stream,
-                        self.scratch.cur.as_ptr(),
-                        target_logits_dev.as_mut_ptr(),
-                        1,
-                    )?;
-                    sh.pick_and_rescore(
-                        k,
-                        stream,
-                        target_output,
-                        self.scratch.cur.as_ptr(),
-                        target_logits_dev.as_ptr(),
-                        target_logits_dev.as_mut_ptr(),
-                        1,
-                    )?;
-                } else {
-                    k.gemm_quant(
-                        stream,
-                        target_output.as_u8_ptr(),
-                        self.scratch.cur.as_ptr(),
-                        target_logits_dev.as_mut_ptr(),
-                        self.vocab_size as i32,
-                        self.n_embd as i32,
-                        target_output.qt,
-                        1,
-                    )?;
-                }
-                target_logits_dev.copy_slice_to_host(
-                    0,
-                    &mut target_h_logits.as_mut_slice()[..self.vocab_size],
+                k.gemm_quant(
                     stream,
+                    target_output.as_u8_ptr(),
+                    self.scratch.cur.as_ptr(),
+                    target_logits_dev.as_mut_ptr(),
+                    self.vocab_size as i32,
+                    self.n_embd as i32,
+                    target_output.qt,
+                    1,
                 )?;
-                stream.synchronize()?;
-                self.scratch.meta_cursor = 0;
+            }
+            target_logits_dev.copy_slice_to_host(
+                0,
+                &mut target_h_logits.as_mut_slice()[..self.vocab_size],
+                stream,
+            )?;
+            stream.synchronize()?;
+            self.scratch.meta_cursor = 0;
 
-                let row = &mut target_h_logits.as_mut_slice()[..self.vocab_size];
-                if let Some(g) = grammar.as_deref_mut() {
-                    g.apply_logit_mask(vocab, row);
+            let row = &mut target_h_logits.as_mut_slice()[..self.vocab_size];
+            if let Some(g) = grammar.as_deref_mut() {
+                g.apply_logit_mask(vocab, row);
+            }
+            let mut best_i = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &v) in row.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
                 }
-                let mut best_i = 0usize;
-                let mut best_v = f32::NEG_INFINITY;
-                for (i, &v) in row.iter().enumerate() {
-                    if v > best_v {
-                        best_v = v;
-                        best_i = i;
-                    }
+            }
+            if !best_v.is_finite() {
+                break;
+            }
+            let mut sum_exp = 0.0f32;
+            for &v in row.iter() {
+                if v.is_finite() {
+                    sum_exp += (v - best_v).exp();
                 }
-                if !best_v.is_finite() {
-                    break;
-                }
-                let mut sum_exp = 0.0f32;
-                for &v in row.iter() {
-                    if v.is_finite() {
-                        sum_exp += (v - best_v).exp();
-                    }
-                }
-                let p = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
-                (best_i as u32, p)
-            };
+            }
+            let best_prob = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+            let best_tok = best_i as u32;
 
             let step_floor = if step == 0 { 0.25 } else { min_p };
             if best_tok == eos_tok || best_prob < step_floor {
@@ -2469,14 +2840,28 @@ impl MtpDraftEngine {
             }
             drafts.push(best_tok);
             cur_tok = best_tok;
+            cum_conf *= best_prob;
 
             if let Some(g) = grammar.as_deref_mut()
                 && (!g.advance_token(vocab, best_tok) || g.is_finished())
             {
                 break;
             }
-            if step + 1 < spec_k && best_prob < 0.58 {
-                break;
+            if step + 1 < spec_k {
+                if step < 3 {
+                    if best_prob < step_continue_floor {
+                        break;
+                    }
+                } else if !should_continue_adaptive_draft(
+                    step,
+                    spec_k,
+                    best_prob,
+                    cum_conf,
+                    step_continue_floor.max(0.72),
+                    adaptive_cum_stop,
+                ) {
+                    break;
+                }
             }
         }
 
@@ -2484,6 +2869,9 @@ impl MtpDraftEngine {
         if let (Some(g), Some(st)) = (grammar, saved_grammar_state) {
             g.set_state(st);
         }
-        Ok(drafts)
+        Ok(MtpDraftResult {
+            tokens: drafts,
+            dists: None,
+        })
     }
 }
