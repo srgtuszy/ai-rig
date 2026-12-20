@@ -26,13 +26,12 @@ For each layer `il in 0..40` in `run_hybrid_moe_layer` → `run_regime_b_dual_en
    - Tier 3: **GTT `Dsv41DecodeTailCache`** (`12.79 GiB` / `1,440` driver-owned `PinnedHostBuffer` slots — zero-copy SDMA capable AND CPU AVX-512 readable).
    - Tier 4: **Static DDR5 Warm Pool** (`37.28 GiB` / `3,814–3,837` `mmap` warm experts, `rank < hot_skip_ranks = 5,600`).
    - Tier 5: **Cold Dual-NVMe Sidecar** (`rank >= 5,600`, `5:1` striped across `nvme0n1` & `nvme1n1` into victim `Dsv41DecodeTailCache` slots via `IoUringDirectRing` `O_DIRECT`).
-3. **Dual-Engine cIOD PCIe vs Zen 4 GMI3 Split-Join**:
-   - Ready GTT/DDR5 misses split between **`h2d_stream` PCIe x16 (`~26.5 GB/s`, up to `REGIME_B_MAX_PCI_EXPS = 6`)** (plus `ClassLRU` CRF VRAM D2D promotion!) and **8-core Zen 4 AVX-512 (`~37–48 GB/s`)** using analytical cost balance:
-     `next_pci_us = (next_b * raw_kb * 38)/1024 + 35 + (next_staged * raw_kb * 14)/1024 <= max(next_cpu_us, nvme_us)`.
-   - **Trajectory Tuning Opportunity**: Real trajectories measure *actual* `pci_h2d_ms` vs `cpu_avx512_ms` vs `nvme_exposed_ms`! If `PCIE_CPU_SPLIT_IMBALANCE` shows PCIe consistently finishing earlier or later than CPU on `gigachad`, calibrating those empirical coefficients (`38`, `35`, `14`, `27`, `120` µs/MiB) directly balances both engines!
-4. **Phase 1a / NVMe Wait / Phase 1b Overlap (`moe_ffn_cpu_missed_aos_clamped_async_cold`)**:
-   - `PinnedPool` evaluates all ready DDR5 + GTT misses (**Phase 1a**) while `IoUringDirectRing` reads cold NVMe slots into GTT in the background (`fetching_mask`).
-   - Only after Phase 1a drains does `Core 0` call `dio.wait_batch()`, then `PinnedPool` evaluates the newly arrived cold slots (**Phase 1b**) and `k.add` sums `h_cpu_moe[il & 1]` onto GPU `sub_out`.
+3. **Min-Max Makespan Dual-Engine cIOD PCIe vs Zen 4 GMI3 Split-Join (Zero-Alloc Stack Buffers)**:
+   - Ready GTT/DDR5 misses split between **`h2d_stream` PCIe x16 (`~24.7 GB/s`, up to `REGIME_B_MAX_PCI_EXPS = 6`)** (plus `ClassLRU` CRF VRAM D2D promotion!) and **8-core Zen 4 AVX-512 (`~29.5 GB/s` multi-token VNNI)** using an exact Min-Max Makespan model (`makespan(b, staged, cpu_ready_us)`) over stack-allocated buffers (`0` heap allocs/step).
+   - **Zero-Copy GTT Offload Priority**: Because `Dsv41DecodeTailCache` (`hipHostMalloc` GTT) is uncached/WC DMA memory on x86 (`~2.2×` slower for CPU reads than cached DDR5) and sits at `ex >= k_warm`, zero-copy GTT hits (`is_zc && ts.is_some()`, `0 µs` CPU staging) offload onto `h2d_stream` whenever `next_l <= cur_l` (slashing `gtt_tail_cpu_hits` by `-71%..-86%` and unlocking `!any_cpu_miss` async Core 0 run-ahead when `cold_fetch_count == 0`), while unpinned DDR5 misses stage up to `max_fit` whenever `next_l + 15 < cur_l`.
+4. **0-ULP Phase 1a + Phase 2a / NVMe Wait / Phase 1b + Phase 2b Overlap (`moe_ffn_cpu_missed_aos_clamped_async_cold`)**:
+   - `PinnedPool` (64-tile dynamic work-stealing) evaluates `Gate + Up` for all ready DDR5 + GTT misses (**Phase 1a**) AND immediately evaluates `quantize_q8 + Down` (**Phase 2a**) for the contiguous ready prefix `[0..prefix_ready_len)` (100% of warm DDR5 experts, preserving exact `0`-ULP left-to-right IEEE-754 `f32` sum order!) while `IoUringDirectRing` reads cold NVMe slots into GTT in the background (`fetching_mask`).
+   - Only after `Phase 1a + Phase 2a` drains does `Core 0` call `dio.wait_batch()`, then `PinnedPool` evaluates `Gate + Up` on newly arrived cold slots (**Phase 1b**) and `Down` on `[prefix_ready_len..n_groups)` (**Phase 2b** seeded from `out_sl`), before `k.add` sums `h_cpu_moe[il & 1]` onto GPU `sub_out`.
 
 ---
 
@@ -51,9 +50,9 @@ For each layer `il in 0..40` in `run_hybrid_moe_layer` → `run_regime_b_dual_en
 
 ---
 
-## 5. Linux `7.0` `io_uring` Official Reference Optimization Leads
+## 5. Linux `7.0` `io_uring` Zero-Overhead `O_DIRECT` Architecture (Implemented & Verified)
 
-Currently `IoUringDirectRing` ([deepseek41.rs](file:///home/srgtuszy/.gemini/antigravity-cli/worktrees/ai-rig/trajectory_profiling_dashboard/crates/airig-models/src/deepseek41.rs#L415-L835)) initializes only with `IORING_SETUP_COOP_TASKRUN` and issues standard `IORING_OP_READ` SQEs. On `gigachad`'s Linux `7.0.0-44-generic` kernel:
-1. **`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN`**: Since `"airig-engine-worker"` is the sole thread submitting and reaping the ring (once bound on the worker thread!), `SINGLE_ISSUER` eliminates kernel `uring_lock` contention and `DEFER_TASKRUN` prevents async NVMe completion task-work from interrupting AVX-512 work on Core 0 until `wait_batch()` explicitly calls `IORING_ENTER_GETEVENTS`! *(Careful: `SINGLE_ISSUER` binds the ring to the thread that creates or first enters it — if `DeepSeekV41Engine::load` runs on `main` before moving to `"airig-engine-worker"`, lazily initialize the ring on `"airig-engine-worker"` or use `IORING_REGISTER_RING_FDS` on first use!)*
-2. **`IORING_REGISTER_BUFFERS` (`IORING_OP_READ_FIXED`)**: Because `Dsv41DecodeTailCache` is a single contiguous `12.79 GiB` `PinnedHostBuffer` (or fixed iovec table), pre-registering it once avoids Linux `get_user_pages()` / page-table walking on every 1 MiB `O_DIRECT` SQE!
-3. **`IORING_REGISTER_FILES` (`IOSQE_FIXED_FILE`)**: Pre-registering the 2 cold sidecar fds (`s0.bin`, `s1.bin`) avoids per-SQE `fget`/`fput` atomic refcount overhead.
+`IoUringDirectRing` (`crates/airig-models/src/deepseek41.rs`) lazily binds on `"airig-engine-worker"` and activates all three Linux `7.0` zero-overhead paths (verified live via `/proc/<pid>/fdinfo/<uring_fd>`):
+1. **`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN`**: Lazily initialized on the submitting worker thread (`matches_current_thread()`), eliminating kernel `uring_lock` contention and preventing async NVMe MSI-X completion task-work IPIs from interrupting Zen 4 AVX-512 `Phase 1a + Phase 2a` compute until `wait_batch()` invokes `IORING_ENTER_GETEVENTS`.
+2. **`IORING_REGISTER_BUFFERS` (`IORING_OP_READ_FIXED`, `27` × `<= 512 MiB` iovecs = `13.08 GiB`)**: Pre-registers both `cold_moe.staging` (`240 MiB`) and `Dsv41DecodeTailCache` (`12.84 GiB` ROCm GTT `PinnedHostBuffer`) once at startup so 1 MiB SQEs bypass per-request `pin_user_pages()` page-table walks (`14.09 GB/s` peak effective `io_uring` harvest).
+3. **`IORING_REGISTER_FILES` (`IOSQE_FIXED_FILE`, `7` fds) & Mutex-Free Wait Fast-Path**: Pre-registers all GGUF shard + `s0.bin`/`s1.bin` `O_DIRECT` descriptors to skip per-SQE `fget`/`fput`, uses pre-allocated `c0_scratch`/`c1_scratch` (`0` heap allocs), and skips locking fallback `q0`/`q1` mutexes when `fallback_in_flight == false`.

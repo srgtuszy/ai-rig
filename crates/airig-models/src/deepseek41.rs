@@ -326,6 +326,13 @@ struct DirectReadJob {
     len: usize,
 }
 
+const ZERO_DIRECT_READ_JOB: DirectReadJob = DirectReadJob {
+    source: DirectReadSource::SidecarStripe(0),
+    abs_off: 0,
+    dst_addr: 0,
+    len: 0,
+};
+
 struct DirectIoState {
     epoch: u64,
     jobs: Vec<DirectReadJob>,
@@ -360,15 +367,24 @@ mod linux_uring_dio {
     use super::*;
     use std::sync::atomic::AtomicU32;
 
+    const IORING_OP_READ_FIXED: u8 = 4;
     const IORING_OP_READ: u8 = 22;
+    const IOSQE_FIXED_FILE: u8 = 1 << 0;
     const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
+    const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
+    const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
     const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
     const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
+    const IORING_REGISTER_BUFFERS: libc::c_uint = 0;
+    const IORING_UNREGISTER_BUFFERS: libc::c_uint = 1;
+    const IORING_REGISTER_FILES: libc::c_uint = 2;
+    const IORING_UNREGISTER_FILES: libc::c_uint = 3;
     const IORING_OFF_SQ_RING: i64 = 0;
     const IORING_OFF_CQ_RING: i64 = 0x0800_0000;
     const IORING_OFF_SQES: i64 = 0x1000_0000;
     const URING_ENTRIES: u32 = 256;
     const URING_SPLIT_BYTES: usize = 1024 * 1024; // 1 MiB per SQE saturates 8-ch PCIe 4.0 NVMe even for 1 expert
+    const URING_FIXED_BUF_SLICE_BYTES: usize = 512 * 1024 * 1024; // <= 1 GiB Linux SZ_1G iovec limit
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -452,7 +468,15 @@ mod linux_uring_dio {
         len: usize,
     }
 
+    #[derive(Clone, Copy)]
+    struct FixedBufRange {
+        start: usize,
+        end: usize,
+        buf_index: u16,
+    }
+
     pub(super) struct IoUringDirectRing {
+        owner_tid: std::thread::ThreadId,
         ring_fd: i32,
         sq_ptr: *mut u8,
         sq_mmap_len: usize,
@@ -471,29 +495,48 @@ mod linux_uring_dio {
         cq_mask: u32,
         cqes_ptr: *const IoUringCqe,
         in_flight: Vec<SubmittedChunk>,
+        c0_scratch: Vec<(i32, bool, SubmittedChunk)>,
+        c1_scratch: Vec<(i32, bool, SubmittedChunk)>,
+        reg_gen: u64,
+        files_registered: bool,
+        shard_fixed_idx: Vec<i32>,
+        sidecar_fixed_idx: [i32; 2],
+        fixed_bufs: Vec<FixedBufRange>,
         fallback_buf4k: Aligned4kBuf,
     }
 
     unsafe impl Send for IoUringDirectRing {}
 
     impl IoUringDirectRing {
+        #[inline]
+        pub(super) fn matches_current_thread(&self) -> bool {
+            self.owner_tid == std::thread::current().id()
+        }
+
+        #[inline]
+        pub(super) fn is_idle(&self) -> bool {
+            self.in_flight.is_empty()
+        }
+
         pub(super) fn try_new() -> Option<Self> {
             if std::env::var("AIRIG_DISABLE_IO_URING").ok().as_deref() == Some("1") {
                 return None;
             }
-            let mut params = IoUringParams {
-                flags: IORING_SETUP_COOP_TASKRUN,
-                ..IoUringParams::default()
-            };
-            let mut fd = unsafe {
-                libc::syscall(
-                    libc::SYS_io_uring_setup,
-                    URING_ENTRIES as libc::c_uint,
-                    &mut params as *mut IoUringParams,
-                )
-            } as i32;
-            if fd < 0 {
-                params = IoUringParams::default();
+            let owner_tid = std::thread::current().id();
+            // Prefer Linux 6.1+/7.0 SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN so NVMe MSI-X
+            // completions never interrupt Zen 4 AVX-512 compute with async task_work IPIs.
+            let flag_tiers = [
+                IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN,
+                IORING_SETUP_COOP_TASKRUN,
+                0,
+            ];
+            let mut params = IoUringParams::default();
+            let mut fd = -1i32;
+            for &fl in &flag_tiers {
+                params = IoUringParams {
+                    flags: fl,
+                    ..IoUringParams::default()
+                };
                 fd = unsafe {
                     libc::syscall(
                         libc::SYS_io_uring_setup,
@@ -501,6 +544,9 @@ mod linux_uring_dio {
                         &mut params as *mut IoUringParams,
                     )
                 } as i32;
+                if fd >= 0 {
+                    break;
+                }
             }
             if fd < 0 || params.sq_entries == 0 || params.cq_entries == 0 {
                 return None;
@@ -580,7 +626,9 @@ mod linux_uring_dio {
             unsafe {
                 let sq_mask = *(sq_ptr.add(params.sq_off.ring_mask as usize) as *const u32);
                 let cq_mask = *(cq_ptr.add(params.cq_off.ring_mask as usize) as *const u32);
+                let cap = params.sq_entries as usize;
                 Some(Self {
+                    owner_tid,
                     ring_fd: fd,
                     sq_ptr,
                     sq_mmap_len,
@@ -598,10 +646,177 @@ mod linux_uring_dio {
                     cq_tail: cq_ptr.add(params.cq_off.tail as usize) as *const AtomicU32,
                     cq_mask,
                     cqes_ptr: cq_ptr.add(params.cq_off.cqes as usize) as *const IoUringCqe,
-                    in_flight: Vec::with_capacity(params.sq_entries as usize),
+                    in_flight: Vec::with_capacity(cap),
+                    c0_scratch: Vec::with_capacity(cap),
+                    c1_scratch: Vec::with_capacity(cap),
+                    reg_gen: 0,
+                    files_registered: false,
+                    shard_fixed_idx: Vec::new(),
+                    sidecar_fixed_idx: [-1; 2],
+                    fixed_bufs: Vec::new(),
                     fallback_buf4k: Aligned4kBuf::new(URING_SPLIT_BYTES),
                 })
             }
+        }
+
+        pub(super) fn sync_registrations(
+            &mut self,
+            target_gen: u64,
+            readers: &DirectIoReaders,
+            arenas: &[(usize, usize)],
+        ) {
+            if self.reg_gen == target_gen {
+                return;
+            }
+            self.reg_gen = target_gen;
+
+            // 1. Register open O_DIRECT shard + sidecar fds (`IOSQE_FIXED_FILE`) to skip per-SQE fget/fput.
+            if self.files_registered {
+                unsafe {
+                    let _ = libc::syscall(
+                        libc::SYS_io_uring_register,
+                        self.ring_fd,
+                        IORING_UNREGISTER_FILES,
+                        std::ptr::null::<libc::c_void>(),
+                        0 as libc::c_uint,
+                    );
+                }
+                self.files_registered = false;
+            }
+            self.shard_fixed_idx.clear();
+            self.sidecar_fixed_idx = [-1; 2];
+            let mut raw_fds: Vec<i32> = Vec::with_capacity(readers.shards.len() + 2);
+            for s in &readers.shards {
+                if let Some(ref f) = s.direct_file {
+                    let idx = raw_fds.len() as i32;
+                    raw_fds.push(f.as_raw_fd());
+                    self.shard_fixed_idx.push(idx);
+                } else {
+                    self.shard_fixed_idx.push(-1);
+                }
+            }
+            if let Some(stripes) = readers.sidecar_stripes.get() {
+                for (si, opt_s) in stripes.iter().enumerate() {
+                    if let Some(s) = opt_s
+                        && let Some(ref f) = s.direct_file
+                    {
+                        let idx = raw_fds.len() as i32;
+                        raw_fds.push(f.as_raw_fd());
+                        self.sidecar_fixed_idx[si] = idx;
+                    }
+                }
+            }
+            if !raw_fds.is_empty() {
+                let ret = unsafe {
+                    libc::syscall(
+                        libc::SYS_io_uring_register,
+                        self.ring_fd,
+                        IORING_REGISTER_FILES,
+                        raw_fds.as_ptr(),
+                        raw_fds.len() as libc::c_uint,
+                    )
+                };
+                if ret == 0 {
+                    self.files_registered = true;
+                } else {
+                    self.shard_fixed_idx.fill(-1);
+                    self.sidecar_fixed_idx = [-1; 2];
+                }
+            }
+
+            // 2. Register pinned host/GTT memory arenas (`IORING_OP_READ_FIXED`) in <= 512 MiB 4K-aligned iovecs
+            //    to skip per-SQE pin_user_pages page-table walks when supported by the backing VMA.
+            if !self.fixed_bufs.is_empty() {
+                unsafe {
+                    let _ = libc::syscall(
+                        libc::SYS_io_uring_register,
+                        self.ring_fd,
+                        IORING_UNREGISTER_BUFFERS,
+                        std::ptr::null::<libc::c_void>(),
+                        0 as libc::c_uint,
+                    );
+                }
+                self.fixed_bufs.clear();
+            }
+            let mut iovs: Vec<libc::iovec> = Vec::new();
+            let mut ranges: Vec<FixedBufRange> = Vec::new();
+            for &(base, len) in arenas {
+                if len < 4096 {
+                    continue;
+                }
+                let aligned_start = (base + 4095) & !4095usize;
+                let end = (base + len) & !4095usize;
+                if end <= aligned_start {
+                    continue;
+                }
+                let mut cur = aligned_start;
+                while cur < end && iovs.len() < 512 {
+                    let next_512m = ((cur / URING_FIXED_BUF_SLICE_BYTES) + 1)
+                        * URING_FIXED_BUF_SLICE_BYTES;
+                    let slice_end = next_512m.min(end);
+                    let slen = slice_end - cur;
+                    if slen >= 4096 {
+                        let bidx = iovs.len() as u16;
+                        iovs.push(libc::iovec {
+                            iov_base: cur as *mut libc::c_void,
+                            iov_len: slen,
+                        });
+                        ranges.push(FixedBufRange {
+                            start: cur,
+                            end: slice_end,
+                            buf_index: bidx,
+                        });
+                    }
+                    cur = slice_end;
+                }
+            }
+            if !iovs.is_empty() {
+                let ret = unsafe {
+                    libc::syscall(
+                        libc::SYS_io_uring_register,
+                        self.ring_fd,
+                        IORING_REGISTER_BUFFERS,
+                        iovs.as_ptr(),
+                        iovs.len() as libc::c_uint,
+                    )
+                };
+                if ret == 0 {
+                    self.fixed_bufs = ranges;
+                }
+            }
+        }
+
+        #[inline]
+        fn resolve_fd(&self, readers: &DirectIoReaders, src: DirectReadSource) -> (i32, bool) {
+            if self.files_registered {
+                let fidx = match src {
+                    DirectReadSource::GgufShard(sidx) => {
+                        self.shard_fixed_idx.get(sidx).copied().unwrap_or(-1)
+                    }
+                    DirectReadSource::SidecarStripe(stripe) => {
+                        self.sidecar_fixed_idx[(stripe & 1) as usize]
+                    }
+                };
+                if fidx >= 0 {
+                    return (fidx, true);
+                }
+            }
+            let fd = readers
+                .resolve(src)
+                .and_then(|s| s.direct_file.as_ref())
+                .map_or(-1, |f| f.as_raw_fd());
+            (fd, false)
+        }
+
+        #[inline]
+        fn find_fixed_buf(&self, addr: usize, len: usize) -> Option<u16> {
+            let end = addr.checked_add(len)?;
+            for fb in &self.fixed_bufs {
+                if addr >= fb.start && end <= fb.end {
+                    return Some(fb.buf_index);
+                }
+            }
+            None
         }
 
         pub(super) fn try_submit_batch(
@@ -641,34 +856,57 @@ mod linux_uring_dio {
                 return Ok(false);
             }
 
-            // Expand q0 and q1 into 1 MiB sub-chunks and interleave across dual NVMe controllers.
-            let expand = |jobs: &[DirectReadJob]| -> Vec<(i32, SubmittedChunk)> {
-                let mut v = Vec::with_capacity(total_chunks);
-                for job in jobs {
-                    if job.len == 0 {
-                        continue;
-                    }
-                    let sio = readers.resolve(job.source).unwrap();
-                    let fd = sio.direct_file.as_ref().unwrap().as_raw_fd();
-                    let mut off = 0usize;
-                    while off < job.len {
-                        let clen = (job.len - off).min(URING_SPLIT_BYTES);
-                        v.push((
-                            fd,
-                            SubmittedChunk {
-                                source: job.source,
-                                abs_off: job.abs_off + off,
-                                dst_addr: job.dst_addr + off,
-                                len: clen,
-                            },
-                        ));
-                        off += clen;
-                    }
+            // Expand q0 and q1 into pre-allocated scratch without per-layer heap allocation.
+            self.c0_scratch.clear();
+            for job in q0_jobs {
+                if job.len == 0 {
+                    continue;
                 }
-                v
-            };
-            let c0 = expand(q0_jobs);
-            let c1 = expand(q1_jobs);
+                let (fd, is_fixed_fd) = self.resolve_fd(readers, job.source);
+                if fd < 0 {
+                    return Ok(false);
+                }
+                let mut off = 0usize;
+                while off < job.len {
+                    let clen = (job.len - off).min(URING_SPLIT_BYTES);
+                    self.c0_scratch.push((
+                        fd,
+                        is_fixed_fd,
+                        SubmittedChunk {
+                            source: job.source,
+                            abs_off: job.abs_off + off,
+                            dst_addr: job.dst_addr + off,
+                            len: clen,
+                        },
+                    ));
+                    off += clen;
+                }
+            }
+            self.c1_scratch.clear();
+            for job in q1_jobs {
+                if job.len == 0 {
+                    continue;
+                }
+                let (fd, is_fixed_fd) = self.resolve_fd(readers, job.source);
+                if fd < 0 {
+                    return Ok(false);
+                }
+                let mut off = 0usize;
+                while off < job.len {
+                    let clen = (job.len - off).min(URING_SPLIT_BYTES);
+                    self.c1_scratch.push((
+                        fd,
+                        is_fixed_fd,
+                        SubmittedChunk {
+                            source: job.source,
+                            abs_off: job.abs_off + off,
+                            dst_addr: job.dst_addr + off,
+                            len: clen,
+                        },
+                    ));
+                    off += clen;
+                }
+            }
 
             let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
             let mut tail = unsafe { (*self.sq_tail).load(Ordering::Relaxed) };
@@ -677,21 +915,23 @@ mod linux_uring_dio {
             }
 
             self.in_flight.clear();
+            let c0_len = self.c0_scratch.len();
+            let c1_len = self.c1_scratch.len();
             let mut i0 = 0usize;
             let mut i1 = 0usize;
-            while i0 < c0.len() || i1 < c1.len() {
+            while i0 < c0_len || i1 < c1_len {
                 // Match 5:1 stripe bandwidth ratio when interleaving dual-NVMe SQEs.
                 for _ in 0..5 {
-                    if i0 < c0.len() {
-                        let (fd, ch) = c0[i0];
+                    if i0 < c0_len {
+                        let (fd, is_fixed_fd, ch) = self.c0_scratch[i0];
                         i0 += 1;
-                        self.push_sqe(&mut tail, fd, ch);
+                        self.push_sqe(&mut tail, fd, is_fixed_fd, ch);
                     }
                 }
-                if i1 < c1.len() {
-                    let (fd, ch) = c1[i1];
+                if i1 < c1_len {
+                    let (fd, is_fixed_fd, ch) = self.c1_scratch[i1];
                     i1 += 1;
-                    self.push_sqe(&mut tail, fd, ch);
+                    self.push_sqe(&mut tail, fd, is_fixed_fd, ch);
                 }
             }
 
@@ -763,18 +1003,26 @@ mod linux_uring_dio {
         }
 
         #[inline]
-        fn push_sqe(&mut self, tail: &mut u32, fd: i32, ch: SubmittedChunk) {
+        fn push_sqe(&mut self, tail: &mut u32, fd: i32, is_fixed_fd: bool, ch: SubmittedChunk) {
             let uid = self.in_flight.len() as u64;
             let slot = (*tail & self.sq_mask) as usize;
+            let (opcode, buf_index) = if let Some(bidx) = self.find_fixed_buf(ch.dst_addr, ch.len) {
+                (IORING_OP_READ_FIXED, bidx)
+            } else {
+                (IORING_OP_READ, 0)
+            };
+            let flags = if is_fixed_fd { IOSQE_FIXED_FILE } else { 0 };
             unsafe {
                 let sqe = self.sqes_ptr.add(slot);
                 *sqe = IoUringSqe {
-                    opcode: IORING_OP_READ,
+                    opcode,
+                    flags,
                     fd,
                     off: ch.abs_off as u64,
                     addr: ch.dst_addr as u64,
                     len: ch.len as u32,
                     user_data: uid,
+                    buf_index,
                     ..IoUringSqe::default()
                 };
                 *self.sq_array.add(slot) = slot as u32;
@@ -868,6 +1116,24 @@ mod linux_uring_dio {
     impl Drop for IoUringDirectRing {
         fn drop(&mut self) {
             unsafe {
+                if !self.fixed_bufs.is_empty() {
+                    let _ = libc::syscall(
+                        libc::SYS_io_uring_register,
+                        self.ring_fd,
+                        IORING_UNREGISTER_BUFFERS,
+                        std::ptr::null::<libc::c_void>(),
+                        0 as libc::c_uint,
+                    );
+                }
+                if self.files_registered {
+                    let _ = libc::syscall(
+                        libc::SYS_io_uring_register,
+                        self.ring_fd,
+                        IORING_UNREGISTER_FILES,
+                        std::ptr::null::<libc::c_void>(),
+                        0 as libc::c_uint,
+                    );
+                }
                 let _ = libc::munmap(self.sqes_ptr as *mut libc::c_void, self.sqes_mmap_len);
                 if !self.single_mmap && self.cq_mmap_len > 0 {
                     let _ = libc::munmap(self.cq_ptr as *mut libc::c_void, self.cq_mmap_len);
@@ -1045,7 +1311,14 @@ impl Drop for DirectIoQueue {
 struct Dsv41DirectIoPool {
     readers: Arc<DirectIoReaders>,
     #[cfg(target_os = "linux")]
-    uring: Option<Mutex<linux_uring_dio::IoUringDirectRing>>,
+    uring_disabled: bool,
+    #[cfg(target_os = "linux")]
+    uring: Mutex<Option<linux_uring_dio::IoUringDirectRing>>,
+    #[cfg(target_os = "linux")]
+    pinned_arenas: Mutex<Vec<(usize, usize)>>,
+    #[cfg(target_os = "linux")]
+    reg_gen: std::sync::atomic::AtomicU64,
+    fallback_in_flight: std::sync::atomic::AtomicBool,
     q0: DirectIoQueue,
     q1: DirectIoQueue,
 }
@@ -1058,7 +1331,9 @@ impl Dsv41DirectIoPool {
             sidecar_stripes: OnceLock::new(),
         });
         #[cfg(target_os = "linux")]
-        let uring = linux_uring_dio::IoUringDirectRing::try_new().map(Mutex::new);
+        let uring_disabled =
+            std::env::var("AIRIG_DISABLE_IO_URING").ok().as_deref() == Some("1")
+                || linux_uring_dio::IoUringDirectRing::try_new().is_none();
         let q0 = DirectIoQueue::new(
             "airig-dio-s0",
             DIRECT_IO_S0_WORKERS,
@@ -1072,7 +1347,14 @@ impl Dsv41DirectIoPool {
         Ok(Self {
             readers,
             #[cfg(target_os = "linux")]
-            uring,
+            uring_disabled,
+            #[cfg(target_os = "linux")]
+            uring: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            pinned_arenas: Mutex::new(Vec::new()),
+            #[cfg(target_os = "linux")]
+            reg_gen: std::sync::atomic::AtomicU64::new(1),
+            fallback_in_flight: std::sync::atomic::AtomicBool::new(false),
             q0,
             q1,
         })
@@ -1080,7 +1362,7 @@ impl Dsv41DirectIoPool {
 
     fn io_backend_label(&self) -> &'static str {
         #[cfg(target_os = "linux")]
-        if self.uring.is_some() {
+        if !self.uring_disabled {
             return "io_uring+O_DIRECT";
         }
         "pread+O_DIRECT"
@@ -1088,6 +1370,66 @@ impl Dsv41DirectIoPool {
 
     fn attach_sidecar(&self, s0: Dsv41ShardIo, s1: Option<Dsv41ShardIo>) {
         let _ = self.readers.sidecar_stripes.set([Some(s0), s1]);
+        #[cfg(target_os = "linux")]
+        self.reg_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn register_pinned_arena(&self, base_addr: usize, byte_len: usize) {
+        #[cfg(target_os = "linux")]
+        if byte_len >= 4096 {
+            let mut arenas = self.pinned_arenas.lock().unwrap();
+            if !arenas.iter().any(|&(b, l)| b == base_addr && l == byte_len) {
+                arenas.push((base_addr, byte_len));
+                self.reg_gen.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (base_addr, byte_len);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_submit_uring_slices(
+        &self,
+        q0_jobs: &[DirectReadJob],
+        q1_jobs: &[DirectReadJob],
+    ) -> Result<bool, ModelError> {
+        if self.uring_disabled {
+            return Ok(false);
+        }
+        let mut guard = self.uring.lock().unwrap();
+        let need_rebind = match guard.as_ref() {
+            None => true,
+            Some(r) => !r.matches_current_thread() && r.is_idle(),
+        };
+        if need_rebind {
+            *guard = linux_uring_dio::IoUringDirectRing::try_new();
+        }
+        let Some(ring) = guard.as_mut() else {
+            return Ok(false);
+        };
+        if !ring.matches_current_thread() {
+            return Ok(false);
+        }
+        let cur_gen = self.reg_gen.load(Ordering::Acquire);
+        let arenas = self.pinned_arenas.lock().unwrap();
+        ring.sync_registrations(cur_gen, &self.readers, &arenas);
+        drop(arenas);
+        ring.try_submit_batch(&self.readers, q0_jobs, q1_jobs)
+    }
+
+    fn start_batch_slices(
+        &self,
+        q0_jobs: &[DirectReadJob],
+        q1_jobs: &[DirectReadJob],
+    ) -> Result<(), ModelError> {
+        #[cfg(target_os = "linux")]
+        if self.try_submit_uring_slices(q0_jobs, q1_jobs)? {
+            return Ok(());
+        }
+        self.fallback_in_flight.store(true, Ordering::Release);
+        self.q0.start_batch(q0_jobs.to_vec())?;
+        self.q1.start_batch(q1_jobs.to_vec())?;
+        Ok(())
     }
 
     fn start_batch(
@@ -1096,12 +1438,10 @@ impl Dsv41DirectIoPool {
         q1_jobs: Vec<DirectReadJob>,
     ) -> Result<(), ModelError> {
         #[cfg(target_os = "linux")]
-        if let Some(ref mu) = self.uring {
-            let mut ring = mu.lock().unwrap();
-            if ring.try_submit_batch(&self.readers, &q0_jobs, &q1_jobs)? {
-                return Ok(());
-            }
+        if self.try_submit_uring_slices(&q0_jobs, &q1_jobs)? {
+            return Ok(());
         }
+        self.fallback_in_flight.store(true, Ordering::Release);
         self.q0.start_batch(q0_jobs)?;
         self.q1.start_batch(q1_jobs)?;
         Ok(())
@@ -1109,17 +1449,26 @@ impl Dsv41DirectIoPool {
 
     fn wait_batch(&self) -> Result<(), ModelError> {
         #[cfg(target_os = "linux")]
-        let u_res = if let Some(ref mu) = self.uring {
-            mu.lock().unwrap().wait_batch(&self.readers)
+        let u_res = if !self.uring_disabled {
+            if let Some(ring) = self.uring.lock().unwrap().as_mut() {
+                ring.wait_batch(&self.readers)
+            } else {
+                Ok(())
+            }
         } else {
             Ok(())
         };
-        let r0 = self.q0.wait_batch();
-        let r1 = self.q1.wait_batch();
+        if self.fallback_in_flight.swap(false, Ordering::AcqRel) {
+            let r0 = self.q0.wait_batch();
+            let r1 = self.q1.wait_batch();
+            #[cfg(target_os = "linux")]
+            u_res?;
+            r0?;
+            r1?;
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
         u_res?;
-        r0?;
-        r1?;
         Ok(())
     }
 
@@ -1941,6 +2290,10 @@ impl Dsv41ColdMoeGpu {
         let h2d_stream = HipStream::new_non_blocking()?;
         let packer_pool = PinnedPool::new(&[14, 15]);
         let direct_io = Dsv41DirectIoPool::new(gguf)?;
+        direct_io.register_pinned_arena(
+            staging.as_slice().as_ptr() as usize,
+            staging.as_slice().len(),
+        );
         Ok(Self {
             bufs,
             _staging: staging,
@@ -6808,6 +7161,9 @@ impl DeepSeekV41Engine {
                 &cpu_pool,
             );
             let bytes = tc.byte_len();
+            cold_moe
+                .direct_io
+                .register_pinned_arena(tc.buf.as_slice().as_ptr() as usize, bytes);
             cold_moe.tail_cache = Some(tc);
             bytes
         } else {
@@ -14152,10 +14508,81 @@ fn push_cold_expert_read_jobs(
     }
 }
 
-fn sort_and_start_cold_read_batch(
-    direct_io: &mut Dsv41DirectIoPool,
-    mut q0_jobs: Vec<DirectReadJob>,
-    mut q1_jobs: Vec<DirectReadJob>,
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn push_cold_expert_read_jobs_buf(
+    il: usize,
+    ex: usize,
+    dst_ptr: usize,
+    exp_bytes_4k: usize,
+    g_eb: usize,
+    u_eb: usize,
+    d_eb: usize,
+    gu_stride: usize,
+    cpu_moe: &Dsv41CpuMoeRef,
+    sidecar: Option<&Dsv41ColdSidecar>,
+    q0_buf: &mut [DirectReadJob],
+    n_q0: &mut usize,
+    q1_buf: &mut [DirectReadJob],
+    n_q1: &mut usize,
+) {
+    let used_sidecar = if let Some(sc) = sidecar {
+        let ent = sc.get(il, ex);
+        if ent.is_present() && (ent.len_4k as usize) * 4096 == exp_bytes_4k {
+            let job = DirectReadJob {
+                source: DirectReadSource::SidecarStripe(ent.stripe),
+                abs_off: ent.abs_off_bytes(),
+                dst_addr: dst_ptr,
+                len: exp_bytes_4k,
+            };
+            if ent.stripe == 1 {
+                if *n_q1 < q1_buf.len() {
+                    q1_buf[*n_q1] = job;
+                    *n_q1 += 1;
+                    true
+                } else {
+                    false
+                }
+            } else if *n_q0 < q0_buf.len() {
+                q0_buf[*n_q0] = job;
+                *n_q0 += 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !used_sidecar && *n_q0 + 3 <= q0_buf.len() {
+        q0_buf[*n_q0] = DirectReadJob {
+            source: DirectReadSource::GgufShard(cpu_moe.gate_shard as usize),
+            abs_off: cpu_moe.gate_abs_off + ex * g_eb,
+            dst_addr: dst_ptr,
+            len: g_eb,
+        };
+        q0_buf[*n_q0 + 1] = DirectReadJob {
+            source: DirectReadSource::GgufShard(cpu_moe.up_shard as usize),
+            abs_off: cpu_moe.up_abs_off + ex * u_eb,
+            dst_addr: dst_ptr + g_eb,
+            len: u_eb,
+        };
+        q0_buf[*n_q0 + 2] = DirectReadJob {
+            source: DirectReadSource::GgufShard(cpu_moe.down_shard as usize),
+            abs_off: cpu_moe.down_abs_off + ex * d_eb,
+            dst_addr: dst_ptr + gu_stride,
+            len: d_eb,
+        };
+        *n_q0 += 3;
+    }
+}
+
+fn sort_and_start_cold_read_batch_slices(
+    direct_io: &Dsv41DirectIoPool,
+    q0_jobs: &mut [DirectReadJob],
+    q1_jobs: &mut [DirectReadJob],
 ) -> Result<(), ModelError> {
     q0_jobs.sort_unstable_by_key(|j| {
         (
@@ -14179,7 +14606,15 @@ fn sort_and_start_cold_read_batch(
             }
         });
     }
-    direct_io.start_batch(q0_jobs, q1_jobs)
+    direct_io.start_batch_slices(q0_jobs, q1_jobs)
+}
+
+fn sort_and_start_cold_read_batch(
+    direct_io: &mut Dsv41DirectIoPool,
+    mut q0_jobs: Vec<DirectReadJob>,
+    mut q1_jobs: Vec<DirectReadJob>,
+) -> Result<(), ModelError> {
+    sort_and_start_cold_read_batch_slices(direct_io, &mut q0_jobs, &mut q1_jobs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -14907,7 +15342,8 @@ fn run_regime_b_dual_engine_missed(
     let mut has_io = false;
     let mut prestaged_headstart = false;
     if cold_moe.tail_cache.is_some() {
-        let mut delta_to_fetch: Vec<(usize, bool)> = Vec::new();
+        let mut delta_to_fetch = [(0usize, false); 96];
+        let mut n_delta = 0usize;
         let mut actual_inflight_cold = 0usize;
         {
             let tc = cold_moe.tail_cache.as_mut().unwrap();
@@ -14934,23 +15370,25 @@ fn run_regime_b_dual_engine_missed(
                         tc.mark_stamp(il, s, tc_stamp);
                         tc.exp_to_cold[ex] = s as i32;
                         actual_inflight_cold += 1;
-                    } else {
-                        delta_to_fetch.push((ex, high_val));
+                    } else if n_delta < delta_to_fetch.len() {
+                        delta_to_fetch[n_delta] = (ex, high_val);
+                        n_delta += 1;
                     }
                 } else if let Some(s) = tc.lookup_and_touch(il, ex, tc_stamp, high_val) {
                     tc.exp_to_cold[ex] = s as i32;
-                } else {
-                    delta_to_fetch.push((ex, high_val));
+                } else if n_delta < delta_to_fetch.len() {
+                    delta_to_fetch[n_delta] = (ex, high_val);
+                    n_delta += 1;
                 }
             }
         }
 
         if had_prestage {
             cold_moe.probe_hit_inflight += actual_inflight_cold as u64;
-            cold_moe.probe_delta_missed += delta_to_fetch.len() as u64;
+            cold_moe.probe_delta_missed += n_delta as u64;
         }
 
-        if delta_to_fetch.is_empty() {
+        if n_delta == 0 {
             fetching_mask = pio.fetching_mask;
             has_io = pio.has_nvme_io;
             cold_fetch_count = actual_inflight_cold;
@@ -14959,8 +15397,10 @@ fn run_regime_b_dual_engine_missed(
             if pio.has_nvme_io {
                 cold_moe.direct_io.wait_batch()?;
             }
-            let mut q0_jobs: Vec<DirectReadJob> = Vec::new();
-            let mut q1_jobs: Vec<DirectReadJob> = Vec::new();
+            let mut q0_jobs = [ZERO_DIRECT_READ_JOB; 288];
+            let mut n_q0 = 0usize;
+            let mut q1_jobs = [ZERO_DIRECT_READ_JOB; 96];
+            let mut n_q1 = 0usize;
             {
                 let tc = cold_moe.tail_cache.as_mut().unwrap();
                 let sc_ref = cold_moe.sidecar.as_ref();
@@ -14979,12 +15419,12 @@ fn run_regime_b_dual_engine_missed(
                         tc.exp_to_cold[ex] = s as i32;
                     }
                 }
-                cold_fetch_count = delta_to_fetch.len();
-                delta_to_fetch.sort_unstable_by_key(|&(ex, _)| ex);
-                for &(ex, high_val) in &delta_to_fetch {
+                cold_fetch_count = n_delta;
+                delta_to_fetch[..n_delta].sort_unstable_by_key(|&(ex, _)| ex);
+                for &(ex, high_val) in &delta_to_fetch[..n_delta] {
                     let slot = tc.alloc_victim(il, post_stamp);
                     let dst_ptr = tc.slot_addr(il, slot);
-                    push_cold_expert_read_jobs(
+                    push_cold_expert_read_jobs_buf(
                         il,
                         ex,
                         dst_ptr,
@@ -14996,7 +15436,9 @@ fn run_regime_b_dual_engine_missed(
                         cpu_moe,
                         sc_ref,
                         &mut q0_jobs,
+                        &mut n_q0,
                         &mut q1_jobs,
+                        &mut n_q1,
                     );
                     tc.commit_slot(il, slot, ex, post_stamp, high_val);
                     tc.exp_to_cold[ex] = slot as i32;
@@ -15006,9 +15448,13 @@ fn run_regime_b_dual_engine_missed(
                     }
                 }
             }
-            has_io = !q0_jobs.is_empty() || !q1_jobs.is_empty();
+            has_io = n_q0 > 0 || n_q1 > 0;
             if has_io {
-                sort_and_start_cold_read_batch(&mut cold_moe.direct_io, q0_jobs, q1_jobs)?;
+                sort_and_start_cold_read_batch_slices(
+                    &cold_moe.direct_io,
+                    &mut q0_jobs[..n_q0],
+                    &mut q1_jobs[..n_q1],
+                )?;
             }
         }
     }
@@ -15093,13 +15539,14 @@ fn run_regime_b_dual_engine_missed(
             clamp_exp,
         )?;
     } else {
-        // 2. Gather ready DDR5 / `tail_cache` missed candidates and evaluate `ClassLRU` (`CRF`) promotions.
+        // 2. Gather ready DDR5 / `tail_cache` missed candidates and evaluate `ClassLRU` (`CRF`) promotions
+        //    using zero-alloc stack buffers.
         let tail_reg = cold_moe
             .tail_cache
             .as_ref()
             .is_some_and(|tc| tc.is_host_registered());
-        let mut ready_cands: Vec<(usize, Option<usize>, bool)> =
-            Vec::with_capacity(unique_misses.len());
+        let mut ready_cands = [(0usize, None::<usize>, false); 96];
+        let mut n_ready = 0usize;
         for &ex in unique_misses {
             if ((fetching_mask[ex >> 6] >> (ex & 63)) & 1) != 0 {
                 continue;
@@ -15109,61 +15556,75 @@ fn run_regime_b_dual_engine_missed(
                 .as_ref()
                 .and_then(|tc| tc.peek_slot(il, ex))
             {
-                ready_cands.push((ex, Some(ts), tail_reg));
+                if n_ready < ready_cands.len() {
+                    ready_cands[n_ready] = (ex, Some(ts), tail_reg);
+                    n_ready += 1;
+                }
             } else if cpu_moe.is_ddr_warm(ex)
                 && is_expert_slices_resident(g_slice, u_slice, d_slice, ex, g_eb, u_eb, d_eb)
+                && n_ready < ready_cands.len()
             {
                 let zc = cpu_moe.is_expert_host_registered(ex, g_eb, u_eb, d_eb);
-                ready_cands.push((ex, None, zc));
+                ready_cands[n_ready] = (ex, None, zc);
+                n_ready += 1;
             }
         }
 
         let max_fit = (cold_moe.slot_cap_bytes.saturating_sub(cold_moe.hdr_bytes) / raw_eb.max(1))
             .min(REGIME_B_MAX_PCI_EXPS);
-        let mut gpu_pci_exps: Vec<(usize, Option<usize>, bool, Option<usize>)> = Vec::new();
+        let mut gpu_pci_exps =
+            [(0usize, None::<usize>, false, None::<usize>); REGIME_B_MAX_PCI_EXPS];
+        let mut n_gpu_pci = 0usize;
         let mut picked_mask = [0u64; 8];
 
         if is_decode
             && nt <= REGIME_B_MAX_T
             && gm.slot_to_exp.len() >= 8
-            && !ready_cands.is_empty()
+            && n_ready > 0
             && max_fit > 0
         {
             gm.decode_steps += 1;
             let warmup = gm.decode_steps <= 64;
             let min_crf: f32 = if warmup { 1.15 } else { 1.55 };
-            let max_promo: usize = if warmup || ready_cands.len() >= 3 { 2 } else { 1 }.min(max_fit);
+            let max_promo: usize = if warmup || n_ready >= 3 { 2 } else { 1 }.min(max_fit);
 
-            let mut promo_cands: Vec<(f32, usize, Option<usize>, bool)> = ready_cands
-                .iter()
-                .copied()
-                .filter_map(|(ex, ts, zc)| {
-                    let crf = gm.exp_crf[ex];
-                    (crf >= min_crf).then_some((crf, ex, ts, zc))
-                })
-                .collect();
-            if !promo_cands.is_empty() {
-                promo_cands.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                let victims = gm.peek_victims_crf(max_promo.min(promo_cands.len()), Some(stamp));
-                for ((cand_crf, ex, ts, zc), (victim_slot, victim_crf)) in
-                    promo_cands.into_iter().zip(victims.into_iter())
+            let mut promo_cands = [(0.0f32, 0usize, None::<usize>, false); 96];
+            let mut n_promo = 0usize;
+            for &(ex, ts, zc) in &ready_cands[..n_ready] {
+                let crf = gm.exp_crf[ex];
+                if crf >= min_crf && n_promo < promo_cands.len() {
+                    promo_cands[n_promo] = (crf, ex, ts, zc);
+                    n_promo += 1;
+                }
+            }
+            if n_promo > 0 {
+                promo_cands[..n_promo]
+                    .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let victims = gm.peek_victims_crf(max_promo.min(n_promo), Some(stamp));
+                for (&(cand_crf, ex, ts, zc), (victim_slot, victim_crf)) in
+                    promo_cands[..n_promo].iter().zip(victims.into_iter())
                 {
-                    if cand_crf > victim_crf * 1.03 && gpu_pci_exps.len() < max_fit {
+                    if cand_crf > victim_crf * 1.03 && n_gpu_pci < max_fit {
                         picked_mask[ex >> 6] |= 1u64 << (ex & 63);
-                        gpu_pci_exps.push((ex, ts, zc, Some(victim_slot)));
+                        gpu_pci_exps[n_gpu_pci] = (ex, ts, zc, Some(victim_slot));
+                        n_gpu_pci += 1;
                     }
                 }
             }
         }
 
-        // 3. Dual-Engine DDR5/GTT Split: balance cIOD PCIe `h2d_stream` (`~26.5 GB/s`) against single-CCD Zen 4 GMI3 (`~37 GB/s`).
-        if ready_cands.len() > gpu_pci_exps.len() && gpu_pci_exps.len() < max_fit {
-            let mut rem_ready: Vec<(usize, Option<usize>, bool)> = ready_cands
-                .iter()
-                .copied()
-                .filter(|&(ex, _, _)| ((picked_mask[ex >> 6] >> (ex & 63)) & 1) == 0)
-                .collect();
-            rem_ready.sort_unstable_by(|a, b| {
+        // 3. Min-Max Makespan Dual-Engine Split: balance cIOD PCIe 4.0 x16 `h2d_stream` (`24.7 GB/s`)
+        //    against 8-core Zen 4 AVX-512 (`~27.3 GB/s` multi-token VNNI + Phase 1a/2a NVMe overlap).
+        if n_ready > n_gpu_pci && n_gpu_pci < max_fit {
+            let mut rem_ready = [(0usize, None::<usize>, false); 96];
+            let mut n_rem = 0usize;
+            for &(ex, ts, zc) in &ready_cands[..n_ready] {
+                if ((picked_mask[ex >> 6] >> (ex & 63)) & 1) == 0 {
+                    rem_ready[n_rem] = (ex, ts, zc);
+                    n_rem += 1;
+                }
+            }
+            rem_ready[..n_rem].sort_unstable_by(|a, b| {
                 b.2.cmp(&a.2)
                     .then_with(|| tok_hits[b.0].cmp(&tok_hits[a.0]))
                     .then_with(|| gm.exp_crf[b.0].total_cmp(&gm.exp_crf[a.0]))
@@ -15171,55 +15632,95 @@ fn run_regime_b_dual_engine_missed(
             });
 
             let raw_kb = (raw_eb >> 10).max(1);
-            let raw_nvme_us = cold_fetch_count * ((raw_kb * 120) / 1024);
+            let nt_eff = nt.clamp(1, 6);
+            let ddr_cpu_us = (raw_kb * (34 + 2 * nt_eff)) / 1024;
+            // GTT `hipHostMalloc` tail-cache slots are uncached/WC DMA pages on x86 and have
+            // `ex >= k_warm`, so reading them on CPU is ~2.2x slower than cached DDR5 and
+            // falls after `prefix_ready_len` in Phase 2b; prefer zero-copy PCIe `h2d_stream`!
+            let gtt_cpu_us = (raw_kb * (78 + 3 * nt_eff)) / 1024;
+            let pci_dma_us = (raw_kb * 41) / 1024;
+            let stage_per_exp_us = (raw_kb * 16) / 1024;
+            let raw_nvme_us = cold_fetch_count * ((raw_kb * 115) / 1024);
             let nvme_us = if prestaged_headstart {
                 raw_nvme_us.saturating_sub(240)
             } else {
                 raw_nvme_us
             };
-            let mut cpu_ready_rem = rem_ready.len();
-            let mut staged_cnt = gpu_pci_exps.iter().filter(|x| !x.2).count();
+            let cold_cpu_us = cold_fetch_count * ((raw_kb * (46 + 2 * nt_eff)) / 1024);
 
-            for (ex, ts, is_zc) in rem_ready {
-                let min_cpu_rem = if is_zc && cold_fetch_count > 0 {
+            let mut cur_staged = gpu_pci_exps[..n_gpu_pci]
+                .iter()
+                .filter(|x| !x.2)
+                .count();
+            let mut cur_cpu_ready_us: usize = rem_ready[..n_rem]
+                .iter()
+                .map(|&(_, ts, _)| if ts.is_some() { gtt_cpu_us } else { ddr_cpu_us })
+                .sum();
+
+            let makespan = |b: usize, staged: usize, cpu_ready_us: usize| -> usize {
+                let stage_us = staged * stage_per_exp_us;
+                let pci_fin = if b == 0 {
                     0
-                } else if is_zc {
-                    1
                 } else {
-                    2
+                    stage_us + b * pci_dma_us + 35
                 };
-                if gpu_pci_exps.len() >= max_fit || cpu_ready_rem <= min_cpu_rem {
+                let cpu_nvme_fin = if cpu_ready_us == 0 && cold_fetch_count == 0 {
+                    stage_us
+                } else if cold_fetch_count == 0 {
+                    stage_us + cpu_ready_us
+                } else {
+                    (stage_us + cpu_ready_us).max(nvme_us) + cold_cpu_us
+                };
+                pci_fin.max(cpu_nvme_fin)
+            };
+
+            for &(ex, ts, is_zc) in &rem_ready[..n_rem] {
+                if n_gpu_pci >= max_fit {
                     break;
                 }
-                if !is_zc && staged_cnt >= 2 {
-                    continue;
-                }
-                let next_b = gpu_pci_exps.len() + 1;
-                let next_staged = staged_cnt + usize::from(!is_zc);
-                let next_pci_us =
-                    (next_b * raw_kb * 38) / 1024 + 35 + (next_staged * raw_kb * 14) / 1024;
-                let next_cpu_us = ((cpu_ready_rem - 1 + cold_fetch_count) * raw_kb * 27) / 1024;
-                if next_pci_us <= next_cpu_us.max(nvme_us) {
+                let exp_cpu_us = if ts.is_some() { gtt_cpu_us } else { ddr_cpu_us };
+                let cur_l = makespan(n_gpu_pci, cur_staged, cur_cpu_ready_us);
+                let next_b = n_gpu_pci + 1;
+                let next_staged = cur_staged + usize::from(!is_zc);
+                let next_cpu_ready_us = cur_cpu_ready_us.saturating_sub(exp_cpu_us);
+                let next_l = makespan(next_b, next_staged, next_cpu_ready_us);
+                let async_zc_bypass =
+                    cold_fetch_count == 0 && next_cpu_ready_us == 0 && is_zc && next_staged == 0;
+                // Zero-copy GTT (`is_zc && ts.is_some()`) costs 0 us of CPU staging and keeps
+                // uncached GTT reads + trailing Phase 2b Down off the Zen 4 CPU whenever its
+                // async H2D DMA fits inside the current layer makespan (`next_l <= cur_l`).
+                let improves = if async_zc_bypass {
+                    next_l <= cur_l + 20
+                } else if is_zc && ts.is_some() {
+                    next_l <= cur_l
+                } else {
+                    next_l + 15 < cur_l
+                };
+                if improves {
                     picked_mask[ex >> 6] |= 1u64 << (ex & 63);
-                    gpu_pci_exps.push((ex, ts, is_zc, None));
-                    cpu_ready_rem -= 1;
-                    staged_cnt = next_staged;
+                    gpu_pci_exps[n_gpu_pci] = (ex, ts, is_zc, None);
+                    n_gpu_pci = next_b;
+                    cur_staged = next_staged;
+                    cur_cpu_ready_us = next_cpu_ready_us;
+                } else if !is_zc {
+                    break;
                 }
             }
         }
 
-        for &(ex, _, _, _) in &gpu_pci_exps {
+        let gpu_pci_slice = &gpu_pci_exps[..n_gpu_pci];
+        for &(ex, _, _, _) in gpu_pci_slice {
             if ex < 512 {
                 cpu_e2s[ex] = 0;
             }
         }
 
-        if !gpu_pci_exps.is_empty() {
+        if !gpu_pci_slice.is_empty() {
             if airig_trace::trace_enabled() {
                 let mut gtt_p = 0u64;
                 let mut ddr_p = 0u64;
                 let mut promos = 0u64;
-                for &(ex, ts, _, vic) in &gpu_pci_exps {
+                for &(ex, ts, _, vic) in gpu_pci_slice {
                     let hits = tok_hits.get(ex).copied().unwrap_or(1).max(1) as u64;
                     if ts.is_some() {
                         gtt_p += hits;
@@ -15230,7 +15731,6 @@ fn run_regime_b_dual_engine_missed(
                         promos += 1;
                     }
                 }
-                let p_bytes_total = (gpu_pci_exps.len() * raw_eb) as u64;
                 airig_trace::with_active_collector(|c| {
                     if il < c.layers.len() {
                         c.layers[il].gtt_tail_pcie_hits += gtt_p;
@@ -15238,21 +15738,20 @@ fn run_regime_b_dual_engine_missed(
                         c.layers[il].classlru_promotions += promos;
                     }
                 });
-                let _ = p_bytes_total;
             }
-            let p_bytes_total = (gpu_pci_exps.len() * raw_eb) as u64;
+            let p_bytes_total = (gpu_pci_slice.len() * raw_eb) as u64;
             let pci_t0 = airig_trace::mono_now_ns();
-            let pci_plain: Vec<(usize, Option<usize>, bool)> = gpu_pci_exps
-                .iter()
-                .map(|&(ex, ts, zc, _)| (ex, ts, zc))
-                .collect();
+            let mut pci_plain = [(0usize, None::<usize>, false); REGIME_B_MAX_PCI_EXPS];
+            for (dst, &(ex, ts, zc, _)) in pci_plain[..n_gpu_pci].iter_mut().zip(gpu_pci_slice) {
+                *dst = (ex, ts, zc);
+            }
             let ring = enqueue_regime_b_pci_h2d(
                 il,
                 cold_moe,
                 cpu_moe,
                 cpu_pool,
                 hp,
-                &pci_plain,
+                &pci_plain[..n_gpu_pci],
                 g_eb,
                 u_eb,
                 d_eb,
@@ -15270,7 +15769,7 @@ fn run_regime_b_dual_engine_missed(
                         pci_t0 + est_dma_ns,
                         Some(il as u16),
                         p_bytes_total,
-                        gpu_pci_exps.len() as u32,
+                        gpu_pci_slice.len() as u32,
                     );
                 });
             }
@@ -15283,7 +15782,7 @@ fn run_regime_b_dual_engine_missed(
                 cpu_moe,
                 scratch,
                 hp,
-                &gpu_pci_exps,
+                gpu_pci_slice,
                 ring,
                 nt,
                 stamp,

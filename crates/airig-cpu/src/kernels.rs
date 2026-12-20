@@ -3447,14 +3447,14 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
         let pair_addr = sc.flat_pairs.as_ptr() as usize;
         let atok_addr = sc.active_toks.as_ptr() as usize;
 
-        // Phase 1: Gate + Up + SiLU (weight-stationary multi-token dual-row VNNI + optional Phase 1a/1b cold-fetch overlap)
-        let target_tiles = if pool.num_workers() >= 12 { 64usize } else { 32usize };
+        // Phase 1: Gate + Up + SiLU (weight-stationary multi-token dual-row VNNI + Phase 1a/2a vs cold-NVMe overlap)
+        let target_tiles = 64usize;
         let run_phase1_subset = |subset_addr: usize, subset_len: usize| {
             if subset_len == 0 {
                 return;
             }
             let gu_tiles = if subset_len <= target_tiles {
-                (target_tiles / subset_len).clamp(2, 16)
+                (target_tiles / subset_len).clamp(2, 32)
             } else {
                 1
             };
@@ -3551,7 +3551,280 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
             });
         };
 
+        let h_blocks = n_ff / 32;
+        let need_hq = missed_count * h_blocks;
+        if sc.h_q8_all.len() < need_hq {
+            sc.h_q8_all.resize(need_hq, ZERO_Q8F);
+        }
+        let hq_mut_addr = sc.h_q8_all.as_mut_ptr() as usize;
+        let hq_addr = sc.h_q8_all.as_ptr() as usize;
+        let out_addr = out_all.as_mut_ptr() as usize;
+
+        let quantize_hq_range = |gi_start: usize, gi_end: usize| {
+            if gi_start >= gi_end {
+                return;
+            }
+            let (p_start, _) = unsafe { *(range_addr as *const (usize, usize)).add(gi_start) };
+            let (_, p_end) = unsafe { *(range_addr as *const (usize, usize)).add(gi_end - 1) };
+            let count = p_end.saturating_sub(p_start);
+            if count >= 16 {
+                pool.dispatch(count, |idx| {
+                    let p = p_start + idx;
+                    let hs = unsafe {
+                        std::slice::from_raw_parts((h_addr as *const f32).add(p * n_ff), n_ff)
+                    };
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (hq_mut_addr as *mut BlockQ8F).add(p * h_blocks),
+                            h_blocks,
+                        )
+                    };
+                    quantize_q8_f32_into(hs, dst);
+                });
+            } else {
+                for p in p_start..p_end {
+                    let hs = unsafe {
+                        std::slice::from_raw_parts((h_addr as *const f32).add(p * n_ff), n_ff)
+                    };
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (hq_mut_addr as *mut BlockQ8F).add(p * h_blocks),
+                            h_blocks,
+                        )
+                    };
+                    quantize_q8_f32_into(hs, dst);
+                }
+            }
+        };
+
+        let can_tile_down = nt_active <= 1024 && missed_count <= 10240;
+        let run_phase2_tiled_range =
+            |gi_start: usize, gi_end: usize, seed_from_out: bool| {
+                if gi_start >= gi_end {
+                    return;
+                }
+                let down_tiles = 64usize;
+                let down_chunk = n_embd.div_ceil(down_tiles);
+                pool.dispatch(down_tiles, |tile| {
+                    let r_start = tile * down_chunk;
+                    let r_end = (r_start + down_chunk).min(n_embd);
+                    if r_start >= r_end {
+                        return;
+                    }
+                    let tile_rows = r_end - r_start;
+                    let needed = tile_rows * nt_active;
+
+                    WORKER_LOCAL_ACC.with(|acc_cell| {
+                        let mut local_acc = acc_cell.borrow_mut();
+                        if local_acc.len() < needed {
+                            local_acc.resize(needed, 0.0);
+                        }
+                        let exps =
+                            unsafe { std::slice::from_raw_parts(exp_addr as *const usize, n_groups) };
+                        let ranges = unsafe {
+                            std::slice::from_raw_parts(
+                                range_addr as *const (usize, usize),
+                                n_groups,
+                            )
+                        };
+                        let pairs = unsafe {
+                            std::slice::from_raw_parts(
+                                pair_addr as *const (usize, f32),
+                                missed_count,
+                            )
+                        };
+                        let hq_all = unsafe {
+                            std::slice::from_raw_parts(
+                                hq_addr as *const BlockQ8F,
+                                missed_count * h_blocks,
+                            )
+                        };
+                        let atoks = unsafe {
+                            std::slice::from_raw_parts(atok_addr as *const usize, nt_active)
+                        };
+                        let out_sl = unsafe {
+                            std::slice::from_raw_parts_mut(out_addr as *mut f32, nt * n_embd)
+                        };
+
+                        if seed_from_out {
+                            for r in r_start..r_end {
+                                let acc_row = &mut local_acc
+                                    [(r - r_start) * nt_active..(r - r_start + 1) * nt_active];
+                                for (tc, &orig_t) in atoks.iter().enumerate() {
+                                    acc_row[tc] = out_sl[orig_t * n_embd + r];
+                                }
+                            }
+                        } else {
+                            local_acc[..needed].fill(0.0);
+                        }
+
+                        for gi in gi_start..gi_end {
+                            let exp = exps[gi];
+                            let (start, end) = ranges[gi];
+                            let d_exp = if let Some(cp) = cp_ptrs
+                                && let Some(ci) = unsafe { cp.lookup_cold_idx(exp) }
+                            {
+                                unsafe {
+                                    std::slice::from_raw_parts(
+                                        (cp.down_addr as *const u8).add(ci * cp.down_stride),
+                                        down_exp_bytes,
+                                    )
+                                }
+                            } else {
+                                unsafe {
+                                    std::slice::from_raw_parts(
+                                        (d_addr as *const u8).add(exp * down_exp_bytes),
+                                        down_exp_bytes,
+                                    )
+                                }
+                            };
+                            let mut off = start;
+                            while end - off > 5 {
+                                let (tc0, wt0) = pairs[off];
+                                let (tc1, wt1) = pairs[off + 1];
+                                let (tc2, wt2) = pairs[off + 2];
+                                let (tc3, wt3) = pairs[off + 3];
+                                unsafe {
+                                    eval_down_chunk::<4>(
+                                        qt_down,
+                                        d_exp,
+                                        drb,
+                                        r_start,
+                                        r_end,
+                                        &mut local_acc,
+                                        nt_active,
+                                        hq_all,
+                                        h_blocks,
+                                        off,
+                                        [tc0, tc1, tc2, tc3],
+                                        [wt0, wt1, wt2, wt3],
+                                    );
+                                }
+                                off += 4;
+                            }
+                            match end - off {
+                                1 => {
+                                    let (tc0, wt0) = pairs[off];
+                                    unsafe {
+                                        eval_down_chunk::<1>(
+                                            qt_down,
+                                            d_exp,
+                                            drb,
+                                            r_start,
+                                            r_end,
+                                            &mut local_acc,
+                                            nt_active,
+                                            hq_all,
+                                            h_blocks,
+                                            off,
+                                            [tc0],
+                                            [wt0],
+                                        );
+                                    }
+                                }
+                                2 => {
+                                    let (tc0, wt0) = pairs[off];
+                                    let (tc1, wt1) = pairs[off + 1];
+                                    unsafe {
+                                        eval_down_chunk::<2>(
+                                            qt_down,
+                                            d_exp,
+                                            drb,
+                                            r_start,
+                                            r_end,
+                                            &mut local_acc,
+                                            nt_active,
+                                            hq_all,
+                                            h_blocks,
+                                            off,
+                                            [tc0, tc1],
+                                            [wt0, wt1],
+                                        );
+                                    }
+                                }
+                                3 => {
+                                    let (tc0, wt0) = pairs[off];
+                                    let (tc1, wt1) = pairs[off + 1];
+                                    let (tc2, wt2) = pairs[off + 2];
+                                    unsafe {
+                                        eval_down_chunk::<3>(
+                                            qt_down,
+                                            d_exp,
+                                            drb,
+                                            r_start,
+                                            r_end,
+                                            &mut local_acc,
+                                            nt_active,
+                                            hq_all,
+                                            h_blocks,
+                                            off,
+                                            [tc0, tc1, tc2],
+                                            [wt0, wt1, wt2],
+                                        );
+                                    }
+                                }
+                                4 => {
+                                    let (tc0, wt0) = pairs[off];
+                                    let (tc1, wt1) = pairs[off + 1];
+                                    let (tc2, wt2) = pairs[off + 2];
+                                    let (tc3, wt3) = pairs[off + 3];
+                                    unsafe {
+                                        eval_down_chunk::<4>(
+                                            qt_down,
+                                            d_exp,
+                                            drb,
+                                            r_start,
+                                            r_end,
+                                            &mut local_acc,
+                                            nt_active,
+                                            hq_all,
+                                            h_blocks,
+                                            off,
+                                            [tc0, tc1, tc2, tc3],
+                                            [wt0, wt1, wt2, wt3],
+                                        );
+                                    }
+                                }
+                                5 => {
+                                    let (tc0, wt0) = pairs[off];
+                                    let (tc1, wt1) = pairs[off + 1];
+                                    let (tc2, wt2) = pairs[off + 2];
+                                    let (tc3, wt3) = pairs[off + 3];
+                                    let (tc4, wt4) = pairs[off + 4];
+                                    unsafe {
+                                        eval_down_chunk::<5>(
+                                            qt_down,
+                                            d_exp,
+                                            drb,
+                                            r_start,
+                                            r_end,
+                                            &mut local_acc,
+                                            nt_active,
+                                            hq_all,
+                                            h_blocks,
+                                            off,
+                                            [tc0, tc1, tc2, tc3, tc4],
+                                            [wt0, wt1, wt2, wt3, wt4],
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        for r in r_start..r_end {
+                            let acc_row = &local_acc
+                                [(r - r_start) * nt_active..(r - r_start + 1) * nt_active];
+                            for (tc, &orig_t) in atoks.iter().enumerate() {
+                                out_sl[orig_t * n_embd + r] = acc_row[tc];
+                            }
+                        }
+                    });
+                });
+            };
+
         let gu_exp_bytes = (gate_exp_bytes + up_exp_bytes) as u64;
+        let mut down_already_done = false;
         if let (Some(fmask), Some(wc)) = (fetching_mask, wait_cold.as_deref_mut()) {
             sc.ready_gis.clear();
             sc.cold_gis.clear();
@@ -3590,6 +3863,17 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
                     sp.add_work((n_groups as u64) * gu_exp_bytes, n_groups as u32);
                     run_phase1_subset(0, n_groups);
                 }
+                if can_tile_down {
+                    let mut dsp = airig_trace::SpanGuard::enter(
+                        airig_trace::TraceLane::CpuAvx512,
+                        "cpu_moe_down",
+                        None,
+                    );
+                    dsp.add_work((n_groups as u64) * (down_exp_bytes as u64), n_groups as u32);
+                    quantize_hq_range(0, n_groups);
+                    run_phase2_tiled_range(0, n_groups, false);
+                    down_already_done = true;
+                }
                 let _sp = airig_trace::SpanGuard::enter(
                     airig_trace::TraceLane::NvmeIo,
                     "cpu_moe_wait_cold_nvme",
@@ -3597,18 +3881,40 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
                 );
                 wc();
             } else {
-                // Phase 1a: compute ready DDR5/tail-cache groups while O_DIRECT finishes cold slots.
+                let ready_ptr = sc.ready_gis.as_ptr() as usize;
+                let ready_len = sc.ready_gis.len();
+                let cold_ptr = sc.cold_gis.as_ptr() as usize;
+                let cold_len = sc.cold_gis.len();
+                // Contiguous ready prefix `[0..prefix_ready_len)` (all AREX DDR5 warm experts
+                // plus any lower-ID GTT tail-cache hits) evaluates Down (`Phase 2a`) inside the
+                // async io_uring NVMe shadow while preserving exact 0-ULP left-to-right f32 order!
+                let prefix_ready_len = sc
+                    .ready_gis
+                    .iter()
+                    .enumerate()
+                    .take_while(|&(idx, &gi)| idx == gi)
+                    .count();
                 {
                     let mut sp = airig_trace::SpanGuard::enter(
                         airig_trace::TraceLane::CpuAvx512,
                         "cpu_moe_phase1a_ready",
                         None,
                     );
-                    sp.add_work(
-                        (sc.ready_gis.len() as u64) * gu_exp_bytes,
-                        sc.ready_gis.len() as u32,
+                    sp.add_work((ready_len as u64) * gu_exp_bytes, ready_len as u32);
+                    run_phase1_subset(ready_ptr, ready_len);
+                }
+                if can_tile_down && prefix_ready_len > 0 {
+                    let mut dsp = airig_trace::SpanGuard::enter(
+                        airig_trace::TraceLane::CpuAvx512,
+                        "cpu_moe_down",
+                        None,
                     );
-                    run_phase1_subset(sc.ready_gis.as_ptr() as usize, sc.ready_gis.len());
+                    dsp.add_work(
+                        (prefix_ready_len as u64) * (down_exp_bytes as u64),
+                        prefix_ready_len as u32,
+                    );
+                    quantize_hq_range(0, prefix_ready_len);
+                    run_phase2_tiled_range(0, prefix_ready_len, false);
                 }
                 {
                     let _sp = airig_trace::SpanGuard::enter(
@@ -3619,16 +3925,30 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
                     wc();
                 }
                 // Phase 1b: compute newly arrived cold groups.
-                let mut sp = airig_trace::SpanGuard::enter(
-                    airig_trace::TraceLane::CpuAvx512,
-                    "cpu_moe_phase1b_cold",
-                    None,
-                );
-                sp.add_work(
-                    (sc.cold_gis.len() as u64) * gu_exp_bytes,
-                    sc.cold_gis.len() as u32,
-                );
-                run_phase1_subset(sc.cold_gis.as_ptr() as usize, sc.cold_gis.len());
+                {
+                    let mut sp = airig_trace::SpanGuard::enter(
+                        airig_trace::TraceLane::CpuAvx512,
+                        "cpu_moe_phase1b_cold",
+                        None,
+                    );
+                    sp.add_work((cold_len as u64) * gu_exp_bytes, cold_len as u32);
+                    run_phase1_subset(cold_ptr, cold_len);
+                }
+                if can_tile_down && prefix_ready_len > 0 {
+                    let rem_groups = n_groups - prefix_ready_len;
+                    let mut dsp = airig_trace::SpanGuard::enter(
+                        airig_trace::TraceLane::CpuAvx512,
+                        "cpu_moe_down",
+                        None,
+                    );
+                    dsp.add_work(
+                        (rem_groups as u64) * (down_exp_bytes as u64),
+                        rem_groups as u32,
+                    );
+                    quantize_hq_range(prefix_ready_len, n_groups);
+                    run_phase2_tiled_range(prefix_ready_len, n_groups, true);
+                    down_already_done = true;
+                }
             }
         } else {
             let mut sp = airig_trace::SpanGuard::enter(
@@ -3640,206 +3960,79 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
             run_phase1_subset(0, n_groups);
         }
 
-        let mut _down_span = airig_trace::SpanGuard::enter(
-            airig_trace::TraceLane::CpuAvx512,
-            "cpu_moe_down",
-            None,
-        );
-        _down_span.add_work((n_groups as u64) * (down_exp_bytes as u64), n_groups as u32);
+        if !down_already_done {
+            let mut _down_span = airig_trace::SpanGuard::enter(
+                airig_trace::TraceLane::CpuAvx512,
+                "cpu_moe_down",
+                None,
+            );
+            _down_span.add_work((n_groups as u64) * (down_exp_bytes as u64), n_groups as u32);
 
-        // Quantize missed hidden vectors
-        let h_blocks = n_ff / 32;
-        let need_hq = missed_count * h_blocks;
-        if sc.h_q8_all.len() < need_hq {
-            sc.h_q8_all.resize(need_hq, ZERO_Q8F);
-        }
-        if missed_count >= 16 {
-            let hq_addr = sc.h_q8_all.as_mut_ptr() as usize;
-            pool.dispatch(missed_count, |p| {
-                let hs = unsafe { std::slice::from_raw_parts((h_addr as *const f32).add(p * n_ff), n_ff) };
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut((hq_addr as *mut BlockQ8F).add(p * h_blocks), h_blocks)
-                };
-                quantize_q8_f32_into(hs, dst);
-            });
-        } else {
-            for p in 0..missed_count {
-                quantize_q8_f32_into(
-                    &sc.hiddens[p * n_ff..(p + 1) * n_ff],
-                    &mut sc.h_q8_all[p * h_blocks..(p + 1) * h_blocks],
-                );
-            }
-        }
+            quantize_hq_range(0, n_groups);
 
-        let hq_addr = sc.h_q8_all.as_ptr() as usize;
-        let out_addr = out_all.as_mut_ptr() as usize;
+            // Phase 2: Down projection (`64` disjoint row tiles for balanced work-stealing across Zen 4 cores, dual-row VNNI)
+            if can_tile_down {
+                run_phase2_tiled_range(0, n_groups, false);
+            } else {
+                let mut group_outputs: Vec<Vec<(usize, Vec<f32>)>> = sc
+                    .group_ranges
+                    .iter()
+                    .map(|&(start, end)| {
+                        (start..end)
+                            .map(|p| (sc.active_toks[sc.flat_pairs[p].0], vec![0.0f32; n_embd]))
+                            .collect()
+                    })
+                    .collect();
+                let go_addr = group_outputs.as_mut_ptr() as usize;
 
-        // Phase 2: Down projection (`32` or `64` disjoint row tiles for balanced work-stealing across Zen 4 cores, dual-row VNNI)
-        if nt_active <= 1024 && missed_count <= 10240 {
-            let down_tiles = if pool.num_workers() >= 12 { 64usize } else { 32usize };
-            let down_chunk = n_embd.div_ceil(down_tiles);
-            pool.dispatch(down_tiles, |tile| {
-                let r_start = tile * down_chunk;
-                let r_end = (r_start + down_chunk).min(n_embd);
-                if r_start >= r_end {
-                    return;
-                }
-                let tile_rows = r_end - r_start;
-                let needed = tile_rows * nt_active;
-
-                WORKER_LOCAL_ACC.with(|acc_cell| {
-                    let mut local_acc = acc_cell.borrow_mut();
-                    if local_acc.len() < needed {
-                        local_acc.resize(needed, 0.0);
-                    }
-                    local_acc[..needed].fill(0.0);
-
-                    let exps = unsafe { std::slice::from_raw_parts(exp_addr as *const usize, n_groups) };
-                    let ranges = unsafe { std::slice::from_raw_parts(range_addr as *const (usize, usize), n_groups) };
-                    let pairs = unsafe { std::slice::from_raw_parts(pair_addr as *const (usize, f32), missed_count) };
-                    let hq_all = unsafe { std::slice::from_raw_parts(hq_addr as *const BlockQ8F, missed_count * h_blocks) };
-                    let atoks = unsafe { std::slice::from_raw_parts(atok_addr as *const usize, nt_active) };
-                    let out_sl = unsafe { std::slice::from_raw_parts_mut(out_addr as *mut f32, nt * n_embd) };
-
-                    for (gi, &exp) in exps.iter().enumerate() {
-                        let (start, end) = ranges[gi];
-                        let d_exp = if let Some(cp) = cp_ptrs
-                            && let Some(ci) = unsafe { cp.lookup_cold_idx(exp) }
-                        {
-                            unsafe {
-                                std::slice::from_raw_parts((cp.down_addr as *const u8).add(ci * cp.down_stride), down_exp_bytes)
-                            }
-                        } else {
-                            unsafe {
-                                std::slice::from_raw_parts((d_addr as *const u8).add(exp * down_exp_bytes), down_exp_bytes)
-                            }
-                        };
-                        let mut off = start;
-                        while end - off > 5 {
-                            let (tc0, wt0) = pairs[off];
-                            let (tc1, wt1) = pairs[off + 1];
-                            let (tc2, wt2) = pairs[off + 2];
-                            let (tc3, wt3) = pairs[off + 3];
-                            unsafe {
-                                eval_down_chunk::<4>(
-                                    qt_down, d_exp, drb, r_start, r_end, &mut local_acc, nt_active,
-                                    hq_all, h_blocks, off, [tc0, tc1, tc2, tc3], [wt0, wt1, wt2, wt3],
-                                );
-                            }
-                            off += 4;
+                pool.dispatch(n_groups, |gi| {
+                    let exp = unsafe { *(exp_addr as *const usize).add(gi) };
+                    let (start, end) = unsafe { *(range_addr as *const (usize, usize)).add(gi) };
+                    let pairs = unsafe {
+                        std::slice::from_raw_parts(pair_addr as *const (usize, f32), missed_count)
+                    };
+                    let hq_all = unsafe {
+                        std::slice::from_raw_parts(
+                            hq_addr as *const BlockQ8F,
+                            missed_count * h_blocks,
+                        )
+                    };
+                    let d_exp = if let Some(cp) = cp_ptrs
+                        && let Some(ci) = unsafe { cp.lookup_cold_idx(exp) }
+                    {
+                        unsafe {
+                            std::slice::from_raw_parts(
+                                (cp.down_addr as *const u8).add(ci * cp.down_stride),
+                                down_exp_bytes,
+                            )
                         }
-                        match end - off {
-                            1 => {
-                                let (tc0, wt0) = pairs[off];
-                                unsafe {
-                                    eval_down_chunk::<1>(
-                                        qt_down, d_exp, drb, r_start, r_end, &mut local_acc, nt_active,
-                                        hq_all, h_blocks, off, [tc0], [wt0],
-                                    );
-                                }
-                            }
-                            2 => {
-                                let (tc0, wt0) = pairs[off];
-                                let (tc1, wt1) = pairs[off + 1];
-                                unsafe {
-                                    eval_down_chunk::<2>(
-                                        qt_down, d_exp, drb, r_start, r_end, &mut local_acc, nt_active,
-                                        hq_all, h_blocks, off, [tc0, tc1], [wt0, wt1],
-                                    );
-                                }
-                            }
-                            3 => {
-                                let (tc0, wt0) = pairs[off];
-                                let (tc1, wt1) = pairs[off + 1];
-                                let (tc2, wt2) = pairs[off + 2];
-                                unsafe {
-                                    eval_down_chunk::<3>(
-                                        qt_down, d_exp, drb, r_start, r_end, &mut local_acc, nt_active,
-                                        hq_all, h_blocks, off, [tc0, tc1, tc2], [wt0, wt1, wt2],
-                                    );
-                                }
-                            }
-                            4 => {
-                                let (tc0, wt0) = pairs[off];
-                                let (tc1, wt1) = pairs[off + 1];
-                                let (tc2, wt2) = pairs[off + 2];
-                                let (tc3, wt3) = pairs[off + 3];
-                                unsafe {
-                                    eval_down_chunk::<4>(
-                                        qt_down, d_exp, drb, r_start, r_end, &mut local_acc, nt_active,
-                                        hq_all, h_blocks, off, [tc0, tc1, tc2, tc3], [wt0, wt1, wt2, wt3],
-                                    );
-                                }
-                            }
-                            5 => {
-                                let (tc0, wt0) = pairs[off];
-                                let (tc1, wt1) = pairs[off + 1];
-                                let (tc2, wt2) = pairs[off + 2];
-                                let (tc3, wt3) = pairs[off + 3];
-                                let (tc4, wt4) = pairs[off + 4];
-                                unsafe {
-                                    eval_down_chunk::<5>(
-                                        qt_down, d_exp, drb, r_start, r_end, &mut local_acc, nt_active,
-                                        hq_all, h_blocks, off, [tc0, tc1, tc2, tc3, tc4], [wt0, wt1, wt2, wt3, wt4],
-                                    );
-                                }
-                            }
-                            _ => {}
+                    } else {
+                        unsafe {
+                            std::slice::from_raw_parts(
+                                (d_addr as *const u8).add(exp * down_exp_bytes),
+                                down_exp_bytes,
+                            )
                         }
-                    }
+                    };
+                    let outs_mut =
+                        unsafe { &mut *(go_addr as *mut Vec<(usize, Vec<f32>)>).add(gi) };
 
-                    for r in r_start..r_end {
-                        let acc_row = &local_acc[(r - r_start) * nt_active..(r - r_start + 1) * nt_active];
-                        for (tc, &orig_t) in atoks.iter().enumerate() {
-                            out_sl[orig_t * n_embd + r] = acc_row[tc];
+                    for r in 0..n_embd {
+                        let dr = &d_exp[r * drb..(r + 1) * drb];
+                        for p in start..end {
+                            let hq = &hq_all[p * h_blocks..(p + 1) * h_blocks];
+                            outs_mut[p - start].1[r] =
+                                pairs[p].1 * vec_dot_q8_fast(qt_down, dr, hq);
                         }
                     }
                 });
-            });
-        } else {
-            let mut group_outputs: Vec<Vec<(usize, Vec<f32>)>> = sc
-                .group_ranges
-                .iter()
-                .map(|&(start, end)| {
-                    (start..end)
-                        .map(|p| (sc.active_toks[sc.flat_pairs[p].0], vec![0.0f32; n_embd]))
-                        .collect()
-                })
-                .collect();
-            let go_addr = group_outputs.as_mut_ptr() as usize;
 
-            pool.dispatch(n_groups, |gi| {
-                let exp = unsafe { *(exp_addr as *const usize).add(gi) };
-                let (start, end) = unsafe { *(range_addr as *const (usize, usize)).add(gi) };
-                let pairs = unsafe { std::slice::from_raw_parts(pair_addr as *const (usize, f32), missed_count) };
-                let hq_all = unsafe { std::slice::from_raw_parts(hq_addr as *const BlockQ8F, missed_count * h_blocks) };
-                let d_exp = if let Some(cp) = cp_ptrs
-                    && let Some(ci) = unsafe { cp.lookup_cold_idx(exp) }
-                {
-                    unsafe {
-                        std::slice::from_raw_parts((cp.down_addr as *const u8).add(ci * cp.down_stride), down_exp_bytes)
-                    }
-                } else {
-                    unsafe {
-                        std::slice::from_raw_parts((d_addr as *const u8).add(exp * down_exp_bytes), down_exp_bytes)
-                    }
-                };
-                let outs_mut = unsafe { &mut *(go_addr as *mut Vec<(usize, Vec<f32>)>).add(gi) };
-
-                for r in 0..n_embd {
-                    let dr = &d_exp[r * drb..(r + 1) * drb];
-                    for p in start..end {
-                        let hq = &hq_all[p * h_blocks..(p + 1) * h_blocks];
-                        outs_mut[p - start].1[r] = pairs[p].1 * vec_dot_q8_fast(qt_down, dr, hq);
-                    }
-                }
-            });
-
-            for go in group_outputs {
-                for (orig_t, vec_t) in go {
-                    let dst = &mut out_all[orig_t * n_embd..(orig_t + 1) * n_embd];
-                    for i in 0..n_embd {
-                        dst[i] += vec_t[i];
+                for go in group_outputs {
+                    for (orig_t, vec_t) in go {
+                        let dst = &mut out_all[orig_t * n_embd..(orig_t + 1) * n_embd];
+                        for i in 0..n_embd {
+                            dst[i] += vec_t[i];
+                        }
                     }
                 }
             }

@@ -1256,3 +1256,154 @@ fn test_iq_zero_stall_and_multi_token_vnni_parity() {
         }
     }
 }
+
+#[test]
+fn test_moe_ffn_cpu_missed_async_cold_phase2a_overlap_parity() {
+    let pool = PinnedPool::default_ryzen7700();
+    let n_embd = 512usize;
+    let n_ff = 256usize;
+    let n_exp = 12usize;
+    let top_k = 4usize;
+
+    for &qt in &[QuantType::IQ2_XXS, QuantType::IQ3_S, QuantType::MXFP4] {
+        let g_rb = qt.row_bytes(n_embd);
+        let d_rb = qt.row_bytes(n_ff);
+        let g_eb = n_ff * g_rb;
+        let u_eb = n_ff * g_rb;
+        let d_eb = n_embd * d_rb;
+        let slot_stride = (g_eb + u_eb + d_eb).next_multiple_of(4096);
+
+        let mut w_gate = vec![0u8; n_exp * g_eb];
+        let mut w_up = vec![0u8; n_exp * u_eb];
+        let mut w_down = vec![0u8; n_exp * d_eb];
+        for (i, b) in w_gate.iter_mut().enumerate() {
+            *b = ((i * 37 + 19) & 0x3F) as u8;
+        }
+        for (i, b) in w_up.iter_mut().enumerate() {
+            *b = ((i * 53 + 11) & 0x3F) as u8;
+        }
+        for (i, b) in w_down.iter_mut().enumerate() {
+            *b = ((i * 29 + 41) & 0x3F) as u8;
+        }
+
+        // Experts 0, 1 are on GPU (>= 0); 2..8 are warm DDR5; 8..12 live in AoS tail_cache (9 and 11 arrive late via async O_DIRECT).
+        let mut exp_to_gpu = vec![-1i32; n_exp];
+        exp_to_gpu[0] = 0;
+        exp_to_gpu[1] = 1;
+        let mut exp_to_cold = vec![-1i32; n_exp];
+        let mut true_aos = vec![0u8; 4 * slot_stride];
+        for (ci, ex) in (8..12).enumerate() {
+            exp_to_cold[ex] = ci as i32;
+            let base = ci * slot_stride;
+            true_aos[base..base + g_eb].copy_from_slice(&w_gate[ex * g_eb..(ex + 1) * g_eb]);
+            true_aos[base + g_eb..base + g_eb + u_eb]
+                .copy_from_slice(&w_up[ex * u_eb..(ex + 1) * u_eb]);
+            true_aos[base + g_eb + u_eb..base + g_eb + u_eb + d_eb]
+                .copy_from_slice(&w_down[ex * d_eb..(ex + 1) * d_eb]);
+        }
+
+        for nt in [1usize, 4, 6] {
+            let x: Vec<f32> = (0..nt * n_embd)
+                .map(|i| ((i as f32) * 0.017 - 0.9).sin())
+                .collect();
+            let mut ids = vec![0i32; nt * top_k];
+            let mut wts = vec![0.0f32; nt * top_k];
+            for t in 0..nt {
+                for k in 0..top_k {
+                    ids[t * top_k + k] = if t == 0 && k == top_k - 1 {
+                        9
+                    } else {
+                        ((t * 3 + k * 5) % n_exp) as i32
+                    };
+                    wts[t * top_k + k] = 0.15 + 0.07 * (k as f32);
+                }
+            }
+
+            let mut ref_out = vec![-7.0f32; nt * n_embd];
+            let c_ref = moe_ffn_cpu_missed_aos_clamped(
+                &x,
+                &ids,
+                &wts,
+                &exp_to_gpu,
+                nt,
+                top_k,
+                qt,
+                &w_gate,
+                qt,
+                &w_up,
+                qt,
+                &w_down,
+                n_embd,
+                n_ff,
+                &pool,
+                &mut ref_out,
+                None,
+                Some(ColdExpertAosRef {
+                    packed: &true_aos,
+                    slot_stride,
+                    exp_to_cold: &exp_to_cold,
+                }),
+                10.0,
+            );
+
+            // Poison fetching slots (ci=1 -> ex=9, ci=3 -> ex=11) with 0xFF (FP16 NaN scales) until wait_cold fires!
+            let mut live_aos = true_aos.clone();
+            for ci in [1usize, 3usize] {
+                live_aos[ci * slot_stride..(ci + 1) * slot_stride].fill(0xFF);
+            }
+            let live_aos_ptr = live_aos.as_mut_ptr() as usize;
+            let fmask = [(1u64 << 9) | (1u64 << 11)];
+            let mut waited = false;
+            let mut got_out = vec![-9.0f32; nt * n_embd];
+            let c_got = moe_ffn_cpu_missed_aos_clamped_async_cold(
+                &x,
+                &ids,
+                &wts,
+                &exp_to_gpu,
+                nt,
+                top_k,
+                qt,
+                &w_gate,
+                qt,
+                &w_up,
+                qt,
+                &w_down,
+                n_embd,
+                n_ff,
+                &pool,
+                &mut got_out,
+                None,
+                Some(ColdExpertAosRef {
+                    packed: &live_aos,
+                    slot_stride,
+                    exp_to_cold: &exp_to_cold,
+                }),
+                10.0,
+                Some(&fmask),
+                || {
+                    waited = true;
+                    for ci in [1usize, 3usize] {
+                        let off = ci * slot_stride;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                true_aos.as_ptr().add(off),
+                                (live_aos_ptr as *mut u8).add(off),
+                                slot_stride,
+                            );
+                        }
+                    }
+                },
+            );
+            assert_eq!(c_ref, c_got);
+            assert!(waited);
+            assert!(got_out.iter().all(|v| v.is_finite()), "NaN leaked before wait_cold on {qt:?} nt={nt}");
+            for (idx, (&r, &g)) in ref_out.iter().zip(got_out.iter()).enumerate() {
+                assert_eq!(
+                    r.to_bits(),
+                    g.to_bits(),
+                    "0-ULP async Phase 2a overlap parity mismatch on {qt:?} nt={nt} at {idx}: {r} vs {g}"
+                );
+            }
+        }
+    }
+}

@@ -92,7 +92,7 @@ Comparing three local configurations of the same 748B model:
 | Metric | Hardware-Tuned `H-AREX V1` (`190 GiB`) | Baseline `H-AREX` | Uniform 4-Bit (`277.5 GiB`) |
 | :--- | :--- | :--- | :--- |
 | **Experts kept in 32 GB GPU (`256K` ctx)** | **`1,761 / 15,360`** (`380` 4-bit + `1,381` dynamic cache) | `1,638 / 15,360` | `1,070 / 15,360` |
-| **18-task 6-pillar benchmark speed** | **`18.09 tok/s`** (**`+28.3%`**, faster on all `18/18` tasks) | `14.10 tok/s` | `~6.2 – 7.6 tok/s` |
+| **18-task 6-pillar & live `:8091` speed** | **`18.09 tok/s`** 6-pillar avg (**`+28.3%`**) &bull; **`18.15 tok/s`** live `bench` (`256` tok) | `14.10 tok/s` | `~6.2 – 7.6 tok/s` |
 | **Peak / coding speculative decode** | **`34.01 tok/s`** Oracle (`86.2%` accept) &bull; **`29.80 tok/s`** Rust | `27.1 – 29.0 tok/s` | `6.15 – 7.57 tok/s` |
 | **18-task 6-pillar quality score** | **`12 / 18` (`67%`)** *(exact pillar parity, `100%` Top-5 logit match)* | `12 / 18` (`67%`) | Reference teacher |
 | **Held-out perplexity *(lower is better)*** | **`2.537`** (`37/48` Top-1) | `3.512 – 3.865` (`34/48`) | `3.129` (`38/48`) |
@@ -125,8 +125,8 @@ Standard quantized files pick a single bit-width for an entire layer. On a 748B 
 ### 2. GPU, CPU, and Dual SSDs Computing Together
 During each step of generation, nobody waits idle:
 - The **AMD RDNA 4 GPU** runs attention, shared layers, and all GPU-resident experts using custom Wave32 matrix kernels.
-- **7 pinned Zen 4 CPU cores** simultaneously compute warm RAM experts using hand-tuned AVX-512 vector instructions, while a dedicated PCIe DMA stream promotes hot misses into GPU memory.
-- **Linux `io_uring` (`O_DIRECT`)** stripes any cold-expert reads across two NVMe SSDs directly into pre-allocated memory buffers, completely bypassing the Linux page cache so your warm RAM experts are never evicted (`0 KB` swap used).
+- **7 pinned Zen 4 CPU cores** simultaneously compute warm RAM experts (both gate/up and down projections overlapped behind background SSD reads) using hand-tuned AVX-512 vector instructions, while a makespan-balanced PCIe DMA stream offloads cached tail experts and promotes hot misses into GPU memory.
+- **Linux `io_uring` (`O_DIRECT` with pre-registered files and pinned buffers)** stripes any cold-expert reads across two NVMe SSDs directly into pre-registered GPU-accessible memory buffers without interrupting CPU math or touching the Linux page cache (`0 KB` swap used).
 
 ### 3. Draft-and-Verify Speculative Decoding
 Reading massive model weights one word at a time wastes memory bandwidth. `ai-rig` keeps a compact companion "drafter" model (`MTP` / `DSpark`) 100% inside GPU memory to guess the next 4–5 tokens in milliseconds, then verifies all of them in a single pass of the main model:

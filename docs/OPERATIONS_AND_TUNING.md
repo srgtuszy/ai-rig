@@ -47,7 +47,7 @@ Recalibrate on a model via `airig-serve --calibrate-experts <OUT>`, blend/permut
 
 | Model ID | Aliases | `kv_pages` | `recr_slots` | `spec_k` | Context |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| `deepseek-v4.1-flash-1214-harex-h100-v1` | `deepseek-v4.1-harex-v1`, `dsv41-harex-v1` | `16384` | `1` | `4` (`min_p=0.0` `OASD-5`) | `256K` All-VRAM Self-Contained `190.3 GiB` Forged `H-AREX` + `DSpark-36E-MXFP4` (`18.09 tok/s` 6-pillar avg / `+28.3%`, `34.01 tok/s` Oracle, `2.537` PPL) |
+| `deepseek-v4.1-flash-1214-harex-h100-v1` | `deepseek-v4.1-harex-v1`, `dsv41-harex-v1` | `16384` | `1` | `4` (`min_p=0.0` `OASD-5`) | `256K` All-VRAM Self-Contained `190.3 GiB` Forged `H-AREX` + `DSpark-36E-MXFP4` (`18.05–18.15 tok/s` live `bench`, `18.09+ tok/s` 6-pillar avg, `34.01 tok/s` Oracle, `2.537` PPL) |
 | `deepseek-v4.1-flash-1214-harex-q8` | `deepseek-v4.1-harex`, `dsv41-harex` | `16384` | `1` | `4` (`min_p=0.0` `OASD-5`) | `256K` All-VRAM `100% Q8_0` Dense + `H-AREX` Dual-Bank (`22.98–28.98 tok/s`, `3.51–3.84` PPL) |
 | `deepseek-v4.1-flash-1214-arex-iq2` | `deepseek-v4.1-flash`, `dsv41` | `16384` | `1` | `4` (`min_p=0.30`) | `256K` All-VRAM (`23.85–29.92 tok/s`; `--kv-pages 65536` for `1M` Pinned-UVA) |
 | `qwen4-35b-a3b-abliterated-q5_k_xl` | `qwen4-35b-a3b`, `qwen4` | `14336` | `8` | `4` | `229K` (`100%` VRAM, `10,240/10,240` experts) |
@@ -62,7 +62,7 @@ Optional secondary/remote `[[nodes]]` entries in `config/nodes.toml` are disable
 
 | Cache Path | Contents | Lifecycle |
 | :--- | :--- | :--- |
-| `~/.cache/ai-rig/dsv41_cold_v1_*_s0.bin` + `.idx` & `/var/tmp/ai-rig-1000/..._s1.bin` (`86.5 GiB` on `IQ2_TIERED`; `217.6 GiB` on `MXFP4_Q8_DENSE`) | 4K-aligned `5:1` dual-NVMe cold-expert sidecar (`rank >= hot_skip_ranks`) | Auto-built once from read-only GGUF shards; zero-bounce Linux `io_uring` (`IORING_SETUP_COOP_TASKRUN`) 1 MiB SQE `O_DIRECT` reads |
+| `~/.cache/ai-rig/dsv41_cold_v1_*_s0.bin` + `.idx` & `/var/tmp/ai-rig-1000/..._s1.bin` (`86.5 GiB` on `IQ2_TIERED`; `217.6 GiB` on `MXFP4_Q8_DENSE`) | 4K-aligned `5:1` dual-NVMe cold-expert sidecar (`rank >= hot_skip_ranks`) | Auto-built once from read-only GGUF shards; zero-bounce Linux 7.0 `io_uring` (`SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN`, `IOSQE_FIXED_FILE`, `IORING_OP_READ_FIXED` GTT iovecs) 1 MiB SQE `O_DIRECT` reads |
 | `~/.cache/ai-rig/dsv41_radix_kv_v1/*.{rkv,swa}` | Persistent `128`-token content-addressed DeepSeek-V4.1 Radix KV blocks (incorporates overlapping `MediaSpanMeta` hashes) | Survives server restarts (`1.55 s` `16.5K` TTFT); override via `AIRIG_RADIX_KV_DIR` |
 | `~/.cache/ai-rig/sessions/g_<geom>/*.airs` | Atomic `AIRS` v1/v2 session & `__syscache__` snapshots (with optional `AIRSMM01` multimodal trailer) | Bounded by `AIRIG_DISK_CACHE_MB` (default `16384` MiB; `0` disables); `release --all` retains `__syscache__` |
 | `~/.cache/ai-rig/files/file_<sha256>.{bin,json}` | Content-addressed local `/v1/files` attachment uploads (images, PDFs, Office documents) | Bounded by `AIRIG_FILE_STORE_MB` (default `2048` MiB); override via `AIRIG_FILE_STORE_DIR` |

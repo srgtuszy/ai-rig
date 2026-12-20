@@ -12,6 +12,7 @@ pub type hipGraphExec_t = *mut c_void;
 pub type hipGraphNode_t = *mut c_void;
 
 pub const HIP_SUCCESS: hipError_t = 0;
+pub const HIP_ERROR_NOT_READY: hipError_t = 600;
 
 pub const HIP_MEMCPY_HOST_TO_HOST: c_int = 0;
 pub const HIP_MEMCPY_HOST_TO_DEVICE: c_int = 1;
@@ -74,6 +75,7 @@ unsafe extern "C" {
     pub fn hipEventCreateWithFlags(event: *mut hipEvent_t, flags: c_uint) -> hipError_t;
     pub fn hipEventDestroy(event: hipEvent_t) -> hipError_t;
     pub fn hipEventRecord(event: hipEvent_t, stream: hipStream_t) -> hipError_t;
+    pub fn hipEventQuery(event: hipEvent_t) -> hipError_t;
     pub fn hipEventSynchronize(event: hipEvent_t) -> hipError_t;
     pub fn hipEventElapsedTime(ms: *mut f32, start: hipEvent_t, stop: hipEvent_t) -> hipError_t;
 

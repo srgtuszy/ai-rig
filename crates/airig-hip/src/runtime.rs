@@ -282,6 +282,23 @@ impl HipEvent {
         check(unsafe { ffi::hipEventRecord(self.handle, stream.handle) })
     }
 
+    #[inline]
+    /// Non-blocking single query of event completion (`Ok(true)` if signaled, `Ok(false)` if still in flight).
+    /// Note: Do NOT poll `query()` in a tight user-space spin loop on ROCm `ROCclr` (`gfx1201`) —
+    /// `hipEventQuery` acquires internal stream locks and triggers PCIe HDP read-flush barriers
+    /// (`+159 ms` decode regression when busy-spun; use `synchronize()` instead).
+    pub fn query(&self) -> Result<bool, HipError> {
+        let err = unsafe { ffi::hipEventQuery(self.handle) };
+        if err == ffi::HIP_SUCCESS {
+            Ok(true)
+        } else if err == ffi::HIP_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            check(err)?;
+            Ok(false)
+        }
+    }
+
     pub fn synchronize(&self) -> Result<(), HipError> {
         check(unsafe { ffi::hipEventSynchronize(self.handle) })
     }
