@@ -59,6 +59,7 @@ pub struct LocalModelConfig {
     pub aliases: Vec<String>,
     pub shards: Vec<String>,
     pub mtp_path: Option<String>,
+    pub mmproj_path: Option<String>,
     pub engram_path: Option<String>,
     pub expert_rank_path: Option<String>,
     pub kv_pages: Option<usize>,
@@ -166,6 +167,10 @@ impl SwarmConfig {
                     "mtp_path" => {
                         let s = unquote(val);
                         m.mtp_path = if s.is_empty() { None } else { Some(s) };
+                    }
+                    "mmproj_path" => {
+                        let s = unquote(val);
+                        m.mmproj_path = if s.is_empty() { None } else { Some(s) };
                     }
                     "engram_path" => {
                         let s = unquote(val);

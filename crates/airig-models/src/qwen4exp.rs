@@ -4,6 +4,10 @@ use crate::common::{
 };
 use crate::lora::GpuLoraRegistry;
 use crate::mtp::{MtpDraftEngine, MtpKvWorkBufs, assert_valid_kv_meta, reserve_meta_offset};
+use crate::vision::{
+    EncodedImageEmbeddings, PromptMediaSpan, StreamedVisionEncoder, VisionScratchPools,
+    overwrite_chunk_media_spans,
+};
 use airig_cpu::{
     ExpertRankEntry, PinnedPool, PleGatherer, compute_ple_indices,
     load_expert_rank_table, load_expert_rank_table_header, moe_ffn_cpu_missed_ext,
@@ -11,14 +15,14 @@ use airig_cpu::{
     unpin_host_dispatch_thread,
 };
 use airig_gguf::{
-    BpeTokenizer, GgufModelSet, QuantType, Qwen4ExpHyperParams, TensorRef, discover_model_shards,
-    discover_mtp_path, resolve_data_home,
+    BpeTokenizer, GgufModelSet, MmprojHyperParams, QuantType, Qwen4ExpHyperParams, TensorRef,
+    discover_mmproj_for_shards, discover_model_shards, discover_mtp_path, resolve_data_home,
 };
 use airig_grammar::{CompiledGrammar, VocabBytes};
 use airig_hip::{
     DeviceBuffer, HipContext, HipError, HipEvent, HipKernels, HipStream, PinnedHostBuffer,
 };
-use airig_scheduler::SwarmStatePool;
+use airig_scheduler::{MediaSpanMeta, SwarmStatePool, compute_qwen_mrope_positions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +32,7 @@ use std::time::Instant;
 pub struct EngineConfig {
     pub model_shards: Vec<PathBuf>,
     pub mtp_path: Option<PathBuf>,
+    pub mmproj_path: Option<PathBuf>,
     pub engram_path: Option<PathBuf>,
     pub expert_rank_path: Option<PathBuf>,
     pub adapter_path: Option<PathBuf>,
@@ -39,6 +44,7 @@ pub struct EngineConfig {
     pub vram_safety_margin_mb: usize,
     pub max_gpu_moe_layers: Option<usize>,
     pub enable_mtp: bool,
+    pub enable_vision: bool,
     pub spec_k: usize,
     pub spec_min_p: f32,
     pub enable_qsa: bool,
@@ -52,6 +58,11 @@ impl Default for EngineConfig {
         Self {
             model_shards,
             mtp_path,
+            mmproj_path: std::env::var("AIRIG_MMPROJ_PATH")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
             engram_path: std::env::var("AIRIG_ENGRAM_PATH")
                 .ok()
                 .map(|s| s.trim().to_owned())
@@ -67,6 +78,7 @@ impl Default for EngineConfig {
             vram_safety_margin_mb: 680,
             max_gpu_moe_layers: None,
             enable_mtp: true,
+            enable_vision: std::env::var("AIRIG_DISABLE_VISION").ok().as_deref() != Some("1"),
             spec_k: 4,
             spec_min_p: 0.45,
             enable_qsa: true,
@@ -173,6 +185,10 @@ pub struct EngineStats {
     pub drafts_proposed: u64,
     pub drafts_accepted: u64,
     pub draft_accept_rate: f64,
+    pub vision_enabled: bool,
+    pub mmproj_name: Option<String>,
+    pub vision_cache_hits: u64,
+    pub vision_cache_misses: u64,
 }
 
 pub struct SwarmStepItem<'a> {
@@ -662,7 +678,7 @@ impl ScratchBuffers {
         let max_out_logits = 16usize;
         let cpu_t = max_t.min(CPU_MOE_MAX_T);
         let xfer_len = 1 + 2 * cpu_t * hp.expert_used_count;
-        let meta_cap = 4 * max_t + 8 * max_pages_per_seq.max(64);
+        let meta_cap = 8 * max_t + 8 * max_pages_per_seq.max(64);
         let sparse_cap = max_t.max(128);
         let idx_dim = hp.indexer_head_size.max(128);
         let n_idx_h = hp.indexer_n_head.max(4);
@@ -809,6 +825,8 @@ pub struct Qwen4ExpEngine {
     cold_moe: ColdMoeGpu,
     staging: PinnedHostBuffer<u8>,
     mtp: Option<MtpDraftEngine>,
+    vision: Option<StreamedVisionEncoder>,
+    active_prefill_spans: Vec<(usize, Arc<EncodedImageEmbeddings>)>,
     max_chunk_tokens: usize,
     spec_k_default: usize,
     spec_min_p: f32,
@@ -1404,6 +1422,43 @@ impl Qwen4ExpEngine {
             });
         }
 
+        let resolved_mmproj = if cfg.enable_vision {
+            cfg.mmproj_path
+                .clone()
+                .or_else(|| discover_mmproj_for_shards(&cfg.model_shards, hp.n_embd))
+        } else {
+            None
+        };
+        let vision = if let Some(ref mp) = resolved_mmproj {
+            match StreamedVisionEncoder::open(mp, hp.n_embd, false) {
+                Ok(enc) => {
+                    eprintln!(
+                        "Qwen4Exp vision enabled: {} (projector={:?}, {} layers, proj_dim={})",
+                        mp.display(),
+                        enc.hp.projector_type,
+                        enc.hp.n_layer,
+                        enc.hp.projection_dim
+                    );
+                    Some(enc)
+                }
+                Err(e) => {
+                    if cfg.mmproj_path.is_some() {
+                        return Err(e);
+                    }
+                    eprintln!("Qwen4Exp vision mmproj skipped ({}): {e}", mp.display());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mmproj_name = vision.as_ref().and_then(|v| {
+            v.path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+        });
+
         let after_info = hip.info()?;
 
         let mtp_enabled = mtp.is_some();
@@ -1427,6 +1482,10 @@ impl Qwen4ExpEngine {
             drafts_proposed: 0,
             drafts_accepted: 0,
             draft_accept_rate: 0.0,
+            vision_enabled: vision.is_some(),
+            mmproj_name,
+            vision_cache_hits: 0,
+            vision_cache_misses: 0,
         };
 
         let mut lora = GpuLoraRegistry::default();
@@ -1463,6 +1522,8 @@ impl Qwen4ExpEngine {
             cold_moe,
             staging,
             mtp,
+            vision,
+            active_prefill_spans: Vec::new(),
             max_chunk_tokens: cfg.max_chunk_tokens,
             spec_k_default: cfg.spec_k,
             spec_min_p: cfg.spec_min_p,
@@ -1519,18 +1580,8 @@ impl Qwen4ExpEngine {
             .info()
             .map(|i| i.free_vram_bytes / (1024 * 1024))
             .unwrap_or(self.stats.free_vram_mb);
-        let mut s = self.stats.clone();
+        let mut s = self.stats_cached();
         s.free_vram_mb = free_mb;
-        s.moe_hit_rate = if s.moe_lookups > 0 {
-            s.moe_hits as f64 / s.moe_lookups as f64
-        } else {
-            1.0
-        };
-        s.draft_accept_rate = if s.drafts_proposed > 0 {
-            s.drafts_accepted as f64 / s.drafts_proposed as f64
-        } else {
-            0.0
-        };
         s
     }
 
@@ -1546,7 +1597,74 @@ impl Qwen4ExpEngine {
         } else {
             0.0
         };
+        if let Some(ref v) = self.vision {
+            let (hits, misses) = v.cache_stats();
+            s.vision_cache_hits = hits;
+            s.vision_cache_misses = misses;
+        }
         s
+    }
+
+    #[inline]
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    #[inline]
+    pub fn vision_hparams(&self) -> Option<&MmprojHyperParams> {
+        self.vision.as_ref().map(|v| &v.hp)
+    }
+
+    #[inline]
+    pub fn session_media_spans(&self, id: &str) -> &[MediaSpanMeta] {
+        self.state_pool
+            .get_session(id)
+            .map_or(&[], |s| s.media_spans.as_slice())
+    }
+
+    pub fn encode_vision_image(
+        &mut self,
+        img: &airig_media::RgbImageU8,
+    ) -> Result<Arc<EncodedImageEmbeddings>, ModelError> {
+        let Some(ref vis) = self.vision else {
+            return Err(ModelError::Format(
+                "Vision mmproj is not loaded for this Qwen4Exp model".into(),
+            ));
+        };
+        self.hip.bind_thread()?;
+        let pools = VisionScratchPools {
+            pools: vec![
+                (
+                    self.scratch.res_hc.as_mut_ptr() as *mut u8,
+                    self.scratch.res_hc.byte_len(),
+                ),
+                (
+                    self.scratch.xn.as_mut_ptr() as *mut u8,
+                    self.scratch.xn.byte_len(),
+                ),
+                (
+                    self.scratch.hc_gate.as_mut_ptr() as *mut u8,
+                    self.scratch.hc_gate.byte_len(),
+                ),
+                (
+                    self.scratch.qkv_or_qfull.as_mut_ptr() as *mut u8,
+                    self.scratch.qkv_or_qfull.byte_len(),
+                ),
+                (
+                    self.scratch.moe_out.as_mut_ptr() as *mut u8,
+                    self.scratch.moe_out.byte_len(),
+                ),
+                (
+                    self.scratch.conv_out.as_mut_ptr() as *mut u8,
+                    self.scratch.conv_out.byte_len(),
+                ),
+                (
+                    self.scratch.attn_out.as_mut_ptr() as *mut u8,
+                    self.scratch.attn_out.byte_len(),
+                ),
+            ],
+        };
+        vis.encode_image(img, &pools, &self.kernels, &self.stream)
     }
 
     pub fn quant_attestation(&self) -> airig_trace::QuantIntegrityAttestation {
@@ -1598,9 +1716,14 @@ impl Qwen4ExpEngine {
         let (pids, poffs, start_pos) = self
             .state_pool
             .prepare_append(session_id, tokens, &self.stream)?;
-        let (recr_slot_idx, kv_pages_all, total_seq_len) = {
+        let (recr_slot_idx, kv_pages_all, total_seq_len, sess_media_spans) = {
             let s = self.state_pool.get_session(session_id).unwrap();
-            (s.recr_slot, s.kv_pages.clone(), s.tokens.len())
+            let spans = if s.media_spans.is_empty() {
+                Vec::new()
+            } else {
+                s.media_spans.clone()
+            };
+            (s.recr_slot, s.kv_pages.clone(), s.tokens.len(), spans)
         };
 
         let ple_indices = compute_ple_indices(&self.hp, tokens, &history_prefix);
@@ -1621,8 +1744,16 @@ impl Qwen4ExpEngine {
             self.state_pool.num_pages,
             self.state_pool.page_size,
         );
+        let (mrope_is_3d, mrope_pos_opt) = if sess_media_spans.is_empty() {
+            (false, None)
+        } else {
+            let (is_3d, v) = compute_qwen_mrope_positions(start_pos, nt, &sess_media_spans);
+            (is_3d, Some(v))
+        };
+        let extra_mrope = mrope_pos_opt.as_ref().map_or(0, Vec::len);
         let np = kv_pages_all.len();
-        let meta_total = 4 * nt + np;
+        let tbl_end = 4 * nt + np;
+        let meta_total = tbl_end + extra_mrope;
         let meta_cap = self.scratch.h_meta.as_slice().len();
         let meta_off = reserve_meta_offset(
             &mut self.scratch.meta_cursor,
@@ -1640,7 +1771,10 @@ impl Qwen4ExpEngine {
             }
             hm[2 * nt..3 * nt].copy_from_slice(&pids);
             hm[3 * nt..4 * nt].copy_from_slice(&poffs);
-            hm[4 * nt..meta_total].copy_from_slice(&kv_pages_all);
+            hm[4 * nt..tbl_end].copy_from_slice(&kv_pages_all);
+            if let Some(ref mp) = mrope_pos_opt {
+                hm[tbl_end..meta_total].copy_from_slice(mp);
+            }
         }
         self.scratch.d_meta.copy_chunk_from_host(
             meta_off,
@@ -1652,6 +1786,11 @@ impl Qwen4ExpEngine {
         let d_pids = unsafe { d_tok.add(2 * nt) };
         let d_poffs = unsafe { d_tok.add(3 * nt) };
         let d_tbl = unsafe { d_tok.add(4 * nt) };
+        let d_mrope_pos = if extra_mrope > 0 {
+            unsafe { d_tok.add(tbl_end) }
+        } else {
+            d_pos
+        };
 
         let k = &self.kernels;
         let stream = &self.stream;
@@ -1670,6 +1809,23 @@ impl Qwen4ExpEngine {
             self.tok_embd.qt,
             nt_i,
         )?;
+        if !self.active_prefill_spans.is_empty() {
+            let abs_span_refs: Vec<(usize, &EncodedImageEmbeddings)> = self
+                .active_prefill_spans
+                .iter()
+                .map(|(off, arc)| (*off, arc.as_ref()))
+                .collect();
+            overwrite_chunk_media_spans(
+                k,
+                stream,
+                self.scratch.attn_out.as_mut_ptr(),
+                self.scratch.xn.as_mut_ptr() as *mut u16,
+                start_pos,
+                nt,
+                self.hp.n_embd,
+                &abs_span_refs,
+            )?;
+        }
         k.repeat_hc(
             stream,
             self.scratch.attn_out.as_ptr(),
@@ -2034,33 +2190,68 @@ impl Qwen4ExpEngine {
 
                         let num_pages_i = self.state_pool.num_pages as i32;
                         let kv_layer = &mut self.state_pool.kv_layers[*attn_idx];
-                        k.qkv_prep_rope_kv_fp8_strided(
-                            stream,
-                            self.scratch.qkv_or_qfull.as_ptr(),
-                            k_ptr,
-                            v_ptr,
-                            q_norm.as_f32_ptr(),
-                            k_norm.as_f32_ptr(),
-                            d_pos,
-                            d_pids,
-                            d_poffs,
-                            self.scratch.conv_out.as_mut_ptr(),
-                            self.scratch.hc_gate.as_mut_ptr(),
-                            kv_layer.k_pages.as_mut_ptr(),
-                            kv_layer.v_pages.as_mut_ptr(),
-                            kv_layer.k_scales.as_mut_ptr(),
-                            kv_layer.v_scales.as_mut_ptr(),
-                            nh,
-                            nh_kv,
-                            hd,
-                            self.hp.rope_dim_count as i32,
-                            self.state_pool.page_size as i32,
-                            self.hp.rope_freq_base,
-                            eps,
-                            nt_i,
-                            kv_stride,
-                            num_pages_i,
-                        )?;
+                        if mrope_is_3d {
+                            k.qkv_prep_mrope3d_kv_fp8_strided(
+                                stream,
+                                self.scratch.qkv_or_qfull.as_ptr(),
+                                k_ptr,
+                                v_ptr,
+                                q_norm.as_f32_ptr(),
+                                k_norm.as_f32_ptr(),
+                                d_mrope_pos,
+                                d_pids,
+                                d_poffs,
+                                self.scratch.conv_out.as_mut_ptr(),
+                                self.scratch.hc_gate.as_mut_ptr(),
+                                kv_layer.k_pages.as_mut_ptr(),
+                                kv_layer.v_pages.as_mut_ptr(),
+                                kv_layer.k_scales.as_mut_ptr(),
+                                kv_layer.v_scales.as_mut_ptr(),
+                                nh,
+                                nh_kv,
+                                hd,
+                                self.hp.rope_dim_count as i32,
+                                [
+                                    self.hp.rope_sections[0],
+                                    self.hp.rope_sections[1],
+                                    self.hp.rope_sections[2],
+                                ],
+                                self.state_pool.page_size as i32,
+                                self.hp.rope_freq_base,
+                                eps,
+                                nt_i,
+                                kv_stride,
+                                num_pages_i,
+                            )?;
+                        } else {
+                            k.qkv_prep_rope_kv_fp8_strided(
+                                stream,
+                                self.scratch.qkv_or_qfull.as_ptr(),
+                                k_ptr,
+                                v_ptr,
+                                q_norm.as_f32_ptr(),
+                                k_norm.as_f32_ptr(),
+                                d_mrope_pos,
+                                d_pids,
+                                d_poffs,
+                                self.scratch.conv_out.as_mut_ptr(),
+                                self.scratch.hc_gate.as_mut_ptr(),
+                                kv_layer.k_pages.as_mut_ptr(),
+                                kv_layer.v_pages.as_mut_ptr(),
+                                kv_layer.k_scales.as_mut_ptr(),
+                                kv_layer.v_scales.as_mut_ptr(),
+                                nh,
+                                nh_kv,
+                                hd,
+                                self.hp.rope_dim_count as i32,
+                                self.state_pool.page_size as i32,
+                                self.hp.rope_freq_base,
+                                eps,
+                                nt_i,
+                                kv_stride,
+                                num_pages_i,
+                            )?;
+                        }
                         let top_k_pools = (self.hp.indexer_top_k / 4).max(1);
                         let dense_cutoff = top_k_pools * 4 + 3;
                         let kq_scale = 1.0 / (self.hp.key_length as f32).sqrt();
@@ -2364,6 +2555,15 @@ impl Qwen4ExpEngine {
                 h_meta: &mut self.scratch.h_meta,
                 meta_cursor: &mut self.scratch.meta_cursor,
             });
+            let abs_span_refs: Vec<(usize, &EncodedImageEmbeddings)> =
+                if self.active_prefill_spans.is_empty() {
+                    Vec::new()
+                } else {
+                    self.active_prefill_spans
+                        .iter()
+                        .map(|(off, arc)| (*off, arc.as_ref()))
+                        .collect()
+                };
             mtp_eng.process_accepted(
                 session_id,
                 tokens,
@@ -2376,6 +2576,7 @@ impl Qwen4ExpEngine {
                 &self.kernels,
                 &self.stream,
                 large_scratch,
+                &abs_span_refs,
             )?;
             self.stream.synchronize()?;
             self.scratch.meta_cursor = 0;
@@ -4804,6 +5005,103 @@ impl Qwen4ExpEngine {
         Ok((next_tok, t0.elapsed().as_secs_f64() * 1000.0))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_session_multimodal_cancellable(
+        &mut self,
+        session_id: &str,
+        prompt_tokens: &[u32],
+        media_spans: &[PromptMediaSpan],
+        reset_session: bool,
+        params: &SamplingParams,
+        grammar: Option<&mut CompiledGrammar>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(u32, f64), ModelError> {
+        if media_spans.is_empty() {
+            return self.prefill_session_cancellable(
+                session_id,
+                prompt_tokens,
+                reset_session,
+                params,
+                grammar,
+                cancel,
+            );
+        }
+        if prompt_tokens.is_empty() {
+            return Err(ModelError::EmptyPrompt);
+        }
+        for sp in media_spans {
+            if sp.encoded.n_embd != self.hp.n_embd {
+                return Err(ModelError::Format(format!(
+                    "media span n_embd={} does not match Qwen4Exp n_embd={}",
+                    sp.encoded.n_embd, self.hp.n_embd
+                )));
+            }
+            if sp
+                .prompt_token_offset
+                .checked_add(sp.encoded.n_tokens)
+                .is_none_or(|end| end > prompt_tokens.len())
+            {
+                return Err(ModelError::Format(format!(
+                    "media span [{}..+{}] exceeds prompt_tokens len={}",
+                    sp.prompt_token_offset,
+                    sp.encoded.n_tokens,
+                    prompt_tokens.len()
+                )));
+            }
+        }
+        self.hip.bind_thread()?;
+        if reset_session || self.state_pool.get_session(session_id).is_none() {
+            self.state_pool.create_session(session_id, &self.stream)?;
+        }
+        if reset_session {
+            self.session_gen_toks.insert(session_id.to_owned(), 0);
+        }
+        let existing_len = self
+            .state_pool
+            .get_session(session_id)
+            .map_or(0, |s| s.tokens.len());
+        let session_metas: Vec<MediaSpanMeta> = media_spans
+            .iter()
+            .map(|sp| sp.to_session_meta(existing_len))
+            .collect();
+        self.state_pool.append_media_spans(session_id, &session_metas);
+
+        self.active_prefill_spans.clear();
+        for sp in media_spans {
+            self.active_prefill_spans.push((
+                existing_len + sp.prompt_token_offset,
+                Arc::clone(&sp.encoded),
+            ));
+        }
+
+        let res = self.prefill_session_cancellable(
+            session_id,
+            prompt_tokens,
+            false,
+            params,
+            grammar,
+            cancel,
+        );
+        self.active_prefill_spans.clear();
+        match res {
+            Ok(out) => {
+                self.state_pool.refresh_mrope_pos_delta(session_id);
+                Ok(out)
+            }
+            Err(e) => {
+                let cur_len = self
+                    .state_pool
+                    .get_session(session_id)
+                    .map_or(0, |s| s.tokens.len());
+                if cur_len >= existing_len {
+                    self.state_pool
+                        .rollback_tail(session_id, cur_len - existing_len);
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Prefill `B` sessions (`2..=16`, summed `prompt_tokens <= max_chunk_tokens`) in one batched
     /// 48-layer weight read, including Regime C MoE expert promotion and per-session MTP KV sync.
     pub fn prefill_sessions_batch(
@@ -4892,6 +5190,7 @@ impl Qwen4ExpEngine {
                     &self.kernels,
                     &self.stream,
                     large_scratch,
+                    &[],
                 )?;
                 if use_large {
                     self.stream.synchronize()?;
@@ -4997,6 +5296,8 @@ impl Qwen4ExpEngine {
         let mut start_positions: Vec<usize> = Vec::with_capacity(b_cnt);
         let mut flat_toks: Vec<i32> = Vec::with_capacity(total_nt);
         let mut flat_pos: Vec<i32> = Vec::with_capacity(total_nt);
+        let mut flat_mrope_pos: Vec<i32> = Vec::with_capacity(total_nt);
+        let mut any_mrope_delta = false;
         let ple_heads = self.hp.ple_ngram_size.saturating_sub(1) * self.hp.ple_heads_per_ngram;
         let mut flat_ple_idx: Vec<u32> = Vec::with_capacity(total_nt * ple_heads);
 
@@ -5036,14 +5337,18 @@ impl Qwen4ExpEngine {
             let (pids, poffs, start_pos) =
                 self.state_pool
                     .prepare_append(item.session_id, vtoks, &self.stream)?;
-            let (recr_slot, kv_pages, total_seq_len) = {
+            let (recr_slot, kv_pages, total_seq_len, mrope_delta) = {
                 let s = self.state_pool.get_session(item.session_id).unwrap();
-                (s.recr_slot, s.kv_pages.clone(), s.tokens.len())
+                (s.recr_slot, s.kv_pages.clone(), s.tokens.len(), s.mrope_pos_delta)
             };
+            if mrope_delta != 0 {
+                any_mrope_delta = true;
+            }
             let off = flat_toks.len();
             for (i, &t) in vtoks.iter().enumerate() {
                 flat_toks.push(t as i32);
                 flat_pos.push((start_pos + i) as i32);
+                flat_mrope_pos.push((start_pos + i) as i32 + mrope_delta);
             }
             let p_idx = compute_ple_indices(&self.hp, vtoks, &history_prefix);
             flat_ple_idx.extend_from_slice(&p_idx);
@@ -5082,6 +5387,10 @@ impl Qwen4ExpEngine {
             metas[bi].poffs_off = poff_off;
             metas[bi].pages_off = pg_off;
         }
+        let mrope_off = meta_len;
+        if any_mrope_delta {
+            meta_len += total_nt;
+        }
         let meta_cap = self.scratch.h_meta.as_slice().len();
         let meta_base = reserve_meta_offset(
             &mut self.scratch.meta_cursor,
@@ -5098,6 +5407,9 @@ impl Qwen4ExpEngine {
                 hm[m.pids_off..m.poffs_off].copy_from_slice(&pids_vec[bi]);
                 hm[m.poffs_off..m.pages_off].copy_from_slice(&poffs_vec[bi]);
                 hm[m.pages_off..m.pages_off + pages_vec[bi].len()].copy_from_slice(&pages_vec[bi]);
+            }
+            if any_mrope_delta {
+                hm[mrope_off..mrope_off + total_nt].copy_from_slice(&flat_mrope_pos);
             }
         }
 
@@ -5117,6 +5429,11 @@ impl Qwen4ExpEngine {
         )?;
         let d_tok_base = unsafe { self.scratch.d_meta.as_ptr().add(meta_base) };
         let d_pos_base = unsafe { d_tok_base.add(total_nt) };
+        let d_mrope_pos_base = if any_mrope_delta {
+            unsafe { d_tok_base.add(mrope_off) }
+        } else {
+            d_pos_base
+        };
 
         let k = &self.kernels;
         let stream = &self.stream;
@@ -5539,7 +5856,7 @@ impl Qwen4ExpEngine {
                                 m_v_ptr,
                                 q_norm.as_f32_ptr(),
                                 k_norm.as_f32_ptr(),
-                                unsafe { d_pos_base.add(m.off) },
+                                unsafe { d_mrope_pos_base.add(m.off) },
                                 unsafe { d_tok_base.add(m.pids_off) },
                                 unsafe { d_tok_base.add(m.poffs_off) },
                                 unsafe { self.scratch.conv_out.as_mut_ptr().add(m.off * q_s) },
@@ -6209,6 +6526,7 @@ impl Qwen4ExpEngine {
                     &self.kernels,
                     &self.stream,
                     None,
+                    &[],
                 )?;
             }
 

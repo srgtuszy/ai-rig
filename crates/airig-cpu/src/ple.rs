@@ -103,8 +103,13 @@ pub fn compute_engram_indices(
         .filter(|&v| v >= 0)
         .unwrap_or(hp.engram_pad_token_id) as u64;
 
+    const DSV41_IMAGE_TOKEN_ID: u32 = 129_264;
+
     #[inline]
     fn map_tok(token_map: &[i32], tok: u32) -> i64 {
+        if tok == DSV41_IMAGE_TOKEN_ID {
+            return -1;
+        }
         token_map
             .get(tok as usize)
             .copied()
@@ -304,8 +309,17 @@ impl PleGatherer {
         pool: &PinnedPool,
         out: &mut [f32],
     ) {
+        const DSV41_IMAGE_TOKEN_ID: u32 = 129_264;
         let idx = compute_engram_indices(hp, ple_layer_idx, tokens, history_prefix);
         self.gather_f32(&idx, pool, out);
+        if tokens.contains(&DSV41_IMAGE_TOKEN_ID) {
+            let cols_dim = hp.ple_cols_per_layer() * self.embd_dim;
+            for (i, &tok) in tokens.iter().enumerate() {
+                if tok == DSV41_IMAGE_TOKEN_ID {
+                    out[i * cols_dim..(i + 1) * cols_dim].fill(0.0);
+                }
+            }
+        }
     }
 
     pub fn gather_token_engram_f32(
@@ -316,9 +330,9 @@ impl PleGatherer {
         history_prefix: &[u32],
         pool: &PinnedPool,
     ) -> Vec<f32> {
-        let idx = compute_engram_indices(hp, ple_layer_idx, tokens, history_prefix);
-        let mut out = vec![0.0f32; idx.len() * self.embd_dim];
-        self.gather_f32(&idx, pool, &mut out);
+        let cols_dim = hp.ple_cols_per_layer() * self.embd_dim;
+        let mut out = vec![0.0f32; tokens.len() * cols_dim];
+        self.gather_token_engram_f32_into(hp, ple_layer_idx, tokens, history_prefix, pool, &mut out);
         out
     }
 
@@ -557,5 +571,82 @@ impl PleGatherer {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsv41_engram_masks_image_placeholder_as_dead_sentinel() {
+        let mut token_map = vec![0i32; 130_000];
+        token_map[10] = 7;
+        token_map[20] = 11;
+        token_map[129_264] = 999; // even if token_map had non-negative entry, 129264 must be masked as DEAD (-1)!
+        let hp = DeepSeekV41HyperParams {
+            n_layer: 40,
+            n_ctx_train: 131072,
+            n_embd: 5120,
+            n_embd_hc_out: 20480,
+            n_head: 80,
+            n_head_kv: 1,
+            n_ff_exp: 1280,
+            n_expert: 384,
+            n_expert_used: 10,
+            n_expert_shared: 1,
+            expert_gating_func: 3,
+            expert_weights_scale: 1.0,
+            expert_weights_norm: true,
+            swiglu_clamp_exp: vec![10.0; 40],
+            swiglu_clamp_shexp: vec![10.0; 40],
+            q_lora_rank: 1536,
+            kv_lora_rank: 512,
+            key_length: 512,
+            value_length: 512,
+            rope_dim: 64,
+            rope_freq_base: 10000.0,
+            rope_freq_base_compress: 10000.0,
+            rope_yarn_scale: 1.0,
+            rope_yarn_orig_ctx: 65536,
+            rope_yarn_beta_fast: 32.0,
+            rope_yarn_beta_slow: 1.0,
+            rms_norm_eps: 1e-6,
+            sliding_window: 128,
+            attn_out_groups: 4,
+            attn_out_lora_rank: 512,
+            index_head_count: 32,
+            index_key_length: 128,
+            index_top_k: 512,
+            index_source_layers: vec![2, 8, 14, 20],
+            index_cand_source_layer: Some(2),
+            index_cand_top_k_blocks: 32,
+            index_cand_block_size: 16,
+            kv_source_layers: vec![2, 8, 14, 20],
+            compress_ratios: vec![2, 2, 2, 1],
+            hc_count: 4,
+            hc_sinkhorn_iters: 4,
+            hc_eps: 1e-6,
+            kv_src_of_layer: vec![0; 40],
+            topk_src_of_layer: vec![None; 40],
+            ple_layers: vec![1, 15],
+            ple_ngram_size: 3,
+            ple_heads_per_ngram: 2,
+            ple_head_dim: 256,
+            ple_layer_multipliers: vec![1315423911, 2654435761, 2246822519, 3266489917, 668265263, 374761393],
+            ple_head_offsets: vec![0, 1000, 2000, 3000, 4000, 5000, 6000, 7000],
+            ple_head_vocab_sizes: vec![997; 8],
+            engram_vocab_size: 130_000,
+            engram_pad_token_id: 2,
+            engram_compressed_vocab_size: 65536,
+            engram_token_map: token_map,
+            dspark_noise_token_id: 129_265,
+        };
+
+        // Comparing token 20 preceded by `<｜deepseek_image｜>` (129264) vs an explicit out-of-range dead token:
+        // both must yield identical dead-masked n-gram indices for token 20!
+        let idx_with_img = compute_engram_indices(&hp, 0, &[10, 129_264, 20], &[]);
+        let idx_with_dead = compute_engram_indices(&hp, 0, &[10, u32::MAX, 20], &[]);
+        assert_eq!(idx_with_img, idx_with_dead);
     }
 }

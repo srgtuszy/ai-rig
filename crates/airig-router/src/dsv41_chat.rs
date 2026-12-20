@@ -284,6 +284,13 @@ fn join_dsv41_text_blocks(blocks: &[Value]) -> String {
         let ty = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if ty == "text" {
             parts.push(b.get("text").and_then(|v| v.as_str()).unwrap_or("").to_owned());
+        } else if ty == "airig_vision_span" {
+            parts.push(
+                b.get("placeholder")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(DSV41_IMG)
+                    .to_owned(),
+            );
         } else if matches!(ty, "image" | "image_url")
             || b.get("image").is_some()
             || b.get("image_url").is_some()
@@ -325,6 +332,13 @@ fn extract_user_blocks(msg: &Value) -> Vec<UserBlock> {
             if ty == "text" {
                 blocks.push(UserBlock::Text(
                     b.get("text").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                ));
+            } else if ty == "airig_vision_span" {
+                blocks.push(UserBlock::Text(
+                    b.get("placeholder")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(DSV41_IMG)
+                        .to_owned(),
                 ));
             } else if matches!(ty, "image" | "image_url")
                 || b.get("image").is_some()

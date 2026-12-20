@@ -8,6 +8,71 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
+fn send_http_binary_upload(
+    addr: &str,
+    filename: &str,
+    mime_type: &str,
+    payload: &[u8],
+) -> Result<Value, String> {
+    let mut sock = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(300)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(120)));
+    let hdr = format!(
+        "POST /v1/files HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {mime_type}\r\nX-File-Name: {filename}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    sock.write_all(hdr.as_bytes()).map_err(|e| e.to_string())?;
+    sock.write_all(payload).map_err(|e| e.to_string())?;
+    sock.flush().map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    sock.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+    let Some((head, b)) = resp.split_once("\r\n\r\n") else {
+        return Err(format!("malformed HTTP response: {resp}"));
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        return Err(format!("HTTP {status} from POST /v1/files: {b}"));
+    }
+    serde_json::from_str(b).map_err(|e| format!("invalid JSON from /v1/files: {e}\n{b}"))
+}
+
+fn guess_mime_for_path(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("bmp") => "image/bmp",
+        Some("tif" | "tiff") => "image/tiff",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("odt") => "application/vnd.oasis.opendocument.text",
+        Some("odp") => "application/vnd.oasis.opendocument.presentation",
+        Some("ods") => "application/vnd.oasis.opendocument.spreadsheet",
+        Some("epub") => "application/epub+zip",
+        Some("csv") => "text/csv",
+        Some("tsv") => "text/tab-separated-values",
+        Some("html" | "htm") => "text/html",
+        Some("md") => "text/markdown",
+        Some("txt") => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
 fn send_http_raw(addr: &str, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String), String> {
     let mut sock = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
     let _ = sock.set_read_timeout(Some(Duration::from_secs(300)));
@@ -619,13 +684,141 @@ fn main() {
             };
             println!("{}", http_req(&addr, "POST", "/v1/swarm/release", Some(&body)));
         }
+        Some("upload") if rest.len() >= 2 => {
+            let p = std::path::Path::new(&rest[1]);
+            let bytes = std::fs::read(p).unwrap_or_else(|e| {
+                eprintln!("Failed to read '{}': {e}", p.display());
+                std::process::exit(1);
+            });
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("upload.bin");
+            let mime = guess_mime_for_path(p);
+            match send_http_binary_upload(&addr, fname, mime, &bytes) {
+                Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap()),
+                Err(e) => {
+                    eprintln!("Upload failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("chat") if rest.len() >= 2 => {
-            let prompt = rest[1..].join(" ");
+            use base64::Engine as _;
+            let mut images: Vec<std::path::PathBuf> = Vec::new();
+            let mut files: Vec<std::path::PathBuf> = Vec::new();
+            let mut pages: Option<String> = None;
+            let mut pdf_mode: Option<String> = None;
+            let mut max_tokens = 256usize;
+            let mut prompt_words: Vec<String> = Vec::new();
+            let mut ci = 1usize;
+            while ci < rest.len() {
+                match rest[ci].as_str() {
+                    "--image" if ci + 1 < rest.len() => {
+                        images.push(std::path::PathBuf::from(&rest[ci + 1]));
+                        ci += 2;
+                    }
+                    "--file" if ci + 1 < rest.len() => {
+                        files.push(std::path::PathBuf::from(&rest[ci + 1]));
+                        ci += 2;
+                    }
+                    "--pages" if ci + 1 < rest.len() => {
+                        pages = Some(rest[ci + 1].clone());
+                        ci += 2;
+                    }
+                    "--pdf-mode" if ci + 1 < rest.len() => {
+                        pdf_mode = Some(rest[ci + 1].clone());
+                        ci += 2;
+                    }
+                    "--max-tokens" if ci + 1 < rest.len() => {
+                        max_tokens = rest[ci + 1].parse().unwrap_or(256);
+                        ci += 2;
+                    }
+                    other => {
+                        prompt_words.push(other.to_owned());
+                        ci += 1;
+                    }
+                }
+            }
+            let prompt = prompt_words.join(" ");
+            let content_val: Value = if images.is_empty() && files.is_empty() {
+                max_tokens = if rest.contains(&"--max-tokens".to_owned()) {
+                    max_tokens
+                } else {
+                    64
+                };
+                json!(prompt)
+            } else {
+                let mut blocks: Vec<Value> = Vec::new();
+                for img_p in &images {
+                    let bytes = std::fs::read(img_p).unwrap_or_else(|e| {
+                        eprintln!("Failed to read image '{}': {e}", img_p.display());
+                        std::process::exit(1);
+                    });
+                    let mime = guess_mime_for_path(img_p);
+                    if bytes.len() >= 1024 * 1024 {
+                        let fname = img_p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image.bin");
+                        let uploaded = send_http_binary_upload(&addr, fname, mime, &bytes)
+                            .unwrap_or_else(|e| {
+                                eprintln!("Failed to upload image '{}': {e}", img_p.display());
+                                std::process::exit(1);
+                            });
+                        let fid = uploaded["id"].as_str().unwrap_or("").to_owned();
+                        blocks.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": fid }
+                        }));
+                    } else {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        blocks.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:{mime};base64,{b64}") }
+                        }));
+                    }
+                }
+                for fp in &files {
+                    let bytes = std::fs::read(fp).unwrap_or_else(|e| {
+                        eprintln!("Failed to read file '{}': {e}", fp.display());
+                        std::process::exit(1);
+                    });
+                    let fname = fp
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("document.bin");
+                    let mime = guess_mime_for_path(fp);
+                    let uploaded = send_http_binary_upload(&addr, fname, mime, &bytes)
+                        .unwrap_or_else(|e| {
+                            eprintln!("Failed to upload file '{}': {e}", fp.display());
+                            std::process::exit(1);
+                        });
+                    let fid = uploaded["id"].as_str().unwrap_or("").to_owned();
+                    let mut fobj = serde_json::Map::new();
+                    fobj.insert("file_id".into(), json!(fid));
+                    fobj.insert("filename".into(), json!(fname));
+                    if let Some(ref pg) = pages {
+                        fobj.insert("pages".into(), json!(pg));
+                    }
+                    if let Some(ref pm) = pdf_mode {
+                        fobj.insert("pdf_mode".into(), json!(pm));
+                    }
+                    blocks.push(json!({
+                        "type": "file",
+                        "file": Value::Object(fobj),
+                    }));
+                }
+                if !prompt.is_empty() {
+                    blocks.push(json!({"type": "text", "text": prompt}));
+                }
+                Value::Array(blocks)
+            };
             let body = json!({
                 "model": "default",
                 "ephemeral": true,
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 64,
+                "messages": [{"role": "user", "content": content_val}],
+                "max_tokens": max_tokens,
                 "temperature": 0.0
             })
             .to_string();
@@ -650,7 +843,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("Usage: airig-ctl [--addr 127.0.0.1:8091] <status|models|load MODEL_ID|fork PARENT CHILD|release <--all|SESSION_ID>|chat PROMPT|bench|repack-glm5 ...|forge <build|prune|merge|ingest|verify-rust|re-factory|learn> ...>");
+            eprintln!("Usage: airig-ctl [--addr 127.0.0.1:8091] <status|models|load MODEL_ID|fork PARENT CHILD|release <--all|SESSION_ID>|upload FILE|chat [--image IMG] [--file DOC] [--pages RANGE] [--pdf-mode hybrid|vision|text] PROMPT|bench|repack-glm5 ...|forge <build|prune|merge|ingest|verify-rust|re-factory|learn> ...>");
             std::process::exit(2);
         }
     }

@@ -12,6 +12,8 @@ shards = [
     "/path/to/models/qwen4-35b-a3b/Qwen4-35B-A3B-abliterated-UD-Q5_K_XL-00001-of-00002.gguf",
     "/path/to/models/qwen4-35b-a3b/Qwen4-35B-A3B-abliterated-UD-Q5_K_XL-00002-of-00002.gguf",
 ]
+# Optional multimodal projector (auto-discovered in shard directory when omitted):
+# mmproj_path = "/path/to/models/qwen4-35b-a3b/mmproj-BF16.gguf"
 expert_rank_path = "config/expert_rank_qwen4_35b.bin"
 kv_pages = 14336
 recr_slots = 8
@@ -25,6 +27,7 @@ shards = [
     "/path/to/models/qwen3.8-flash-next/Qwen3.8-Flash-Next-IQ3_S-00002-of-00002.gguf",
 ]
 mtp_path = "/path/to/models/mtp/mtp-q2_0.gguf"
+# mmproj_path = "/path/to/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 expert_rank_path = "config/expert_rank_qwen4exp.bin"
 kv_pages = 8192
 recr_slots = 5
@@ -72,6 +75,7 @@ shards = [
     "/path/to/models/deepseek-v4.1-flash-1214/AREX-MXFP4_Q8_DENSE/DeepSeek-V4.1-Flash-1214-AREX-00007-of-00007.gguf",
 ]
 mtp_path = "/path/to/models/deepseek-v4.1-flash-1214/dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf"
+# mmproj_path = "/path/to/models/deepseek-v4.1-flash-1214/mmproj-BF16.gguf"
 engram_path = "/path/to/models/deepseek-v4.1-flash-1214/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file"
 expert_rank_path = "/path/to/models/deepseek-v4.1-flash-1214/AREX-MXFP4_Q8_DENSE/expert_rank.bin"
 kv_pages = 16384

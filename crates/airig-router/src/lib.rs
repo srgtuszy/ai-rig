@@ -1,6 +1,7 @@
 pub mod config;
 pub mod dsv41_chat;
 pub mod glm_chat;
+pub mod media_router;
 pub mod qwen_chat;
 pub mod server;
 

@@ -8,5 +8,6 @@ license.workspace = true
 airig-cpu.workspace = true
 airig-forge.workspace = true
 airig-gguf.workspace = true
+base64.workspace = true
 half.workspace = true
 serde_json.workspace = true

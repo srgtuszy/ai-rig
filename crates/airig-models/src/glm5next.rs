@@ -2315,6 +2315,10 @@ impl Glm5NextEngine {
             drafts_proposed: 0,
             drafts_accepted: 0,
             draft_accept_rate: 0.0,
+            vision_enabled: false,
+            mmproj_name: None,
+            vision_cache_hits: 0,
+            vision_cache_misses: 0,
         };
 
         Ok(Self {

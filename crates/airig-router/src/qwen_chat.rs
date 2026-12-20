@@ -162,6 +162,10 @@ pub fn render_message_text(content: &Value) -> String {
             for item in items {
                 if let Some(s) = item.as_str() {
                     out.push_str(s);
+                } else if item.get("type").and_then(|v| v.as_str()) == Some("airig_vision_span")
+                    && let Some(ph) = item.get("placeholder").and_then(|v| v.as_str())
+                {
+                    out.push_str(ph);
                 } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
                     out.push_str(t);
                 } else if item.get("image").is_some()
@@ -1343,6 +1347,17 @@ pub fn canonical_message_digest(msg: &Value) -> u64 {
     h = fnv1a_update(h, &(content.len() as u64).to_le_bytes());
     h = fnv1a_update(h, content.as_bytes());
     h = fnv1a_update(h, &[0]);
+    if let Some(arr) = msg.get("content").and_then(|v| v.as_array()) {
+        for item in arr {
+            if item.get("type").and_then(|v| v.as_str()) == Some("airig_vision_span")
+                && let Some(sha) = item.get("sha256").and_then(|v| v.as_str())
+            {
+                h = fnv1a_update(h, b"mm:");
+                h = fnv1a_update(h, sha.as_bytes());
+                h = fnv1a_update(h, &[0]);
+            }
+        }
+    }
 
     if role == "assistant"
         && let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array())

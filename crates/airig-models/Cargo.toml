@@ -9,10 +9,13 @@ airig-cpu.workspace = true
 airig-gguf.workspace = true
 airig-grammar.workspace = true
 airig-hip.workspace = true
+airig-media.workspace = true
 airig-scheduler.workspace = true
 airig-trace.workspace = true
+half.workspace = true
 libc.workspace = true
 serde.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

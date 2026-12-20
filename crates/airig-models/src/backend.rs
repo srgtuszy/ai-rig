@@ -5,10 +5,13 @@ use crate::qwen4exp::{
     BatchPrefillReq, EngineConfig, EngineStats, GenerationStats, Qwen4ExpEngine, SamplingParams,
     SwarmStepItem, SwarmStepOutput,
 };
+use crate::vision::{EncodedImageEmbeddings, PromptMediaSpan};
 use airig_cpu::ExpertRankEntry;
-use airig_gguf::{BpeTokenizer, GgufFile};
+use airig_gguf::{BpeTokenizer, GgufFile, MmprojHyperParams};
 use airig_grammar::{CompiledGrammar, VocabBytes};
+use airig_scheduler::MediaSpanMeta;
 use std::path::Path;
+use std::sync::Arc;
 
 pub enum EngineCheckpoint {
     Qwen4Exp(airig_scheduler::RecurrentCheckpoint),
@@ -347,6 +350,46 @@ impl EngineBackend {
         }
     }
 
+    #[inline]
+    pub fn has_vision(&self) -> bool {
+        match self {
+            Self::Qwen4Exp(e) => e.has_vision(),
+            Self::Glm5Next(_) => false,
+            Self::DeepSeekV41(e) => e.has_vision(),
+        }
+    }
+
+    #[inline]
+    pub fn vision_hparams(&self) -> Option<&MmprojHyperParams> {
+        match self {
+            Self::Qwen4Exp(e) => e.vision_hparams(),
+            Self::Glm5Next(_) => None,
+            Self::DeepSeekV41(e) => e.vision_hparams(),
+        }
+    }
+
+    #[inline]
+    pub fn session_media_spans(&self, id: &str) -> &[MediaSpanMeta] {
+        match self {
+            Self::Qwen4Exp(e) => e.session_media_spans(id),
+            Self::Glm5Next(_) => &[],
+            Self::DeepSeekV41(e) => e.session_media_spans(id),
+        }
+    }
+
+    pub fn encode_vision_image(
+        &mut self,
+        img: &airig_media::RgbImageU8,
+    ) -> Result<Arc<EncodedImageEmbeddings>, ModelError> {
+        match self {
+            Self::Qwen4Exp(e) => e.encode_vision_image(img),
+            Self::Glm5Next(_) => Err(ModelError::Format(
+                "Vision mmproj is not supported on Glm5NextEngine".into(),
+            )),
+            Self::DeepSeekV41(e) => e.encode_vision_image(img),
+        }
+    }
+
     pub fn fork_session(&mut self, parent_id: &str, child_id: &str) -> Result<u64, ModelError> {
         match self {
             Self::Qwen4Exp(e) => e
@@ -448,6 +491,52 @@ impl EngineBackend {
             Self::DeepSeekV41(e) => e.prefill_session_cancellable(
                 session_id,
                 prompt_tokens,
+                reset_session,
+                params,
+                grammar,
+                cancel,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_session_multimodal_cancellable(
+        &mut self,
+        session_id: &str,
+        prompt_tokens: &[u32],
+        media_spans: &[PromptMediaSpan],
+        reset_session: bool,
+        params: &SamplingParams,
+        grammar: Option<&mut CompiledGrammar>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(u32, f64), ModelError> {
+        if media_spans.is_empty() {
+            return self.prefill_session_cancellable(
+                session_id,
+                prompt_tokens,
+                reset_session,
+                params,
+                grammar,
+                cancel,
+            );
+        }
+        match self {
+            Self::Qwen4Exp(e) => e.prefill_session_multimodal_cancellable(
+                session_id,
+                prompt_tokens,
+                media_spans,
+                reset_session,
+                params,
+                grammar,
+                cancel,
+            ),
+            Self::Glm5Next(_) => Err(ModelError::Format(
+                "Multimodal prefill is not supported on Glm5NextEngine".into(),
+            )),
+            Self::DeepSeekV41(e) => e.prefill_session_multimodal_cancellable(
+                session_id,
+                prompt_tokens,
+                media_spans,
                 reset_session,
                 params,
                 grammar,

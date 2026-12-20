@@ -36,6 +36,54 @@ pub fn check(err: ffi::hipError_t) -> Result<(), HipError> {
     })
 }
 
+/// Asynchronous raw Host -> Device byte copy onto `stream`.
+///
+/// # Safety
+/// `dst_dev` and `src_host` must point to at least `bytes` valid memory.
+pub unsafe fn memcpy_h2d_async(
+    dst_dev: *mut u8,
+    src_host: *const u8,
+    bytes: usize,
+    stream: &HipStream,
+) -> Result<(), HipError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    check(unsafe {
+        ffi::hipMemcpyAsync(
+            dst_dev as *mut c_void,
+            src_host as *const c_void,
+            bytes,
+            ffi::HIP_MEMCPY_HOST_TO_DEVICE,
+            stream.handle,
+        )
+    })
+}
+
+/// Asynchronous raw Device -> Host byte copy onto `stream`.
+///
+/// # Safety
+/// `dst_host` and `src_dev` must point to at least `bytes` valid memory.
+pub unsafe fn memcpy_d2h_async(
+    dst_host: *mut u8,
+    src_dev: *const u8,
+    bytes: usize,
+    stream: &HipStream,
+) -> Result<(), HipError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    check(unsafe {
+        ffi::hipMemcpyAsync(
+            dst_host as *mut c_void,
+            src_dev as *const c_void,
+            bytes,
+            ffi::HIP_MEMCPY_DEVICE_TO_HOST,
+            stream.handle,
+        )
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub device_id: i32,

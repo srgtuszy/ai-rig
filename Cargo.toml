@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/airig-trace",
     "crates/airig-gguf",
+    "crates/airig-media",
     "crates/airig-cpu",
     "crates/airig-hip",
     "crates/airig-grammar",
@@ -23,6 +24,7 @@ authors = ["AI-Rig Contributors"]
 [workspace.dependencies]
 airig-trace = { path = "crates/airig-trace" }
 airig-gguf = { path = "crates/airig-gguf" }
+airig-media = { path = "crates/airig-media" }
 airig-cpu = { path = "crates/airig-cpu" }
 airig-hip = { path = "crates/airig-hip" }
 airig-scheduler = { path = "crates/airig-scheduler" }
@@ -32,15 +34,23 @@ airig-forge = { path = "crates/airig-forge" }
 airig-router = { path = "crates/airig-router" }
 
 ahash = "0.8"
+base64 = "0.22"
 bytemuck = "1.25"
+calamine = "0.40"
 half = "2.7"
+hayro = "0.10"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
 libc = "0.2"
+lopdf = "0.36"
 memmap2 = "0.9"
+quick-xml = "0.37"
+resvg = "0.45"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 3

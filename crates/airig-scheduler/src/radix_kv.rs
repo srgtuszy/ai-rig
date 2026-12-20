@@ -10,6 +10,195 @@ const SNAPSHOT_VERSION_V1: u32 = 1;
 const SNAPSHOT_VERSION_V2: u32 = 2;
 const SNAPSHOT_HEADER_V1_LEN: usize = 80;
 const SNAPSHOT_HEADER_V2_LEN: usize = 96;
+const SNAPSHOT_MM_TRAILER_MAGIC: &[u8; 8] = b"AIRSMM01";
+const SNAPSHOT_MM_SPAN_BYTES: usize = 56;
+
+/// Lightweight metadata describing an injected multimodal visual token span inside a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaSpanMeta {
+    pub token_start: usize,
+    pub token_len: usize,
+    pub llm_h: u32,
+    pub llm_w: u32,
+    pub content_sha256: [u8; 32],
+}
+
+impl MediaSpanMeta {
+    #[inline]
+    pub fn token_end(&self) -> usize {
+        self.token_start + self.token_len
+    }
+
+    /// Net M-RoPE position delta contributed by a 2D image (`T' = 1, H' = llm_h, W' = llm_w`).
+    #[inline]
+    pub fn mrope_delta(&self) -> i32 {
+        let max_side = 1u32.max(self.llm_h).max(self.llm_w) as i32;
+        max_side - (self.token_len as i32)
+    }
+}
+
+/// Serialize optional multimodal span metadata (`AIRSMM01`) for `.airs` snapshots.
+pub fn encode_media_spans_trailer(mrope_pos_delta: i32, spans: &[MediaSpanMeta], dst: &mut Vec<u8>) {
+    if spans.is_empty() && mrope_pos_delta == 0 {
+        return;
+    }
+    dst.reserve(16 + spans.len() * SNAPSHOT_MM_SPAN_BYTES);
+    dst.extend_from_slice(SNAPSHOT_MM_TRAILER_MAGIC);
+    dst.extend_from_slice(&mrope_pos_delta.to_le_bytes());
+    dst.extend_from_slice(&(spans.len() as u32).to_le_bytes());
+    for sp in spans {
+        dst.extend_from_slice(&(sp.token_start as u64).to_le_bytes());
+        dst.extend_from_slice(&(sp.token_len as u64).to_le_bytes());
+        dst.extend_from_slice(&sp.llm_h.to_le_bytes());
+        dst.extend_from_slice(&sp.llm_w.to_le_bytes());
+        dst.extend_from_slice(&sp.content_sha256);
+    }
+}
+
+/// Decode optional `AIRSMM01` trailer at the end of a snapshot buffer.
+pub fn decode_media_spans_trailer(
+    tail: &[u8],
+) -> Result<(i32, Vec<MediaSpanMeta>), RadixKvError> {
+    if tail.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    if tail.len() < 16 || &tail[0..8] != SNAPSHOT_MM_TRAILER_MAGIC {
+        return Err(RadixKvError::InvalidSnapshot(
+            "unexpected trailing bytes or bad AIRSMM01 trailer".into(),
+        ));
+    }
+    let delta = i32::from_le_bytes(tail[8..12].try_into().unwrap());
+    let n_spans = u32::from_le_bytes(tail[12..16].try_into().unwrap()) as usize;
+    let expected = 16usize
+        .checked_add(n_spans.saturating_mul(SNAPSHOT_MM_SPAN_BYTES))
+        .ok_or_else(|| RadixKvError::InvalidSnapshot("AIRSMM01 trailer overflow".into()))?;
+    if tail.len() != expected {
+        return Err(RadixKvError::InvalidSnapshot(format!(
+            "AIRSMM01 trailer size mismatch: expected {expected}, got {}",
+            tail.len()
+        )));
+    }
+    let mut spans = Vec::with_capacity(n_spans);
+    let mut cur = 16usize;
+    for _ in 0..n_spans {
+        let token_start = u64::from_le_bytes(tail[cur..cur + 8].try_into().unwrap()) as usize;
+        let token_len = u64::from_le_bytes(tail[cur + 8..cur + 16].try_into().unwrap()) as usize;
+        let llm_h = u32::from_le_bytes(tail[cur + 16..cur + 20].try_into().unwrap());
+        let llm_w = u32::from_le_bytes(tail[cur + 20..cur + 24].try_into().unwrap());
+        let mut content_sha256 = [0u8; 32];
+        content_sha256.copy_from_slice(&tail[cur + 24..cur + 56]);
+        spans.push(MediaSpanMeta {
+            token_start,
+            token_len,
+            llm_h,
+            llm_w,
+            content_sha256,
+        });
+        cur += SNAPSHOT_MM_SPAN_BYTES;
+    }
+    Ok((delta, spans))
+}
+
+/// Compute exact 3D Interleaved M-RoPE `(t, h, w)` coordinates for an arbitrary token slice
+/// `[start_pos .. start_pos + nt)` given sorted `spans`.
+///
+/// - When no token in `[start_pos .. start_pos + nt)` lies inside an image span, returns
+///   `(false, pos_1d)` (`len == nt`) where `pos_t == pos_h == pos_w == pos_1d[i]`, allowing
+///   callers to take the zero-overhead 1D RoPE fast path.
+/// - When one or more tokens overlap an image span, returns `(true, pos_3d)` (`len == 3 * nt`)
+///   with planar `[pos_t[0..nt], pos_h[0..nt], pos_w[0..nt]]`.
+pub fn compute_qwen_mrope_positions(
+    start_pos: usize,
+    nt: usize,
+    spans: &[MediaSpanMeta],
+) -> (bool, Vec<i32>) {
+    if spans.is_empty() {
+        let pos_1d: Vec<i32> = (0..nt).map(|i| (start_pos + i) as i32).collect();
+        return (false, pos_1d);
+    }
+
+    let end_pos = start_pos + nt;
+    let overlaps_any = spans
+        .iter()
+        .any(|sp| sp.token_len > 0 && sp.token_start < end_pos && sp.token_end() > start_pos);
+
+    if !overlaps_any {
+        let mut pos_1d = Vec::with_capacity(nt);
+        for i in 0..nt {
+            let abs = start_pos + i;
+            let delta: i32 = spans
+                .iter()
+                .filter(|sp| sp.token_end() <= abs)
+                .map(MediaSpanMeta::mrope_delta)
+                .sum();
+            pos_1d.push((abs as i32) + delta);
+        }
+        return (false, pos_1d);
+    }
+
+    let mut pos_3d = vec![0i32; 3 * nt];
+    for i in 0..nt {
+        let abs = start_pos + i;
+        let mut pre_delta = 0i32;
+        let mut active_span: Option<&MediaSpanMeta> = None;
+        for sp in spans {
+            if sp.token_end() <= abs {
+                pre_delta += sp.mrope_delta();
+            } else if sp.token_start <= abs && abs < sp.token_end() {
+                active_span = Some(sp);
+                break;
+            } else if sp.token_start > abs {
+                break;
+            }
+        }
+        if let Some(sp) = active_span {
+            let img_base = (sp.token_start as i32) + pre_delta;
+            let rel = abs - sp.token_start;
+            let w = (sp.llm_w as usize).max(1);
+            let r = (rel / w) as i32;
+            let c = (rel % w) as i32;
+            pos_3d[i] = img_base;
+            pos_3d[nt + i] = img_base + r;
+            pos_3d[2 * nt + i] = img_base + c;
+        } else {
+            let p = (abs as i32) + pre_delta;
+            pos_3d[i] = p;
+            pos_3d[nt + i] = p;
+            pos_3d[2 * nt + i] = p;
+        }
+    }
+    (true, pos_3d)
+}
+
+/// Mix any `MediaSpanMeta` overlapping `[block_tok_start .. block_tok_end)` into a Radix KV block hash.
+/// Zero overhead when `spans.is_empty()` (preserving 100% existing text-only Radix KV hashes).
+#[inline]
+pub fn mix_media_spans_into_hash(
+    mut hash: u64,
+    block_tok_start: usize,
+    block_tok_end: usize,
+    spans: &[MediaSpanMeta],
+) -> u64 {
+    if spans.is_empty() {
+        return hash;
+    }
+    for sp in spans {
+        if sp.token_len == 0 || sp.token_end() <= block_tok_start || sp.token_start >= block_tok_end
+        {
+            continue;
+        }
+        let rel_s = block_tok_start.saturating_sub(sp.token_start) as u64;
+        let rel_e = (block_tok_end.min(sp.token_end()) - sp.token_start) as u64;
+        hash ^= 0x4d4d_5350_414e_5631u64 ^ rel_s.rotate_left(17) ^ rel_e.rotate_left(41);
+        hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        for chunk in sp.content_sha256.chunks_exact(8) {
+            let w = u64::from_le_bytes(chunk.try_into().unwrap());
+            hash ^= w;
+            hash = hash.rotate_left(23).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        }
+    }
+    hash
+}
 
 #[derive(Debug, Error)]
 pub enum RadixKvError {
@@ -165,6 +354,8 @@ impl RecurrentSlot {
 pub struct RecurrentCheckpoint {
     pub token_len: usize,
     pub mtp_seq_len: usize,
+    pub mrope_pos_delta: i32,
+    pub media_spans: Vec<MediaSpanMeta>,
     pub gdn_states: Vec<f32>,
     pub conv_states: Vec<f32>,
     pub ple_state: Vec<f32>,
@@ -179,6 +370,8 @@ pub struct SessionState {
     pub mtp_kv_pages: Vec<i32>,
     pub mtp_seq_len: usize,
     pub recr_slot: usize,
+    pub mrope_pos_delta: i32,
+    pub media_spans: Vec<MediaSpanMeta>,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -463,9 +656,47 @@ impl SwarmStatePool {
                 mtp_kv_pages: Vec::new(),
                 mtp_seq_len: 0,
                 recr_slot: slot,
+                mrope_pos_delta: 0,
+                media_spans: Vec::new(),
             },
         );
         Ok(self.sessions.get(session_id).unwrap())
+    }
+
+    /// Register `MediaSpanMeta` entries for a multimodal prefill on `session_id` (keeping spans sorted
+    /// by `token_start`) and refresh `mrope_pos_delta` for tokens already appended.
+    pub fn append_media_spans(&mut self, session_id: &str, spans: &[MediaSpanMeta]) {
+        if spans.is_empty() {
+            return;
+        }
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            s.media_spans.extend_from_slice(spans);
+            s.media_spans.sort_by_key(|sp| sp.token_start);
+            let cur_len = s.tokens.len();
+            s.mrope_pos_delta = s
+                .media_spans
+                .iter()
+                .filter(|sp| sp.token_end() <= cur_len)
+                .map(MediaSpanMeta::mrope_delta)
+                .sum();
+        }
+    }
+
+    /// Refresh `mrope_pos_delta` after prefill chunks finish appending tokens to `session_id`.
+    pub fn refresh_mrope_pos_delta(&mut self, session_id: &str) {
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            if s.media_spans.is_empty() {
+                s.mrope_pos_delta = 0;
+            } else {
+                let cur_len = s.tokens.len();
+                s.mrope_pos_delta = s
+                    .media_spans
+                    .iter()
+                    .filter(|sp| sp.token_end() <= cur_len)
+                    .map(MediaSpanMeta::mrope_delta)
+                    .sum();
+            }
+        }
     }
 
     /// Ensure pages exist for writing `new_count` additional tokens, cloning shared CoW tail page if needed.
@@ -519,6 +750,18 @@ impl SwarmStatePool {
         if let Some(s) = self.sessions.get_mut(session_id) {
             let new_len = s.tokens.len().saturating_sub(drop_tokens);
             s.tokens.truncate(new_len);
+            s.media_spans.retain(|sp| sp.token_start < new_len);
+            for sp in &mut s.media_spans {
+                if sp.token_end() > new_len {
+                    sp.token_len = new_len - sp.token_start;
+                }
+            }
+            s.mrope_pos_delta = s
+                .media_spans
+                .iter()
+                .filter(|sp| sp.token_end() <= new_len)
+                .map(MediaSpanMeta::mrope_delta)
+                .sum();
             let keep_pages = new_len.div_ceil(page_size);
             while s.kv_pages.len() > keep_pages {
                 if let Some(pid) = s.kv_pages.pop() {
@@ -698,7 +941,15 @@ impl SwarmStatePool {
             "cow_fork",
             None,
         );
-        let (parent_tokens, parent_pages, parent_mtp_pages, parent_mtp_len, parent_recr) = {
+        let (
+            parent_tokens,
+            parent_pages,
+            parent_mtp_pages,
+            parent_mtp_len,
+            parent_recr,
+            parent_mrope_delta,
+            parent_media_spans,
+        ) = {
             let p = self
                 .sessions
                 .get(parent_id)
@@ -709,6 +960,8 @@ impl SwarmStatePool {
                 p.mtp_kv_pages.clone(),
                 p.mtp_seq_len,
                 p.recr_slot,
+                p.mrope_pos_delta,
+                p.media_spans.clone(),
             )
         };
 
@@ -766,6 +1019,8 @@ impl SwarmStatePool {
                 mtp_kv_pages: parent_mtp_pages,
                 mtp_seq_len: parent_mtp_len,
                 recr_slot: child_slot,
+                mrope_pos_delta: parent_mrope_delta,
+                media_spans: parent_media_spans,
             },
         );
         Ok(t0.elapsed().as_micros() as u64)
@@ -807,6 +1062,8 @@ impl SwarmStatePool {
         Ok(RecurrentCheckpoint {
             token_len: s.tokens.len(),
             mtp_seq_len: s.mtp_seq_len,
+            mrope_pos_delta: s.mrope_pos_delta,
+            media_spans: s.media_spans.clone(),
             gdn_states,
             conv_states,
             ple_state,
@@ -829,6 +1086,10 @@ impl SwarmStatePool {
             .len();
         if cur_len > ckpt.token_len {
             self.rollback_tail(session_id, cur_len - ckpt.token_len);
+        }
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            s.mrope_pos_delta = ckpt.mrope_pos_delta;
+            s.media_spans = ckpt.media_spans.clone();
         }
         self.truncate_mtp_kv(session_id, ckpt.mtp_seq_len);
         let rslot = self
@@ -1038,6 +1299,8 @@ impl SwarmStatePool {
         }
         debug_assert_eq!(cur, total_bytes);
         stream.synchronize()?;
+        encode_media_spans_trailer(s.mrope_pos_delta, &s.media_spans, &mut buf);
+        let written_bytes = buf.len();
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -1051,7 +1314,7 @@ impl SwarmStatePool {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(RadixKvError::Io(e));
         }
-        Ok(total_bytes)
+        Ok(written_bytes)
     }
 
     /// Restore a session from an NVMe `.airs` snapshot into `session_id`, allocating fresh KV/MTP pages
@@ -1151,12 +1414,14 @@ impl SwarmStatePool {
                 )
             })
             .ok_or_else(|| RadixKvError::InvalidSnapshot("size overflow".into()))?;
-        if buf.len() != expected_len {
+        if buf.len() < expected_len {
             return Err(RadixKvError::InvalidSnapshot(format!(
-                "byte length mismatch: expected {expected_len}, got {}",
+                "byte length mismatch: expected at least {expected_len}, got {}",
                 buf.len()
             )));
         }
+        let (restored_mrope_delta, restored_media_spans) =
+            decode_media_spans_trailer(&buf[expected_len..])?;
 
         if let Some(old) = self.sessions.remove(session_id) {
             for p in old.kv_pages {
@@ -1317,8 +1582,77 @@ impl SwarmStatePool {
                 mtp_kv_pages,
                 mtp_seq_len,
                 recr_slot,
+                mrope_pos_delta: restored_mrope_delta,
+                media_spans: restored_media_spans,
             },
         );
         Ok(restored_len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen_mrope_3d_positions_and_airs_trailer_roundtrip() {
+        // Span 0: 3x2 grid (6 tokens) at token_start=3 -> max(3,2)=3, mrope_delta = 3 - 6 = -3
+        let sp0 = MediaSpanMeta {
+            token_start: 3,
+            token_len: 6,
+            llm_h: 2,
+            llm_w: 3,
+            content_sha256: [0xAA; 32],
+        };
+        assert_eq!(sp0.mrope_delta(), -3);
+
+        // 1. Pre-image chunk [0..3) -> pure 1D [0, 1, 2]
+        let (is_3d_pre, pos_pre) = compute_qwen_mrope_positions(0, 3, &[sp0.clone()]);
+        assert!(!is_3d_pre);
+        assert_eq!(pos_pre, vec![0, 1, 2]);
+
+        // 2. Chunk [2..11) straddling text[2] + image[3..9) + text[9..11)
+        let (is_3d_mid, pos_mid) = compute_qwen_mrope_positions(2, 9, &[sp0.clone()]);
+        assert!(is_3d_mid);
+        let nt = 9;
+        let t_ax = &pos_mid[0..nt];
+        let h_ax = &pos_mid[nt..2 * nt];
+        let w_ax = &pos_mid[2 * nt..3 * nt];
+        // abs=2 (text before image): (2, 2, 2)
+        assert_eq!([t_ax[0], h_ax[0], w_ax[0]], [2, 2, 2]);
+        // abs=3..9 (2 rows x 3 cols anchored at img_base=3)
+        assert_eq!([t_ax[1], h_ax[1], w_ax[1]], [3, 3, 3]); // r=0, c=0
+        assert_eq!([t_ax[3], h_ax[3], w_ax[3]], [3, 3, 5]); // r=0, c=2
+        assert_eq!([t_ax[4], h_ax[4], w_ax[4]], [3, 4, 3]); // r=1, c=0
+        assert_eq!([t_ax[6], h_ax[6], w_ax[6]], [3, 4, 5]); // r=1, c=2
+        // abs=9, 10 (text after image): abs + delta(-3) = 6, 7!
+        assert_eq!([t_ax[7], h_ax[7], w_ax[7]], [6, 6, 6]);
+        assert_eq!([t_ax[8], h_ax[8], w_ax[8]], [7, 7, 7]);
+
+        // 3. Pure post-image decode token at abs=11 -> 1D [8]
+        let (is_3d_post, pos_post) = compute_qwen_mrope_positions(11, 1, &[sp0.clone()]);
+        assert!(!is_3d_post);
+        assert_eq!(pos_post, vec![8]);
+
+        // 4. AIRSMM01 trailer roundtrip & legacy empty tail backward compatibility
+        assert_eq!(decode_media_spans_trailer(&[]).unwrap(), (0, Vec::new()));
+        let mut trailer = Vec::new();
+        encode_media_spans_trailer(-3, &[sp0.clone()], &mut trailer);
+        assert!(!trailer.is_empty());
+        let (dec_delta, dec_spans) = decode_media_spans_trailer(&trailer).expect("decode trailer");
+        assert_eq!(dec_delta, -3);
+        assert_eq!(dec_spans, vec![sp0.clone()]);
+
+        // 5. Radix hash mixing: no-op on empty spans, distinct on different content_sha256
+        let base_h = 0x1234_5678_9abc_def0u64;
+        assert_eq!(mix_media_spans_into_hash(base_h, 0, 128, &[]), base_h);
+        let sp_alt = MediaSpanMeta {
+            content_sha256: [0xBB; 32],
+            ..sp0.clone()
+        };
+        let h0 = mix_media_spans_into_hash(base_h, 0, 128, &[sp0]);
+        let h1 = mix_media_spans_into_hash(base_h, 0, 128, &[sp_alt]);
+        assert_ne!(h0, base_h);
+        assert_ne!(h0, h1);
     }
 }

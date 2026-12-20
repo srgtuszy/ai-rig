@@ -33,6 +33,7 @@ fn resolve_rocm_root() -> PathBuf {
 
 fn main() {
     println!("cargo:rerun-if-changed=kernels/gfx1201_ops.hip");
+    println!("cargo:rerun-if-changed=kernels/gfx1201_vision.hiph");
     println!("cargo:rerun-if-changed=kernels/quant_tables.cuh");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=AIRIG_HIP_ARCH");

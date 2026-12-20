@@ -1009,3 +1009,42 @@ fn test_dsv41_effort_budget_mapping() {
         assert_eq!(opts.reasoning_budget, expected, "effort={effort}");
     }
 }
+
+#[test]
+fn test_multimodal_vision_span_formatting_and_digest_separation() {
+    let q_msg_a = json!({
+        "role": "user",
+        "content": [
+            {"type": "airig_vision_span", "placeholder": "<|vision_start|><|image_pad|><|image_pad|><|vision_end|>", "sha256": "1111"},
+            {"type": "text", "text": "Read this chart"}
+        ]
+    });
+    let q_msg_b = json!({
+        "role": "user",
+        "content": [
+            {"type": "airig_vision_span", "placeholder": "<|vision_start|><|image_pad|><|image_pad|><|vision_end|>", "sha256": "2222"},
+            {"type": "text", "text": "Read this chart"}
+        ]
+    });
+    // Two distinct images with identical placeholder length MUST produce distinct canonical digests!
+    assert_ne!(
+        canonical_message_digest(&q_msg_a),
+        canonical_message_digest(&q_msg_b)
+    );
+
+    let q_prompt = format_qwen4_prompt(&[q_msg_a], &Default::default(), true);
+    assert!(
+        q_prompt.contains("<|vision_start|><|image_pad|><|image_pad|><|vision_end|>Read this chart")
+    );
+
+    let d_msg = json!({
+        "role": "user",
+        "content": [
+            {"type": "airig_vision_span", "placeholder": "<｜deepseek_image｜><｜deepseek_image｜><｜deepseek_image｜>", "sha256": "aaaa"},
+            {"type": "text", "text": "Summarize slide 1"}
+        ]
+    });
+    let d_prompt = format_dsv41_prompt(&[d_msg], &Dsv41PromptOptions::default(), true);
+    assert!(d_prompt.contains("<｜deepseek_image｜><｜deepseek_image｜><｜deepseek_image｜>"));
+    assert!(d_prompt.contains("Summarize slide 1"));
+}

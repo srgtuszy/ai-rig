@@ -155,6 +155,13 @@ impl MetaValue {
             _ => None,
         }
     }
+
+    pub fn as_bool_vec(&self) -> Option<Vec<bool>> {
+        match self {
+            Self::Array(arr) => arr.iter().map(|m| m.as_bool()).collect(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -718,4 +725,100 @@ pub fn discover_mtp_path() -> Option<std::path::PathBuf> {
     }
     let mtp_dir = resolve_data_home().join("mtp");
     collect_gguf_files(&mtp_dir, false).into_iter().next()
+}
+
+/// Discover a matching multimodal vision `mmproj*.gguf` sidecar for `model_shards` whose
+/// `clip.vision.projection_dim` equals `expected_projection_dim`.
+///
+/// Honors `AIRIG_MMPROJ_PATH`:
+/// - `"none" | "off" | "0" | "false"` disables automatic `mmproj` discovery.
+/// - A valid file path returns that `mmproj` directly.
+/// Otherwise scans `model_shards[0]`'s directory, its parent directory, and `${AIRIG_DATA_DIR}/models/`.
+pub fn discover_mmproj_for_shards(
+    model_shards: &[std::path::PathBuf],
+    expected_projection_dim: usize,
+) -> Option<std::path::PathBuf> {
+    if let Ok(raw) = std::env::var("AIRIG_MMPROJ_PATH") {
+        let trimmed = raw.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "none" | "off" | "0" | "false"
+        ) {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            return if p.is_file() { Some(p) } else { None };
+        }
+    }
+
+    let mut search_dirs: Vec<std::path::PathBuf> = Vec::with_capacity(4);
+    if let Some(first) = model_shards.first()
+        && let Some(parent) = first.parent()
+    {
+        search_dirs.push(parent.to_path_buf());
+        if let Some(grand) = parent.parent() {
+            search_dirs.push(grand.to_path_buf());
+        }
+    }
+    let default_models = resolve_data_home().join("models");
+    if !search_dirs.iter().any(|d| d == &default_models) {
+        search_dirs.push(default_models);
+    }
+
+    for dir in search_dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut candidates: Vec<std::path::PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().starts_with("mmproj"))
+            })
+            .collect();
+        // Prefer BF16 over F16/quantized when multiple mmproj files sit in the same directory.
+        candidates.sort_by(|a, b| {
+            let a_bf16 = a
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("bf16"));
+            let b_bf16 = b
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("bf16"));
+            b_bf16.cmp(&a_bf16).then_with(|| a.cmp(b))
+        });
+
+        for cand in candidates {
+            let Ok(gf) = GgufFile::open(&cand) else {
+                continue;
+            };
+            let is_clip = gf
+                .metadata
+                .get("general.architecture")
+                .and_then(|v| v.as_str())
+                == Some("clip");
+            let has_vis = gf
+                .metadata
+                .get("clip.has_vision_encoder")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let proj_dim = gf
+                .metadata
+                .get("clip.vision.projection_dim")
+                .and_then(|v| v.as_u32())
+                .unwrap_or(0) as usize;
+            if is_clip && has_vis && proj_dim == expected_projection_dim {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }

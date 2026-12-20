@@ -28,6 +28,8 @@ export interface AiRigTelemetry {
 	mtpEnabled?: boolean;
 	mtpAcceptRate?: number;
 	qsaEnabled?: boolean;
+	visionEnabled?: boolean;
+	mmprojName?: string;
 	kvPagesUsed: number;
 	kvPagesTotal: number;
 	activeSessions: number;
@@ -190,6 +192,7 @@ export async function pollAiRigTelemetry(options?: {
 	const gpu = status?.gpu ?? {};
 	const moe = status?.moe ?? {};
 	const spec = status?.speculative ?? {};
+	const vis = status?.vision ?? {};
 	const availableModels: AiRigRegisteredModel[] | undefined = Array.isArray(status?.available_models)
 		? status.available_models
 				.filter((m: any) => m && typeof m.id === "string")
@@ -217,6 +220,8 @@ export async function pollAiRigTelemetry(options?: {
 		mtpEnabled: typeof spec?.mtp_enabled === "boolean" ? spec.mtp_enabled : undefined,
 		mtpAcceptRate: typeof spec?.accept_rate === "number" ? spec.accept_rate : undefined,
 		qsaEnabled: typeof gpu?.qsa_enabled === "boolean" ? gpu.qsa_enabled : undefined,
+		visionEnabled: typeof vis?.enabled === "boolean" ? vis.enabled : undefined,
+		mmprojName: typeof vis?.mmproj === "string" ? vis.mmproj : undefined,
 		kvPagesUsed: Number(sched?.kv_pages_used ?? 0) || 0,
 		kvPagesTotal: Number(sched?.kv_pages_total ?? 0) || 0,
 		activeSessions: Number(sched?.active_sessions ?? 0) || 0,

@@ -2,10 +2,11 @@ use crate::common::{
     GpuTensor, HybridTensor, ModelError, QsaIndexerWeights, ScreenedLmHead, run_hc_mix,
     run_hc_mix_opt, run_shared_expert,
 };
+use crate::vision::{EncodedImageEmbeddings, overwrite_chunk_media_spans};
 use airig_gguf::{GgufModelSet, Qwen4ExpHyperParams};
 use airig_grammar::{CompiledGrammar, VocabBytes};
 use airig_hip::{DeviceBuffer, HipKernels, HipStream, PinnedHostBuffer};
-use airig_scheduler::SwarmStatePool;
+use airig_scheduler::{MediaSpanMeta, SwarmStatePool, compute_qwen_mrope_positions};
 use std::path::Path;
 
 pub(crate) struct MtpKvWorkBufs<'a> {
@@ -119,7 +120,7 @@ impl MtpScratch {
         let q_full_dim = hp.n_head * hp.key_length * 2;
         let q_dim = hp.n_head * hp.key_length;
         let kv_dim = hp.n_head_kv * hp.key_length;
-        let meta_cap = 4 * 512 + 8 * max_kv_pages.max(64);
+        let meta_cap = 8 * 512 + 8 * max_kv_pages.max(64);
         let fce_kv_cols = hp.n_embd.max(2 * kv_dim);
         let idx_dim = hp.indexer_head_size.max(128);
         let n_idx_h = hp.indexer_n_head.max(4);
@@ -220,6 +221,7 @@ struct MtpKvWeights {
     nh_kv: usize,
     hd: usize,
     rope_dim: usize,
+    rope_sections: [usize; 3],
     rope_freq_base: f32,
     hnorm_full_width: bool,
     pre_fc_norm_embd: GpuTensor,
@@ -256,6 +258,8 @@ impl MtpKvWeights {
         k: &HipKernels,
         stream: &HipStream,
         q_full_ctx: Option<(&mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>, &mut DeviceBuffer<f32>)>,
+        media_spans: &[MediaSpanMeta],
+        active_prefill_spans: &[(usize, &EncodedImageEmbeddings)],
     ) -> Result<(*const i32, *const i32), ModelError> {
         let nt = tokens.len();
         assert!(nt > 0 && nt <= work.max_t);
@@ -268,8 +272,17 @@ impl MtpKvWeights {
             state_pool.page_size,
         );
 
+        let (mrope_is_3d, mrope_pos_opt) = if media_spans.is_empty() {
+            (false, None)
+        } else {
+            let (is_3d, v) = compute_qwen_mrope_positions(start_pos, nt, media_spans);
+            (is_3d, Some(v))
+        };
+        let extra_mrope = mrope_pos_opt.as_ref().map_or(0, Vec::len);
+
         let np = block_tbl.len();
-        let meta_total = if kv_only { 4 * nt } else { 4 * nt + np };
+        let tbl_end = if kv_only { 4 * nt } else { 4 * nt + np };
+        let meta_total = tbl_end + extra_mrope;
         let meta_cap = work.h_meta.as_slice().len();
         let meta_off = reserve_meta_offset(work.meta_cursor, meta_cap, meta_total, stream)?;
         {
@@ -281,7 +294,10 @@ impl MtpKvWeights {
             hm[2 * nt..3 * nt].copy_from_slice(pids);
             hm[3 * nt..4 * nt].copy_from_slice(poffs);
             if !kv_only {
-                hm[4 * nt..meta_total].copy_from_slice(block_tbl);
+                hm[4 * nt..tbl_end].copy_from_slice(block_tbl);
+            }
+            if let Some(ref mp) = mrope_pos_opt {
+                hm[tbl_end..meta_total].copy_from_slice(mp);
             }
         }
         work.d_meta.copy_chunk_from_host(
@@ -294,16 +310,25 @@ impl MtpKvWeights {
         let d_pids = unsafe { d_tok.add(2 * nt) };
         let d_poffs = unsafe { d_tok.add(3 * nt) };
         let d_tbl = unsafe { d_tok.add(4 * nt) };
+        let d_mrope_pos = if extra_mrope > 0 {
+            unsafe { d_tok.add(tbl_end) }
+        } else {
+            d_pos
+        };
         let qsa_slice = [(0usize, nt, start_pos, qsa_tail_ptr)];
         let qsa_arg = (!qsa_tail_ptr.is_null()).then_some(qsa_slice.as_slice());
+        let media_overwrites =
+            (!active_prefill_spans.is_empty()).then_some((start_pos, active_prefill_spans));
         self.forward_kv_stage_with_ptrs(
             work,
             nt,
             d_tok,
-            d_pos,
+            d_mrope_pos,
+            mrope_is_3d,
             d_pids,
             d_poffs,
             qsa_arg,
+            media_overwrites,
             target_tok_embd,
             state_pool,
             k,
@@ -319,10 +344,12 @@ impl MtpKvWeights {
         work: &mut MtpKvWorkBufs<'_>,
         nt: usize,
         d_tok: *const i32,
-        d_pos: *const i32,
+        d_mrope_pos: *const i32,
+        mrope_is_3d: bool,
         d_pids: *const i32,
         d_poffs: *const i32,
         qsa_tails: Option<&[(usize, usize, usize, *mut f32)]>,
+        media_overwrites: Option<(usize, &[(usize, &EncodedImageEmbeddings)])>,
         target_tok_embd: &HybridTensor,
         state_pool: &mut SwarmStatePool,
         k: &HipKernels,
@@ -344,6 +371,18 @@ impl MtpKvWeights {
             target_tok_embd.qt,
             nt_i,
         )?;
+        if let Some((abs_start, spans)) = media_overwrites {
+            overwrite_chunk_media_spans(
+                k,
+                stream,
+                work.tok_emb.as_mut_ptr(),
+                work.xn_and_hnorm.as_mut_ptr() as *mut u16,
+                abs_start,
+                nt,
+                self.n_embd,
+                spans,
+            )?;
+        }
         k.rmsnorm_grouped(
             stream,
             work.tok_emb.as_ptr(),
@@ -493,33 +532,64 @@ impl MtpKvWeights {
             ),
             None => (0i32, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()),
         };
-        k.qkv_prep_rope_kv_fp8_strided(
-            stream,
-            qf_ptr,
-            k_ptr,
-            v_ptr,
-            self.q_norm.as_f32_ptr(),
-            self.k_norm.as_f32_ptr(),
-            d_pos,
-            d_pids,
-            d_poffs,
-            qt_ptr,
-            zg_ptr,
-            mtp_kv.k_pages.as_mut_ptr(),
-            mtp_kv.v_pages.as_mut_ptr(),
-            mtp_kv.k_scales.as_mut_ptr(),
-            mtp_kv.v_scales.as_mut_ptr(),
-            nh_launch,
-            self.nh_kv as i32,
-            self.hd as i32,
-            self.rope_dim as i32,
-            state_pool.page_size as i32,
-            self.rope_freq_base,
-            self.hp_eps,
-            nt_i,
-            kv_stride,
-            state_pool.num_pages as i32,
-        )?;
+        if mrope_is_3d {
+            k.qkv_prep_mrope3d_kv_fp8_strided(
+                stream,
+                qf_ptr,
+                k_ptr,
+                v_ptr,
+                self.q_norm.as_f32_ptr(),
+                self.k_norm.as_f32_ptr(),
+                d_mrope_pos,
+                d_pids,
+                d_poffs,
+                qt_ptr,
+                zg_ptr,
+                mtp_kv.k_pages.as_mut_ptr(),
+                mtp_kv.v_pages.as_mut_ptr(),
+                mtp_kv.k_scales.as_mut_ptr(),
+                mtp_kv.v_scales.as_mut_ptr(),
+                nh_launch,
+                self.nh_kv as i32,
+                self.hd as i32,
+                self.rope_dim as i32,
+                self.rope_sections,
+                state_pool.page_size as i32,
+                self.rope_freq_base,
+                self.hp_eps,
+                nt_i,
+                kv_stride,
+                state_pool.num_pages as i32,
+            )?;
+        } else {
+            k.qkv_prep_rope_kv_fp8_strided(
+                stream,
+                qf_ptr,
+                k_ptr,
+                v_ptr,
+                self.q_norm.as_f32_ptr(),
+                self.k_norm.as_f32_ptr(),
+                d_mrope_pos,
+                d_pids,
+                d_poffs,
+                qt_ptr,
+                zg_ptr,
+                mtp_kv.k_pages.as_mut_ptr(),
+                mtp_kv.v_pages.as_mut_ptr(),
+                mtp_kv.k_scales.as_mut_ptr(),
+                mtp_kv.v_scales.as_mut_ptr(),
+                nh_launch,
+                self.nh_kv as i32,
+                self.hd as i32,
+                self.rope_dim as i32,
+                state_pool.page_size as i32,
+                self.rope_freq_base,
+                self.hp_eps,
+                nt_i,
+                kv_stride,
+                state_pool.num_pages as i32,
+            )?;
+        }
         let num_pages_i = state_pool.num_pages as i32;
         if let (Some(qsa_w), Some(tails)) = (&self.qsa, qsa_tails)
             && mtp_kv.has_qsa
@@ -1098,6 +1168,11 @@ impl MtpDraftEngine {
                 nh_kv: hp.n_head_kv,
                 hd: hp.key_length,
                 rope_dim: hp.rope_dim_count,
+                rope_sections: [
+                    hp.rope_sections[0],
+                    hp.rope_sections[1],
+                    hp.rope_sections[2],
+                ],
                 rope_freq_base: hp.rope_freq_base,
                 hnorm_full_width,
                 pre_fc_norm_embd,
@@ -1167,6 +1242,8 @@ impl MtpDraftEngine {
         k: &HipKernels,
         stream: &HipStream,
         kv_only: bool,
+        media_spans: &[MediaSpanMeta],
+        active_prefill_spans: &[(usize, &EncodedImageEmbeddings)],
     ) -> Result<(), ModelError> {
         let nt = tokens.len();
         assert!(nt > 0 && nt <= self.max_t);
@@ -1226,6 +1303,8 @@ impl MtpDraftEngine {
                 k,
                 stream,
                 q_full_ctx,
+                media_spans,
+                active_prefill_spans,
             )?
         };
         if kv_only {
@@ -1623,12 +1702,18 @@ impl MtpDraftEngine {
         k: &HipKernels,
         stream: &HipStream,
         mut large_scratch: Option<MtpKvWorkBufs<'_>>,
+        active_prefill_spans: &[(usize, &EncodedImageEmbeddings)],
     ) -> Result<(), ModelError> {
         let m = tokens.len();
         if m == 0 {
             return Ok(());
         }
         let hc_dim = self.hc * self.n_embd;
+        let sess_media_spans: Vec<MediaSpanMeta> = state_pool
+            .get_session(session_id)
+            .filter(|s| !s.media_spans.is_empty())
+            .map(|s| s.media_spans.clone())
+            .unwrap_or_default();
 
         if anchor_already_in_mtp_kv {
             state_pool.align_mtp_kv(session_id, start_pos + 1, stream)?;
@@ -1673,6 +1758,8 @@ impl MtpDraftEngine {
                         k,
                         stream,
                         true,
+                        &sess_media_spans,
+                        active_prefill_spans,
                     )?;
                     c0 += cnt;
                 }
@@ -1744,6 +1831,8 @@ impl MtpDraftEngine {
                     k,
                     stream,
                     None,
+                    &sess_media_spans,
+                    active_prefill_spans,
                 )?;
             } else {
                 self.scratch.res_hc.copy_slice_from_device(
@@ -1786,6 +1875,8 @@ impl MtpDraftEngine {
                     k,
                     stream,
                     true,
+                    &sess_media_spans,
+                    active_prefill_spans,
                 )?;
             }
 
@@ -1827,6 +1918,8 @@ impl MtpDraftEngine {
 
         let mut tokens: Vec<i32> = Vec::with_capacity(m);
         let mut positions: Vec<i32> = Vec::with_capacity(m);
+        let mut mrope_positions: Vec<i32> = Vec::with_capacity(m);
+        let mut any_mrope_delta = false;
         let mut pids_flat: Vec<i32> = Vec::with_capacity(m);
         let mut poffs_flat: Vec<i32> = Vec::with_capacity(m);
         let mut mtp_pages_vec: Vec<Vec<i32>> = Vec::with_capacity(m);
@@ -1849,6 +1942,10 @@ impl MtpDraftEngine {
             let s = state_pool.get_session(sid).unwrap();
             tokens.push(anchor_tok as i32);
             positions.push(s_pos as i32);
+            if s.mrope_pos_delta != 0 {
+                any_mrope_delta = true;
+            }
+            mrope_positions.push((s_pos as i32) + s.mrope_pos_delta);
             pids_flat.push(pids[0]);
             poffs_flat.push(poffs[0]);
             mtp_pages_vec.push(s.mtp_kv_pages.clone());
@@ -1872,6 +1969,10 @@ impl MtpDraftEngine {
         for pgs in &mtp_pages_vec {
             total_meta += pgs.len();
         }
+        let mrope_off = total_meta;
+        if any_mrope_delta {
+            total_meta += m;
+        }
         let meta_cap = self.scratch.h_meta.as_slice().len();
         let base_off = reserve_meta_offset(&mut self.scratch.meta_cursor, meta_cap, total_meta, stream)?;
         {
@@ -1886,6 +1987,9 @@ impl MtpDraftEngine {
                 hm[off..off + pgs.len()].copy_from_slice(pgs);
                 off += pgs.len();
             }
+            if any_mrope_delta {
+                hm[mrope_off..mrope_off + m].copy_from_slice(&mrope_positions);
+            }
         }
         self.scratch.d_meta.copy_chunk_from_host(
             base_off,
@@ -1897,6 +2001,11 @@ impl MtpDraftEngine {
         let d_pos = unsafe { d_meta_base.add(m) };
         let d_pids = unsafe { d_meta_base.add(2 * m) };
         let d_poffs = unsafe { d_meta_base.add(3 * m) };
+        let d_mrope_pos = if any_mrope_delta {
+            unsafe { d_meta_base.add(mrope_off) }
+        } else {
+            d_pos
+        };
 
         let qsa_batch_tails: Vec<(usize, usize, usize, *mut f32)> = if state_pool.mtp_kv_layer.has_qsa {
             (0..m)
@@ -1951,10 +2060,12 @@ impl MtpDraftEngine {
                 &mut work,
                 m,
                 d_tok,
-                d_pos,
+                d_mrope_pos,
+                false,
                 d_pids,
                 d_poffs,
                 (!qsa_batch_tails.is_empty()).then_some(qsa_batch_tails.as_slice()),
+                None,
                 target_tok_embd,
                 state_pool,
                 k,
@@ -2158,7 +2269,15 @@ impl MtpDraftEngine {
         let saved_grammar_state = grammar.as_deref().map(|g| g.state());
 
         state_pool.align_mtp_kv(session_id, pos0, stream)?;
-        let recr_slot = state_pool.get_session(session_id).unwrap().recr_slot;
+        let (recr_slot, sess_media_spans) = {
+            let s = state_pool.get_session(session_id).unwrap();
+            let spans = if s.media_spans.is_empty() {
+                Vec::new()
+            } else {
+                s.media_spans.clone()
+            };
+            (s.recr_slot, spans)
+        };
 
         let mut drafts = Vec::with_capacity(spec_k);
         let mut cur_tok = anchor_tok;
@@ -2209,6 +2328,8 @@ impl MtpDraftEngine {
                 k,
                 stream,
                 false,
+                &sess_media_spans,
+                &[],
             )?;
 
             if step == 0 && spec_k > 1 && state_pool.mtp_kv_layer.has_qsa {

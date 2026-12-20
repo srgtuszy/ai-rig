@@ -14,6 +14,10 @@ async fn main() {
         .ok()
         .is_some_and(|s| !s.trim().is_empty());
     let mut explicit_mtp = std::env::var("AIRIG_MTP_PATH").is_ok();
+    let mut explicit_mmproj = std::env::var("AIRIG_MMPROJ_PATH")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+        || std::env::var("AIRIG_DISABLE_VISION").ok().as_deref() == Some("1");
     let mut explicit_engram = std::env::var("AIRIG_ENGRAM_PATH").is_ok();
     let mut explicit_ranks = std::env::var("AIRIG_EXPERT_RANK_PATH")
         .ok()
@@ -96,6 +100,23 @@ async fn main() {
                 explicit_mtp = true;
                 i += 2;
             }
+            "--mmproj" if i + 1 < args.len() => {
+                let s = args[i + 1].trim();
+                if s.is_empty() {
+                    eng_cfg.mmproj_path = None;
+                } else {
+                    eng_cfg.mmproj_path = Some(PathBuf::from(s));
+                    eng_cfg.enable_vision = true;
+                }
+                explicit_mmproj = true;
+                i += 2;
+            }
+            "--no-mmproj" => {
+                eng_cfg.enable_vision = false;
+                eng_cfg.mmproj_path = None;
+                explicit_mmproj = true;
+                i += 1;
+            }
             "--engram" if i + 1 < args.len() => {
                 let s = args[i + 1].trim();
                 eng_cfg.engram_path = if s.is_empty() {
@@ -125,6 +146,8 @@ async fn main() {
                        --model <ID>                 Initial local model ID/alias from [[models]] in config\n\
                        --shard <PATH>               GGUF shard path (repeatable; overrides AIRIG_MODEL_SHARDS)\n\
                        --mtp <PATH>                 MTP/DSpark draft GGUF path (overrides AIRIG_MTP_PATH)\n\
+                       --mmproj <PATH>              Multimodal vision projector GGUF path (overrides AIRIG_MMPROJ_PATH)\n\
+                       --no-mmproj                  Disable multimodal vision projector discovery/loading\n\
                        --engram <PATH>              Engram GGUF table path (overrides AIRIG_ENGRAM_PATH)\n\
                        --expert-ranks <PATH>        Calibrated AREX expert rank table path\n\
                        --adapter <PATH>             Startup .airw weight pack adapter path\n\
@@ -175,6 +198,9 @@ async fn main() {
             if let Some(ref mut mp) = m.mtp_path {
                 *mp = resolve_rel(mp);
             }
+            if let Some(ref mut mmp) = m.mmproj_path {
+                *mmp = resolve_rel(mmp);
+            }
             if let Some(ref mut ep) = m.engram_path {
                 *ep = resolve_rel(ep);
             }
@@ -201,6 +227,8 @@ async fn main() {
             .cloned()
     {
         let cli_mtp = eng_cfg.mtp_path.clone();
+        let cli_mmproj = eng_cfg.mmproj_path.clone();
+        let cli_enable_vision = eng_cfg.enable_vision;
         let cli_engram = eng_cfg.engram_path.clone();
         let cli_ranks = eng_cfg.expert_rank_path.clone();
         let cli_kv = eng_cfg.kv_pages;
@@ -210,6 +238,10 @@ async fn main() {
         eng_cfg = airig_router::build_engine_config_for_model(&base_eng_cfg, &reg);
         if explicit_mtp {
             eng_cfg.mtp_path = cli_mtp;
+        }
+        if explicit_mmproj {
+            eng_cfg.mmproj_path = cli_mmproj;
+            eng_cfg.enable_vision = cli_enable_vision;
         }
         if explicit_engram {
             eng_cfg.engram_path = cli_engram;

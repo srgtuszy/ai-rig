@@ -12932,3 +12932,5 @@ extern "C" __global__ void batched_head_gemm_wmma_32x32(
         }
     }
 }
+
+#include "gfx1201_vision.hiph"

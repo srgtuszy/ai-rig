@@ -7,6 +7,10 @@ use crate::glm_chat::{
     GlmPromptOptions, GlmStreamParser, append_glm5_generation_prompt, extract_glm_options,
     format_glm5_fork_delta, format_glm5_prompt, format_glm5_tail_messages,
 };
+use crate::media_router::{
+    LocalFileStore, ingest_chat_messages, messages_need_media_ingest, parse_file_upload_request,
+    resolve_delta_or_full_media_spans,
+};
 use crate::qwen_chat::{
     ParsedDelta, ParsedFullOutput, QwenPromptOptions, QwenStreamParser,
     canonical_assistant_output_digest, canonical_message_digest, canonical_tools_digest,
@@ -15,11 +19,12 @@ use crate::qwen_chat::{
     format_qwen38_prompt, format_qwen38_tail_messages, is_rich_openai_request,
     render_message_text, tool_call_to_openai_json,
 };
-use airig_gguf::{ChatMessage, resolve_cache_home, resolve_data_home};
+use airig_gguf::{ChatMessage, MmprojHyperParams, resolve_cache_home, resolve_data_home};
 use airig_grammar::{CompiledGrammar, SchemaDfa};
+use airig_media::RgbImageU8;
 use airig_models::{
-    BatchPrefillReq, EngineBackend, EngineCheckpoint, EngineConfig, EngineStats, GenerationStats,
-    ModelError, SamplingParams, SwarmStepItem,
+    BatchPrefillReq, EncodedImageEmbeddings, EngineBackend, EngineCheckpoint, EngineConfig,
+    EngineStats, GenerationStats, ModelError, PromptMediaSpan, SamplingParams, SwarmStepItem,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,7 +35,7 @@ use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, broadcast, mpsc as tokio_mpsc, oneshot};
+use tokio::sync::{Mutex, Semaphore, broadcast, mpsc as tokio_mpsc, oneshot};
 
 const MAX_ACTIVE_SLOTS: usize = 4;
 const COALESCE_WINDOW: Duration = Duration::from_millis(5);
@@ -40,6 +45,8 @@ const SYSCACHE_PREFIX: &str = "__syscache_";
 const MAX_SYSCACHE_SLOTS: usize = 2;
 const DEFAULT_DISK_CACHE_MB: u64 = 16 * 1024;
 const HEADER_CAP_BYTES: usize = 256 * 1024;
+const DEFAULT_MAX_HTTP_BODY_MB: usize = 128;
+const MEDIA_INGEST_CONCURRENCY: usize = 2;
 
 struct DiskSessionCache {
     dir: PathBuf,
@@ -219,6 +226,7 @@ pub struct TelemetrySnapshot {
     pub active_decode_slots: usize,
     pub cpu_pinned_workers: usize,
     pub default_spec_k: usize,
+    pub vision_hp: Option<MmprojHyperParams>,
     pub quant: airig_trace::QuantIntegrityAttestation,
 }
 
@@ -245,6 +253,7 @@ impl TelemetrySnapshot {
             active_decode_slots,
             cpu_pinned_workers: eng.cpu_workers(),
             default_spec_k: eng.default_spec_k(),
+            vision_hp: eng.vision_hparams().cloned(),
             quant: eng.quant_attestation(),
         }
     }
@@ -256,6 +265,9 @@ pub fn build_engine_config_for_model(base: &EngineConfig, m: &LocalModelConfig) 
         cfg.model_shards = m.shards.iter().map(PathBuf::from).collect();
     }
     cfg.mtp_path = m.mtp_path.as_ref().map(PathBuf::from);
+    if m.mmproj_path.is_some() {
+        cfg.mmproj_path = m.mmproj_path.as_ref().map(PathBuf::from);
+    }
     cfg.engram_path = m.engram_path.as_ref().map(PathBuf::from);
     cfg.expert_rank_path = m.expert_rank_path.as_ref().map(PathBuf::from);
     if let Some(kv) = m.kv_pages {
@@ -366,6 +378,11 @@ fn rollback_or_release_aborted(
 }
 
 enum EngineCmd {
+    EncodeVisionImage {
+        image: Arc<RgbImageU8>,
+        cancel: Arc<AtomicBool>,
+        reply: oneshot::Sender<Result<Arc<EncodedImageEmbeddings>, String>>,
+    },
     Chat {
         session_id: String,
         parent_id: Option<String>,
@@ -375,6 +392,7 @@ enum EngineCmd {
         ephemeral: bool,
         is_stream: bool,
         prompt: PromptInput,
+        media_images: Vec<Arc<EncodedImageEmbeddings>>,
         thinking_budget: usize,
         spec_k_override: Option<usize>,
         sampling: SamplingParams,
@@ -405,6 +423,8 @@ pub struct RouterState {
     pub colab_breaker: Mutex<ColabCircuitBreaker>,
     pub metrics: RouterMetrics,
     pub session_counter: AtomicU64,
+    pub file_store: Arc<LocalFileStore>,
+    pub media_ingest_sem: Arc<Semaphore>,
     cmd_tx: mpsc::Sender<EngineCmd>,
     pub telemetry: Arc<RwLock<TelemetrySnapshot>>,
     pub trace_store: Arc<airig_trace::TrajectoryStore>,
@@ -876,6 +896,50 @@ fn sweep_idle_and_lru(
         eng.release_session(&v);
         last_used.remove(&v);
     }
+}
+
+fn encode_full_prompt_ids(
+    eng: &EngineBackend,
+    prompt: &PromptInput,
+    max_tokens: usize,
+) -> Vec<u32> {
+    let tok = eng.tokenizer();
+    let add_gen = max_tokens > 0;
+    let formatted = match prompt {
+        PromptInput::Legacy(messages) => {
+            if eng.is_deepseek41() {
+                airig_gguf::format_deepseek41_chat_prompt(messages, add_gen, true, 50)
+            } else if eng.is_glm5() {
+                let msgs_val: Vec<Value> = messages
+                    .iter()
+                    .map(|m| json!({"role": m.role, "content": m.content}))
+                    .collect();
+                format_glm5_prompt(&msgs_val, &GlmPromptOptions::default(), add_gen)
+            } else if eng.is_qwen4() {
+                let msgs_val: Vec<Value> = messages
+                    .iter()
+                    .map(|m| json!({"role": m.role, "content": m.content}))
+                    .collect();
+                let opts = QwenPromptOptions {
+                    reasoning_effort: "high".to_owned(),
+                    ..QwenPromptOptions::default()
+                };
+                format_qwen4_prompt(&msgs_val, &opts, add_gen)
+            } else {
+                tok.format_chat_prompt(messages, add_gen)
+            }
+        }
+        PromptInput::RichQwen { messages, opts } => {
+            if eng.is_qwen4() {
+                format_qwen4_prompt(messages, opts, add_gen)
+            } else {
+                format_qwen38_prompt(messages, opts, add_gen)
+            }
+        }
+        PromptInput::RichGlm { messages, opts } => format_glm5_prompt(messages, opts, add_gen),
+        PromptInput::RichDsv41 { messages, opts } => format_dsv41_prompt(messages, opts, add_gen),
+    };
+    tok.encode(&formatted, true)
 }
 
 fn build_prompt_ids_and_cache(
@@ -1450,6 +1514,7 @@ struct PendingChat {
     ephemeral: bool,
     is_stream: bool,
     prompt: PromptInput,
+    media_images: Vec<Arc<EncodedImageEmbeddings>>,
     thinking_budget: usize,
     spec_k_override: Option<usize>,
     sampling: SamplingParams,
@@ -1468,6 +1533,7 @@ struct PreparedChat {
     thinking_budget: usize,
     spec_k_override: Option<usize>,
     prompt_ids: Vec<u32>,
+    media_spans: Vec<PromptMediaSpan>,
     total_prompt_tokens: usize,
     cached_tokens: usize,
     actual_reset: bool,
@@ -1512,6 +1578,11 @@ fn detect_syscache_prefix(eng: &EngineBackend, full_ids: &[u32]) -> Option<(Stri
         cursor
     };
     if sys_len < 256 || sys_len >= full_ids.len() {
+        return None;
+    }
+    if let Some(vs) = tok.token_id("<|vision_start|>")
+        && full_ids[..sys_len].contains(&vs)
+    {
         return None;
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ eng.active_adapter_hash64();
@@ -1644,7 +1715,7 @@ fn admit_chat_batch(
             sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, 0, 0);
         }
 
-        let (mut prompt_ids, total_prompt_tokens, mut cached_tokens, mut actual_reset) =
+        let (mut prompt_ids, mut total_prompt_tokens, mut cached_tokens, mut actual_reset) =
             build_prompt_ids_and_cache(
                 eng,
                 transcript_tracker,
@@ -1654,6 +1725,35 @@ fn admit_chat_batch(
                 &c.prompt,
                 c.sampling.max_tokens,
             );
+        let mut media_spans: Vec<PromptMediaSpan> = Vec::new();
+        if !c.media_images.is_empty()
+            || (!actual_reset && !eng.session_media_spans(&c.session_id).is_empty())
+        {
+            let existing_spans = if actual_reset {
+                Vec::new()
+            } else {
+                eng.session_media_spans(&c.session_id).to_vec()
+            };
+            match resolve_delta_or_full_media_spans(
+                eng.tokenizer(),
+                eng.is_deepseek41(),
+                &existing_spans,
+                &c.media_images,
+                &mut prompt_ids,
+                &mut total_prompt_tokens,
+                &mut cached_tokens,
+                &mut actual_reset,
+                || encode_full_prompt_ids(eng, &c.prompt, c.sampling.max_tokens),
+            ) {
+                Ok(spans) => {
+                    media_spans = spans;
+                }
+                Err(err) => {
+                    let _ = c.event_tx.send(ChatStreamEvent::Error(err));
+                    continue;
+                }
+            }
+        }
         if actual_reset {
             transcript_tracker.remove(&c.session_id);
             if eng.session_tokens(&c.session_id).is_some() {
@@ -1717,6 +1817,10 @@ fn admit_chat_batch(
                         actual_reset = false;
                         cached_tokens = sys_len;
                         prompt_ids = prompt_ids[sys_len..].to_vec();
+                        for sp in &mut media_spans {
+                            sp.prompt_token_offset =
+                                sp.prompt_token_offset.saturating_sub(sys_len);
+                        }
                     }
                 }
                 if !restored_direct
@@ -1774,6 +1878,9 @@ fn admit_chat_batch(
                     actual_reset = false;
                     cached_tokens = sys_len;
                     prompt_ids = prompt_ids[sys_len..].to_vec();
+                    for sp in &mut media_spans {
+                        sp.prompt_token_offset = sp.prompt_token_offset.saturating_sub(sys_len);
+                    }
                 }
             }
         }
@@ -1942,6 +2049,7 @@ fn admit_chat_batch(
             thinking_budget: c.thinking_budget,
             spec_k_override: c.spec_k_override,
             prompt_ids,
+            media_spans,
             total_prompt_tokens,
             cached_tokens,
             actual_reset,
@@ -1975,7 +2083,9 @@ fn admit_chat_batch(
     );
 
     let total_nt: usize = prepared.iter().map(|p| p.prompt_ids.len()).sum();
-    let use_batched = prepared.len() > 1 && total_nt <= eng.max_chunk_tokens();
+    let use_batched = prepared.len() > 1
+        && total_nt <= eng.max_chunk_tokens()
+        && prepared.iter().all(|p| p.media_spans.is_empty());
     let mut prefilled: Vec<(PreparedChat, u32, f64)> = Vec::with_capacity(prepared.len());
 
     if use_batched {
@@ -2039,9 +2149,10 @@ fn admit_chat_batch(
                 continue;
             }
             let prev_col = airig_trace::swap_active_collector(p.traj.take());
-            let pf_res = eng.prefill_session_cancellable(
+            let pf_res = eng.prefill_session_multimodal_cancellable(
                 &p.session_id,
                 &p.prompt_ids,
+                &p.media_spans,
                 p.actual_reset,
                 &p.sampling,
                 p.grammar.as_mut(),
@@ -2300,9 +2411,37 @@ fn engine_worker_loop(
         let mut deferred = VecDeque::new();
         let mut chat_batch: Vec<PendingChat> = Vec::new();
         let mut swap_barrier = false;
+        let mut encoded_vision_this_tick = false;
 
         while let Some(cmd) = pending.pop_front() {
             match cmd {
+                EngineCmd::EncodeVisionImage {
+                    image,
+                    cancel,
+                    reply,
+                } => {
+                    if cancel.load(Ordering::Acquire) {
+                        let _ = reply.send(Err("vision encode cancelled".into()));
+                        continue;
+                    }
+                    if swap_barrier || (!active_slots.is_empty() && encoded_vision_this_tick) {
+                        deferred.push_back(EngineCmd::EncodeVisionImage {
+                            image,
+                            cancel,
+                            reply,
+                        });
+                        continue;
+                    }
+                    let Some(ref mut eng) = eng_opt else {
+                        let _ = reply.send(Err("no model loaded on GPU".into()));
+                        continue;
+                    };
+                    trace_store.mark_request_activity();
+                    let res = eng.encode_vision_image(&image).map_err(|e| e.to_string());
+                    encoded_vision_this_tick = true;
+                    state_mutated = true;
+                    let _ = reply.send(res);
+                }
                 EngineCmd::SwapModel {
                     model_id,
                     engine_cfg,
@@ -2535,6 +2674,7 @@ fn engine_worker_loop(
                     ephemeral,
                     is_stream,
                     prompt,
+                    media_images,
                     thinking_budget,
                     spec_k_override,
                     sampling,
@@ -2555,6 +2695,7 @@ fn engine_worker_loop(
                             ephemeral,
                             is_stream,
                             prompt,
+                            media_images,
                             thinking_budget,
                             spec_k_override,
                             sampling,
@@ -2581,6 +2722,7 @@ fn engine_worker_loop(
                             ephemeral,
                             is_stream,
                             prompt,
+                            media_images,
                             thinking_budget,
                             spec_k_override,
                             sampling,
@@ -2645,6 +2787,7 @@ fn engine_worker_loop(
                             ephemeral,
                             is_stream,
                             prompt,
+                            media_images,
                             thinking_budget,
                             spec_k_override,
                             sampling,
@@ -2662,6 +2805,7 @@ fn engine_worker_loop(
                         ephemeral,
                         is_stream,
                         prompt,
+                        media_images,
                         thinking_budget,
                         spec_k_override,
                         sampling,
@@ -3054,6 +3198,8 @@ pub async fn serve_with_base_config(
         colab_breaker: Mutex::new(colab),
         metrics: RouterMetrics::default(),
         session_counter: AtomicU64::new(1),
+        file_store: Arc::new(LocalFileStore::from_env()),
+        media_ingest_sem: Arc::new(Semaphore::new(MEDIA_INGEST_CONCURRENCY)),
         cmd_tx,
         telemetry,
         trace_store,
@@ -3097,6 +3243,8 @@ pub async fn start_background(
         colab_breaker: Mutex::new(colab),
         metrics: RouterMetrics::default(),
         session_counter: AtomicU64::new(1),
+        file_store: Arc::new(LocalFileStore::from_env()),
+        media_ingest_sem: Arc::new(Semaphore::new(MEDIA_INGEST_CONCURRENCY)),
         cmd_tx,
         telemetry,
         trace_store,
@@ -3120,16 +3268,30 @@ pub async fn start_background(
     Ok((RouterHandle { local_addr, state }, join))
 }
 
-async fn read_http_request(
-    stream: &mut TcpStream,
-) -> std::io::Result<Option<(String, String, HashMap<String, String>, Vec<u8>)>> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
+enum HttpReadResult {
+    Request((String, String, HashMap<String, String>, Vec<u8>)),
+    PayloadTooLarge(usize),
+    Eof,
+}
+
+fn max_http_body_bytes() -> usize {
+    std::env::var("AIRIG_MAX_BODY_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&mb| mb > 0)
+        .unwrap_or(DEFAULT_MAX_HTTP_BODY_MB)
+        .saturating_mul(1024 * 1024)
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<HttpReadResult> {
+    let max_body = max_http_body_bytes();
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = vec![0u8; 64 * 1024];
     let header_end;
     loop {
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            return Ok(None);
+            return Ok(HttpReadResult::Eof);
         }
         buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -3137,7 +3299,7 @@ async fn read_http_request(
             break;
         }
         if buf.len() > HEADER_CAP_BYTES {
-            return Ok(None);
+            return Ok(HttpReadResult::Eof);
         }
     }
 
@@ -3145,19 +3307,14 @@ async fn read_http_request(
     let mut lines = head_str.lines();
     let req_line = match lines.next() {
         Some(l) => l,
-        None => return Ok(None),
+        None => return Ok(HttpReadResult::Eof),
     };
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_owned();
-    let path = parts
-        .next()
-        .unwrap_or("")
-        .split('?')
-        .next()
-        .unwrap_or("")
-        .to_owned();
+    let path = parts.next().unwrap_or("").to_owned();
 
     let mut content_len = 0usize;
+    let mut is_chunked = false;
     let mut headers = HashMap::new();
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
@@ -3165,12 +3322,68 @@ async fn read_http_request(
             let val = v.trim().to_owned();
             if key == "content-length" {
                 content_len = val.parse().unwrap_or(0);
+            } else if key == "transfer-encoding"
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
             }
             headers.insert(key, val);
         }
     }
 
+    if !is_chunked && content_len > max_body {
+        return Ok(HttpReadResult::PayloadTooLarge(max_body));
+    }
+
+    if is_chunked {
+        let mut raw = buf[header_end..].to_vec();
+        let mut body = Vec::new();
+        let mut cursor = 0usize;
+        loop {
+            let line_end = loop {
+                if let Some(rel) = raw[cursor..].windows(2).position(|w| w == b"\r\n") {
+                    break cursor + rel;
+                }
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    return Ok(HttpReadResult::Request((method, path, headers, body)));
+                }
+                raw.extend_from_slice(&tmp[..n]);
+            };
+            let size_line = String::from_utf8_lossy(&raw[cursor..line_end]);
+            let hex_part = size_line.split(';').next().unwrap_or("").trim();
+            let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+                return Ok(HttpReadResult::Eof);
+            };
+            cursor = line_end + 2;
+            if chunk_len == 0 {
+                break;
+            }
+            if body.len().saturating_add(chunk_len) > max_body {
+                return Ok(HttpReadResult::PayloadTooLarge(max_body));
+            }
+            while raw.len() < cursor + chunk_len + 2 {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+            }
+            let avail = raw.len().saturating_sub(cursor).min(chunk_len);
+            body.extend_from_slice(&raw[cursor..cursor + avail]);
+            cursor = (cursor + chunk_len + 2).min(raw.len());
+            if cursor > 256 * 1024 {
+                raw.drain(..cursor);
+                cursor = 0;
+            }
+        }
+        return Ok(HttpReadResult::Request((method, path, headers, body)));
+    }
+
     let mut body = buf[header_end..].to_vec();
+    if content_len > body.len() {
+        body.reserve(content_len - body.len());
+    }
     while body.len() < content_len {
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
@@ -3179,7 +3392,7 @@ async fn read_http_request(
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_len);
-    Ok(Some((method, path, headers, body)))
+    Ok(HttpReadResult::Request((method, path, headers, body)))
 }
 
 async fn write_http_response<W: AsyncWrite + Unpin>(
@@ -3189,7 +3402,7 @@ async fn write_http_response<W: AsyncWrite + Unpin>(
     body: &[u8],
 ) -> std::io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Airig-Trace-Tag\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Airig-Trace-Tag, X-File-Name, X-File-Purpose\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -3209,8 +3422,24 @@ fn parse_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io::Result<()> {
-    let Some((method, path, headers, body)) = read_http_request(&mut stream).await? else {
-        return Ok(());
+    let (method, path, headers, body) = match read_http_request(&mut stream).await? {
+        HttpReadResult::Request(r) => r,
+        HttpReadResult::PayloadTooLarge(max_b) => {
+            let msg = json!({
+                "error": format!(
+                    "request payload exceeds maximum body limit ({} MiB; set AIRIG_MAX_BODY_MB to increase)",
+                    max_b / (1024 * 1024)
+                )
+            });
+            return write_http_response(
+                &mut stream,
+                "413 Payload Too Large",
+                "application/json",
+                msg.to_string().as_bytes(),
+            )
+            .await;
+        }
+        HttpReadResult::Eof => return Ok(()),
     };
     if method == "OPTIONS" {
         return write_http_response(&mut stream, "204 No Content", "text/plain", b"").await;
@@ -3275,6 +3504,13 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
                     "drafts_proposed": est.drafts_proposed,
                     "drafts_accepted": est.drafts_accepted,
                     "accept_rate": est.draft_accept_rate,
+                },
+                "vision": {
+                    "enabled": est.vision_enabled,
+                    "mmproj": est.mmproj_name,
+                    "projector_type": snap.vision_hp.as_ref().map(|h| format!("{:?}", h.projector_type)),
+                    "cache_hits": est.vision_cache_hits,
+                    "cache_misses": est.vision_cache_misses,
                 },
                 "scheduler": {
                     "kv_pages_used": snap.kv_pages_used,
@@ -3748,6 +3984,98 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
                 .await?;
             }
         }
+        ("POST", "/v1/files") => {
+            let store = Arc::clone(&state.file_store);
+            let res = tokio::task::spawn_blocking(move || {
+                let (bytes, fname, purpose, mime) = parse_file_upload_request(&headers, &body)?;
+                store.store_bytes(&bytes, fname.as_deref(), purpose.as_deref(), mime.as_deref())
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            match res {
+                Ok(meta) => {
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        serde_json::to_string(&meta).unwrap().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": err}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("GET", "/v1/files") => {
+            let list = state.file_store.list_files();
+            let resp = json!({
+                "object": "list",
+                "data": list,
+            });
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                resp.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", p) if p.starts_with("/v1/files/") => {
+            let fid = &p["/v1/files/".len()..];
+            if let Some(meta) = state.file_store.get_meta(fid) {
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    serde_json::to_string(&meta).unwrap().as_bytes(),
+                )
+                .await?;
+            } else {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    json!({"error": format!("file '{fid}' not found")})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .await?;
+            }
+        }
+        ("DELETE", p) if p.starts_with("/v1/files/") => {
+            let fid = &p["/v1/files/".len()..];
+            if let Some(deleted_id) = state.file_store.delete_file(fid) {
+                let resp = json!({
+                    "id": deleted_id,
+                    "object": "file",
+                    "deleted": true,
+                });
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    resp.to_string().as_bytes(),
+                )
+                .await?;
+            } else {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    json!({"error": format!("file '{fid}' not found")})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .await?;
+            }
+        }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(&mut stream, state, &headers, &body).await?
         }
@@ -3879,6 +4207,55 @@ impl ActiveStreamParser {
     }
 }
 
+async fn ingest_and_encode_request_media(
+    state: &Arc<RouterState>,
+    snap: &TelemetrySnapshot,
+    raw_msgs: Vec<Value>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(Vec<Value>, Vec<Arc<EncodedImageEmbeddings>>), String> {
+    if !messages_need_media_ingest(&raw_msgs) {
+        return Ok((raw_msgs, Vec::new()));
+    }
+    let _permit = state
+        .media_ingest_sem
+        .acquire()
+        .await
+        .map_err(|_| "media ingest semaphore closed".to_owned())?;
+    let store = Arc::clone(&state.file_store);
+    let vision_hp = snap.vision_hp.clone();
+    let is_dsv41 = snap.is_deepseek41;
+    let (norm_msgs, pending_imgs) = tokio::task::spawn_blocking(move || {
+        ingest_chat_messages(&raw_msgs, &store, vision_hp.as_ref(), is_dsv41)
+    })
+    .await
+    .map_err(|e| format!("media ingestion task failed: {e}"))??;
+    drop(_permit);
+
+    if pending_imgs.is_empty() {
+        return Ok((norm_msgs, Vec::new()));
+    }
+    let mut encoded = Vec::with_capacity(pending_imgs.len());
+    for img in pending_imgs {
+        if cancel.load(Ordering::Acquire) {
+            return Err("request cancelled during vision encoding".into());
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        state
+            .cmd_tx
+            .send(EngineCmd::EncodeVisionImage {
+                image: img,
+                cancel: Arc::clone(cancel),
+                reply: reply_tx,
+            })
+            .map_err(|_| "engine worker stopped".to_owned())?;
+        let enc = reply_rx
+            .await
+            .map_err(|_| "engine worker dropped vision encode".to_owned())??;
+        encoded.push(enc);
+    }
+    Ok((norm_msgs, encoded))
+}
+
 async fn handle_chat_completions(
     stream: &mut TcpStream,
     state: Arc<RouterState>,
@@ -3956,11 +4333,26 @@ async fn handle_chat_completions(
         }
     };
 
-    let msgs_val = req
+    let raw_msgs_val = req
         .get("messages")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+    let (msgs_val, media_images) =
+        match ingest_and_encode_request_media(&state, &snap, raw_msgs_val, &cancel).await {
+            Ok(res) => res,
+            Err(err) => {
+                return write_http_response(
+                    stream,
+                    "400 Bad Request",
+                    "application/json",
+                    json!({"error": err}).to_string().as_bytes(),
+                )
+                .await;
+            }
+        };
 
     let parser_kind = if is_glm5 {
         StreamParserKind::Glm
@@ -4181,8 +4573,6 @@ async fn handle_chat_completions(
         .to_owned();
 
     let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     if state
         .cmd_tx
         .send(EngineCmd::Chat {
@@ -4194,6 +4584,7 @@ async fn handle_chat_completions(
             ephemeral,
             is_stream,
             prompt,
+            media_images,
             thinking_budget,
             spec_k_override,
             sampling,
@@ -4550,25 +4941,16 @@ async fn handle_anthropic_messages(
         }
     };
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-    let mut messages = Vec::new();
-    if let Some(sys) = req.get("system").and_then(|v| v.as_str()) {
-        messages.push(ChatMessage {
-            role: "system".into(),
-            content: sys.to_owned(),
-        });
+    let mut raw_msgs = Vec::new();
+    if let Some(sys) = req.get("system") {
+        if let Some(s) = sys.as_str() {
+            raw_msgs.push(json!({"role": "system", "content": s}));
+        } else if sys.is_array() {
+            raw_msgs.push(json!({"role": "system", "content": sys}));
+        }
     }
     if let Some(arr) = req.get("messages").and_then(|v| v.as_array()) {
-        for m in arr {
-            let content = if let Some(s) = m.get("content").and_then(|v| v.as_str()) {
-                s.to_owned()
-            } else {
-                m["content"].to_string()
-            };
-            messages.push(ChatMessage {
-                role: m["role"].as_str().unwrap_or("user").to_owned(),
-                content,
-            });
-        }
+        raw_msgs.extend(arr.iter().cloned());
     }
     let sampling = SamplingParams {
         max_tokens: req.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(512) as usize,
@@ -4592,6 +4974,30 @@ async fn handle_anthropic_messages(
             .await;
         }
     };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+    let (norm_msgs, media_images) =
+        match ingest_and_encode_request_media(&state, &snap, raw_msgs, &cancel).await {
+            Ok(res) => res,
+            Err(err) => {
+                return write_http_response(
+                    stream,
+                    "400 Bad Request",
+                    "application/json",
+                    json!({"error": {"type": "invalid_request_error", "message": err}})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .await;
+            }
+        };
+    let messages: Vec<ChatMessage> = norm_msgs
+        .iter()
+        .map(|m| ChatMessage {
+            role: m["role"].as_str().unwrap_or("user").to_owned(),
+            content: render_message_text(m.get("content").unwrap_or(&Value::Null)),
+        })
+        .collect();
     let model = match raw_model_opt {
         Some(m) if !is_generic_model_alias(m) => m.to_owned(),
         _ => snap.loaded_model.clone(),
@@ -4607,8 +5013,6 @@ async fn handle_anthropic_messages(
         .map(|s| s.to_owned())
         .or_else(|| model.split_once('+').map(|(_, a)| a.to_owned()));
     let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     if state
         .cmd_tx
         .send(EngineCmd::Chat {
@@ -4620,6 +5024,7 @@ async fn handle_anthropic_messages(
             ephemeral: true,
             is_stream: false,
             prompt: PromptInput::Legacy(messages),
+            media_images,
             thinking_budget: 0,
             spec_k_override: None,
             sampling,

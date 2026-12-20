@@ -265,6 +265,15 @@ pub struct HipKernels {
     pub batched_head_gemm_quant_mt8_f32: HipFunction,
     pub batched_head_gemm_quant_mt16_f32: HipFunction,
     pub batched_head_gemm_wmma_32x32: HipFunction,
+    pub vision_patch_linear_f32: HipFunction,
+    pub vision_add_bias_f32: HipFunction,
+    pub vision_gelu_f32: HipFunction,
+    pub vision_qwen3_pos_embd_add_f32: HipFunction,
+    pub vision_qkv_split_rope2d_f32: HipFunction,
+    pub vision_full_attn_wmma_gfx12: HipFunction,
+    pub vision_unfold_pad_f32: HipFunction,
+    pub vision_dsv41_frame_tokens_f32: HipFunction,
+    pub qkv_prep_mrope3d_kv_fp8_f32: HipFunction,
 }
 
 impl HipKernels {
@@ -517,6 +526,15 @@ impl HipKernels {
             batched_head_gemm_quant_mt8_f32: ctx.function("batched_head_gemm_quant_mt8_f32")?,
             batched_head_gemm_quant_mt16_f32: ctx.function("batched_head_gemm_quant_mt16_f32")?,
             batched_head_gemm_wmma_32x32: ctx.function("batched_head_gemm_wmma_32x32")?,
+            vision_patch_linear_f32: ctx.function("vision_patch_linear_f32")?,
+            vision_add_bias_f32: ctx.function("vision_add_bias_f32")?,
+            vision_gelu_f32: ctx.function("vision_gelu_f32")?,
+            vision_qwen3_pos_embd_add_f32: ctx.function("vision_qwen3_pos_embd_add_f32")?,
+            vision_qkv_split_rope2d_f32: ctx.function("vision_qkv_split_rope2d_f32")?,
+            vision_full_attn_wmma_gfx12: ctx.function("vision_full_attn_wmma_gfx12")?,
+            vision_unfold_pad_f32: ctx.function("vision_unfold_pad_f32")?,
+            vision_dsv41_frame_tokens_f32: ctx.function("vision_dsv41_frame_tokens_f32")?,
+            qkv_prep_mrope3d_kv_fp8_f32: ctx.function("qkv_prep_mrope3d_kv_fp8_f32")?,
             ctx,
         })
     }
@@ -5754,6 +5772,349 @@ impl HipKernels {
         unsafe {
             self.head_topk_512_f32
                 .launch((nt as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_patch_linear(
+        &self,
+        stream: &HipStream,
+        w0: *const f32,
+        w1_nullable: *const f32,
+        bias_nullable: *const f32,
+        patches: *const f32,
+        out: *mut f32,
+        out_dim: i32,
+        patch_dim: i32,
+        n_patches: i32,
+    ) -> Result<(), HipError> {
+        if out_dim <= 0 || patch_dim <= 0 || n_patches <= 0 {
+            return Ok(());
+        }
+        let gx = (out_dim as u32).div_ceil(16);
+        let gy = (n_patches as u32).div_ceil(16);
+        let mut args: [*mut c_void; 8] = [
+            &w0 as *const _ as *mut c_void,
+            &w1_nullable as *const _ as *mut c_void,
+            &bias_nullable as *const _ as *mut c_void,
+            &patches as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &out_dim as *const _ as *mut c_void,
+            &patch_dim as *const _ as *mut c_void,
+            &n_patches as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.vision_patch_linear_f32
+                .launch((gx, gy, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn vision_add_bias(
+        &self,
+        stream: &HipStream,
+        inp: *const f32,
+        bias: *const f32,
+        out: *mut f32,
+        dim: i32,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        if dim <= 0 || nt <= 0 {
+            return Ok(());
+        }
+        let total = (dim as u64) * (nt as u64);
+        let blocks = total.div_ceil(256) as u32;
+        let mut args: [*mut c_void; 5] = [
+            &inp as *const _ as *mut c_void,
+            &bias as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &dim as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.vision_add_bias_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    pub fn vision_gelu(
+        &self,
+        stream: &HipStream,
+        inp: *const f32,
+        out: *mut f32,
+        total: i32,
+        use_tanh: bool,
+    ) -> Result<(), HipError> {
+        if total <= 0 {
+            return Ok(());
+        }
+        let blocks = (total as u32).div_ceil(256);
+        let tanh_i = i32::from(use_tanh);
+        let mut args: [*mut c_void; 4] = [
+            &inp as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &total as *const _ as *mut c_void,
+            &tanh_i as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.vision_gelu_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_qwen3_pos_embd_add(
+        &self,
+        stream: &HipStream,
+        x: *mut f32,
+        pos_embd: *const f32,
+        pos_y: *const i32,
+        pos_x: *const i32,
+        patches_h: i32,
+        patches_w: i32,
+        grid_side: i32,
+        n_embd: i32,
+        n_patches: i32,
+    ) -> Result<(), HipError> {
+        if n_patches <= 0 || n_embd <= 0 {
+            return Ok(());
+        }
+        let total = (n_patches as u64) * (n_embd as u64);
+        let blocks = total.div_ceil(256) as u32;
+        let mut args: [*mut c_void; 9] = [
+            &x as *const _ as *mut c_void,
+            &pos_embd as *const _ as *mut c_void,
+            &pos_y as *const _ as *mut c_void,
+            &pos_x as *const _ as *mut c_void,
+            &patches_h as *const _ as *mut c_void,
+            &patches_w as *const _ as *mut c_void,
+            &grid_side as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_patches as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.vision_qwen3_pos_embd_add_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_qkv_split_rope2d(
+        &self,
+        stream: &HipStream,
+        qkv: *const f32,
+        qkv_bias_nullable: *const f32,
+        pos_y: *const i32,
+        pos_x: *const i32,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        v_out: *mut f32,
+        n_patches: i32,
+        n_head: i32,
+        head_dim: i32,
+        freq_base: f32,
+    ) -> Result<(), HipError> {
+        if n_patches <= 0 || n_head <= 0 || head_dim <= 0 {
+            return Ok(());
+        }
+        let half_d = (head_dim / 2) as u64;
+        let total = (n_patches as u64) * (n_head as u64) * half_d;
+        let blocks = total.div_ceil(256) as u32;
+        let mut args: [*mut c_void; 11] = [
+            &qkv as *const _ as *mut c_void,
+            &qkv_bias_nullable as *const _ as *mut c_void,
+            &pos_y as *const _ as *mut c_void,
+            &pos_x as *const _ as *mut c_void,
+            &q_out as *const _ as *mut c_void,
+            &k_out as *const _ as *mut c_void,
+            &v_out as *const _ as *mut c_void,
+            &n_patches as *const _ as *mut c_void,
+            &n_head as *const _ as *mut c_void,
+            &head_dim as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.vision_qkv_split_rope2d_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_full_attn_wmma(
+        &self,
+        stream: &HipStream,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        attn_out: *mut f32,
+        n_patches: i32,
+        n_head: i32,
+        head_dim: i32,
+        kq_scale: f32,
+    ) -> Result<(), HipError> {
+        if n_patches <= 0 || n_head <= 0 || head_dim <= 0 {
+            return Ok(());
+        }
+        let gx = (n_patches as u32).div_ceil(64);
+        let gy = n_head as u32;
+        let mut args: [*mut c_void; 8] = [
+            &q as *const _ as *mut c_void,
+            &k as *const _ as *mut c_void,
+            &v as *const _ as *mut c_void,
+            &attn_out as *const _ as *mut c_void,
+            &n_patches as *const _ as *mut c_void,
+            &n_head as *const _ as *mut c_void,
+            &head_dim as *const _ as *mut c_void,
+            &kq_scale as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.vision_full_attn_wmma_gfx12
+                .launch((gx, gy, 1), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_unfold_pad(
+        &self,
+        stream: &HipStream,
+        vit_out: *const f32,
+        unfolded: *mut f32,
+        patches_h: i32,
+        patches_w: i32,
+        llm_h: i32,
+        llm_w: i32,
+        n_embd: i32,
+        n_merge: i32,
+    ) -> Result<(), HipError> {
+        if llm_h <= 0 || llm_w <= 0 || n_embd <= 0 || n_merge <= 0 {
+            return Ok(());
+        }
+        let total = (llm_h as u64)
+            * (llm_w as u64)
+            * (n_embd as u64)
+            * (n_merge as u64)
+            * (n_merge as u64);
+        let blocks = total.div_ceil(256) as u32;
+        let mut args: [*mut c_void; 8] = [
+            &vit_out as *const _ as *mut c_void,
+            &unfolded as *const _ as *mut c_void,
+            &patches_h as *const _ as *mut c_void,
+            &patches_w as *const _ as *mut c_void,
+            &llm_h as *const _ as *mut c_void,
+            &llm_w as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_merge as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.vision_unfold_pad_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_dsv41_frame_tokens(
+        &self,
+        stream: &HipStream,
+        aligner_out: *const f32,
+        img_start: *const f32,
+        img_newline: *const f32,
+        img_end: *const f32,
+        out: *mut f32,
+        llm_h: i32,
+        llm_w: i32,
+        proj_dim: i32,
+    ) -> Result<(), HipError> {
+        if llm_h <= 0 || llm_w <= 0 || proj_dim <= 0 {
+            return Ok(());
+        }
+        let n_out = (llm_h as u64) * ((llm_w + 1) as u64) + 2;
+        let total = n_out * (proj_dim as u64);
+        let blocks = total.div_ceil(256) as u32;
+        let mut args: [*mut c_void; 8] = [
+            &aligner_out as *const _ as *mut c_void,
+            &img_start as *const _ as *mut c_void,
+            &img_newline as *const _ as *mut c_void,
+            &img_end as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &llm_h as *const _ as *mut c_void,
+            &llm_w as *const _ as *mut c_void,
+            &proj_dim as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.vision_dsv41_frame_tokens_f32
+                .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_prep_mrope3d_kv_fp8_strided(
+        &self,
+        stream: &HipStream,
+        q_full: *const f32,
+        k_proj: *const f32,
+        v_proj: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        pos_ids_3d: *const i32,
+        page_ids: *const i32,
+        page_offs: *const i32,
+        q_out: *mut f32,
+        gate_out: *mut f32,
+        k_pages: *mut u8,
+        v_pages: *mut u8,
+        k_scales: *mut f32,
+        v_scales: *mut f32,
+        nh: i32,
+        nh_kv: i32,
+        hd: i32,
+        rope_dim: i32,
+        rope_sections: [usize; 3],
+        page_size: i32,
+        freq_base: f32,
+        eps: f32,
+        n_tokens: i32,
+        kv_row_stride: i32,
+        num_pages: i32,
+    ) -> Result<(), HipError> {
+        let sec0 = rope_sections[0] as i32;
+        let sec1 = rope_sections[1] as i32;
+        let sec2 = rope_sections[2] as i32;
+        let mut args: [*mut c_void; 27] = [
+            &q_full as *const _ as *mut c_void,
+            &k_proj as *const _ as *mut c_void,
+            &v_proj as *const _ as *mut c_void,
+            &q_norm_w as *const _ as *mut c_void,
+            &k_norm_w as *const _ as *mut c_void,
+            &pos_ids_3d as *const _ as *mut c_void,
+            &page_ids as *const _ as *mut c_void,
+            &page_offs as *const _ as *mut c_void,
+            &q_out as *const _ as *mut c_void,
+            &gate_out as *const _ as *mut c_void,
+            &k_pages as *const _ as *mut c_void,
+            &v_pages as *const _ as *mut c_void,
+            &k_scales as *const _ as *mut c_void,
+            &v_scales as *const _ as *mut c_void,
+            &nh as *const _ as *mut c_void,
+            &nh_kv as *const _ as *mut c_void,
+            &hd as *const _ as *mut c_void,
+            &rope_dim as *const _ as *mut c_void,
+            &sec0 as *const _ as *mut c_void,
+            &sec1 as *const _ as *mut c_void,
+            &sec2 as *const _ as *mut c_void,
+            &page_size as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+            &eps as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+            &kv_row_stride as *const _ as *mut c_void,
+            &num_pages as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.qkv_prep_mrope3d_kv_fp8_f32.launch(
+                ((nh + nh_kv) as u32, n_tokens as u32, 1),
+                (hd as u32, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
         }
     }
 }

@@ -4,6 +4,10 @@ use crate::qwen4exp::{
     BatchPrefillReq, EngineConfig, EngineStats, GenerationStats, SamplingParams, SwarmStepItem,
     SwarmStepOutput, sample_from_logits, sample_or_verify_topk, verify_or_sample_from_logits,
 };
+use crate::vision::{
+    EncodedImageEmbeddings, PromptMediaSpan, StreamedVisionEncoder, VisionScratchPools,
+    overwrite_chunk_media_spans,
+};
 use airig_cpu::{
     ColdExpertAosRef, ExpertRankEntry, PinnedPool, PleGatherer, compute_engram_indices,
     is_expert_slices_resident, load_expert_rank_table_header, moe_ffn_cpu_missed_aos_clamped,
@@ -11,13 +15,17 @@ use airig_cpu::{
     moe_ffn_cpu_sparse_compact_with_host_clamped, save_expert_rank_table,
 };
 use airig_gguf::{
-    BpeTokenizer, DSparkHyperParams, DeepSeekV41HyperParams, GgufModelSet, MetaValue, QuantType,
-    TensorRef,
+    BpeTokenizer, DSparkHyperParams, DeepSeekV41HyperParams, GgufModelSet, MetaValue,
+    MmprojHyperParams, QuantType, TensorRef, discover_mmproj_for_shards,
 };
 use airig_grammar::{CompiledGrammar, VocabBytes};
 use airig_hip::{
     DeviceBuffer, HipContext, HipError, HipEvent, HipKernels, HipStream, HostRegisteredRegion,
     PinnedHostBuffer,
+};
+use airig_scheduler::{
+    MediaSpanMeta, decode_media_spans_trailer, encode_media_spans_trailer,
+    mix_media_spans_into_hash,
 };
 use serde::{Deserialize, Serialize};
 use std::alloc::Layout;
@@ -2969,11 +2977,13 @@ impl Dsv41DiskRadixKvCache {
         Some(has_dspark)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_best_prefix(
         &self,
         model_fp: u64,
         seed_hash: u64,
         prompt_tokens: &[u32],
+        media_spans: &[MediaSpanMeta],
         n_layer: usize,
         n_dspark_layer: usize,
         has_dspark_engine: bool,
@@ -2986,8 +2996,15 @@ impl Dsv41DiskRadixKvCache {
         let mut chain = Vec::with_capacity(max_b);
         let mut prev_h = seed_hash;
         for b in 0..max_b {
-            let toks = &prompt_tokens[b * RADIX_BLOCK_TOKENS..(b + 1) * RADIX_BLOCK_TOKENS];
-            let this_h = radix_chain_hash_128(prev_h, b, toks);
+            let b_start = b * RADIX_BLOCK_TOKENS;
+            let b_end = b_start + RADIX_BLOCK_TOKENS;
+            let toks = &prompt_tokens[b_start..b_end];
+            let this_h = mix_media_spans_into_hash(
+                radix_chain_hash_128(prev_h, b, toks),
+                b_start,
+                b_end,
+                media_spans,
+            );
             let p = self.rkv_path(this_h);
             if !Self::verify_rkv_header(&p, model_fp, prev_h, this_h, b, toks) {
                 break;
@@ -3532,6 +3549,7 @@ struct Dsv41SessionState {
     recr_slot: usize,
     tokens: Vec<u32>,
     dspark_inj_len: usize,
+    media_spans: Vec<MediaSpanMeta>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -3546,6 +3564,8 @@ pub struct DeepSeekV41Checkpoint {
     comp_rem_ckv: Vec<Vec<f32>>,
     comp_rem_cgate: Vec<Vec<f32>>,
     dspark_kv_inj: Vec<Vec<u16>>,
+    #[serde(default)]
+    media_spans_trailer: Vec<u8>,
 }
 
 struct Dsv41SessionPool {
@@ -3634,6 +3654,7 @@ impl Dsv41SessionPool {
         let slot_idx = if let Some(s) = self.sessions.get_mut(session_id) {
             s.tokens.clear();
             s.dspark_inj_len = 0;
+            s.media_spans.clear();
             s.recr_slot
         } else {
             let idx = self.alloc_free_slot()?;
@@ -3644,12 +3665,23 @@ impl Dsv41SessionPool {
                     recr_slot: idx,
                     tokens: Vec::new(),
                     dspark_inj_len: 0,
+                    media_spans: Vec::new(),
                 },
             );
             idx
         };
         self.slots[slot_idx].zero_async(stream)?;
         Ok(slot_idx)
+    }
+
+    fn append_media_spans(&mut self, session_id: &str, spans: &[MediaSpanMeta]) {
+        if spans.is_empty() {
+            return;
+        }
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            s.media_spans.extend_from_slice(spans);
+            s.media_spans.sort_by_key(|sp| sp.token_start);
+        }
     }
 
     fn release_session(&mut self, session_id: &str) {
@@ -3667,16 +3699,22 @@ impl Dsv41SessionPool {
         stream: &HipStream,
     ) -> Result<u64, ModelError> {
         let t0 = Instant::now();
-        let (p_slot, p_tokens, p_inj) = {
+        let (p_slot, p_tokens, p_inj, p_spans) = {
             let p = self
                 .sessions
                 .get(parent_id)
                 .ok_or_else(|| ModelError::Format(format!("Session not found: {parent_id}")))?;
-            (p.recr_slot, p.tokens.clone(), p.dspark_inj_len)
+            (
+                p.recr_slot,
+                p.tokens.clone(),
+                p.dspark_inj_len,
+                p.media_spans.clone(),
+            )
         };
         let c_slot = if let Some(c) = self.sessions.get_mut(child_id) {
             c.tokens = p_tokens.clone();
             c.dspark_inj_len = p_inj;
+            c.media_spans = p_spans;
             c.recr_slot
         } else {
             let idx = self.alloc_free_slot()?;
@@ -3687,6 +3725,7 @@ impl Dsv41SessionPool {
                     recr_slot: idx,
                     tokens: p_tokens.clone(),
                     dspark_inj_len: p_inj,
+                    media_spans: p_spans,
                 },
             );
             idx
@@ -3761,6 +3800,8 @@ impl Dsv41SessionPool {
             dspark_kv_inj.push(v);
         }
         stream.synchronize()?;
+        let mut media_spans_trailer = Vec::new();
+        encode_media_spans_trailer(0, &st.media_spans, &mut media_spans_trailer);
         Ok(DeepSeekV41Checkpoint {
             tokens: st.tokens.clone(),
             dspark_inj_len: st.dspark_inj_len,
@@ -3772,6 +3813,7 @@ impl Dsv41SessionPool {
             comp_rem_ckv,
             comp_rem_cgate,
             dspark_kv_inj,
+            media_spans_trailer,
         })
     }
 
@@ -3781,9 +3823,12 @@ impl Dsv41SessionPool {
         ckpt: &DeepSeekV41Checkpoint,
         stream: &HipStream,
     ) -> Result<(), ModelError> {
+        let (_, restored_spans) = decode_media_spans_trailer(&ckpt.media_spans_trailer)
+            .map_err(|e| ModelError::Format(e.to_string()))?;
         let slot_idx = if let Some(s) = self.sessions.get_mut(session_id) {
             s.tokens = ckpt.tokens.clone();
             s.dspark_inj_len = ckpt.dspark_inj_len;
+            s.media_spans = restored_spans;
             s.recr_slot
         } else {
             let idx = self.alloc_free_slot()?;
@@ -3794,6 +3839,7 @@ impl Dsv41SessionPool {
                     recr_slot: idx,
                     tokens: ckpt.tokens.clone(),
                     dspark_inj_len: ckpt.dspark_inj_len,
+                    media_spans: restored_spans,
                 },
             );
             idx
@@ -3961,6 +4007,9 @@ impl Dsv41SessionPool {
         for v in &ckpt.dspark_kv_inj {
             write_u16_vec(&mut bytes, v);
         }
+        if !ckpt.media_spans_trailer.is_empty() {
+            bytes.extend_from_slice(&ckpt.media_spans_trailer);
+        }
 
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -4091,6 +4140,13 @@ impl Dsv41SessionPool {
         for _ in 0..n_inj {
             dspark_kv_inj.push(read_u16_vec(&mut pos)?);
         }
+        let media_spans_trailer = if pos < data.len() {
+            let _ = decode_media_spans_trailer(&data[pos..])
+                .map_err(|e| ModelError::Format(e.to_string()))?;
+            data[pos..].to_vec()
+        } else {
+            Vec::new()
+        };
         let ckpt = DeepSeekV41Checkpoint {
             tokens,
             dspark_inj_len,
@@ -4102,6 +4158,7 @@ impl Dsv41SessionPool {
             comp_rem_ckv,
             comp_rem_cgate,
             dspark_kv_inj,
+            media_spans_trailer,
         };
         self.restore_checkpoint(session_id, &ckpt, stream)
     }
@@ -4709,6 +4766,8 @@ pub struct DeepSeekV41Engine {
     screened_head: Option<ScreenedLmHead>,
     layers: Vec<Dsv41TrunkLayer>,
     dspark: Option<DSparkDraftEngine>,
+    vision: Option<StreamedVisionEncoder>,
+    active_prefill_spans: Vec<(usize, Arc<EncodedImageEmbeddings>)>,
     all_cpu_e2s: Vec<i32>,
     max_chunk_tokens: usize,
     spec_k_default: usize,
@@ -5924,7 +5983,78 @@ impl DeepSeekV41Engine {
         } else {
             0.0
         };
+        if let Some(ref v) = self.vision {
+            let (hits, misses) = v.cache_stats();
+            s.vision_cache_hits = hits;
+            s.vision_cache_misses = misses;
+        }
         s
+    }
+
+    #[inline]
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    #[inline]
+    pub fn vision_hparams(&self) -> Option<&MmprojHyperParams> {
+        self.vision.as_ref().map(|v| &v.hp)
+    }
+
+    #[inline]
+    pub fn session_media_spans(&self, id: &str) -> &[MediaSpanMeta] {
+        self.state_pool
+            .get_session(id)
+            .map_or(&[], |s| s.media_spans.as_slice())
+    }
+
+    pub fn encode_vision_image(
+        &mut self,
+        img: &airig_media::RgbImageU8,
+    ) -> Result<Arc<EncodedImageEmbeddings>, ModelError> {
+        let Some(ref vis) = self.vision else {
+            return Err(ModelError::Format(
+                "Vision mmproj is not loaded for DeepSeek-V4.1".into(),
+            ));
+        };
+        self.hip.bind_thread()?;
+        let pools = VisionScratchPools {
+            pools: vec![
+                (
+                    self.scratch.q_buf.as_mut_ptr() as *mut u8,
+                    self.scratch.q_buf.byte_len(),
+                ),
+                (
+                    self.scratch.attn_raw.as_mut_ptr() as *mut u8,
+                    self.scratch.attn_raw.byte_len(),
+                ),
+                (
+                    self.scratch.work0.as_mut_ptr() as *mut u8,
+                    self.scratch.work0.byte_len(),
+                ),
+                (
+                    self.scratch.work1.as_mut_ptr() as *mut u8,
+                    self.scratch.work1.byte_len(),
+                ),
+                (
+                    self.scratch.engram_proj.as_mut_ptr() as *mut u8,
+                    self.scratch.engram_proj.byte_len(),
+                ),
+                (
+                    self.scratch.x_hc_a.as_mut_ptr() as *mut u8,
+                    self.scratch.x_hc_a.byte_len(),
+                ),
+                (
+                    self.scratch.x_hc_b.as_mut_ptr() as *mut u8,
+                    self.scratch.x_hc_b.byte_len(),
+                ),
+                (
+                    self.scratch.x_hc_norm.as_mut_ptr() as *mut u8,
+                    self.scratch.x_hc_norm.byte_len(),
+                ),
+            ],
+        };
+        vis.encode_image(img, &pools, &self.kernels, &self.stream)
     }
 
     pub fn quant_attestation(&self) -> airig_trace::QuantIntegrityAttestation {
@@ -6940,6 +7070,45 @@ impl DeepSeekV41Engine {
             if radix_cache.is_enabled() { "on" } else { "off" },
         );
 
+        let resolved_mmproj = if cfg.enable_vision {
+            cfg.mmproj_path
+                .clone()
+                .or_else(|| discover_mmproj_for_shards(&cfg.model_shards, hp.n_embd))
+        } else {
+            None
+        };
+        let drop_mmproj_cache = total_trunk_bytes >= 100u64 * 1024 * 1024 * 1024;
+        let vision = if let Some(ref mp) = resolved_mmproj {
+            match StreamedVisionEncoder::open(mp, hp.n_embd, drop_mmproj_cache) {
+                Ok(enc) => {
+                    eprintln!(
+                        "DeepSeekV41 vision enabled: {} (projector={:?}, {} layers, proj_dim={}, drop_page_cache={})",
+                        mp.display(),
+                        enc.hp.projector_type,
+                        enc.hp.n_layer,
+                        enc.hp.projection_dim,
+                        drop_mmproj_cache,
+                    );
+                    Some(enc)
+                }
+                Err(e) => {
+                    if cfg.mmproj_path.is_some() {
+                        return Err(e);
+                    }
+                    eprintln!("DeepSeekV41 vision mmproj skipped ({}): {e}", mp.display());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mmproj_name = vision.as_ref().and_then(|v| {
+            v.path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+        });
+
         let after_info = hip.info()?;
         let stats = EngineStats {
             device_name: dev_info.name,
@@ -6962,6 +7131,10 @@ impl DeepSeekV41Engine {
             drafts_proposed: 0,
             drafts_accepted: 0,
             draft_accept_rate: 0.0,
+            vision_enabled: vision.is_some(),
+            mmproj_name,
+            vision_cache_hits: 0,
+            vision_cache_misses: 0,
         };
 
         let trace_ring = Dsv41GpuTraceRing::new(hp.n_layer)?;
@@ -6996,6 +7169,8 @@ impl DeepSeekV41Engine {
             screened_head,
             layers,
             dspark,
+            vision,
+            active_prefill_spans: Vec::new(),
             all_cpu_e2s: vec![-1i32; 512],
             max_chunk_tokens,
             spec_k_default: cfg.spec_k.min(MAX_SPEC_K),
@@ -7053,6 +7228,27 @@ impl DeepSeekV41Engine {
             self.tok_embd.qt,
             nt_i,
         )?;
+        if !is_decode && !self.active_prefill_spans.is_empty() {
+            let abs_refs: Vec<(usize, &EncodedImageEmbeddings)> = self
+                .active_prefill_spans
+                .iter()
+                .map(|(off, arc)| (*off, arc.as_ref()))
+                .collect();
+            for sl in slices {
+                overwrite_chunk_media_spans(
+                    k,
+                    stream,
+                    unsafe { self.scratch.cur_norm.as_mut_ptr().add(sl.row_off * N_EMBD) },
+                    unsafe {
+                        (self.scratch.x_hc_b.as_mut_ptr() as *mut u16).add(sl.row_off * N_EMBD)
+                    },
+                    sl.start_pos,
+                    sl.nt,
+                    N_EMBD,
+                    &abs_refs,
+                )?;
+            }
+        }
         k.repeat_hc(
             stream,
             self.scratch.cur_norm.as_ptr(),
@@ -9767,6 +9963,16 @@ impl DeepSeekV41Engine {
         let k = &self.kernels;
         let stream = &self.stream;
 
+        let abs_slab_spans: Vec<(usize, &EncodedImageEmbeddings)> =
+            if self.active_prefill_spans.is_empty() {
+                Vec::new()
+            } else {
+                self.active_prefill_spans
+                    .iter()
+                    .map(|(off, arc)| (*off, arc.as_ref()))
+                    .collect()
+            };
+
         for &(c_off, nt_c) in &sub_ranges {
             let nt_ci = nt_c as i32;
             let tok_i32: Vec<i32> = slab_tokens[c_off..c_off + nt_c]
@@ -9783,6 +9989,18 @@ impl DeepSeekV41Engine {
                 self.tok_embd.qt,
                 nt_ci,
             )?;
+            if !abs_slab_spans.is_empty() {
+                overwrite_chunk_media_spans(
+                    k,
+                    stream,
+                    self.scratch.cur_norm.as_mut_ptr(),
+                    self.scratch.x_hc_b.as_mut_ptr() as *mut u16,
+                    base_start_pos + c_off,
+                    nt_c,
+                    N_EMBD,
+                    &abs_slab_spans,
+                )?;
+            }
             k.repeat_hc(
                 stream,
                 self.scratch.cur_norm.as_ptr(),
@@ -11395,12 +11613,54 @@ impl DeepSeekV41Engine {
         prompt_tokens: &[u32],
         reset_session: bool,
         params: &SamplingParams,
+        grammar: Option<&mut CompiledGrammar>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(u32, f64), ModelError> {
+        self.prefill_session_multimodal_cancellable(
+            session_id,
+            prompt_tokens,
+            &[],
+            reset_session,
+            params,
+            grammar,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_session_multimodal_cancellable(
+        &mut self,
+        session_id: &str,
+        prompt_tokens: &[u32],
+        media_spans: &[PromptMediaSpan],
+        reset_session: bool,
+        params: &SamplingParams,
         mut grammar: Option<&mut CompiledGrammar>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(u32, f64), ModelError> {
         self.last_radix_disk_hit_tokens = 0;
         if prompt_tokens.is_empty() {
             return Err(ModelError::EmptyPrompt);
+        }
+        for sp in media_spans {
+            if sp.encoded.n_embd != N_EMBD {
+                return Err(ModelError::Format(format!(
+                    "media span n_embd={} does not match DeepSeek-V4.1 n_embd={N_EMBD}",
+                    sp.encoded.n_embd
+                )));
+            }
+            if sp
+                .prompt_token_offset
+                .checked_add(sp.encoded.n_tokens)
+                .is_none_or(|end| end > prompt_tokens.len())
+            {
+                return Err(ModelError::Format(format!(
+                    "media span [{}..+{}] exceeds prompt_tokens len={}",
+                    sp.prompt_token_offset,
+                    sp.encoded.n_tokens,
+                    prompt_tokens.len()
+                )));
+            }
         }
         self.hip.bind_thread()?;
         let t0 = Instant::now();
@@ -11419,6 +11679,15 @@ impl DeepSeekV41Engine {
                 final_len, self.state_pool.max_ctx
             )));
         }
+
+        let prompt_media_metas: Vec<MediaSpanMeta> = if media_spans.is_empty() {
+            Vec::new()
+        } else {
+            media_spans
+                .iter()
+                .map(|sp| sp.to_session_meta(existing_len))
+                .collect()
+        };
 
         let radix_active = self.radix_cache.is_enabled() && self.calib_stats.is_none();
         let model_fp = dsv41_mix64(self.base_model_radix_fp ^ self.lora.active_hash64());
@@ -11439,6 +11708,7 @@ impl DeepSeekV41Engine {
                     model_fp,
                     seed_hash,
                     prompt_tokens,
+                    &prompt_media_metas,
                     self.hp.n_layer,
                     n_dspark_layer,
                     self.dspark.is_some(),
@@ -11467,8 +11737,18 @@ impl DeepSeekV41Engine {
                 self.state_pool.create_session(session_id, &self.stream)?;
             }
         }
+        if !prompt_media_metas.is_empty() {
+            self.state_pool
+                .append_media_spans(session_id, &prompt_media_metas);
+        }
 
         let active_tokens = &prompt_tokens[p_hit..];
+        let full_media_spans: Vec<MediaSpanMeta> = self
+            .state_pool
+            .get_session(session_id)
+            .filter(|s| !s.media_spans.is_empty())
+            .map(|s| s.media_spans.clone())
+            .unwrap_or_default();
         let mut full_tokens = Vec::new();
         let mut chain: Vec<(u64, u64)> = Vec::new();
         let mut block_hashes: Vec<u64> = Vec::new();
@@ -11489,9 +11769,15 @@ impl DeepSeekV41Engine {
                 block_hashes.reserve(nb);
                 let mut prev_h = seed_hash;
                 for bi in 0..nb {
-                    let btoks =
-                        &full_tokens[bi * RADIX_BLOCK_TOKENS..(bi + 1) * RADIX_BLOCK_TOKENS];
-                    let this_h = radix_chain_hash_128(prev_h, bi, btoks);
+                    let b_start = bi * RADIX_BLOCK_TOKENS;
+                    let b_end = b_start + RADIX_BLOCK_TOKENS;
+                    let btoks = &full_tokens[b_start..b_end];
+                    let this_h = mix_media_spans_into_hash(
+                        radix_chain_hash_128(prev_h, bi, btoks),
+                        b_start,
+                        b_end,
+                        &full_media_spans,
+                    );
                     chain.push((prev_h, this_h));
                     block_hashes.push(this_h);
                     prev_h = this_h;
@@ -11506,6 +11792,14 @@ impl DeepSeekV41Engine {
             raw_kvs: Vec::new(),
             end_positions: Vec::new(),
         };
+
+        self.active_prefill_spans.clear();
+        for sp in media_spans {
+            self.active_prefill_spans.push((
+                existing_len + sp.prompt_token_offset,
+                Arc::clone(&sp.encoded),
+            ));
+        }
 
         let max_c = self.max_chunk_tokens;
         let head_mode = HeadOutMode::for_single(
@@ -11525,83 +11819,90 @@ impl DeepSeekV41Engine {
             && !disable_slab
             && max_slabs >= 2;
 
-        if can_slab {
-            let slab_cap = max_slabs * max_c;
-            let n_slabs = active_tokens.len().div_ceil(slab_cap);
-            for (si, slab) in active_tokens.chunks(slab_cap).enumerate() {
-                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                    return Err(ModelError::Cancelled);
-                }
-                let is_last = si + 1 == n_slabs;
-                if slab.len() <= max_c {
-                    if is_last && params.has_penalties() {
-                        self.forward_trunk_single(session_id, slab, 1, None)?;
-                        let pen_specs = self.prepare_single_row_penalties(0, params)?;
-                        let tail_ptr =
-                            unsafe { self.scratch.work0.as_ptr().add((slab.len() - 1) * N_EMBD) };
-                        let ids = self.eval_output_head(tail_ptr, 1, head_mode, &pen_specs)?;
-                        last_greedy = ids[0];
-                    } else {
-                        let hm = is_last.then_some(head_mode);
-                        let ids = self.forward_trunk_single(session_id, slab, 1, hm)?;
-                        if is_last {
+        let prefill_res: Result<(), ModelError> = (|| {
+            if can_slab {
+                let slab_cap = max_slabs * max_c;
+                let n_slabs = active_tokens.len().div_ceil(slab_cap);
+                for (si, slab) in active_tokens.chunks(slab_cap).enumerate() {
+                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                        return Err(ModelError::Cancelled);
+                    }
+                    let is_last = si + 1 == n_slabs;
+                    if slab.len() <= max_c {
+                        if is_last && params.has_penalties() {
+                            self.forward_trunk_single(session_id, slab, 1, None)?;
+                            let pen_specs = self.prepare_single_row_penalties(0, params)?;
+                            let tail_ptr = unsafe {
+                                self.scratch.work0.as_ptr().add((slab.len() - 1) * N_EMBD)
+                            };
+                            let ids = self.eval_output_head(tail_ptr, 1, head_mode, &pen_specs)?;
                             last_greedy = ids[0];
+                        } else {
+                            let hm = is_last.then_some(head_mode);
+                            let ids = self.forward_trunk_single(session_id, slab, 1, hm)?;
+                            if is_last {
+                                last_greedy = ids[0];
+                            }
+                        }
+                    } else {
+                        let last_sub_nt = ((slab.len() - 1) % max_c) + 1;
+                        let swa_arg = if radix_active && n_full_blocks > 0 {
+                            Some((
+                                &mut swa_capture,
+                                block_hashes.as_slice(),
+                                n_full_blocks * RADIX_BLOCK_TOKENS,
+                            ))
+                        } else {
+                            None
+                        };
+                        if is_last && params.has_penalties() {
+                            self.forward_trunk_slab_prefill(
+                                session_id, slab, 1, None, cancel, swa_arg,
+                            )?;
+                            let pen_specs = self.prepare_single_row_penalties(0, params)?;
+                            let tail_ptr = unsafe {
+                                self.scratch.work0.as_ptr().add((last_sub_nt - 1) * N_EMBD)
+                            };
+                            let ids = self.eval_output_head(tail_ptr, 1, head_mode, &pen_specs)?;
+                            last_greedy = ids[0];
+                        } else {
+                            let hm = is_last.then_some(head_mode);
+                            let ids = self.forward_trunk_slab_prefill(
+                                session_id, slab, 1, hm, cancel, swa_arg,
+                            )?;
+                            if is_last {
+                                last_greedy = ids[0];
+                            }
                         }
                     }
-                } else {
-                    let last_sub_nt = ((slab.len() - 1) % max_c) + 1;
-                    let swa_arg = if radix_active && n_full_blocks > 0 {
-                        Some((
-                            &mut swa_capture,
-                            block_hashes.as_slice(),
-                            n_full_blocks * RADIX_BLOCK_TOKENS,
-                        ))
-                    } else {
-                        None
-                    };
+                }
+            } else {
+                let n_chunks = active_tokens.len().div_ceil(max_c);
+                for (ci, chunk) in active_tokens.chunks(max_c).enumerate() {
+                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                        return Err(ModelError::Cancelled);
+                    }
+                    let is_last = ci + 1 == n_chunks;
                     if is_last && params.has_penalties() {
-                        self.forward_trunk_slab_prefill(
-                            session_id, slab, 1, None, cancel, swa_arg,
-                        )?;
+                        self.forward_trunk_single(session_id, chunk, 1, None)?;
                         let pen_specs = self.prepare_single_row_penalties(0, params)?;
                         let tail_ptr =
-                            unsafe { self.scratch.work0.as_ptr().add((last_sub_nt - 1) * N_EMBD) };
+                            unsafe { self.scratch.work0.as_ptr().add((chunk.len() - 1) * N_EMBD) };
                         let ids = self.eval_output_head(tail_ptr, 1, head_mode, &pen_specs)?;
                         last_greedy = ids[0];
                     } else {
                         let hm = is_last.then_some(head_mode);
-                        let ids = self.forward_trunk_slab_prefill(
-                            session_id, slab, 1, hm, cancel, swa_arg,
-                        )?;
+                        let ids = self.forward_trunk_single(session_id, chunk, 1, hm)?;
                         if is_last {
                             last_greedy = ids[0];
                         }
                     }
                 }
             }
-        } else {
-            let n_chunks = active_tokens.len().div_ceil(max_c);
-            for (ci, chunk) in active_tokens.chunks(max_c).enumerate() {
-                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                    return Err(ModelError::Cancelled);
-                }
-                let is_last = ci + 1 == n_chunks;
-                if is_last && params.has_penalties() {
-                    self.forward_trunk_single(session_id, chunk, 1, None)?;
-                    let pen_specs = self.prepare_single_row_penalties(0, params)?;
-                    let tail_ptr =
-                        unsafe { self.scratch.work0.as_ptr().add((chunk.len() - 1) * N_EMBD) };
-                    let ids = self.eval_output_head(tail_ptr, 1, head_mode, &pen_specs)?;
-                    last_greedy = ids[0];
-                } else {
-                    let hm = is_last.then_some(head_mode);
-                    let ids = self.forward_trunk_single(session_id, chunk, 1, hm)?;
-                    if is_last {
-                        last_greedy = ids[0];
-                    }
-                }
-            }
-        }
+            Ok(())
+        })();
+        self.active_prefill_spans.clear();
+        prefill_res?;
 
         let next_tok = if needs_logits_sample {
             match head_mode {
