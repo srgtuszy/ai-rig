@@ -10,11 +10,19 @@ import { defaultGoalsConfig, loadGoalsConfig } from "../src/goals.ts";
 import { acquireGpuLease } from "../src/gpu_lease.ts";
 import { diffHsacoReports, findLatestHsaco, inspectHsaco } from "../src/intel/hsaco.ts";
 import { loadExperimentHistory, searchRigKnowledge } from "../src/intel/knowledge.ts";
-import { runAutopilotIteration } from "../src/loop.ts";
+import { computePhaseASteerMessage, runAutopilotIteration } from "../src/loop.ts";
 import { inspectBinaryLineage, promoteCandidateRelease } from "../src/promoter.ts";
-import { isWithinLocalWindow } from "../src/scheduler.ts";
+import { isServerIdleForAutopilot, isWithinLocalWindow } from "../src/scheduler.ts";
 import { startControlPlaneServer } from "../src/server.ts";
-import { auditDiffText, validateWorktreePath } from "../src/worktree.ts";
+import { type AutopilotToolSessionState, buildAutopilotTools } from "../src/tools.ts";
+import {
+	auditDiffText,
+	auditWorktreeDiff,
+	createExperimentWorktree,
+	isPathWritableInSandbox,
+	removeExperimentWorktree,
+	validateWorktreePath,
+} from "../src/worktree.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -118,6 +126,107 @@ describe("Sandbox & Prompt-Injection Containment (worktree.ts)", () => {
 		);
 		assert.equal(tooManyFiles.ok, false);
 		assert.ok(tooManyFiles.violations.some((v) => v.includes("maxFilesChanged")));
+	});
+
+	it("never overlays dirty immutableDenylist files (e.g. knowledge/experiments.jsonl) into experiment worktrees", async () => {
+		const miniRepo = fs.mkdtempSync(path.join(os.tmpdir(), "airig-wt-overlay-test-"));
+		try {
+			fs.mkdirSync(path.join(miniRepo, "crates/airig-cpu/src"), { recursive: true });
+			fs.mkdirSync(path.join(miniRepo, "knowledge"), { recursive: true });
+			fs.writeFileSync(
+				path.join(miniRepo, "crates/airig-cpu/src/kernels.rs"),
+				"pub fn dot(x: i32) -> i32 { x + 1 }\n",
+			);
+			fs.writeFileSync(path.join(miniRepo, "knowledge/experiments.jsonl"), '{"id":"base"}\n');
+
+			spawnSync("git", ["init"], { cwd: miniRepo });
+			spawnSync("git", ["add", "."], { cwd: miniRepo });
+			spawnSync(
+				"git",
+				["-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "init"],
+				{ cwd: miniRepo },
+			);
+
+			// Simulate Iteration 1 appending to knowledge/experiments.jsonl (uncommitted) plus a dirty writable file
+			fs.appendFileSync(path.join(miniRepo, "knowledge/experiments.jsonl"), '{"id":"exp-006"}\n');
+			fs.writeFileSync(
+				path.join(miniRepo, "crates/airig-cpu/src/kernels.rs"),
+				"pub fn dot(x: i32) -> i32 { x + 2 }\n",
+			);
+
+			assert.equal(isPathWritableInSandbox("knowledge/experiments.jsonl", sandbox), false);
+			assert.equal(isPathWritableInSandbox("crates/airig-cpu/src/kernels.rs", sandbox), true);
+
+			const wt = createExperimentWorktree(miniRepo, "exp-overlay-check", sandbox);
+			try {
+				// Immutable file MUST stay at HEAD inside the worktree
+				const wtExp = fs.readFileSync(path.join(wt.worktreeDir, "knowledge/experiments.jsonl"), "utf8");
+				assert.equal(wtExp, '{"id":"base"}\n');
+
+				// Writable file receives the dirty overlay and passes diff audit cleanly
+				const audit = auditWorktreeDiff(wt.worktreeDir, sandbox);
+				assert.equal(audit.ok, true, `Unexpected violations: ${audit.violations.join("; ")}`);
+				assert.deepEqual(audit.filesChanged, ["crates/airig-cpu/src/kernels.rs"]);
+
+				// Editing via edit_worktree_file succeeds instead of auto-reverting on knowledge/experiments.jsonl
+				const goals = defaultGoalsConfig();
+				const toolState: AutopilotToolSessionState = {
+					lastCpuChecksPassed: false,
+					lastCpuCheckSummary: "",
+					compileAttempts: 0,
+					editsApplied: 0,
+					readCalls: 0,
+					submitted: null,
+					recordedLesson: null,
+				};
+				const tools = buildAutopilotTools(
+					{
+						repoRoot: miniRepo,
+						worktreeDir: wt.worktreeDir,
+						expId: "exp-overlay-check",
+						airigBaseUrl: "http://127.0.0.1:59999",
+						goals,
+						sharedCargoTargetDir: path.join(miniRepo, ".airig-lab/target-shared"),
+						mockGpu: true,
+						getTurnContext: () => ({ turnCount: 10, maxTurns: 18 }),
+						onCandidateSubmitted: () => {},
+					},
+					toolState,
+					{ phase: "authoring" },
+				);
+				const readTool = tools.find((t) => t.name === "read_worktree_file")!;
+				const editTool = tools.find((t) => t.name === "edit_worktree_file")!;
+
+				// At turn 10/18 with 0 edits, read_worktree_file appends the Phase A budget nudge
+				const readResBefore = await readTool.execute("r1", { path: "crates/airig-cpu/src/kernels.rs" }, undefined as any, undefined as any, undefined as any);
+				const readTextBefore = (readResBefore.content[0] as any).text as string;
+				assert.ok(readTextBefore.includes("[PHASE A BUDGET: turn 10/18, edits_applied=0"));
+
+				const editRes = await editTool.execute(
+					"e1",
+					{
+						path: "crates/airig-cpu/src/kernels.rs",
+						target: "pub fn dot(x: i32) -> i32 { x + 2 }",
+						replacement: "pub fn dot(x: i32) -> i32 { x.wrapping_add(2) }",
+					},
+					undefined as any,
+					undefined as any,
+					undefined as any,
+				);
+				const editText = (editRes.content[0] as any).text as string;
+				assert.ok(editText.includes("Updated crates/airig-cpu/src/kernels.rs"), `Edit unexpectedly failed: ${editText}`);
+				assert.equal(toolState.editsApplied, 1);
+
+				// Once an edit is applied, read_worktree_file no longer emits the 0-edit budget warning
+				const readResAfter = await readTool.execute("r2", { path: "crates/airig-cpu/src/kernels.rs" }, undefined as any, undefined as any, undefined as any);
+				const readTextAfter = (readResAfter.content[0] as any).text as string;
+				assert.equal(readTextAfter.includes("[PHASE A BUDGET:"), false);
+			} finally {
+				removeExperimentWorktree(miniRepo, wt);
+			}
+		} finally {
+			fs.rmSync(miniRepo, { recursive: true, force: true });
+		}
 	});
 });
 
@@ -299,6 +408,48 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 		assert.equal(isWithinLocalWindow(d1400, "01:00", "05:30"), false);
 	});
 
+	it("computes Phase A turn-budget steering milestones and avoids self-throttling idle checks", () => {
+		// Phase A steering milestones (18-turn budget)
+		assert.equal(
+			computePhaseASteerMessage({ turnCount: 5, maxTurns: 18, editsApplied: 0, lastCpuChecksPassed: false, submitted: false }),
+			null,
+		);
+		const turn9 = computePhaseASteerMessage({ turnCount: 9, maxTurns: 18, editsApplied: 0, lastCpuChecksPassed: false, submitted: false });
+		assert.ok(turn9?.includes("PHASE A BUDGET CHECK (turn 9/18)"));
+		const turn12 = computePhaseASteerMessage({ turnCount: 12, maxTurns: 18, editsApplied: 0, lastCpuChecksPassed: false, submitted: false });
+		assert.ok(turn12?.includes("FINAL EDIT WARNING (turn 12/18)"));
+		const turn14 = computePhaseASteerMessage({ turnCount: 14, maxTurns: 18, editsApplied: 1, lastCpuChecksPassed: false, submitted: false });
+		assert.ok(turn14?.includes("run_cpu_checks"));
+		const turn16 = computePhaseASteerMessage({ turnCount: 16, maxTurns: 18, editsApplied: 1, lastCpuChecksPassed: true, submitted: false });
+		assert.ok(turn16?.includes("submit_candidate_experiment"));
+		assert.equal(
+			computePhaseASteerMessage({ turnCount: 16, maxTurns: 18, editsApplied: 1, lastCpuChecksPassed: true, submitted: true }),
+			null,
+		);
+
+		// Idle check: respect user traffic, ignore Autopilot's own recent requests
+		const t0 = 1_800_000_000_000;
+		assert.equal(
+			isServerIdleForAutopilot({ activeDecodeSlots: 1, lastRequestMs: t0, nowMs: t0 + 1_000, minIdleMinutes: 15, lastAutopilotFinishMs: t0 }),
+			false,
+		);
+		// Iteration 1 with user request 5 min ago -> must defer
+		assert.equal(
+			isServerIdleForAutopilot({ activeDecodeSlots: 0, lastRequestMs: t0 - 5 * 60_000, nowMs: t0, minIdleMinutes: 15, lastAutopilotFinishMs: 0 }),
+			false,
+		);
+		// Iteration 2 right after Autopilot's own request -> immediately ready (no 15m self-stall)
+		assert.equal(
+			isServerIdleForAutopilot({ activeDecodeSlots: 0, lastRequestMs: t0, nowMs: t0 + 60_000, minIdleMinutes: 15, lastAutopilotFinishMs: t0 }),
+			true,
+		);
+		// Real user request 30s AFTER Autopilot finished -> must defer for 15m
+		assert.equal(
+			isServerIdleForAutopilot({ activeDecodeSlots: 0, lastRequestMs: t0 + 30_000, nowMs: t0 + 120_000, minIdleMinutes: 15, lastAutopilotFinishMs: t0 }),
+			false,
+		);
+	});
+
 	it("parses compiled gfx1201 HSACO ELF metadata and searches value-ranked knowledge", () => {
 		const hsacoPath = findLatestHsaco(REPO_ROOT);
 		assert.ok(hsacoPath, "Expected compiled gfx1201_ops.hsaco in target/");
@@ -379,19 +530,40 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 				await cp.close();
 			}
 
-			// 2. Test full 3-Phase runAutopilotIteration with pre-Phase-A baseline capture + syntheticDriver + mockGpu
+			// 2. Test Iteration 1 unsubmitted Phase A -> preserves nextBaseline, uses REJECTED_UNSUBMITTED, dirties experiments.jsonl
 			const beforeCount = loadExperimentHistory(miniRepo).length;
 			let baselineCaptureCalls = 0;
 			let seenBaselineIds: string[] = [];
-			const out = await runAutopilotIteration({
+			const iter1 = await runAutopilotIteration({
 				repoRoot: miniRepo,
-				expId: "exp-test-mock",
+				expId: "exp-test-unsubmitted",
 				mockGpu: true,
 				captureBaselineHook: async () => {
 					baselineCaptureCalls += 1;
 					const m = makeBaseTrial();
 					m.trajectoryIds = ["baseline-prefill-001", "baseline-decode-002"];
 					return { arch: "deepseek41", metrics: m };
+				},
+				syntheticDriver: async ({ baselineTrajectoryIds }) => {
+					seenBaselineIds = baselineTrajectoryIds;
+					// Deliberately exit without submitting
+				},
+			});
+			assert.equal(baselineCaptureCalls, 1);
+			assert.deepEqual(seenBaselineIds, ["baseline-prefill-001", "baseline-decode-002"]);
+			assert.equal(iter1.promoted, false);
+			assert.equal(iter1.record?.verdict, "REJECTED_UNSUBMITTED");
+			assert.ok(iter1.nextBaseline, "Expected unsubmitted iteration to preserve cached baseline");
+
+			// 3. Test Iteration 2 reusing cachedBaseline after miniRepo's knowledge/experiments.jsonl was dirtied by Iteration 1!
+			const out = await runAutopilotIteration({
+				repoRoot: miniRepo,
+				expId: "exp-test-mock",
+				mockGpu: true,
+				cachedBaseline: iter1.nextBaseline,
+				captureBaselineHook: async () => {
+					baselineCaptureCalls += 1;
+					return { arch: "deepseek41", metrics: makeBaseTrial() };
 				},
 				syntheticDriver: async ({ worktreeDir, baselineTrajectoryIds, submit }) => {
 					seenBaselineIds = baselineTrajectoryIds;
@@ -410,12 +582,13 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 					});
 				},
 			});
+			// Baseline hook MUST NOT have been re-called on Iteration 2
 			assert.equal(baselineCaptureCalls, 1);
 			assert.deepEqual(seenBaselineIds, ["baseline-prefill-001", "baseline-decode-002"]);
 			assert.equal(out.promoted, true);
 			assert.equal(out.gate?.verdict, "PROMOTED");
 			const afterHist = loadExperimentHistory(miniRepo);
-			assert.equal(afterHist.length, beforeCount + 1);
+			assert.equal(afterHist.length, beforeCount + 2);
 			assert.equal(afterHist[afterHist.length - 1].id, "exp-test-mock");
 			// Verify ephemeral worktree was cleaned up
 			assert.equal(fs.existsSync(path.join(miniRepo, ".airig-lab/worktrees/exp-test-mock")), false);

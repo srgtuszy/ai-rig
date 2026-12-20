@@ -82,9 +82,9 @@ Controlled live via `POST /v1/trace/config {"level": "<level>"}` or the Dashboar
 Because `deepseek-v4.1-flash-1214-harex-q8` occupies `~31.5 GiB` of the R9700's `32 GiB` VRAM while serving as the engineering brain, `autopilot/src/loop.ts` separates **LLM reasoning** from **bare-metal GPU benchmarking** across three sequential phases:
 
 ### Phase A — Pre-Flight `layer_timeline` Baseline, Brain Online Diagnosis & Worktree Authoring (`:8091` Live)
-1. **Fresh Baseline Capture (Iteration 1 of Each Night)**: When no baseline is cached yet for tonight, `loop.ts` calls `captureLiveBaselineBench` against the already-warm `:8091` server (`trace_level = layer_timeline`, `1` warmup + `N=3` measured `airig-ctl bench --profile --json --tag baseline` trials, then restores `step_summary`). Those fresh full 6-lane trajectory IDs are injected straight into DeepSeek's opening prompt and reused in Phase B with zero duplicate benchmarking.
-2. Creates an isolated git worktree at `.airig-lab/worktrees/<exp_id>` on branch `autopilot/exp-<exp_id>` (never touching your checked-out working tree).
-3. Launches an embedded Pi SDK `AgentSession` (`createAgentSession` with `noTools: "builtin"`, MCP/extensions disabled, and frozen `knowledge/tier0_core.md` system prefix for `~1.5 s` Radix KV cache reuse).
+1. **Fresh Baseline Capture (Iteration 1 of Each Night)**: When no baseline is cached yet for tonight, `loop.ts` calls `captureLiveBaselineBench` against the already-warm `:8091` server (`trace_level = layer_timeline`, `1` warmup + `N=3` measured `airig-ctl bench --profile --json --tag baseline` trials, then restores `step_summary`). Those fresh full 6-lane trajectory IDs are injected straight into DeepSeek's opening prompt and reused across subsequent iterations and Phase B (even if an earlier iteration exits Phase A without submitting) with zero duplicate benchmarking.
+2. Creates an isolated git worktree at `.airig-lab/worktrees/<exp_id>` on branch `autopilot/exp-<exp_id>` (overlaying only uncommitted files inside `writableGlobs` and never copying `immutableDenylist` files such as `knowledge/experiments.jsonl`).
+3. Launches an embedded Pi SDK `AgentSession` (`createAgentSession` with `noTools: "builtin"`, MCP/extensions disabled, frozen `knowledge/tier0_core.md` system prefix for `~1.5 s` Radix KV cache reuse, and persistent JSONL transcripts written to `.airig-lab/logs/<exp_id>/`). Mid-phase turn-budget steering (`computePhaseASteerMessage`) and read-tool budget nudges enforce transitioning from diagnosis to `edit_worktree_file` by the halfway turn (`turn 9/18`) and record accurate `ABORTED_TURN_BUDGET`, `REJECTED_UNSUBMITTED`, or `REJECTED_POLICY` verdicts when Phase A exits early.
 4. DeepSeek uses strictly typed custom tools (`autopilot/src/tools.ts`):
    - `inspect_trajectories` & `query_trajectory_detail` (6-lane `SOL%`, bottlenecks, slowest layers, daytime workload shapes).
    - `search_rig_knowledge` (searches `knowledge/*.md` playbooks and value-ranked `knowledge/experiments.jsonl`, surfacing `REJECTED_*` dead-end warnings automatically).
@@ -129,7 +129,7 @@ Unattended nightly runs enforce six defense-in-depth boundaries:
 ## 5. Nightly Schedule, Goal Profiles & Operations
 
 ### Configuration (`config/autopilot_goals.toml`)
-- **Schedule**: Enabled by default every night during **`01:00–06:00` local time** (`05:30` last-iteration admission cutoff, `>= 15 min` `:8091` idle guard, `max_iterations_per_night = 6`, `max_consecutive_failures = 3` circuit breaker, `05:45` daily Model Scout scan, morning summary written to `knowledge/nightly_reports/YYYY-MM-DD.md`).
+- **Schedule**: Enabled by default every night during **`01:00–06:00` local time** (`05:30` last-iteration admission cutoff, `>= 15 min` `:8091` idle guard for user traffic while ignoring Autopilot's own consecutive-iteration requests, `max_iterations_per_night = 6`, `max_consecutive_failures = 3` circuit breaker, `05:45` daily Model Scout scan, morning summary written to `knowledge/nightly_reports/YYYY-MM-DD.md`).
 - **Goal Profiles** (switchable in `config/autopilot_goals.toml` or live in Dashboard Tab 3):
   - `max_speed_preserve_quant` *(default)*: `0.55` decode + `0.35` prefill + `0.10` `MXFP4` Bank A headroom.
   - `decode_focus`: `0.80` decode + `0.15` prefill + `0.05` `MXFP4` headroom.

@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AutopilotGoalsConfig } from "./goals.ts";
+import { type AutopilotGoalsConfig, defaultGoalsConfig } from "./goals.ts";
 
 export interface WorktreeHandle {
 	expId: string;
@@ -52,6 +52,32 @@ function globToRegExp(glob: string): RegExp {
 export function normalizeRepoRelativePath(relPath: string): string {
 	const cleaned = relPath.replace(/\\/g, "/").replace(/^\.\/+/, "").trim();
 	return path.posix.normalize(cleaned);
+}
+
+/**
+ * Returns true iff `relPath` is permitted for writes under `sandbox`:
+ * not matching any `immutableDenylist` glob and matching at least one `writableGlobs` pattern.
+ */
+export function isPathWritableInSandbox(
+	relPath: string,
+	sandbox: AutopilotGoalsConfig["sandbox"],
+): boolean {
+	const normalizedRel = normalizeRepoRelativePath(relPath);
+	if (
+		!normalizedRel ||
+		normalizedRel === "." ||
+		normalizedRel === ".." ||
+		normalizedRel.startsWith("../") ||
+		normalizedRel.includes("/../")
+	) {
+		return false;
+	}
+	for (const deny of sandbox.immutableDenylist) {
+		if (globToRegExp(deny).test(normalizedRel)) {
+			return false;
+		}
+	}
+	return sandbox.writableGlobs.some((g) => globToRegExp(g).test(normalizedRel));
 }
 
 /**
@@ -237,7 +263,11 @@ export function auditWorktreeDiff(worktreeDir: string, sandbox: AutopilotGoalsCo
 	return auditDiffText(unifiedDiff, changedPaths, sandbox);
 }
 
-export function createExperimentWorktree(repoRoot: string, expId: string): WorktreeHandle {
+export function createExperimentWorktree(
+	repoRoot: string,
+	expId: string,
+	sandbox: AutopilotGoalsConfig["sandbox"] = defaultGoalsConfig().sandbox,
+): WorktreeHandle {
 	const safeId = expId.replace(/[^A-Za-z0-9_-]/g, "");
 	if (!safeId) throw new Error(`Invalid experiment ID: ${expId}`);
 
@@ -274,14 +304,15 @@ export function createExperimentWorktree(repoRoot: string, expId: string): Workt
 		throw new Error(`git worktree add failed: ${addRes.stderr}`);
 	}
 
-	// Overlay uncommitted workspace source files from repoRoot (strictly within writableGlobs)
-	// so Autopilot tests against the exact live codebase state when run in an un-committed branch.
+	// Overlay uncommitted workspace source files from repoRoot strictly within writableGlobs
+	// (never copying immutableDenylist files like knowledge/experiments.jsonl into the worktree).
 	const dirtyRes = spawnSync("git", ["diff", "--name-only", "HEAD"], {
 		cwd: repoRoot,
 		encoding: "utf8",
 	});
 	if (dirtyRes.status === 0 && dirtyRes.stdout) {
 		for (const rel of dirtyRes.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) {
+			if (!isPathWritableInSandbox(rel, sandbox)) continue;
 			const src = path.join(repoRoot, rel);
 			const dst = path.join(worktreeDir, rel);
 			if (fs.existsSync(src) && fs.statSync(src).isFile()) {

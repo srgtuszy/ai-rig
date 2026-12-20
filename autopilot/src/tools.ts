@@ -27,6 +27,7 @@ export interface AutopilotToolContext {
 	goals: AutopilotGoalsConfig;
 	sharedCargoTargetDir: string;
 	mockGpu?: boolean;
+	getTurnContext?: () => { turnCount: number; maxTurns: number };
 	onLog?: (msg: string) => void;
 	onCandidateSubmitted: (sub: CandidateSubmission) => void;
 	onLessonRecorded?: (lesson: string) => void;
@@ -36,6 +37,8 @@ export interface AutopilotToolSessionState {
 	lastCpuChecksPassed: boolean;
 	lastCpuCheckSummary: string;
 	compileAttempts: number;
+	editsApplied: number;
+	readCalls: number;
 	submitted: CandidateSubmission | null;
 	recordedLesson: string | null;
 }
@@ -66,7 +69,10 @@ export function readTrajectoriesFallbackFromDisk(limit = 20): { summaries: any[]
 			// ignore partial file
 		}
 	}
-	summaries.sort((a, b) => (b.created_unix_ms ?? 0) - (a.created_unix_ms ?? 0));
+	summaries.sort(
+		(a, b) =>
+			(b.timestamp_ms ?? b.created_unix_ms ?? 0) - (a.timestamp_ms ?? a.created_unix_ms ?? 0),
+	);
 	return { summaries: summaries.slice(0, limit), dir };
 }
 
@@ -105,6 +111,22 @@ export function buildAutopilotTools(
 	const phase = options?.phase ?? "authoring";
 	const origin = ctx.airigBaseUrl.replace(/\/+$/, "");
 
+	const readResult = (text: string, details?: Record<string, unknown>) => {
+		state.readCalls += 1;
+		let out = text;
+		if (phase === "authoring" && ctx.getTurnContext) {
+			const { turnCount, maxTurns } = ctx.getTurnContext();
+			const editDeadlineTurn = Math.max(4, Math.floor(maxTurns * 0.5));
+			if (turnCount >= editDeadlineTurn && state.editsApplied === 0) {
+				out +=
+					`\n\n[PHASE A BUDGET: turn ${turnCount}/${maxTurns}, edits_applied=0 — ` +
+					`stop exploring and apply one concrete surgical edit via edit_worktree_file now ` +
+					`so you have turns left for run_cpu_checks and submit_candidate_experiment.]`;
+			}
+		}
+		return textResult(out, details);
+	};
+
 	const inspectTrajectoriesTool = defineTool({
 		name: "inspect_trajectories",
 		label: "Inspect Trajectories & Workload Shapes",
@@ -132,7 +154,7 @@ export function buildAutopilotTools(
 			if (trajectories.length === 0) {
 				trajectories = readTrajectoriesFallbackFromDisk(limit).summaries;
 			}
-			return textResult(
+			return readResult(
 				JSON.stringify({ count: trajectories.length, workload_shapes: shapes, trajectories }, null, 2),
 				{ count: trajectories.length },
 			);
@@ -190,7 +212,7 @@ export function buildAutopilotTools(
 					.slice(0, 10),
 				span_count: Array.isArray(traj.spans) ? traj.spans.length : 0,
 			};
-			return textResult(JSON.stringify(compact, null, 2));
+			return readResult(JSON.stringify(compact, null, 2));
 		},
 	});
 
@@ -206,7 +228,7 @@ export function buildAutopilotTools(
 		}),
 		async execute(_id, params) {
 			const res = searchRigKnowledge(ctx.repoRoot, params.query, Math.min(12, Math.max(1, params.max_results ?? 6)));
-			return textResult(JSON.stringify(res, null, 2), { warnings: res.rejectedWarnings.length });
+			return readResult(JSON.stringify(res, null, 2), { warnings: res.rejectedWarnings.length });
 		},
 	});
 
@@ -232,17 +254,17 @@ export function buildAutopilotTools(
 				const check = validateWorktreePath(ctx.worktreeDir, params.target, "read", ctx.goals.sandbox);
 				if (!check.ok) return textResult(`BLOCKED: ${check.reason}`);
 				const syms = extractFileSymbols(ctx.worktreeDir, check.normalizedRel);
-				return textResult(JSON.stringify({ file: check.normalizedRel, count: syms.length, symbols: syms.slice(0, 120) }, null, 2));
+				return readResult(JSON.stringify({ file: check.normalizedRel, count: syms.length, symbols: syms.slice(0, 80) }, null, 2));
 			}
 			if (params.action === "bridge_kernel") {
 				const bridges = bridgeHipKernels(ctx.worktreeDir, params.target);
-				return textResult(JSON.stringify({ query: params.target, count: bridges.length, bridges }, null, 2));
+				return readResult(JSON.stringify({ query: params.target, count: bridges.length, bridges }, null, 2));
 			}
 			const hits = rgSearch(ctx.worktreeDir, params.target, {
 				glob: params.path_filter,
-				maxMatches: 60,
+				maxMatches: 40,
 			});
-			return textResult(hits);
+			return readResult(hits);
 		},
 	});
 
@@ -322,7 +344,7 @@ export function buildAutopilotTools(
 		parameters: Type.Object({
 			path: Type.String({ description: "Worktree-relative file path (e.g. crates/airig-cpu/src/kernels.rs)" }),
 			start_line: Type.Optional(Type.Number({ description: "1-indexed start line (default 1)" })),
-			end_line: Type.Optional(Type.Number({ description: "1-indexed inclusive end line (max 250 lines per call)" })),
+			end_line: Type.Optional(Type.Number({ description: "1-indexed inclusive end line (max 200 lines per call)" })),
 		}),
 		async execute(_id, params) {
 			const check = validateWorktreePath(ctx.worktreeDir, params.path, "read", ctx.goals.sandbox);
@@ -332,12 +354,12 @@ export function buildAutopilotTools(
 			}
 			const lines = fs.readFileSync(check.absPath, "utf8").split("\n");
 			const s = Math.max(1, Math.floor(params.start_line ?? 1));
-			const e = Math.min(lines.length, Math.min(s + 249, Math.floor(params.end_line ?? s + 159)));
+			const e = Math.min(lines.length, Math.min(s + 199, Math.floor(params.end_line ?? s + 119)));
 			const numbered = lines
 				.slice(s - 1, e)
 				.map((line, idx) => `${String(s + idx).padStart(5, " ")} | ${line}`)
 				.join("\n");
-			return textResult(`File: ${check.normalizedRel} (lines ${s}..${e} of ${lines.length})\n${numbered}`);
+			return readResult(`File: ${check.normalizedRel} (lines ${s}..${e} of ${lines.length})\n${numbered}`);
 		},
 	});
 
@@ -379,6 +401,7 @@ export function buildAutopilotTools(
 			}
 
 			state.lastCpuChecksPassed = false;
+			state.editsApplied += 1;
 			ctx.onLog?.(`[edit] Updated ${check.normalizedRel} (+${audit.linesAdded}/-${audit.linesRemoved} across ${audit.filesChanged.length} file(s))`);
 			return textResult(
 				`Updated ${check.normalizedRel}. Current worktree diff: ${audit.filesChanged.length} file(s), +${audit.linesAdded}/-${audit.linesRemoved} lines. Run \`run_cpu_checks\` next.`,

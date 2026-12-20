@@ -61,6 +61,35 @@ export function writeNightlyReport(
 	return outPath;
 }
 
+export interface IdleCheckParams {
+	activeDecodeSlots: number;
+	lastRequestMs: number;
+	nowMs: number;
+	minIdleMinutes: number;
+	lastAutopilotFinishMs?: number;
+	selfTrafficGraceMs?: number;
+}
+
+/**
+ * Determines whether `:8091` is idle enough to admit a nightly Autopilot iteration.
+ * Never interrupts active decoding, and respects `minIdleMinutes` for real user traffic,
+ * while ignoring Autopilot's own recent Phase A / baseline / release requests so
+ * consecutive nightly iterations do not self-throttle for 15 minutes each.
+ */
+export function isServerIdleForAutopilot(params: IdleCheckParams): boolean {
+	if (params.activeDecodeSlots > 0) return false;
+	if (params.lastRequestMs <= 0) return true;
+	const graceMs = params.selfTrafficGraceMs ?? 5_000;
+	if (
+		typeof params.lastAutopilotFinishMs === "number" &&
+		params.lastAutopilotFinishMs > 0 &&
+		params.lastRequestMs <= params.lastAutopilotFinishMs + graceMs
+	) {
+		return true;
+	}
+	return params.nowMs - params.lastRequestMs >= params.minIdleMinutes * 60_000;
+}
+
 export class NightlyAutopilotScheduler {
 	private repoRoot: string;
 	private airigBaseUrl: string;
@@ -76,6 +105,7 @@ export class NightlyAutopilotScheduler {
 	private consecutiveFailuresTonight = 0;
 	private recordsTonight: ExperimentRecord[] = [];
 	private cachedBaselineTonight: { arch: string; metrics: BenchTrialMetrics } | null = null;
+	private lastAutopilotFinishMs = 0;
 	private lastScoutDateKey = "";
 
 	constructor(params: {
@@ -143,16 +173,15 @@ export class NightlyAutopilotScheduler {
 			const res = await fetch(`${this.airigBaseUrl}/v1/status`, { signal: AbortSignal.timeout(3_000) });
 			if (!res.ok) return false;
 			const st = (await res.json()) as any;
-			const activeDecode = Number(st?.scheduler?.active_decode_slots ?? 0);
-			if (activeDecode > 0) return false;
-			const lastReqMs = Number(st?.last_request_ms ?? 0);
-			if (lastReqMs > 0) {
-				const idleMs = Date.now() - lastReqMs;
-				if (idleMs < goals.schedule.minIdleMinutes * 60_000) {
-					return false;
-				}
-			}
-			return true;
+			const activeDecodeSlots = Number(st?.scheduler?.active_decode_slots ?? 0);
+			const lastRequestMs = Number(st?.last_request_ms ?? 0);
+			return isServerIdleForAutopilot({
+				activeDecodeSlots,
+				lastRequestMs,
+				nowMs: Date.now(),
+				minIdleMinutes: goals.schedule.minIdleMinutes,
+				lastAutopilotFinishMs: this.lastAutopilotFinishMs,
+			});
 		} catch {
 			return false;
 		}
@@ -183,6 +212,7 @@ export class NightlyAutopilotScheduler {
 				}
 			}
 		} finally {
+			this.lastAutopilotFinishMs = Date.now();
 			this.running = false;
 			this.abortController = null;
 			this.phase = "IDLE";
@@ -204,6 +234,7 @@ export class NightlyAutopilotScheduler {
 			this.consecutiveFailuresTonight = 0;
 			this.recordsTonight = [];
 			this.cachedBaselineTonight = null;
+			this.lastAutopilotFinishMs = 0;
 		}
 
 		// Daily 05:45 Advisory Model Scout scan (suggestion-only, zero GPU needed)

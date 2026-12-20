@@ -32,6 +32,9 @@ export interface FidelityCheckResult {
 export type GateVerdictCode =
 	| "PROMOTED"
 	| "STAGED"
+	| "ABORTED_TURN_BUDGET"
+	| "REJECTED_UNSUBMITTED"
+	| "REJECTED_POLICY"
 	| "REJECTED_COMPILE"
 	| "REJECTED_HSACO_SPILL"
 	| "REJECTED_QUANT_FLOOR"

@@ -105,10 +105,61 @@ async function resolveLocalAiRigModel(
 	return fallback;
 }
 
+export interface PhaseASteerContext {
+	turnCount: number;
+	maxTurns: number;
+	editsApplied: number;
+	lastCpuChecksPassed: boolean;
+	submitted: boolean;
+}
+
+/**
+ * Computes a targeted mid-phase steering message to prevent Phase A analysis paralysis
+ * (e.g. spending all 18 turns calling read-only tools without ever editing or compiling).
+ */
+export function computePhaseASteerMessage(ctx: PhaseASteerContext): string | null {
+	if (ctx.submitted) return null;
+	const maxTurns = Math.max(6, ctx.maxTurns);
+	const editDeadlineTurn = Math.max(4, Math.floor(maxTurns * 0.5));
+	const finalEditTurn = Math.min(maxTurns - 4, editDeadlineTurn + 3);
+	const checkTurn = Math.max(editDeadlineTurn + 2, maxTurns - 4);
+	const submitTurn = Math.max(checkTurn + 1, maxTurns - 2);
+
+	if (ctx.editsApplied === 0 && ctx.turnCount === editDeadlineTurn) {
+		return (
+			`PHASE A BUDGET CHECK (turn ${ctx.turnCount}/${maxTurns}): 0 edits applied so far. ` +
+			`Stop broad code/trajectory exploration, commit to your strongest concrete hypothesis, ` +
+			`and call edit_worktree_file within the next 1-2 turns.`
+		);
+	}
+	if (ctx.editsApplied === 0 && ctx.turnCount === finalEditTurn && finalEditTurn !== editDeadlineTurn) {
+		return (
+			`FINAL EDIT WARNING (turn ${ctx.turnCount}/${maxTurns}): Still 0 edits applied. ` +
+			`Apply one minimal surgical edit via edit_worktree_file on THIS turn so you have remaining turns ` +
+			`for run_cpu_checks and submit_candidate_experiment.`
+		);
+	}
+	if (ctx.editsApplied > 0 && !ctx.lastCpuChecksPassed && ctx.turnCount === checkTurn) {
+		return (
+			`PHASE A CHECKPOINT (turn ${ctx.turnCount}/${maxTurns}): You have ${ctx.editsApplied} edit(s) applied ` +
+			`but run_cpu_checks has not passed yet. Call run_cpu_checks now.`
+		);
+	}
+	if (ctx.editsApplied > 0 && ctx.lastCpuChecksPassed && ctx.turnCount === submitTurn) {
+		return (
+			`PHASE A SUBMIT NOW (turn ${ctx.turnCount}/${maxTurns}): run_cpu_checks is green. ` +
+			`Call submit_candidate_experiment immediately.`
+		);
+	}
+	return null;
+}
+
 function loadFrozenTier0SystemPrompt(repoRoot: string, goals: AutopilotGoalsConfig): string {
 	const tier0Path = path.join(repoRoot, "knowledge", "tier0_core.md");
 	const tier0 = fs.existsSync(tier0Path) ? fs.readFileSync(tier0Path, "utf8").trim() : "";
 	const profile = goals.profiles[goals.activeProfile] ?? goals.profiles.max_speed_preserve_quant;
+	const maxTurns = goals.sandbox.maxTurnsPerPhase;
+	const editByTurn = Math.max(4, Math.floor(maxTurns * 0.5));
 
 	return [
 		tier0,
@@ -118,6 +169,10 @@ function loadFrozenTier0SystemPrompt(repoRoot: string, goals: AutopilotGoalsConf
 		`- Goal Weights: decode=${profile.decodeWeight}, prefill=${profile.prefillWeight}, mxfp4_headroom=${profile.mxfp4HeadroomWeight}`,
 		`- Hard Quant Floors: 100% Q8_0+F32 dense trunk (>= ${goals.invariants.minDenseVramMb} MiB), >= ${goals.invariants.minBankAMxfp4Experts} Bank A native MXFP4 experts, ScreenedLmHead Top-512 exact rescoring, VmSwap == 0, free VRAM >= ${goals.invariants.minFreeVramMb} MiB.`,
 		`- Sandbox Rules: Modify ONLY writable engine crates (<= ${goals.sandbox.maxFilesChanged} files, <= ${goals.sandbox.maxLinesChanged} changed lines). Tests, Cargo.toml, build.rs, bins, config, and autopilot are strictly read-only.`,
+		`- Hard Turn Budget (${maxTurns} turns max — DO NOT EXHAUST IT READING):`,
+		`  - Turns 1–${Math.max(3, editByTurn - 2)}: Diagnose quickly (1× inspect_trajectories, 1–2× query_trajectory_detail, 1–2× search_rig_knowledge, targeted code_intel/read_worktree_file).`,
+		`  - By Turn ${editByTurn}: You MUST commit to ONE surgical hypothesis and apply it via edit_worktree_file.`,
+		`  - Turns ${editByTurn + 1}–${maxTurns}: Run run_cpu_checks, fix any warnings/errors, and call submit_candidate_experiment.`,
 		"- Required Workflow:",
 		"  1. Call `inspect_trajectories` and `query_trajectory_detail` to find the highest-impact exposed critical-path bottleneck and lowest SOL% lane.",
 		"  2. Call `search_rig_knowledge` to check playbooks and `REJECTED_*` prior experiments so you never repeat a dead end.",
@@ -146,14 +201,19 @@ export async function runAutopilotIteration(
 	const emit = (ev: AutopilotEvent) => opts.onEvent?.(ev);
 	const log = (message: string) => emit({ message: `[${expId}] ${message}` });
 
-	const worktree = createExperimentWorktree(opts.repoRoot, expId);
+	const worktree = createExperimentWorktree(opts.repoRoot, expId, goals.sandbox);
 	const toolState: AutopilotToolSessionState = {
 		lastCpuChecksPassed: false,
 		lastCpuCheckSummary: "",
 		compileAttempts: 0,
+		editsApplied: 0,
+		readCalls: 0,
 		submitted: null,
 		recordedLesson: null,
 	};
+	let turnCount = 0;
+	let turnBudgetReached = false;
+	let transcriptPath: string | null = null;
 
 	try {
 		// ================= PRE-PHASE A: FRESH LAYER_TIMELINE BASELINE (ITERATION 1) =================
@@ -208,6 +268,7 @@ export async function runAutopilotIteration(
 					goals,
 					sharedCargoTargetDir,
 					mockGpu: opts.mockGpu,
+					getTurnContext: () => ({ turnCount, maxTurns: goals.sandbox.maxTurnsPerPhase }),
 					onLog: log,
 					onCandidateSubmitted: (sub) => {
 						log(`Candidate submitted: ${sub.hypothesis}`);
@@ -240,6 +301,12 @@ export async function runAutopilotIteration(
 			});
 			await loader.reload();
 
+			const sessionLogDir = path.join(opts.repoRoot, ".airig-lab", "logs", expId);
+			fs.mkdirSync(sessionLogDir, { recursive: true });
+			const sessionManager = SessionManager.create(worktree.worktreeDir, sessionLogDir);
+			transcriptPath = sessionManager.getSessionFile() ?? sessionLogDir;
+			log(`Phase A transcript logging to ${transcriptPath}`);
+
 			const { session } = await createAgentSession({
 				cwd: worktree.worktreeDir,
 				agentDir,
@@ -250,11 +317,11 @@ export async function runAutopilotIteration(
 				tools: authoringTools.map((t) => t.name),
 				customTools: authoringTools,
 				resourceLoader: loader,
-				sessionManager: SessionManager.inMemory(worktree.worktreeDir),
+				sessionManager,
 				settingsManager,
 			});
 
-			let turnCount = 0;
+			const steeredTurns = new Set<number>();
 			const unsub = session.subscribe((ev: any) => {
 				if (opts.abortSignal?.aborted) {
 					session.abort().catch(() => {});
@@ -264,8 +331,24 @@ export async function runAutopilotIteration(
 					turnCount += 1;
 					log(`Phase A turn ${turnCount}/${goals.sandbox.maxTurnsPerPhase}`);
 					if (turnCount > goals.sandbox.maxTurnsPerPhase) {
+						turnBudgetReached = true;
 						log("Turn budget reached; aborting Phase A session.");
 						session.abort().catch(() => {});
+						return;
+					}
+					if (!steeredTurns.has(turnCount)) {
+						const steerMsg = computePhaseASteerMessage({
+							turnCount,
+							maxTurns: goals.sandbox.maxTurnsPerPhase,
+							editsApplied: toolState.editsApplied,
+							lastCpuChecksPassed: toolState.lastCpuChecksPassed,
+							submitted: Boolean(toolState.submitted),
+						});
+						if (steerMsg) {
+							steeredTurns.add(turnCount);
+							log(`Steering Phase A: ${steerMsg}`);
+							session.steer(steerMsg).catch(() => {});
+						}
 					}
 				} else if (ev.type === "tool_execution_start") {
 					log(`Tool -> ${ev.toolName}`);
@@ -279,10 +362,12 @@ export async function runAutopilotIteration(
 					baselineTrajectoryIds.length > 0
 						? ` Fresh layer_timeline baseline trajectories captured for this run: [${baselineTrajectoryIds.join(", ")}] — inspect them with query_trajectory_detail alongside daytime workload_shapes.`
 						: "";
+				const editByTurn = Math.max(4, Math.floor(goals.sandbox.maxTurnsPerPhase * 0.5));
 				await session.prompt(
-					`Begin experiment ${expId}.${baselineHint} Inspect recent AI-Rig trajectories and workload shapes, consult the playbooks and experiments.jsonl, identify one concrete exposed bottleneck with room on the hardware SOL% roofline, implement a surgical optimization in the worktree, verify 0 warnings via run_cpu_checks, and call submit_candidate_experiment.`,
+					`Begin experiment ${expId}.${baselineHint} Inspect recent AI-Rig trajectories and workload shapes, consult the playbooks and experiments.jsonl, identify one concrete exposed bottleneck with room on the hardware SOL% roofline, apply a surgical edit via edit_worktree_file by turn ${editByTurn} (budget: ${goals.sandbox.maxTurnsPerPhase} turns total), verify 0 warnings via run_cpu_checks, and call submit_candidate_experiment.`,
 				);
 			} finally {
+				transcriptPath = sessionManager.getSessionFile() ?? transcriptPath;
 				unsub();
 				session.dispose();
 			}
@@ -290,14 +375,27 @@ export async function runAutopilotIteration(
 
 		if (opts.abortSignal?.aborted) {
 			emit({ phase: "ABORTED", message: `[${expId}] Aborted before Phase B.` });
-			return { expId, submitted: null, promoted: false };
+			return { expId, submitted: null, promoted: false, nextBaseline: resolvedBaseline };
 		}
 
 		const diffAudit = auditWorktreeDiff(worktree.worktreeDir, goals.sandbox);
 		if (!toolState.submitted || !diffAudit.ok || diffAudit.filesChanged.length === 0) {
-			const why = !toolState.submitted
-				? "Agent finished Phase A without submitting a verified candidate"
-				: `Diff policy failed (${diffAudit.violations.join("; ")})`;
+			const verdict =
+				turnBudgetReached && !toolState.submitted
+					? "ABORTED_TURN_BUDGET"
+					: !toolState.submitted
+						? "REJECTED_UNSUBMITTED"
+						: !diffAudit.ok
+							? "REJECTED_POLICY"
+							: "REJECTED_UNSUBMITTED";
+			const why =
+				turnBudgetReached && !toolState.submitted
+					? `Phase A hit turn budget (${goals.sandbox.maxTurnsPerPhase} turns, ${toolState.editsApplied} edits, ${toolState.readCalls} read calls) without submitting a verified candidate`
+					: !toolState.submitted
+						? `Agent finished Phase A without submitting a verified candidate (${toolState.editsApplied} edits, ${toolState.readCalls} read calls)`
+						: !diffAudit.ok
+							? `Diff policy failed (${diffAudit.violations.join("; ")})`
+							: "Worktree had 0 changed files after submission";
 			log(`Skipping Phase B: ${why}`);
 			const rec: ExperimentRecord = {
 				id: expId,
@@ -310,12 +408,24 @@ export async function runAutopilotIteration(
 				applicability_tags: diffAudit.filesChanged,
 				hypothesis: toolState.submitted?.hypothesis ?? "Unsubmitted Phase A exploration",
 				files_changed: diffAudit.filesChanged,
-				verdict: "REJECTED_COMPILE",
+				verdict,
+				metrics: {
+					turns_used: Math.min(turnCount, goals.sandbox.maxTurnsPerPhase),
+					edits_applied: toolState.editsApplied,
+					read_calls: toolState.readCalls,
+					...(transcriptPath ? { transcript_path: transcriptPath } : {}),
+				},
 				lesson: `${why}. ${toolState.lastCpuCheckSummary.slice(0, 240)}`.trim(),
 			};
 			appendExperimentRecord(opts.repoRoot, rec);
 			emit({ phase: "IDLE", experimentsUpdated: true, message: `[${expId}] Recorded ${rec.verdict}` });
-			return { expId, submitted: toolState.submitted, promoted: false, record: rec };
+			return {
+				expId,
+				submitted: toolState.submitted,
+				promoted: false,
+				record: rec,
+				nextBaseline: resolvedBaseline,
+			};
 		}
 
 		// ================= PHASE B: EXCLUSIVE GPU-0 BENCHMARK & HOT-SWAP GATE =================
@@ -396,6 +506,7 @@ export async function runAutopilotIteration(
 				weighted_goal_score_pct: Number(phaseB.gate.weightedGoalScorePct.toFixed(2)),
 				trajectory_ids: phaseB.candidate.trajectoryIds,
 				mock_gpu: Boolean(opts.mockGpu),
+				...(transcriptPath ? { transcript_path: transcriptPath } : {}),
 			},
 			lesson: toolState.recordedLesson ?? defaultLesson,
 		};
