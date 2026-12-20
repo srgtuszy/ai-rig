@@ -34,7 +34,7 @@ Modern open-weight AI models like **DeepSeek-V4.1-Flash (748B)** are *Mixture-of
 Still, general-purpose local runtimes struggle on a single **32 GB GPU + 64 GB RAM** workstation. Offloading whole layers to RAM is slow, and once a model outgrows RAM the operating system thrashes the SSD page cache.
 
 **`ai-rig` solves this by co-designing quantization and memory placement across your whole workstation:**
-- **Intra-layer dual-precision MoE (`AREX` + `H-AREX`)** pins the hottest experts in VRAM at native **`MXFP4`** alongside a **`100% Q8_0`** attention/shared-expert trunk (`7.4 GiB`), while dynamically paging a router-aligned fast tier across GPU `ClassLRU` + DDR5 + NVMe (`4.0×–4.3×` faster than uniform `MXFP4` at higher fidelity than uniform 2-bit).
+- **Intra-layer dual-precision MoE (`AREX` + `H-AREX`) & Hardware-Aware Weight Optimization** pins the hottest experts in VRAM at native **`MXFP4`** alongside a **`100% Q8_0`** attention/shared-expert trunk (`7.4 GiB`), dynamically pages a router-aligned fast tier across GPU `ClassLRU` + DDR5 + NVMe, and supports machine-specific 40-layer routing concentration + Rank-64 LoRA healing + `DSpark-36E-MXFP4` drafter distillation (`AREX-HAREX_H100_V1`: **`18.09 tok/s`** 6-pillar decode / **`+28.3%` faster** across `18/18` tasks, **`34.01 tok/s`** Oracle `spec_k=4`, **`2.537` PPL** in a self-contained `190.3 GiB` pack).
 - **Hot experts** live in **AMD RDNA4 GDDR6 VRAM** (`640 GB/s`) with custom Wave32 WMMA kernels.
 - **Warm experts** stay pinned in **DDR5 RAM** and run on **7 dedicated Zen 4 AVX-512 cores** in parallel with the GPU.
 - **Cold experts** stream straight from **dual PCIe 4.0 NVMe SSDs** using zero-bounce `O_DIRECT` reads — without evicting warm RAM.
@@ -47,8 +47,8 @@ On top of the engine sits a **local HTTP/SSE server** (`airig-serve`, bound to `
 | :--- | :--- |
 | **Fastest solo decode** | **`140.6 tok/s`** (`Qwen4-35B-A3B`, 100% VRAM) |
 | **Fastest multi-agent swarm** | **`220.6 agg tok/s`** across 4 concurrent agents |
-| **Largest model (no pruning)** | **`748B` DeepSeek-V4.1-Flash-1214 (MoE)** — **`29.9 tok/s`** warm (`23.9` cold) on `AREX-IQ2_TIERED`, **`332 tok/s`** cold prefill |
-| **`Q8_0`-trunk `748B` (`H-AREX` MoE)** | **`22.98–28.98 tok/s`** (`27.1` warm smoke, `20.5` `<think>` Rust, `100% Q8_0` attention+shared-expert trunk + `15,360` MoE experts, **`3.51–3.84` PPL**) |
+| **Largest model (no pruning)** | **`748B` DeepSeek-V4.1-Flash-1214 (MoE)** — **`34.0 tok/s`** Oracle / **`29.8 tok/s`** coding sweep (`AREX-HAREX_H100_V1`), **`332 tok/s`** cold prefill |
+| **`Q8_0`-trunk `748B` (`H-AREX` V1)** | **`18.09 tok/s`** 18-task 6-pillar avg (**`+28.3%`** vs `14.10` baseline, `12/18` parity, **`2.537` PPL** `37/48` Top-1, `190.3 GiB` self-contained + `2.68 GiB` `DSpark-36E`) |
 | **Context window** | Up to **`256K` All-VRAM** / **`1M` Pinned-UVA** (persistent NVMe Radix KV cache) |
 | **Agent session fork latency** | **`259–640 µs`** Copy-on-Write (KV + recurrent state) |
 | **Multimodal & Document I/O** | **Images, SVG, Hybrid PDF, DOCX/PPTX/XLSX** (`0 B` permanent VRAM `mmproj` + Pure-Rust `airig-media`) |
@@ -95,13 +95,14 @@ Measured via `./target/release/airig-ctl bench`:
 DeepSeek-V4.1-Flash-1214 is a **748B sparse MoE** (`40` layers × `384` routed experts = `15,360` routed experts + always-on shared experts + `196B` `MXFP8` Engram). In `AREX-MXFP4_Q8_DENSE`, `"Q8_0 dense"` refers specifically to the **always-active non-routed trunk layers** (MLA attention projections, shared experts `ffn_*_shexp`, `engram_kv`, embeddings, and `output.weight` = `7,569 MiB` VRAM) staying untouched at `Q8_0` + `F32` rather than shrinking to `Q4_K` (`5,096 MiB`):
 `H-AREX` pins **`380` super-hot Native `MXFP4` experts** in VRAM Bank A while mounting the verified `40/40` AREX-aligned fast tier into dynamic `ClassLRU` Bank B (`1,258–1,364` VRAM slots), `37.27 GiB` DDR5, `1,440` zero-copy GTT tail slots (`12.79 GiB`), and the `86.54 GiB` `5:1` dual-NVMe `O_DIRECT` sidecar (`0` extra disk bytes, `VmSwap = 0`):
 
-| Workload / Metric | `H-AREX` Dual-Bank (`Q8_0` Dense) | Uniform `277.5 GiB` `MXFP4` (`AIRIG_DISABLE_HAREX=1`) |
-| :--- | :--- | :--- |
-| **VRAM + RAM layout** | `1,647–1,744 / 15,360` GPU (`380` `MXFP4` + `1,267–1,364` `ClassLRU`) · `3,814` DDR5 · `1,440` GTT | `1,070 / 15,360` GPU `MXFP4` · `1,862` DDR5 · `560` GTT (`7,569 MiB` `Q8_0` dense) |
-| **Smoke `spec_k=4` decode** | **`22.98 tok/s` cold** (`73.6%` hit) · **`27.12 tok/s` warm** (`24.35 tok/s` 64-tok sweep, `64/64` match, `11.24` `spec_k=0`) | — |
-| **Fidelity scorecard (`spec_k=4`)** | **`27.09–28.98 tok/s`** Oracle · **`19.66–20.54 tok/s`** `fenwick_tree` · **`15.01–17.21 tok/s`** `<think>` math/code | **`6.15 – 7.57 tok/s`** (`53.1%–56.3%` VRAM hit; `4.12–4.38 tok/s` @ `spec_k=0`) |
-| **Held-out fidelity (PPL / Top-1)** | **`3.512–3.838` Agg PPL** (`34–35/48` Top-1, `14/16` HIP, vs `4.757` PPL / `30/48` on `IQ2_TIERED`) | **`3.129` Agg PPL** (`2.055` Rust `15/16` Top-1, `2.364` HIP, `38–39/48` Top-1) |
-| **CoW fork & Radix slab** | **`643 µs`** fork · **`29.18×`** (`561.9 ms`) Radix slab hit · `3/3` `Screened==Full` · `VmSwap = 0` | `3/3` `Screened==Full` · `32/32` `spec_k=4 == spec_k=0` · `VmSwap = 0` |
+| Workload / Metric | `AREX-HAREX_H100_V1` + `DSpark-36E` (40L Forged) | `H-AREX` Dual-Bank (`Q8_0` Dense Baseline) | Uniform `277.5 GiB` `MXFP4` (`AIRIG_DISABLE_HAREX=1`) |
+| :--- | :--- | :--- | :--- |
+| **Disk & Drafter VRAM** | **`190.34 GiB` self-contained** + **`2,679 MiB`** `DSpark-36E-MXFP4` (`-1,141 MiB`) | `277.5 + 142.4 GiB` companion + `3,820 MiB` `DSpark-128E` | `277.5 GiB` + `3,820 MiB` `DSpark-128E` |
+| **VRAM + RAM layout** | **`1,761–1,858 / 15,360` GPU** (`380` `MXFP4` + `1,381–1,478` `ClassLRU`) · `3,780` DDR5 · `1,440` GTT | `1,638–1,744 / 15,360` GPU (`380` `MXFP4` + `1,258–1,364` `ClassLRU`) · `3,814` DDR5 · `1,440` GTT | `1,070 / 15,360` GPU `MXFP4` · `1,862` DDR5 · `560` GTT (`7,569 MiB` `Q8_0` dense) |
+| **Smoke `spec_k=4` decode** | **`29.80 tok/s`** 64-tok Rust sweep (`93.6%` accept, `13.19` `spec_k=0`) · `25.46` warm `fn add` | **`22.98 tok/s` cold** (`73.6%` hit) · **`27.12 tok/s` warm** (`24.35 tok/s` sweep, `11.24` `spec_k=0`) | — |
+| **Fidelity & 6-pillar (`256K`)** | **`34.01 tok/s`** Oracle (`86.2%` accept) · **`20.87 tok/s`** `fenwick_tree` · **`18.09 tok/s`** 18-task avg (**`+28.3%`**, `12/18` parity) | **`27.09–28.98 tok/s`** Oracle · **`19.66–20.54 tok/s`** `fenwick_tree` · **`14.10 tok/s`** 18-task avg (`12/18`) | **`6.15 – 7.57 tok/s`** (`53.1%–56.3%` VRAM hit; `4.12–4.38 tok/s` @ `spec_k=0`) |
+| **Held-out fidelity (PPL / Top-1)** | **`2.537` Agg PPL** (`37/48` Top-1, `JSD = 0.0105` nats, `100%` Top-5 agree) | **`3.512–3.865` Agg PPL** (`34–35/48` Top-1, `14/16` HIP, vs `4.757` PPL on `IQ2_TIERED`) | **`3.129` Agg PPL** (`2.055` Rust `15/16` Top-1, `2.364` HIP, `38–39/48` Top-1) |
+| **CoW fork & Radix slab** | **`645 µs`** fork · **`29.83×`** (`531.2 ms`) Radix slab hit · `3/3` `Screened==Full` · `VmSwap = 0` | **`643 µs`** fork · **`29.18×`** (`561.9 ms`) Radix slab hit · `3/3` `Screened==Full` · `VmSwap = 0` | `3/3` `Screened==Full` · `32/32` `spec_k=4 == spec_k=0` · `VmSwap = 0` |
 
 </details>
 
@@ -115,7 +116,7 @@ DeepSeek-V4.1-Flash-1214 is a **748B sparse MoE** (`40` layers × `384` routed e
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`qwen4exp`** | `Qwen4-35B-A3B` (`UD-Q5_K_XL`) | `40.2 GiB` | `229K` | `qwen3vl_merger` (`2048`d) | Ultra-fast daily coding & 4-agent swarms (`140–221 tok/s`) |
 | **`qwen4exp`** | `Qwen3.8-Flash-Next` (`IQ3_S` + PLE) | `78.1 GiB` | `131K` | `qwen3vl_merger` (`2560`d) | High-speed large MoE with persistent `.airs` prefixes (`72.6 tok/s`) |
-| **`deepseek41`** | `DeepSeek-V4.1-Flash-1214` (`H-AREX` `Q8_0`-Trunk MoE / `AREX-IQ2_TIERED`) | `142.4–277.5 GiB` + Engram | `256K` / `1M` | **`deepseek41v` (`927 MiB` BF16, `5120`d)** | Frontier `748B` sparse MoE (`23.0–29.9 tok/s`), `｜DSML｜` tools, vision & huge context |
+| **`deepseek41`** | `DeepSeek-V4.1-Flash-1214` (`AREX-HAREX_H100_V1` / `H-AREX` `Q8_0`-Trunk / `AREX-IQ2_TIERED`) | `142.4–277.5 GiB` + Engram | `256K` / `1M` | **`deepseek41v` (`927 MiB` BF16, `5120`d)** | Frontier `748B` sparse MoE (`18.1–34.0 tok/s`, `2.54` PPL), `｜DSML｜` tools, vision & huge context |
 | **`glm5-next`** | `GLM-5.3-Flash` (repacked `IQ2`) | `89.1 GiB` | `131K` | Text / docs | Sparse MLA + Kimi Delta Attention (KDA) |
 
 ---
@@ -130,7 +131,7 @@ Instead of wrapping an existing C++ engine, `ai-rig` combines five custom system
 
 1. **Activation-Ranked Intra-Layer Dual-Precision MoE (`AREX` + `H-AREX`) & 8-Class `ClassLRU`** — Standard mixed-precision quants (e.g., per-layer `ggml` mixes) assign one bit-width per entire MoE tensor, which either crushes rank-0 hottest experts to 2-bit alongside cold tail experts or bottlenecks uniform `MXFP4` (`17.9 MiB/expert`) at `~6.7 tok/s` behind PCIe 4.0 NVMe bandwidth. Using standard GGUF block formats (`MXFP4`, `Q8_0`, `IQ*`), `ai-rig` solves this inside each layer:
    - *Offline (`airig-dsv41-quant`)*: Physically permutes all `384` routed expert slices *plus* matching `ffn_gate_inp` router rows & `exp_probs_b.bias` hottest → coldest (`AREX`), quantizes only upcast `BF16` 2D dense tensors back to `Q8_0` (`0.99998` cosine), and hardlinks unchanged `MXFP4` shards in O(1) (`14.0 s`, `0` extra disk bytes).
-   - *Runtime (`H-AREX` Dual-Bank)*: Keeps `100%` of the `Q8_0` attention/shared-expert trunk (`7,569 MiB`) and pins the `380` hottest global `AREX` experts in VRAM **Bank A** at lossless native `MXFP4` (`4.25 bpw`, `IU8` 4-bit WMMA), while **Bank B** (`~1,258–1,364` dynamic `ClassLRU` VRAM slots, `CRF` half-life = 128) + DDR5 + NVMe execute the `40/40` router-aligned fast tier and merge both banks in one `moe_reduce_topk` pass (`6.70 -> 27.1–29.0 tok/s`, PPL `4.757 -> 3.51–3.84`).
+   - *Hardware-Aware Weight Forge (`airig-forge` + `scripts/colab/`)*: Captures exact R9700 HIP calibration taps (`airig-ctl forge dsv41-tap`), distills a 36-expert `MXFP4` `DSpark` drafter (`-1,141 MiB` VRAM → `+123` extra GPU `ClassLRU` slots), trains 40-layer hardware-aware routing concentration + Rank-64 LoRA healing against the untouched 40-layer `UD-Q8_K_XL` teacher stream, and merges self-contained `ffn_*_exps_hot.weight` (`MXFP4`) + imatrix-weighted tiered `ffn_*_exps.weight` shards offline (`airig-dsv41-quant --apply-phase-b-deltas --emit-self-contained-harex 64`), verified by a deterministic 18-task 6-pillar harness (`airig-ctl forge eval`: `14.10 -> 18.09 tok/s`, `+28.3%` at `12/18` parity and `2.537` PPL).
 2. **Custom RDNA4 Wave32 & Zero-SDMA Fused Kernels (`gfx1201_ops.hip`)** — Calls native `__builtin_amdgcn_wmma_*` (`BF16`, 4-bit `MXFP4`/`IQ4_XS` `iu8` MoE, and 2-bit Lloyd-Max `iu8` `ScreenedLmHead`), single-cycle FP8 E4M3 (`__builtin_amdgcn_cvt_f32_fp8`), dual-destination VGPR->VRAM+GTT `dsv41_hc_apply_pre_dual` (zero SDMA DtoH), and 1-block fused `moe_topk_sqrtsoftplus_buckets_pack_f32`, keeping static LDS `<= 16 KB` for 4 WG/WGP occupancy.
 3. **Dual-Engine cIOD PCIe Split-Join + Zen 4 AVX-512 + `io_uring` Dual-NVMe `O_DIRECT`** — Splits ready misses across cIOD PCIe x16 (`h2d_stream` up to 6-expert bank-planar `gate+up` vs `down` split-join from the `1,440`-slot / `12.79 GiB` zero-copy GTT tail cache) and 7 pinned Zen 4 cores (`vpshufb`/`vpermb` + `vpdpbusd` `P=1..=5`), overlapped with 1 MiB SQE `io_uring` (`IORING_SETUP_COOP_TASKRUN`) zero-bounce `O_DIRECT` reads across two NVMe drives.
 4. **Offload-Aware Speculative Draft Pruning (`OASD-5` on `MTP` / `DSpark`)** — Zero-SDMA `head_argmax_512` Top-1 softmax confidence prunes doomed low-confidence tail drafts before they pull cold NVMe I/O while unlocking `DSpark`'s free 5th block-diffusion slot (`d_5`) on high-confidence steps, delivering `23.0–29.9 tok/s` with 100% exact greedy parity.
@@ -232,13 +233,13 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 | `crates/airig-models/` | `DeepSeekV41Engine`, `Qwen4ExpEngine` + `MtpDraftEngine`, `Glm5NextEngine` + `GlmMtpEngine`, `StreamedVisionEncoder` |
 | `crates/airig-router/` | Dedicated GPU worker, `/v1/files`, multimodal ingestion, coalescing batcher, `｜DSML｜`/Qwen/GLM parsers, trajectory SSE API |
 | `crates/airig-trace/` | Unified-clock 6-lane trajectory profiler, `SOL%` analyzer, 9-class bottleneck detector, Perfetto exporter |
-| `crates/airig-forge/` | MoE surgery, exact-FP8 healing, and GGUF quantization tooling |
+| `crates/airig-forge/` | `DeepSeek-V4.1` calibration tapper (`dsv41-tap`), 18-task 6-pillar deterministic verifier (`forge eval`), MoE surgery & FP8 healing |
 | `autopilot/` | Always-on `:8092` Control Plane, Pi SDK 3-phase self-improving loop, HSACO/code intelligence, Model Scout |
 | `dashboard/` | Zero-build realtime silicon, 6-lane Canvas waterfall, 40-layer heatmap & Autopilot web console |
 | `knowledge/` | Cross-referenced RDNA4/Zen4/H-AREX silicon playbooks and value-ranked `experiments.jsonl` memory |
 | `config/` | `nodes.toml` model registry, `autopilot_goals.toml` goal contract, and calibrated `AREX` rank tables |
 | `pi-extension/` | Pi coding agent extension & telemetry-aware subagent helpers |
-| `scripts/` | Resumable Path 1 / Option A `DeepSeek-V4.1` fetch & `AREX` repacking pipeline |
+| `scripts/` | Resumable `DeepSeek-V4.1` `AREX` repacking pipeline & `scripts/colab/` ephemeral cloud GPU Phase A/B training forge |
 | `sys/` | Host kernel/GPU tuning scripts and systemd units |
 
 | Guide | Read This For… |

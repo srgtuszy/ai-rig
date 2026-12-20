@@ -1,6 +1,6 @@
 # Trajectory Profiler, Realtime Control Plane & Nightly Self-Improving Loop
 
-`ai-rig` includes a built-in hardware trajectory profiler, an always-on web dashboard and control plane (`:8092`), an RDNA4/Zen4 silicon knowledge base, and a sandboxed nightly self-improving loop powered by the [Pi Coding Agent SDK](https://pi.dev) (`@earendil-works/pi-coding-agent`) driving local **`deepseek-v4.1-flash-1214-harex-q8`** (`:8091`).
+`ai-rig` includes a built-in hardware trajectory profiler, an always-on web dashboard and control plane (`:8092`), an RDNA4/Zen4 silicon knowledge base, and a sandboxed nightly self-improving loop powered by the [Pi Coding Agent SDK](https://pi.dev) (`@earendil-works/pi-coding-agent`) driving local **`deepseek-v4.1-flash-1214-harex-h100-v1`** (`:8091`).
 
 ---
 
@@ -79,7 +79,7 @@ Controlled live via `POST /v1/trace/config {"level": "<level>"}` or the Dashboar
 
 ## 3. Solving the Single-GPU Self-Hosting Paradox (3-Phase Loop)
 
-Because `deepseek-v4.1-flash-1214-harex-q8` occupies `~31.5 GiB` of the R9700's `32 GiB` VRAM while serving as the engineering brain, `autopilot/src/loop.ts` separates **LLM reasoning** from **bare-metal GPU benchmarking** across three sequential phases:
+Because `deepseek-v4.1-flash-1214-harex-h100-v1` occupies `~32.1 GiB` of the R9700's `32.6 GiB` VRAM while serving as the engineering brain, `autopilot/src/loop.ts` separates **LLM reasoning** from **bare-metal GPU benchmarking** across three sequential phases:
 
 ### Phase A — Pre-Flight `layer_timeline` Baseline, Brain Online Diagnosis & Worktree Authoring (`:8091` Live)
 1. **Fresh Baseline Capture (Iteration 1 of Each Night)**: When no baseline is cached yet for tonight, `loop.ts` calls `captureLiveBaselineBench` against the already-warm `:8091` server (`trace_level = layer_timeline`, `1` warmup + `N=3` measured `airig-ctl bench --profile --json --tag baseline` trials, then restores `step_summary`). Those fresh full 6-lane trajectory IDs are injected straight into DeepSeek's opening prompt and reused across subsequent iterations and Phase B (even if an earlier iteration exits Phase A without submitting) with zero duplicate benchmarking.

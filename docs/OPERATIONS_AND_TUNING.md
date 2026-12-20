@@ -37,18 +37,19 @@ AI-Rig packs the highest-value `(layer, expert)` slices across every MoE layer i
 Experts are scored by activation density per byte:
 $$\text{score}(l, e) = \frac{\text{activations}(l, e) + 0.25 \cdot \sum \text{router\_weight}(l, e)}{\text{expert\_bytes}(l)}$$
 
-Recalibrate on a model via `airig-serve --calibrate-experts <OUT>`, or blend/permute DeepSeek-V4.1 shards with `airig-dsv41-quant` (`--blend-arex`, `--sort-experts-by-arex`, `--rig-tiered`, `--arex-lossless-q8`, `--path1-hybrid`, `--path1-fast`) and `scripts/fetch_and_pack_dsv41_path1.sh`. When the input pack is already `deepseek41.arex_sorted = true`, `airig-dsv41-quant` hardlinks unchanged `MXFP4` expert shards in O(1) (`0` extra disk bytes) and re-encodes only modified dense shards (`14.0 s` for `AREX-MXFP4_Q8_DENSE`).
+Recalibrate on a model via `airig-serve --calibrate-experts <OUT>`, blend/permute DeepSeek-V4.1 shards with `airig-dsv41-quant` (`--blend-arex`, `--sort-experts-by-arex`, `--rig-tiered`, `--arex-lossless-q8`, `--path1-hybrid`, `--path1-fast`) and `scripts/fetch_and_pack_dsv41_path1.sh`, or merge 40-layer hardware-aware Phase B `.safetensors` deltas into a self-contained `H-AREX` pack via `airig-dsv41-quant --apply-phase-b-deltas <deltas_dir> --base-arex config/expert_rank_deepseek41_coding.bin --emit-self-contained-harex 64`. When the input pack is already `deepseek41.arex_sorted = true`, `airig-dsv41-quant` hardlinks unchanged `MXFP4` expert shards in O(1) (`0` extra disk bytes) and re-encodes only modified dense shards (`14.0 s` for `AREX-MXFP4_Q8_DENSE`).
 
 ---
 
 ## 3. Model Registry (`config/nodes.toml`)
 
-`config/nodes.toml` configures the local `:8091` server and registered models (`default_model = "deepseek-v4.1-flash-1214-arex-iq2"`):
+`config/nodes.toml` configures the local `:8091` server and registered models (production `gigachad` `default_model = "deepseek-v4.1-flash-1214-harex-h100-v1"`):
 
 | Model ID | Aliases | `kv_pages` | `recr_slots` | `spec_k` | Context |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| `deepseek-v4.1-flash-1214-arex-iq2` | `deepseek-v4.1-flash`, `dsv41` | `16384` | `1` | `4` (`min_p=0.30`) | `256K` All-VRAM (`23.85–29.92 tok/s`; `--kv-pages 65536` for `1M` Pinned-UVA) |
+| `deepseek-v4.1-flash-1214-harex-h100-v1` | `deepseek-v4.1-harex-v1`, `dsv41-harex-v1` | `16384` | `1` | `4` (`min_p=0.0` `OASD-5`) | `256K` All-VRAM Self-Contained `190.3 GiB` Forged `H-AREX` + `DSpark-36E-MXFP4` (`18.09 tok/s` 6-pillar avg / `+28.3%`, `34.01 tok/s` Oracle, `2.537` PPL) |
 | `deepseek-v4.1-flash-1214-harex-q8` | `deepseek-v4.1-harex`, `dsv41-harex` | `16384` | `1` | `4` (`min_p=0.0` `OASD-5`) | `256K` All-VRAM `100% Q8_0` Dense + `H-AREX` Dual-Bank (`22.98–28.98 tok/s`, `3.51–3.84` PPL) |
+| `deepseek-v4.1-flash-1214-arex-iq2` | `deepseek-v4.1-flash`, `dsv41` | `16384` | `1` | `4` (`min_p=0.30`) | `256K` All-VRAM (`23.85–29.92 tok/s`; `--kv-pages 65536` for `1M` Pinned-UVA) |
 | `qwen4-35b-a3b-abliterated-q5_k_xl` | `qwen4-35b-a3b`, `qwen4` | `14336` | `8` | `4` | `229K` (`100%` VRAM, `10,240/10,240` experts) |
 | `qwen3.8-flash-next-abliterated-iq3_s` | `qwen3.8-flash-next`, `qwen3.8` | `8192` | `5` | `4` | `131K` |
 | `huihui-glm-5.3-flash-abliterated-iq2` | `glm-5.3-flash`, `glm5` | `8192` | `5` | `4` | `131K` |

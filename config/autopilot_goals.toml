@@ -25,7 +25,7 @@ require_live_chat_probe = true
 
 [invariants]
 # Strongest-Quant Preservation Floor (strictly enforced; never trade precision for speed)
-target_model = "deepseek-v4.1-flash-1214-harex-q8"
+target_model = "deepseek-v4.1-flash-1214-harex-h100-v1"
 require_q8_dense_trunk = true
 min_dense_vram_mb = 7500
 min_bank_a_mxfp4_experts = 380  # Increasing Bank A MXFP4 count at >= baseline speed is rewarded as a Pareto win

@@ -4,15 +4,15 @@ Cross-referenced against [deepseek41.rs](file:///home/srgtuszy/.gemini/antigravi
 
 ---
 
-## 1. Model Anatomy & Active Quant Integrity (`deepseek-v4.1-flash-1214-harex-q8`)
+## 1. Model Anatomy & Active Quant Integrity (`deepseek-v4.1-flash-1214-harex-h100-v1` / `harex-q8`)
 
-- **Backbone (`552B`)**: `40` layers, `N_EMBD = 5120`, `384` routed experts/layer (`15,360` total, `top_k = 8` active + `1` shared expert, `n_ff_exp = 1536` or `2304` by pack), `hc_mult = 4` Sinkhorn Hyper-Connections, local `SWA-128` sliding-window rings (`10.5 MiB` fixed VRAM), and 4 cross-layer shared `FP8 E4M3` MLA-512 + Lightning Indexer KV pools.
+- **Backbone (`552B`)**: `40` layers, `N_EMBD = 5120`, `384` routed experts/layer (`15,360` total, `top_k = 8` active + `1` shared expert, `n_ff_exp = 1280` / `1536` / `2304` by pack), `hc_mult = 4` Sinkhorn Hyper-Connections, local `SWA-128` sliding-window rings (`10.5 MiB` fixed VRAM), and 4 cross-layer shared `FP8 E4M3` MLA-512 + Lightning Indexer KV pools.
 - **Engram (`196B`)**: `189 GiB` `MXFP8` n-gram table streamed via seqlock cache + `pread64` (`gather_token_engram_f32_into`, background `engram_prefetch_tx` before layer 0).
-- **`DSpark` Speculative Sidecar**: `100%` VRAM-resident `IQ2_XXS` (`3,851 MiB`), block-diffusion `block_size = 5, sample_from_anchor = 1`, tapping target layers `[37, 38, 39]`.
-- **`H-AREX` Dual-Bank Quantization Invariant (NEVER Downgrade!)**:
-  1. **Dense Trunk (`7,569 MiB` VRAM)**: `100%` `Q8_0` + `F32` norms/routers/gates from `AREX-MXFP4_Q8_DENSE`.
-  2. **VRAM Bank A (`Dsv41GpuMoeHotBank`)**: **`>= 380` permanently pinned Native `MXFP4` experts** (evaluated via `iu8` 4-bit WMMA). Freeing scratch/buffer VRAM without hurting speed allows bumping `AIRIG_HAREX_MXFP4_EXPERTS` for *even lower PPL at higher GPU hit rate*!
-  3. **VRAM Bank B (`Dsv41GpuMoeWeights`)**: `~1,260–1,364` dynamic `ClassLRU` slots (`CRF` half-life = `128` steps, 8 classes, `host_backed_start = 3/4 * k_slots`) backed by the byte-verified `40/40` AREX-aligned fast companion tier, merged with Bank A in one pass via `combined_e2s` in `moe_reduce_topk`.
+- **`DSpark` Speculative Sidecar**: `100%` VRAM-resident **`DSpark-36E-MXFP4` (`2,679 MiB` VRAM, `-1,141 MiB` vs `3,851 MiB` `128E-IQ2_XXS`, `100%` frozen RoPE/MLA attention + Rank-32 LoRA/router/shared-expert distillation)**, block-diffusion `block_size = 5, sample_from_anchor = 1`, tapping target layers `[37, 38, 39]`.
+- **`H-AREX` Dual-Bank & Self-Contained `AREX-HAREX_H100_V1` Quantization Invariant (NEVER Downgrade!)**:
+  1. **Dense Trunk (`7,569 MiB` VRAM)**: `100%` `Q8_0` + `F32` norms/routers/gates (`Q8_0` shared experts healed across all 40 layers in `AREX-HAREX_H100_V1`).
+  2. **VRAM Bank A (`Dsv41GpuMoeHotBank`)**: **`380` permanently pinned Native `MXFP4` experts** (`38%` MoE VRAM cap, evaluated via `iu8` 4-bit WMMA; stored directly in `blk.{il}.ffn_{gate,up,down}_exps_hot.weight` with `MADV_DONTNEED` after upload on `190.34 GiB` `AREX-HAREX_H100_V1`). **Do NOT blindly raise default Bank A to `520` (`48%`) without freeing non-MoE VRAM**: starving Bank B `ClassLRU` from `1,381` down to `1,108` slots at `256K` KV regressed 6-pillar decode/score from `18.09 tok/s (12/18)` to `14.12 tok/s (9/18)`.
+  3. **VRAM Bank B (`Dsv41GpuMoeWeights`)**: `~1,381–1,478` dynamic `ClassLRU` slots on `AREX-HAREX_H100_V1 + DSpark-36E` (`1,258–1,364` on `128E-IQ2_XXS`, `CRF` half-life = `128` steps, 8 classes, `host_backed_start = 3/4 * k_slots`), merged with Bank A in one pass via `combined_e2s` in `moe_reduce_topk`.
 
 ---
 

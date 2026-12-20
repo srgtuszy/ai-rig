@@ -103,15 +103,19 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 
 ### `airig-ctl` (`bins/airig-ctl`)
 ```bash
-./target/release/airig-ctl [--addr 127.0.0.1:8091] <status|models|upload|chat|fork|release|bench|repack-glm5>
+./target/release/airig-ctl [--addr 127.0.0.1:8091] <status|models|upload|chat|fork|release|bench|repack-glm5|forge>
 ```
 - `status`, `models`, `fork <PARENT> <CHILD>`, `release <--all | SESSION_ID>`, `repack-glm5`, and `bench` (5-phase gated benchmark verifying placement, prefill, solo MTP decode, `SchemaDfa` JSON, `4×` CoW forks, 4-agent barrier swarm, SSE chunks, and zero-leak cleanup).
 - `upload <FILE>`: Uploads a binary file to `POST /v1/files` (auto-detecting MIME from extension) and prints the `file_<sha256>` JSON receipt.
 - `chat [--image IMG] [--file DOC] [--pages RANGE] [--pdf-mode hybrid|vision|text] [--max-tokens N] <PROMPT...>`: Sends text or multimodal queries (`< 1 MiB` images inline via `data:` URI; `>= 1 MiB` images & `--file` documents uploaded once via `POST /v1/files`).
+- `forge <eval | dsv41-tap | run | status>`:
+  - `forge eval [--baseline-dir <DIR> --save-baseline <JSON> | --baseline-cache <JSON>] [--forged-dir <DIR>] [--mtp-path <GGUF> | --no-mtp] [--kl-only] [--label <NAME>] --report-out <MD>`: Deterministic 2-layer quality & speed benchmark (`Layer 1`: 12 held-out multi-position `129,280`-vocab KL/JSD/Top-1/Top-5 probes; `Layer 2`: 18-task 6-pillar verifier across Reasoning, `rustc -Dwarnings` Rust Systems, `-O2` Stripped-ELF ASM RE & Security, `pi` Tool/`SchemaDfa` Harness, `10K` Long-Context, and STEM & World Knowledge with `0` LLM-as-judge).
+  - `forge dsv41-tap --out-dir <DIR> [--model-dir <DIR>] [--pilot-seqs <N>] [--dspark-seqs <N>] [--full40-seqs <N>]`: Captures exact R9700 HIP calibration taps (`Dsv41CalibTapOut` `.safetensors` + SHA-256 `manifest.json`) for ephemeral cloud GPU Phase A/B distillation (`scripts/colab/`).
 
-### `airig-dsv41-quant` (`crates/airig-gguf/src/bin/airig-dsv41-quant.rs`) & `scripts/fetch_and_pack_dsv41_path1.sh`
-Offline DeepSeek-V4.1 tiered repacker, Path 1 / Option A streaming quantizer, and `AREX` tool:
+### `airig-dsv41-quant` (`crates/airig-gguf/src/bin/airig-dsv41-quant.rs`) & `scripts/`
+Offline DeepSeek-V4.1 tiered repacker, Phase B self-contained `H-AREX` delta merger, Path 1 / Option A streaming quantizer, and `AREX` tool:
 - `--dspark-compact <in.gguf> [--imatrix <path>] [--dspark-quant <iq2_s|iq2_xxs|q2_0|iq3_xxs|iq3_s>] --out-file <out.gguf>`: Single-pass re-quantize `DSpark` (`Q8_0 → IQ2_S` `4.5 GiB` or `IQ2_XXS` `3.70 GiB`, with a 2-bit double-quantization guard) for 100%-VRAM fit.
+- `--apply-phase-b-deltas <deltas_dir> --shards <q8_dense_dir> [--fast-tail-shards <iq2_tiered_dir>] --base-arex <pre_arex.bin> [--imatrix <unsloth_imatrix>] --emit-self-contained-harex <k_hot> --out-dir <out_dir>`: Pure-Rust streaming Phase B `.safetensors` merger folding learned router rows, selection biases, `Q8_0` shared-expert heals, and Rank-64 LoRA deltas into top-`<k_hot>` `MXFP4` `blk.{il}.ffn_{gate,up,down}_exps_hot.weight` Bank A tensors and pre-AREX imatrix-weighted tiered `ffn_*_exps.weight` tensors while zero-double-quant copying cold `[k_hot..384)` slices (`190.34 GiB` `AREX-HAREX_H100_V1`).
 - `--blend-arex <a.bin> <b.bin> --weight <w> --out-arex <out.bin>`: Blend live coding and `imatrix` expert rankings.
 - `--shards <dir_or_list> [--imatrix <path>] --sort-experts-by-arex <ranks.bin> [--exclude-engram] <PROFILE> (--dry-run | --out-dir <dir>)`:
   - `--rig-tiered`: `142.4 GiB` `AREX-IQ2_TIERED` pack (`23.85–29.92 tok/s` `spec_k=4`).
