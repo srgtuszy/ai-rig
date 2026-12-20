@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import math
@@ -37,7 +38,9 @@ from gguf_io import (
     GGML_TYPE_Q8_0,
     GgufMetaEntry,
     GgufReader,
+    dequant_mxfp4_packed_torch,
     encode_tensor_gguf_bytes,
+    quantize_mxfp4_bytes,
     write_gguf_v3,
 )
 
@@ -188,6 +191,8 @@ class DSparkBlockDiffusionModel(nn.Module):
     ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]:
         """Run uncarved `DSpark-128E-Q8_0` teacher across `batches` and capture exact per-layer
         `(cur_f_128e [N_tot, 5120] bf16, moe_out_128e [N_tot, 5120] bf16)` on CPU plus routing `saliency [n_expert]`.
+        When `loss_mask` (`0`=prompt, `1`=code/tool/answer, `2`=`<think>`) is present, restricts anchors
+        strictly to on-policy assistant decode spans (`loss_mask >= 1`) with `1.25x` `<think>` saliency weighting.
         """
         mass = [torch.zeros(self.n_expert, device=device, dtype=torch.float64) for _ in range(self.n_layer)]
         in_chunks: list[list[torch.Tensor]] = [[] for _ in range(self.n_layer)]
@@ -198,19 +203,57 @@ class DSparkBlockDiffusionModel(nn.Module):
             t37 = batch["dspark_tap_l37"].to(device=device, dtype=torch.bfloat16)
             t38 = batch["dspark_tap_l38"].to(device=device, dtype=torch.bfloat16)
             t39 = batch["dspark_tap_l39"].to(device=device, dtype=torch.bfloat16)
-            seq_len = tids.shape[1]
-            stride = max(1, (seq_len - self.block_size - 8) // anchors_per_seq)
-            anchors = torch.arange(6, seq_len - self.block_size - 1, stride, device=device)[:anchors_per_seq]
-            _ = self.forward_anchor_blocks(
-                tids,
-                t37,
-                t38,
-                t39,
-                anchors,
-                tok_embd,
-                record_mass=mass,
-                record_ffn_io=(in_chunks, out_chunks),
-            )
+            lmask = batch.get("loss_mask")
+            bsz, seq_len = tids.shape
+            max_anc = seq_len - self.block_size - 1
+            if lmask is not None:
+                kv_inj_b = self.compute_injected_kv(t37, t38, t39)
+                lm_np = lmask.cpu().numpy()
+                for si in range(bsz):
+                    valid_t: list[int] = []
+                    think_t: list[int] = []
+                    for t_pos in range(6, max_anc):
+                        win = lm_np[si, t_pos : t_pos + self.block_size]
+                        if (win >= 1).all():
+                            valid_t.append(t_pos)
+                            if win[0] == 2 or (win == 2).sum() >= 3:
+                                think_t.append(t_pos)
+                    if not valid_t:
+                        stride = max(1, (max_anc - 6) // anchors_per_seq)
+                        chosen = list(range(6, max_anc, stride))[:anchors_per_seq]
+                    else:
+                        step_v = max(1, len(valid_t) // anchors_per_seq)
+                        chosen = valid_t[::step_v][:anchors_per_seq]
+                    anc_t = torch.tensor(chosen, device=device, dtype=torch.long)
+                    sub_mass = [torch.zeros(self.n_expert, device=device, dtype=torch.float64) for _ in range(self.n_layer)]
+                    _ = self.forward_anchor_blocks(
+                        tids[si : si + 1],
+                        t37[si : si + 1],
+                        t38[si : si + 1],
+                        t39[si : si + 1],
+                        anc_t,
+                        tok_embd,
+                        record_mass=sub_mass,
+                        record_ffn_io=(in_chunks, out_chunks),
+                        precomputed_kv_inj=[kv[si : si + 1] for kv in kv_inj_b],
+                    )
+                    think_frac = len(think_t) / max(len(valid_t), 1)
+                    w_seq = 1.0 + 0.25 * think_frac
+                    for dl in range(self.n_layer):
+                        mass[dl] += sub_mass[dl] * w_seq
+            else:
+                stride = max(1, (max_anc - 6) // anchors_per_seq)
+                anchors = torch.arange(6, max_anc, stride, device=device)[:anchors_per_seq]
+                _ = self.forward_anchor_blocks(
+                    tids,
+                    t37,
+                    t38,
+                    t39,
+                    anchors,
+                    tok_embd,
+                    record_mass=mass,
+                    record_ffn_io=(in_chunks, out_chunks),
+                )
 
         saliency = [m / m.sum().clamp(min=1e-12) for m in mass]
         ffn_ins = [torch.cat(c, dim=0) for c in in_chunks]
@@ -223,9 +266,17 @@ class DSparkBlockDiffusionModel(nn.Module):
         saliency: list[torch.Tensor],
         keep_experts: int = 24,
         ream_min_cos: float = 0.70,
-    ) -> dict[str, list[int]]:
-        """Carve `128 -> keep_experts` experts/layer and cosine-REAM-merge pruned specialists into kept neighbors."""
+        gpu_device: torch.device | None = None,
+    ) -> tuple[dict[str, list[int]], list[dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]]]]:
+        """Carve `128 -> keep_experts` experts/layer and router-affinity REAM-merge pruned specialists
+        streaming expert-by-expert on GPU so peak CPU RAM drops immediately as each layer shrinks `128E -> 36E`.
+        Returns `(report, unfolded_deltas)` where `unfolded_deltas[dl][k_loc]` stores pre-fold CPU BF16 weights
+        ONLY for experts that actually absorbed folded mass.
+        """
         report: dict[str, list[int]] = {"kept_counts": [], "ream_folded": []}
+        unfolded_deltas: list[dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]]] = []
+        cdev = gpu_device if gpu_device is not None else self.layers[0].gate_inp.device
+
         for dl, layer in enumerate(self.layers):
             target_dev = layer.gate_inp.device
             exp_dev = layer.down_exps.device
@@ -236,51 +287,66 @@ class DSparkBlockDiffusionModel(nn.Module):
             kept_mask[kept] = True
             pruned = (~kept_mask).nonzero(as_tuple=False).squeeze(-1)
 
-            # Compute normalized `down_exps` signatures for cosine similarity (`[E, 5120*2304]`)
-            dn_f = layer.down_exps.data.to(torch.float32)
-            flat = dn_f.view(self.n_expert, -1)
-            flat_n = F.normalize(flat, dim=-1)
-            sim = flat_n[pruned] @ flat_n[kept].T  # [P, K]
+            # Router-input functional affinity `[E, 5120]` (`2.5 MiB` total — zero multi-GiB CPU FP32 copies!)
+            rt_n = F.normalize(layer.gate_inp.data.to(device=cdev, dtype=torch.float32), dim=-1)
+            sim = rt_n[pruned.to(cdev)] @ rt_n[kept.to(cdev)].T  # [P, K]
             best_cos, best_k_local = sim.max(dim=-1)
+            best_cos_cpu = best_cos.cpu()
+            best_k_cpu = best_k_local.cpu()
 
-            new_gate = layer.gate_exps.data[kept].to(torch.float32).clone()
-            new_up = layer.up_exps.data[kept].to(torch.float32).clone()
-            new_down = dn_f[kept].clone()
+            # Extract kept experts directly to GPU in BF16 (`~2.37 GiB` per layer)
+            kept_g = layer.gate_exps.data[kept].to(device=target_dev, dtype=torch.bfloat16).clone()
+            kept_u = layer.up_exps.data[kept].to(device=target_dev, dtype=torch.bfloat16).clone()
+            kept_d = layer.down_exps.data[kept].to(device=target_dev, dtype=torch.bfloat16).clone()
+            kept_tgt = kept.to(target_dev)
+            orig_bias_kept = layer.exp_probs_b.data[kept_tgt].clone()
             kept_mass = scores[kept].clone()
             folded_mass = kept_mass.clone()
 
+            layer_unfolded: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]] = {}
             folded_cnt = 0
             for pi_idx in range(pruned.numel()):
-                cos_val = float(best_cos[pi_idx].item())
+                cos_val = float(best_cos_cpu[pi_idx].item())
                 p_orig = int(pruned[pi_idx].item())
-                k_loc = int(best_k_local[pi_idx].item())
+                k_loc = int(best_k_cpu[pi_idx].item())
                 p_m = float(scores[p_orig].item())
                 if cos_val >= ream_min_cos and p_m > 0.0:
+                    if k_loc not in layer_unfolded:
+                        layer_unfolded[k_loc] = (
+                            kept_g[k_loc].detach().cpu().clone(),
+                            kept_u[k_loc].detach().cpu().clone(),
+                            kept_d[k_loc].detach().cpu().clone(),
+                            float(orig_bias_kept[k_loc].item()),
+                        )
                     w_old = float(folded_mass[k_loc].item())
                     w_tot = max(w_old + p_m, 1e-12)
                     alpha = p_m / w_tot
-                    new_gate[k_loc] = (1.0 - alpha) * new_gate[k_loc] + alpha * layer.gate_exps.data[p_orig].to(torch.float32)
-                    new_up[k_loc] = (1.0 - alpha) * new_up[k_loc] + alpha * layer.up_exps.data[p_orig].to(torch.float32)
-                    new_down[k_loc] = (1.0 - alpha) * new_down[k_loc] + alpha * dn_f[p_orig]
+                    pg = layer.gate_exps.data[p_orig].to(device=target_dev, dtype=torch.float32)
+                    pu = layer.up_exps.data[p_orig].to(device=target_dev, dtype=torch.float32)
+                    pd = layer.down_exps.data[p_orig].to(device=target_dev, dtype=torch.float32)
+                    kept_g[k_loc] = ((1.0 - alpha) * kept_g[k_loc].to(torch.float32) + alpha * pg).to(torch.bfloat16)
+                    kept_u[k_loc] = ((1.0 - alpha) * kept_u[k_loc].to(torch.float32) + alpha * pu).to(torch.bfloat16)
+                    kept_d[k_loc] = ((1.0 - alpha) * kept_d[k_loc].to(torch.float32) + alpha * pd).to(torch.bfloat16)
+                    del pg, pu, pd
                     folded_mass[k_loc] = w_tot
                     folded_cnt += 1
 
-            # Mild log-mass router bias correction where mass was folded
             ratio = (folded_mass / kept_mass.clamp(min=1e-9)).to(device=target_dev, dtype=torch.float32)
             bias_boost = 0.05 * torch.log(ratio.clamp(min=1.0, max=4.0))
-            kept_tgt = kept.to(target_dev)
 
-            # Promote carved 24 experts (`~1.58 GiB/layer`) directly into GPU VRAM for training!
-            layer.gate_exps = nn.Parameter(new_gate.to(device=target_dev, dtype=torch.bfloat16))
-            layer.up_exps = nn.Parameter(new_up.to(device=target_dev, dtype=torch.bfloat16))
-            layer.down_exps = nn.Parameter(new_down.to(device=target_dev, dtype=torch.bfloat16))
+            # Replace 128E CPU tensors (`8.44 GiB`/layer) immediately and reclaim CPU RAM!
+            layer.gate_exps = nn.Parameter(kept_g)
+            layer.up_exps = nn.Parameter(kept_u)
+            layer.down_exps = nn.Parameter(kept_d)
             layer.gate_inp = nn.Parameter(layer.gate_inp.data[kept_tgt].clone())
-            layer.exp_probs_b = nn.Parameter(layer.exp_probs_b.data[kept_tgt].clone() + bias_boost)
+            layer.exp_probs_b = nn.Parameter(orig_bias_kept + bias_boost)
+            gc.collect()
 
             report["kept_counts"].append(keep_experts)
             report["ream_folded"].append(folded_cnt)
+            unfolded_deltas.append(layer_unfolded)
         self.n_expert = keep_experts
-        return report
+        return report, unfolded_deltas
 
     def enable_frozen_attn_markov_moe_healing(self, lora_rank: int = 64) -> None:
         """Freeze 100% of `fc`, `1M`-context MLA RoPE attention, `mHC`, norms, `conf_proj`, and
@@ -381,51 +447,62 @@ class DSparkBlockDiffusionModel(nn.Module):
     def forward_anchor_blocks(
         self,
         token_ids: torch.Tensor,  # [B, T] long
-        tap_l37: torch.Tensor,  # [B, T, D] bf16
-        tap_l38: torch.Tensor,
-        tap_l39: torch.Tensor,
-        anchors: torch.Tensor,  # [M] long anchor indices in `[0 .. T - block_size)`
+        tap_l37: torch.Tensor | None,  # [B, T, D] bf16 (optional when precomputed_kv_inj is supplied)
+        tap_l38: torch.Tensor | None,
+        tap_l39: torch.Tensor | None,
+        anchors: torch.Tensor,  # [M] or [B, M] long anchor indices in `[0 .. T - block_size)`
         tok_embd: torch.Tensor,  # [V, D] bf16 frozen
         record_mass: list[torch.Tensor] | None = None,
         record_ffn_io: tuple[list[list[torch.Tensor]], list[list[torch.Tensor]]] | None = None,
+        precomputed_kv_inj: list[torch.Tensor] | None = None,
+        ste_temp: float = 0.15,
     ) -> torch.Tensor:
         """Vectorized block-diffusion forward pass over `B * M` anchor blocks of size `K = 5`.
+        Supports both shared `anchors [M]` and per-sequence `anchors [B, M]`.
         Returns post-`output_norm` hidden states `[B, M, K, D]` float32.
         """
         bsz, seq_len = token_ids.shape
-        n_anc = anchors.numel()
         k_blk = self.block_size
         dev = token_ids.device
 
-        kv_inj_all = self.compute_injected_kv(tap_l37, tap_l38, tap_l39)  # 3 x [B, T, 512]
+        if precomputed_kv_inj is not None:
+            kv_inj_all = precomputed_kv_inj
+        else:
+            assert tap_l37 is not None and tap_l38 is not None and tap_l39 is not None
+            kv_inj_all = self.compute_injected_kv(tap_l37, tap_l38, tap_l39)  # 3 x [B, T, 512]
 
-        # Draft input tokens: slot 0 = anchor token_ids[:, t], slots 1..K-1 = noise_token_id
-        anc_toks = token_ids[:, anchors]  # [B, M]
+        if anchors.dim() == 1:
+            n_anc = anchors.numel()
+            anc_bm = anchors.unsqueeze(0).expand(bsz, n_anc)  # [B, M]
+        else:
+            assert anchors.shape[0] == bsz
+            n_anc = anchors.shape[1]
+            anc_bm = anchors  # [B, M]
+
+        # Draft input tokens: slot 0 = anchor token_ids[b, anc_bm[b, m]], slots 1..K-1 = noise_token_id
+        anc_toks = torch.gather(token_ids, 1, anc_bm)  # [B, M]
         blk_toks = torch.full((bsz, n_anc, k_blk), self.noise_token_id, device=dev, dtype=torch.long)
         blk_toks[:, :, 0] = anc_toks
 
-        # Draft positions: [1, M, K] -> [B*M, K]
-        offsets_k = torch.arange(k_blk, device=dev).view(1, k_blk)
-        blk_pos = (anchors.view(n_anc, 1) + offsets_k).unsqueeze(0).expand(bsz, n_anc, k_blk)  # [B, M, K]
+        # Draft positions: [B, M, K] -> [B*M, K]
+        offsets_k = torch.arange(k_blk, device=dev).view(1, 1, k_blk)
+        blk_pos = anc_bm.unsqueeze(-1) + offsets_k  # [B, M, K]
         bm = bsz * n_anc
         blk_pos_flat = blk_pos.reshape(bm, k_blk)
 
-        # Pre-gather up to `W - 1 = 127` injected history KV positions `[t - 127 .. t - 1]` per anchor `t`
+        # Pre-gather up to `W - 1 = 127` injected history KV positions `[t - 127 .. t - 1]` per `(b, m)`
         hist_cap = self.sliding_window - 1  # 127
-        hist_rel = torch.arange(-hist_cap, 0, device=dev).view(1, hist_cap)  # [-127 .. -1]
-        hist_pos = anchors.view(n_anc, 1) + hist_rel  # [M, 127]
-        hist_pos_clamped = hist_pos.clamp(min=0, max=seq_len - 1)  # [M, 127]
+        hist_rel = torch.arange(-hist_cap, 0, device=dev).view(1, 1, hist_cap)  # [-127 .. -1]
+        hist_pos = anc_bm.unsqueeze(-1) + hist_rel  # [B, M, 127]
+        hist_pos_clamped = hist_pos.clamp(min=0, max=seq_len - 1)  # [B, M, 127]
 
         # Attention mask for each query slot `i in 0..K` at `q_pos = t + i`:
-        # `raw_start = max(0, t + i - 127)`: history key at `hist_pos` (`< t`) is valid iff `hist_pos >= 0` and `hist_pos >= q_pos - 127`
-        q_pos_mk = anchors.view(n_anc, 1, 1) + torch.arange(k_blk, device=dev).view(1, k_blk, 1)  # [M, K, 1]
-        hist_valid = (hist_pos.unsqueeze(1) >= 0) & (
-            hist_pos.unsqueeze(1) >= (q_pos_mk - self.sliding_window + 1)
-        )  # [M, K, 127]
-        # All `K` draft block positions `[t .. t + K - 1]` are valid bidirectionally (`bidir_batch = True`!)
-        blk_valid = torch.ones((n_anc, k_blk, k_blk), device=dev, dtype=torch.bool)
-        full_valid = torch.cat([hist_valid, blk_valid], dim=-1)  # [M, K, 132]
-        full_valid_bm = full_valid.unsqueeze(0).expand(bsz, n_anc, k_blk, hist_cap + k_blk).reshape(
+        q_pos_bmk = anc_bm.unsqueeze(-1).unsqueeze(-1) + torch.arange(k_blk, device=dev).view(1, 1, k_blk, 1)  # [B, M, K, 1]
+        hist_valid = (hist_pos.unsqueeze(2) >= 0) & (
+            hist_pos.unsqueeze(2) >= (q_pos_bmk - self.sliding_window + 1)
+        )  # [B, M, K, 127]
+        blk_valid = torch.ones((bsz, n_anc, k_blk, k_blk), device=dev, dtype=torch.bool)
+        full_valid_bm = torch.cat([hist_valid, blk_valid], dim=-1).reshape(
             bm, 1, k_blk, hist_cap + k_blk
         )
 
@@ -439,6 +516,7 @@ class DSparkBlockDiffusionModel(nn.Module):
         pre_ffn_prev: torch.Tensor | None = None
         kq_scale = 1.0 / math.sqrt(float(self.comp_dim))
         neg_inf = torch.tensor(-1e30, device=dev, dtype=torch.float32)
+        b_idx_gather = torch.arange(bsz, device=dev).view(bsz, 1, 1).expand(bsz, n_anc, hist_cap)
 
         for dl, layer in enumerate(self.layers):
             # 1. Pre-Attn mHC
@@ -463,7 +541,7 @@ class DSparkBlockDiffusionModel(nn.Module):
                 .to(torch.float32)
             )  # [BM, K, 512]
 
-            kv_hist = kv_inj_all[dl][:, hist_pos_clamped, :].reshape(bm, hist_cap, self.comp_dim)
+            kv_hist = kv_inj_all[dl][b_idx_gather, hist_pos_clamped, :].reshape(bm, hist_cap, self.comp_dim)
             kv_cat = torch.cat([kv_hist, kv_b_rot], dim=1)  # [BM, 132, 512]
 
             scores = torch.einsum("bkhd,bsd->bhks", q_rot, kv_cat) * kq_scale
@@ -501,7 +579,7 @@ class DSparkBlockDiffusionModel(nn.Module):
                     0, top_idx.reshape(-1), top_wts.detach().to(torch.float64).reshape(-1)
                 )
 
-            moe_acc = self.eval_layer_moe_ffn(dl, cur_flat)
+            moe_acc = self.eval_layer_moe_ffn(dl, cur_flat, ste_temp=ste_temp)
             if record_ffn_io is not None:
                 record_ffn_io[0][dl].append(cur_flat.detach().to(torch.bfloat16).cpu())
                 record_ffn_io[1][dl].append(moe_acc.detach().to(torch.bfloat16).cpu())
@@ -518,28 +596,40 @@ class DSparkBlockDiffusionModel(nn.Module):
         token_ids: torch.Tensor,  # [B, T]
         t_topk_ids: torch.Tensor,  # [B, T, 64]
         t_topk_lps: torch.Tensor,  # [B, T, 64]
-        anchors: torch.Tensor,  # [M]
+        anchors: torch.Tensor,  # [M] or [B, M]
         lm_head: torch.Tensor,  # [V, D] bf16 frozen
         sched_student_prev_prob: float = 0.0,
-    ) -> tuple[torch.Tensor, list[float]]:
-        """Compute weighted 5-slot block-diffusion KL loss and per-slot Top-1 agreement vs teacher."""
+        slot_weights: list[float] | None = None,
+    ) -> tuple[torch.Tensor, list[float], float]:
+        """Compute weighted 5-slot block-diffusion KL loss, per-slot Top-1 agreement vs teacher,
+        and exact autoregressive greedy prefix acceptance length `E[accept_len in 0..K]`.
+        """
         bsz, n_anc, k_blk, _ = out_h.shape
-        slot_weights = [1.0, 0.90, 0.80, 0.70, 0.60]
-        total_loss = torch.zeros((), device=out_h.device, dtype=torch.float32)
+        dev = out_h.device
+        if anchors.dim() == 1:
+            anc_bm = anchors.unsqueeze(0).expand(bsz, n_anc)
+        else:
+            anc_bm = anchors
+        if slot_weights is None:
+            slot_weights = [1.0, 0.92, 0.84, 0.76, 0.65]
+        total_loss = torch.zeros((), device=dev, dtype=torch.float32)
         w_sum = 0.0
         slot_acc: list[float] = []
+        b_idx = torch.arange(bsz, device=dev).unsqueeze(1).expand(bsz, n_anc)
+        alive_prefix = torch.ones((bsz * n_anc,), device=dev, dtype=torch.float32)
+        expected_accept = 0.0
 
-        prev_tok = token_ids[:, anchors]  # [B, M] slot 0 conditioned on exact anchor token
+        prev_tok = torch.gather(token_ids, 1, anc_bm)  # [B, M] slot 0 conditioned on exact anchor token
         for s in range(k_blk):
-            pos_s = anchors + s  # target distribution at position `t + s` predicts token `t + s + 1`
+            pos_s = anc_bm + s  # [B, M] target distribution at position `t + s` predicts token `t + s + 1`
             h_s = out_h[:, :, s, :].reshape(bsz * n_anc, self.n_embd).to(torch.bfloat16)
             base_logits = F.linear(h_s, lm_head).to(torch.float32)
             m_lat = F.embedding(prev_tok.reshape(-1), self.markov_w1.to(torch.bfloat16))  # [BM, 256] bf16
             markov_logits = F.linear(m_lat, self.markov_w2.to(torch.bfloat16)).to(torch.float32)
             logits_s = base_logits + markov_logits
 
-            tgt_ids = t_topk_ids[:, pos_s, :].reshape(bsz * n_anc, -1)
-            tgt_lps = t_topk_lps[:, pos_s, :].reshape(bsz * n_anc, -1)
+            tgt_ids = t_topk_ids[b_idx, pos_s, :].reshape(bsz * n_anc, -1)
+            tgt_lps = t_topk_lps[b_idx, pos_s, :].reshape(bsz * n_anc, -1)
             kl_s = sparse_topk_kl_loss(logits_s, tgt_ids, tgt_lps)
             sw = slot_weights[s] if s < len(slot_weights) else 0.5
             total_loss = total_loss + sw * kl_s
@@ -547,17 +637,21 @@ class DSparkBlockDiffusionModel(nn.Module):
 
             with torch.no_grad():
                 pred_top1 = logits_s.argmax(dim=-1)
-                agree = (pred_top1 == tgt_ids[:, 0].to(torch.long)).to(torch.float32).mean().item()
-                slot_acc.append(agree)
+                match_f = (pred_top1 == tgt_ids[:, 0].to(torch.long)).to(torch.float32)
+                slot_acc.append(match_f.mean().item())
+                alive_prefix = alive_prefix * match_f
+                expected_accept += alive_prefix.mean().item()
                 if s + 1 < k_blk:
-                    gt_next = token_ids[:, anchors + s + 1]
-                    if sched_student_prev_prob > 0.0:
+                    gt_next = torch.gather(token_ids, 1, anc_bm + s + 1)
+                    if sched_student_prev_prob >= 1.0:
+                        prev_tok = pred_top1.view(bsz, n_anc)
+                    elif sched_student_prev_prob > 0.0:
                         use_stu = torch.rand_like(gt_next.to(torch.float32)) < sched_student_prev_prob
                         prev_tok = torch.where(use_stu, pred_top1.view(bsz, n_anc), gt_next)
                     else:
                         prev_tok = gt_next
 
-        return total_loss / max(w_sum, 1e-6), slot_acc
+        return total_loss / max(w_sum, 1e-6), slot_acc, expected_accept
 
 
 @torch.no_grad()
@@ -567,30 +661,133 @@ def evaluate_val(
     tok_embd: torch.Tensor,
     lm_head: torch.Tensor,
     device: torch.device,
-) -> tuple[float, list[float]]:
-    total_kl = 0.0
-    acc_sums = [0.0] * model.block_size
-    n_steps = 0
+) -> dict[str, object]:
+    """Stratified validation over ALL held-out validation sequences, reporting:
+      - `all_kl`, `all_top1` (`d1..d5`), `all_accept_len` (`0..5`)
+      - `think_kl`, `think_top1`, `think_accept_len` (`loss_mask == 2` `<think>` scratchpad blocks)
+      - `code_kl`, `code_top1`, `code_accept_len` (`loss_mask == 1` code / answer / `｜DSML｜` blocks)
+    """
+    k_blk = model.block_size
+    buckets = {
+        "all": {"kl": 0.0, "acc": [0.0] * k_blk, "elen": 0.0, "n": 0},
+        "think": {"kl": 0.0, "acc": [0.0] * k_blk, "elen": 0.0, "n": 0},
+        "code": {"kl": 0.0, "acc": [0.0] * k_blk, "elen": 0.0, "n": 0},
+    }
+
     for batch in val_batches:
-        # Evaluate against exact `FULL_L39` tail slab sequence (`seq[-1]`) from `ai-rig` R9700 HIP
-        tids = batch["token_ids"][-1:].to(device=device, dtype=torch.long)
-        t37 = batch["dspark_tap_l37"][-1:].to(device=device, dtype=torch.bfloat16)
-        t38 = batch["dspark_tap_l38"][-1:].to(device=device, dtype=torch.bfloat16)
-        t39 = batch["dspark_tap_l39"][-1:].to(device=device, dtype=torch.bfloat16)
-        tk_ids = batch["teacher_topk_ids"][-1:].to(device=device, dtype=torch.long)
-        tk_lps = batch["teacher_topk_logprobs"][-1:].to(device=device, dtype=torch.float32)
-        seq_len = tids.shape[1]
-        for off in (4, 20):
-            anchors = torch.arange(off, seq_len - model.block_size - 1, 32, device=device)
-            out_h = model.forward_anchor_blocks(tids, t37, t38, t39, anchors, tok_embd)
-            kl, s_acc = model.block_kl_loss_and_metrics(
-                out_h, tids, tk_ids, tk_lps, anchors, lm_head, sched_student_prev_prob=1.0
-            )
-            total_kl += float(kl.item())
-            for i, a in enumerate(s_acc):
-                acc_sums[i] += a
-            n_steps += 1
-    return total_kl / max(n_steps, 1), [a / max(n_steps, 1) for a in acc_sums]
+        tids_all = batch["token_ids"].to(device=device, dtype=torch.long)
+        t37_all = batch["dspark_tap_l37"].to(device=device, dtype=torch.bfloat16)
+        t38_all = batch["dspark_tap_l38"].to(device=device, dtype=torch.bfloat16)
+        t39_all = batch["dspark_tap_l39"].to(device=device, dtype=torch.bfloat16)
+        tk_ids_all = batch["teacher_topk_ids"].to(device=device, dtype=torch.long)
+        tk_lps_all = batch["teacher_topk_logprobs"].to(device=device, dtype=torch.float32)
+        lmask = batch.get("loss_mask")
+        kv_inj_all = model.compute_injected_kv(t37_all, t38_all, t39_all)
+
+        bsz, seq_len = tids_all.shape
+        max_anc = seq_len - k_blk - 1
+        if lmask is None:
+            for si in range(bsz):
+                anc = torch.arange(6, max_anc, 12, device=device)
+                out_h = model.forward_anchor_blocks(
+                    tids_all[si : si + 1],
+                    None,
+                    None,
+                    None,
+                    anc,
+                    tok_embd,
+                    precomputed_kv_inj=[kv[si : si + 1] for kv in kv_inj_all],
+                )
+                kl, s_acc, elen = model.block_kl_loss_and_metrics(
+                    out_h,
+                    tids_all[si : si + 1],
+                    tk_ids_all[si : si + 1],
+                    tk_lps_all[si : si + 1],
+                    anc,
+                    lm_head,
+                    sched_student_prev_prob=1.0,
+                )
+                w = int(anc.numel())
+                buckets["all"]["kl"] += float(kl.item()) * w
+                buckets["all"]["elen"] += elen * w
+                for i in range(k_blk):
+                    buckets["all"]["acc"][i] += s_acc[i] * w
+                buckets["all"]["n"] += w
+            continue
+
+        lm_np = lmask.cpu().numpy()
+        for si in range(bsz):
+            think_pos: list[int] = []
+            code_pos: list[int] = []
+            for t_pos in range(6, max_anc, 4):
+                win = lm_np[si, t_pos : t_pos + k_blk]
+                if not (win >= 1).all():
+                    continue
+                if win[0] == 2 and (win == 2).sum() >= 3:
+                    think_pos.append(t_pos)
+                elif (win == 1).sum() >= 3:
+                    code_pos.append(t_pos)
+
+            for dom, plist in (("think", think_pos), ("code", code_pos)):
+                if not plist:
+                    continue
+                anc = torch.tensor(plist, device=device, dtype=torch.long)
+                out_h = model.forward_anchor_blocks(
+                    tids_all[si : si + 1],
+                    None,
+                    None,
+                    None,
+                    anc,
+                    tok_embd,
+                    precomputed_kv_inj=[kv[si : si + 1] for kv in kv_inj_all],
+                )
+                kl, s_acc, elen = model.block_kl_loss_and_metrics(
+                    out_h,
+                    tids_all[si : si + 1],
+                    tk_ids_all[si : si + 1],
+                    tk_lps_all[si : si + 1],
+                    anc,
+                    lm_head,
+                    sched_student_prev_prob=1.0,
+                )
+                w = len(plist)
+                for bkey in (dom, "all"):
+                    buckets[bkey]["kl"] += float(kl.item()) * w
+                    buckets[bkey]["elen"] += elen * w
+                    for i in range(k_blk):
+                        buckets[bkey]["acc"][i] += s_acc[i] * w
+                    buckets[bkey]["n"] += w
+
+    def _summarize(b: dict) -> dict[str, object]:
+        n = max(int(b["n"]), 1)
+        return {
+            "kl": float(b["kl"]) / n,
+            "top1_pct": [round(float(x) / n * 100.0, 2) for x in b["acc"]],
+            "accept_len": round(float(b["elen"]) / n, 4),
+            "n_blocks": int(b["n"]),
+        }
+
+    return {
+        "all": _summarize(buckets["all"]),
+        "think": _summarize(buckets["think"]),
+        "code": _summarize(buckets["code"]),
+    }
+
+
+def fmt_val_summary(tag: str, vm: dict[str, object]) -> str:
+    a = vm["all"]
+    th = vm["think"]
+    cd = vm["code"]
+    assert isinstance(a, dict) and isinstance(th, dict) and isinstance(cd, dict)
+    base = (
+        f"{tag} | ALL: KL={a['kl']:.4f}, E[acc]={a['accept_len']:.3f}, d1..d5={a['top1_pct']}%"
+    )
+    if int(th["n_blocks"]) > 0 or int(cd["n_blocks"]) > 0:
+        base += (
+            f" || THINK({th['n_blocks']}): KL={th['kl']:.4f}, E[acc]={th['accept_len']:.3f}, d1..d5={th['top1_pct']}%"
+            f" || CODE({cd['n_blocks']}): KL={cd['kl']:.4f}, E[acc]={cd['accept_len']:.3f}, d1..d5={cd['top1_pct']}%"
+        )
+    return base
 
 
 def export_dspark_gguf(
@@ -693,9 +890,14 @@ def main() -> None:
     ap.add_argument("--hf-repo", type=str, default="unsloth/DeepSeek-V4.1-Flash-1214-GGUF")
     ap.add_argument("--keep-experts", type=int, default=36)
     ap.add_argument("--epochs", type=int, default=8)
-    ap.add_argument("--anchors-per-step", type=int, default=24)
+    ap.add_argument("--stage2-epochs", type=int, default=10)
+    ap.add_argument("--stage3-epochs", type=int, default=2)
+    ap.add_argument("--anchors-per-step", type=int, default=16)
     ap.add_argument("--seqs-per-step", type=int, default=4)
     ap.add_argument("--lr", type=float, default=1.5e-4)
+    ap.add_argument("--stage2-lr", type=float, default=8e-5)
+    ap.add_argument("--ffn-anchor-weight", type=float, default=0.12)
+    ap.add_argument("--out-name", type=str, default="")
     ap.add_argument("--chunk-mb", type=int, default=200)
     args = ap.parse_args()
 
@@ -721,16 +923,16 @@ def main() -> None:
             val_batches.append(loaded)
         else:
             train_batches.append(loaded)
-    print(f"[1/6] Verified {len(train_batches)} train + {len(val_batches)} val DSpark tap batches.")
+    print(f"[1/8] Verified {len(train_batches)} train + {len(val_batches)} val DSpark tap batches.", flush=True)
 
     hf_cache = args.work_dir / "hf_cache"
-    print(f"[2/6] Fetching DSpark Q8_0 (7.43 GiB) + Trunk Shard 00009 (embd/lm_head) from {args.hf_repo}...")
+    print(f"[2/8] Fetching DSpark Q8_0 (7.43 GiB) + Trunk Shard 00009 (embd/lm_head) from {args.hf_repo}...", flush=True)
     dspark_q8_path = Path(
         hf_hub_download(repo_id=args.hf_repo, filename="dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", local_dir=hf_cache)
     )
     shared_s9 = Path("/content/phase_b_forge/hf_cache/UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00009-of-00009.gguf")
     if shared_s9.exists():
-        print(f"  [hf] reusing cached Shard 00009 at {shared_s9}")
+        print(f"  [hf] reusing cached Shard 00009 at {shared_s9}", flush=True)
         shard9_path = shared_s9
     else:
         shard9_path = Path(
@@ -752,29 +954,74 @@ def main() -> None:
     orig_reader = GgufReader(dspark_q8_path)
     model = DSparkBlockDiffusionModel(orig_reader, device=device, moe_device=moe_init_dev)
 
-    kl_128, acc_128 = evaluate_val(model, val_batches, tok_embd, lm_head, device)
-    print(
-        f"[3/6] Uncarved DSpark-128E-Q8_0 Val KL = {kl_128:.4f} | Rollout Top-1 d1..d5 = {[round(a*100, 1) for a in acc_128]}%"
-    )
+    val_128 = evaluate_val(model, val_batches, tok_embd, lm_head, device)
+    print(fmt_val_summary("[3/8] Uncarved DSpark-128E-Q8_0", val_128), flush=True)
 
-    print("  Capturing exact uncarved DSpark-128E-Q8_0 per-layer MoE FFN targets & routing saliency...")
+    print("  Capturing exact uncarved DSpark-128E-Q8_0 per-layer MoE FFN targets & assistant-masked routing saliency...", flush=True)
     saliency, ffn_ins_train, ffn_outs_train = model.capture_128e_ffn_targets_and_saliency(
-        train_batches, tok_embd, device, anchors_per_seq=32
+        train_batches, tok_embd, device, anchors_per_seq=40
     )
     _, ffn_ins_val, ffn_outs_val = model.capture_128e_ffn_targets_and_saliency(
         val_batches, tok_embd, device, anchors_per_seq=32
     )
-    carve_rep = model.carve_and_ream_merge(saliency, keep_experts=args.keep_experts, ream_min_cos=0.25)
+
+    carve_rep, unfolded_deltas = model.carve_and_ream_merge(
+        saliency, keep_experts=args.keep_experts, ream_min_cos=0.42, gpu_device=device
+    )
+    gc.collect()
+    torch.cuda.empty_cache()
+    val_fold = evaluate_val(model, val_batches, tok_embd, lm_head, device)
+    fl_kl = float(val_fold["all"]["kl"])  # type: ignore[index]
+
+    if sum(carve_rep["ream_folded"]) > 0:
+        folded_deltas: list[dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]]] = []
+        for dl, layer in enumerate(model.layers):
+            fd: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]] = {}
+            for k_loc, (ug, uu, ud, ub) in unfolded_deltas[dl].items():
+                fd[k_loc] = (
+                    layer.gate_exps.data[k_loc].detach().cpu().clone(),
+                    layer.up_exps.data[k_loc].detach().cpu().clone(),
+                    layer.down_exps.data[k_loc].detach().cpu().clone(),
+                    float(layer.exp_probs_b.data[k_loc].item()),
+                )
+                layer.gate_exps.data[k_loc].copy_(ug.to(device=layer.gate_exps.device, dtype=layer.gate_exps.dtype))
+                layer.up_exps.data[k_loc].copy_(uu.to(device=layer.up_exps.device, dtype=layer.up_exps.dtype))
+                layer.down_exps.data[k_loc].copy_(ud.to(device=layer.down_exps.device, dtype=layer.down_exps.dtype))
+                layer.exp_probs_b.data[k_loc] = ub
+            folded_deltas.append(fd)
+        val_nofold = evaluate_val(model, val_batches, tok_embd, lm_head, device)
+        nf_kl = float(val_nofold["all"]["kl"])  # type: ignore[index]
+        if nf_kl <= fl_kl:
+            print(
+                f"  [Carve Guard] Pure Top-{args.keep_experts} carve (KL={nf_kl:.4f}) <= REAM-fold (KL={fl_kl:.4f}, folded={carve_rep['ream_folded']}); keeping pure Top-{args.keep_experts}.",
+                flush=True,
+            )
+            carve_rep["ream_folded"] = [0] * model.n_layer
+            val_init = val_nofold
+        else:
+            print(
+                f"  [Carve Guard] Router-affinity REAM-fold (KL={fl_kl:.4f}, folded={carve_rep['ream_folded']}) beat pure Top-{args.keep_experts} (KL={nf_kl:.4f}); keeping REAM-fold.",
+                flush=True,
+            )
+            for dl, layer in enumerate(model.layers):
+                for k_loc, (fg, fu, fd_t, fb) in folded_deltas[dl].items():
+                    layer.gate_exps.data[k_loc].copy_(fg.to(device=layer.gate_exps.device, dtype=layer.gate_exps.dtype))
+                    layer.up_exps.data[k_loc].copy_(fu.to(device=layer.up_exps.device, dtype=layer.up_exps.dtype))
+                    layer.down_exps.data[k_loc].copy_(fd_t.to(device=layer.down_exps.device, dtype=layer.down_exps.dtype))
+                    layer.exp_probs_b.data[k_loc] = fb
+            val_init = val_fold
+        del folded_deltas
+    else:
+        val_init = val_fold
+    del unfolded_deltas
+    gc.collect()
     torch.cuda.empty_cache()
 
-    kl_init, acc_init = evaluate_val(model, val_batches, tok_embd, lm_head, device)
-    print(
-        f"[4/6] Post-Carve+REAM DSpark-{args.keep_experts}E (0 steps) Val KL = {kl_init:.4f} (folded={carve_rep['ream_folded']}) | "
-        f"Rollout Top-1 d1..d5 = {[round(a*100, 1) for a in acc_init]}%"
-    )
+    print(fmt_val_summary(f"[4/8] Post-Carve DSpark-{args.keep_experts}E (0 steps)", val_init), flush=True)
 
     print(
-        f"  [Frozen-Attn/RoPE/Markov] Healing ONLY MoE FFN (routers + FP32 shexp + FP32 Rank-64 LoRA on {3*args.keep_experts} experts) against exact DSpark-128E-Q8_0 FFN outputs!"
+        f"  [Stage 1 — Frozen-Attn/RoPE/Markov] Healing per-layer MoE FFN (routers + FP32 shexp + FP32 Rank-64 LoRA on {3*args.keep_experts} experts) vs DSpark-128E-Q8_0...",
+        flush=True,
     )
     model.enable_frozen_attn_markov_moe_healing(lora_rank=64)
     t0 = time.time()
@@ -854,39 +1101,348 @@ def main() -> None:
                     p.data.copy_(best_lstate[k].to(device=device, dtype=p.dtype))
         rf, cf = eval_layer_fid()
         print(
-            f"  [5/6 Layer {dl} FFN Healed +{time.time()-t0:.1f}s] rel_mse: {r0:.4f} -> {rf:.4f} | cosine_vs_128E: {c0:.4f} -> {cf:.4f}",
+            f"  [5/8 Stage-1 Layer {dl} FFN Healed +{time.time()-t0:.1f}s] rel_mse: {r0:.4f} -> {rf:.4f} | cosine_vs_128E: {c0:.4f} -> {cf:.4f}",
             flush=True,
         )
         del x_va, y_va
         torch.cuda.empty_cache()
 
-    best_val_kl, val_acc = evaluate_val(model, val_batches, tok_embd, lm_head, device)
-    print(
-        f"  [Post-FFN-Heal End-to-End Check] Val KL = {best_val_kl:.4f} (vs 128E={kl_128:.4f}, 0-step={kl_init:.4f}) | "
-        f"Rollout Top-1 d1..d5 = {[round(a*100, 1) for a in val_acc]}% (100% frozen RoPE/Attn/Markov!)",
-        flush=True,
-    )
+    val_stage1 = evaluate_val(model, val_batches, tok_embd, lm_head, device)
+    print(fmt_val_summary("  [Stage 1 Complete]", val_stage1), flush=True)
+
+    def _val_score(vm: dict[str, object]) -> float:
+        a = vm["all"]
+        th = vm["think"]
+        cd = vm["code"]
+        assert isinstance(a, dict) and isinstance(th, dict) and isinstance(cd, dict)
+        if int(th["n_blocks"]) > 0 and int(cd["n_blocks"]) > 0:
+            # Maximize `<think>` + `code` expected acceptance length while penalizing KL divergence
+            return (
+                0.55 * float(th["accept_len"])
+                + 0.45 * float(cd["accept_len"])
+                - 0.08 * (0.55 * float(th["kl"]) + 0.45 * float(cd["kl"]))
+            )
+        return float(a["accept_len"]) - 0.08 * float(a["kl"])
+
+    best_score = _val_score(val_stage1)
+    best_val = val_stage1
+    best_full_state = {k: p.detach().cpu().clone() for k, p in model.named_parameters() if p.requires_grad}
+    stage1_code_acc = float(val_stage1["code"]["accept_len"])  # type: ignore[index]
+
+    # Stage 2: End-to-End 5-Slot Block-Diffusion KL Distillation vs `AREX-HAREX_H100_V1`
+    # Precompute frozen `kv_inj` + valid `<think>` / `code` anchor tables across all training sequences!
+    if args.stage2_epochs > 0:
+        print(
+            f"[6/8] Stage 2 — End-to-End 5-Slot Block-Diffusion KL Distillation ({args.stage2_epochs} epochs, 100% frozen RoPE/Attn/fc/Markov)...",
+            flush=True,
+        )
+        tr_tids_list: list[torch.Tensor] = []
+        tr_tk_ids_list: list[torch.Tensor] = []
+        tr_tk_lps_list: list[torch.Tensor] = []
+        tr_kvinj_list: list[list[torch.Tensor]] = [[] for _ in range(model.n_layer)]
+        seq_think_ancs: list[np.ndarray] = []
+        seq_code_ancs: list[np.ndarray] = []
+        seq_all_ancs: list[np.ndarray] = []
+        k_blk = model.block_size
+
+        with torch.no_grad():
+            for batch in train_batches:
+                b_tids = batch["token_ids"].to(device=device, dtype=torch.long)
+                b_37 = batch["dspark_tap_l37"].to(device=device, dtype=torch.bfloat16)
+                b_38 = batch["dspark_tap_l38"].to(device=device, dtype=torch.bfloat16)
+                b_39 = batch["dspark_tap_l39"].to(device=device, dtype=torch.bfloat16)
+                b_kvinj = model.compute_injected_kv(b_37, b_38, b_39)
+                tr_tids_list.append(b_tids)
+                tr_tk_ids_list.append(batch["teacher_topk_ids"].to(device=device, dtype=torch.long))
+                tr_tk_lps_list.append(batch["teacher_topk_logprobs"].to(device=device, dtype=torch.float32))
+                for dl in range(model.n_layer):
+                    tr_kvinj_list[dl].append(b_kvinj[dl].to(torch.float16))
+                bsz_b, slen_b = b_tids.shape
+                max_anc = slen_b - k_blk - 1
+                lmask = batch.get("loss_mask")
+                if lmask is not None:
+                    lm_np = lmask.cpu().numpy()
+                    for si in range(bsz_b):
+                        th_a = []
+                        cd_a = []
+                        al_a = []
+                        for tp in range(6, max_anc):
+                            win = lm_np[si, tp : tp + k_blk]
+                            if (win >= 1).all():
+                                al_a.append(tp)
+                                if win[0] == 2 or (win == 2).sum() >= 2:
+                                    th_a.append(tp)
+                                else:
+                                    cd_a.append(tp)
+                        if not al_a:
+                            al_a = list(range(6, max_anc))
+                        seq_all_ancs.append(np.array(al_a, dtype=np.int64))
+                        seq_think_ancs.append(np.array(th_a if th_a else al_a, dtype=np.int64))
+                        seq_code_ancs.append(np.array(cd_a if cd_a else al_a, dtype=np.int64))
+                else:
+                    default_a = np.arange(6, max_anc, dtype=np.int64)
+                    for _ in range(bsz_b):
+                        seq_all_ancs.append(default_a)
+                        seq_think_ancs.append(default_a)
+                        seq_code_ancs.append(default_a)
+
+        tr_tids = torch.cat(tr_tids_list, dim=0)
+        tr_tk_ids = torch.cat(tr_tk_ids_list, dim=0)
+        tr_tk_lps = torch.cat(tr_tk_lps_list, dim=0)
+        tr_kvinj = [torch.cat(tr_kvinj_list[dl], dim=0) for dl in range(model.n_layer)]
+        del tr_tids_list, tr_tk_ids_list, tr_tk_lps_list, tr_kvinj_list
+        n_train_seqs = tr_tids.shape[0]
+        think_seq_ids = [i for i in range(n_train_seqs) if len(seq_think_ancs[i]) > 0 and (i % 8) != 6]
+        code_seq_ids = [i for i in range(n_train_seqs) if len(seq_code_ancs[i]) > 0]
+        if not think_seq_ids:
+            think_seq_ids = list(range(n_train_seqs))
+        if not code_seq_ids:
+            code_seq_ids = list(range(n_train_seqs))
+
+        s2_groups = []
+        for layer in model.layers:
+            s2_groups.extend(
+                [
+                    {"params": [layer.exp_probs_b], "lr": args.stage2_lr * 2.0, "weight_decay": 0.0},
+                    {"params": [layer.gate_inp], "lr": args.stage2_lr * 1.0, "weight_decay": 1e-4},
+                    {"params": [layer.gate_shexp, layer.up_shexp, layer.down_shexp], "lr": args.stage2_lr * 0.8, "weight_decay": 1e-4},
+                    {
+                        "params": [
+                            layer.lora_gate_A,
+                            layer.lora_gate_B,
+                            layer.lora_up_A,
+                            layer.lora_up_B,
+                            layer.lora_down_A,
+                            layer.lora_down_B,
+                        ],
+                        "lr": args.stage2_lr * 1.5,
+                        "weight_decay": 1e-4,
+                    },
+                ]
+            )
+        s2_mults = [2.0, 1.0, 0.8, 1.5] * model.n_layer
+        s2_params = [p for p in model.parameters() if p.requires_grad]
+        s2_opt = torch.optim.AdamW(s2_groups, betas=(0.9, 0.95))
+
+        steps_per_ep = max(48, (n_train_seqs * 2) // max(args.seqs_per_step, 1))
+        total_s2_steps = args.stage2_epochs * steps_per_ep
+        s2_step = 0
+        m_anc = args.anchors_per_step
+        b_seq = min(args.seqs_per_step, n_train_seqs)
+
+        for ep in range(1, args.stage2_epochs + 1):
+            ep_kl_sum = 0.0
+            for _ in range(steps_per_ep):
+                s2_step += 1
+                prog = s2_step / max(total_s2_steps, 1)
+                lr_mult = 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * prog))
+                for pg, bm_lr in zip(s2_opt.param_groups, s2_mults):
+                    pg["lr"] = args.stage2_lr * bm_lr * lr_mult
+
+                # Stratified batch: 60% `<think>` scratchpad blocks + 40% `code/tool/answer` blocks
+                n_th_b = max(1, round(b_seq * 0.60))
+                n_cd_b = max(0, b_seq - n_th_b)
+                chosen_s = list(rng.choice(think_seq_ids, size=n_th_b, replace=len(think_seq_ids) < n_th_b))
+                if n_cd_b > 0:
+                    chosen_s.extend(list(rng.choice(code_seq_ids, size=n_cd_b, replace=len(code_seq_ids) < n_cd_b)))
+
+                anc_rows = []
+                for idx_i, si in enumerate(chosen_s):
+                    pool_a = seq_think_ancs[si] if idx_i < n_th_b else seq_code_ancs[si]
+                    anc_rows.append(rng.choice(pool_a, size=m_anc, replace=len(pool_a) < m_anc))
+                anc_bm = torch.from_numpy(np.stack(anc_rows, axis=0)).to(device=device, dtype=torch.long)
+                s_idx_t = torch.tensor(chosen_s, device=device, dtype=torch.long)
+
+                sub_tids = tr_tids.index_select(0, s_idx_t)
+                sub_tk_ids = tr_tk_ids.index_select(0, s_idx_t)
+                sub_tk_lps = tr_tk_lps.index_select(0, s_idx_t)
+                sub_kvinj = [tr_kvinj[dl].index_select(0, s_idx_t).to(torch.float32) for dl in range(model.n_layer)]
+
+                s2_opt.zero_grad(set_to_none=True)
+                ste_t = max(0.08, 0.16 - 0.08 * prog)
+                sched_p = min(1.0, 0.25 + 0.85 * prog)
+                out_h = model.forward_anchor_blocks(
+                    sub_tids,
+                    None,
+                    None,
+                    None,
+                    anc_bm,
+                    tok_embd,
+                    precomputed_kv_inj=sub_kvinj,
+                    ste_temp=ste_t,
+                )
+                loss_kl, _, _ = model.block_kl_loss_and_metrics(
+                    out_h,
+                    sub_tids,
+                    sub_tk_ids,
+                    sub_tk_lps,
+                    anc_bm,
+                    lm_head,
+                    sched_student_prev_prob=sched_p,
+                )
+                loss = loss_kl
+                if args.ffn_anchor_weight > 0.0:
+                    reg_acc = torch.zeros((), device=device, dtype=torch.float32)
+                    for dl in range(model.n_layer):
+                        n_r = ffn_ins_train[dl].shape[0]
+                        ridx = torch.from_numpy(rng.integers(0, n_r, size=min(256, n_r))).to(torch.long)
+                        xr = ffn_ins_train[dl].index_select(0, ridx).to(device=device, dtype=torch.float32)
+                        yr = ffn_outs_train[dl].index_select(0, ridx).to(device=device, dtype=torch.float32)
+                        pr = model.eval_layer_moe_ffn(dl, xr, ste_temp=ste_t)
+                        reg_acc = reg_acc + ((pr - yr).pow(2).mean() / yr.pow(2).mean().clamp(min=1e-8))
+                    loss = loss + (args.ffn_anchor_weight / model.n_layer) * reg_acc
+
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(s2_params, 1.0)
+                s2_opt.step()
+                ep_kl_sum += float(loss_kl.item())
+
+            vm_ep = evaluate_val(model, val_batches, tok_embd, lm_head, device)
+            sc_ep = _val_score(vm_ep)
+            ep_code_acc = float(vm_ep["code"]["accept_len"])  # type: ignore[index]
+            tag_ep = f"  [Stage 2 Ep {ep:02d}/{args.stage2_epochs} +{time.time()-t0:.1f}s tr_kl={ep_kl_sum/steps_per_ep:.4f}]"
+            if sc_ep > best_score and ep_code_acc + 0.025 >= stage1_code_acc:
+                best_score = sc_ep
+                best_val = vm_ep
+                best_full_state = {k: p.detach().cpu().clone() for k, p in model.named_parameters() if p.requires_grad}
+                tag_ep += " *BEST*"
+            print(fmt_val_summary(tag_ep, vm_ep), flush=True)
+
+        with torch.no_grad():
+            for k, p in model.named_parameters():
+                if k in best_full_state:
+                    p.data.copy_(best_full_state[k].to(device=device, dtype=p.dtype))
+        del s2_opt
+        torch.cuda.empty_cache()
+
     model.fold_moe_lora_into_base()
-    out_name = f"dspark-DeepSeek-V4.1-Flash-1214-H100-{args.keep_experts}E-MXFP4.gguf"
+
+    # Simulate exact MXFP4 round-trip on all routed experts (`gate_exps`, `up_exps`, `down_exps`)
+    print("[7/8] Folding LoRA & Locking Exact MXFP4 Routed-Expert Quantization Grid...", flush=True)
+    with torch.no_grad():
+        for dl, layer in enumerate(model.layers):
+            for attr in ("gate_exps", "up_exps", "down_exps"):
+                p_exp = getattr(layer, attr)
+                q_bytes = quantize_mxfp4_bytes(p_exp.data, device=device)
+                q_u8 = torch.frombuffer(bytearray(q_bytes), dtype=torch.uint8).to(device=device)
+                dq = dequant_mxfp4_packed_torch(q_u8, tuple(p_exp.shape), dtype=torch.bfloat16)
+                p_exp.data.copy_(dq)
+                p_exp.requires_grad_(False)
+
+    val_post_mxfp4 = evaluate_val(model, val_batches, tok_embd, lm_head, device)
+    print(fmt_val_summary("  [Post-MXFP4 Roundtrip]", val_post_mxfp4), flush=True)
+
+    # Stage 3: Post-MXFP4 Shared-Expert (`Q8_0`) + Router (`F32`) Quantization-Residual Polish
+    if args.stage3_epochs > 0 and args.stage2_epochs > 0:
+        print(
+            f"  [Stage 3] Running {args.stage3_epochs} epochs of Q8_0 Shared-Expert + F32 Router residual polish over locked MXFP4 experts...",
+            flush=True,
+        )
+        for p in model.parameters():
+            p.requires_grad_(False)
+        s3_groups = []
+        for layer in model.layers:
+            layer.exp_probs_b.requires_grad_(True)
+            layer.gate_inp.requires_grad_(True)
+            for attr in ("gate_shexp", "up_shexp", "down_shexp"):
+                getattr(layer, attr).requires_grad_(True)
+            s3_groups.extend(
+                [
+                    {"params": [layer.exp_probs_b], "lr": 4e-5, "weight_decay": 0.0},
+                    {"params": [layer.gate_inp], "lr": 2.5e-5, "weight_decay": 1e-4},
+                    {"params": [layer.gate_shexp, layer.up_shexp, layer.down_shexp], "lr": 3e-5, "weight_decay": 1e-4},
+                ]
+            )
+        s3_params = [p for p in model.parameters() if p.requires_grad]
+        s3_opt = torch.optim.AdamW(s3_groups, betas=(0.9, 0.95))
+        best_s3_score = _val_score(val_post_mxfp4)
+        best_s3_val = val_post_mxfp4
+        best_s3_state = {k: p.detach().cpu().clone() for k, p in model.named_parameters() if p.requires_grad}
+
+        steps_s3 = max(36, n_train_seqs // max(b_seq, 1) * 3)
+        for ep in range(1, args.stage3_epochs + 1):
+            for st_i in range(steps_s3):
+                prog = ((ep - 1) * steps_s3 + st_i + 1) / (args.stage3_epochs * steps_s3)
+                lrm = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
+                for pg, base_lr in zip(s3_opt.param_groups, [4e-5, 2.5e-5, 3e-5] * model.n_layer):
+                    pg["lr"] = base_lr * lrm
+
+                n_th_b = max(1, round(b_seq * 0.60))
+                n_cd_b = max(0, b_seq - n_th_b)
+                chosen_s = list(rng.choice(think_seq_ids, size=n_th_b, replace=len(think_seq_ids) < n_th_b))
+                if n_cd_b > 0:
+                    chosen_s.extend(list(rng.choice(code_seq_ids, size=n_cd_b, replace=len(code_seq_ids) < n_cd_b)))
+                anc_rows = []
+                for idx_i, si in enumerate(chosen_s):
+                    pool_a = seq_think_ancs[si] if idx_i < n_th_b else seq_code_ancs[si]
+                    anc_rows.append(rng.choice(pool_a, size=m_anc, replace=len(pool_a) < m_anc))
+                anc_bm = torch.from_numpy(np.stack(anc_rows, axis=0)).to(device=device, dtype=torch.long)
+                s_idx_t = torch.tensor(chosen_s, device=device, dtype=torch.long)
+
+                s3_opt.zero_grad(set_to_none=True)
+                out_h = model.forward_anchor_blocks(
+                    tr_tids.index_select(0, s_idx_t),
+                    None,
+                    None,
+                    None,
+                    anc_bm,
+                    tok_embd,
+                    precomputed_kv_inj=[tr_kvinj[dl].index_select(0, s_idx_t).to(torch.float32) for dl in range(model.n_layer)],
+                    ste_temp=0.08,
+                )
+                loss_kl, _, _ = model.block_kl_loss_and_metrics(
+                    out_h,
+                    tr_tids.index_select(0, s_idx_t),
+                    tr_tk_ids.index_select(0, s_idx_t),
+                    tr_tk_lps.index_select(0, s_idx_t),
+                    anc_bm,
+                    lm_head,
+                    sched_student_prev_prob=1.0,
+                )
+                loss_kl.backward()
+                torch.nn.utils.clip_grad_norm_(s3_params, 1.0)
+                s3_opt.step()
+
+            vm_s3 = evaluate_val(model, val_batches, tok_embd, lm_head, device)
+            sc_s3 = _val_score(vm_s3)
+            tag_s3 = f"  [Stage 3 Ep {ep}/{args.stage3_epochs} +{time.time()-t0:.1f}s]"
+            if sc_s3 > best_s3_score:
+                best_s3_score = sc_s3
+                best_s3_val = vm_s3
+                best_s3_state = {k: p.detach().cpu().clone() for k, p in model.named_parameters() if p.requires_grad}
+                tag_s3 += " *BEST*"
+            print(fmt_val_summary(tag_s3, vm_s3), flush=True)
+
+        with torch.no_grad():
+            for k, p in model.named_parameters():
+                if k in best_s3_state:
+                    p.data.copy_(best_s3_state[k].to(device=device, dtype=p.dtype))
+        best_val = best_s3_val
+        del s3_opt
+        torch.cuda.empty_cache()
+    else:
+        best_val = val_post_mxfp4
+
+    out_name = args.out_name if args.out_name else f"dspark-DeepSeek-V4.1-Flash-1214-H100-{args.keep_experts}E-V2-MXFP4.gguf"
     out_gguf = args.work_dir / out_name
     chunk_dir = args.work_dir / "export_chunks"
-    print(f"[6/6] Quantizing best checkpoint (val_kl={best_val_kl:.4f}) -> {out_gguf}...")
+    print(f"[8/8] Exporting final quantized GGUF -> {out_gguf}...", flush=True)
     exp_mf = export_dspark_gguf(model, orig_reader, out_gguf, chunk_dir, args.chunk_mb, device)
     orig_reader.close()
 
     report = {
-        "uncarved_128e_val_kl": kl_128,
-        "uncarved_128e_top1_pct": [round(a * 100, 2) for a in acc_128],
-        "post_carve_0step_val_kl": kl_init,
-        "post_carve_0step_top1_pct": [round(a * 100, 2) for a in acc_init],
-        "best_distilled_val_kl": best_val_kl,
+        "uncarved_128e_val": val_128,
+        "post_carve_0step_val": val_init,
+        "stage1_ffn_heal_val": val_stage1,
+        "post_mxfp4_val": val_post_mxfp4,
+        "final_v2_val": best_val,
         "carve_report": carve_rep,
         "wall_seconds": round(time.time() - t0, 2),
         "export": exp_mf,
     }
     with open(chunk_dir / "train_report.json", "w") as rf:
         json.dump(report, rf, indent=2)
-    print("DSPARK_FORGE_DONE:", json.dumps(report))
+    print("DSPARK_FORGE_DONE:", json.dumps(report), flush=True)
 
 
 if __name__ == "__main__":

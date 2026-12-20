@@ -9,8 +9,9 @@ pub mod surgeon;
 
 pub use corpus::{BUILTIN_RUST_SECRE_DOMAIN_CORPUS, BUILTIN_THINK_REASONING_CORPUS};
 pub use dsv41_tap::{
-    Dsv41TapManifest, SafetensorSpec, TapShardRecord, build_dsv41_calibration_sequences,
-    capture_dsv41_teacher_bundles, write_safetensors_file,
+    Dsv41TapManifest, Dsv41TapOptions, SafetensorSpec, TapShardRecord,
+    build_dsv41_calibration_sequences, capture_dsv41_teacher_bundles,
+    capture_dsv41_teacher_bundles_with_opts, write_safetensors_file,
 };
 pub use eval::{
     EvalConfig, EvalPillar, KlDomain, KlParityReport, ModelEvalRun, ModelKlSnapshot,

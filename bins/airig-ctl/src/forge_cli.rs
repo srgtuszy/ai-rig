@@ -1,9 +1,9 @@
 use airig_forge::{
-    EvalConfig, ForgeLock, ForgeRecipe, HealConfig, ModelEvalRun, ProfileMode,
-    build_eval_lock_summary, build_verified_stripped_re_pairs, capture_dsv41_teacher_bundles,
-    discover_gguf_shards_in_dir, evaluate_shard_dir, execute_carve_recipe, heal_glm5_specialist,
-    ingest_repository_to_jsonl, merge_airw_into_gguf, render_scorecard_markdown,
-    verify_rust_snippet_standalone,
+    Dsv41TapOptions, EvalConfig, ForgeLock, ForgeRecipe, HealConfig, ModelEvalRun, ProfileMode,
+    build_eval_lock_summary, build_verified_stripped_re_pairs,
+    capture_dsv41_teacher_bundles_with_opts, discover_gguf_shards_in_dir, evaluate_shard_dir,
+    execute_carve_recipe, heal_glm5_specialist, ingest_repository_to_jsonl, merge_airw_into_gguf,
+    render_scorecard_markdown, verify_rust_snippet_standalone,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -601,6 +601,7 @@ fn run_dsv41_tap(args: &[String]) -> Result<(), String> {
     let mut seq_len = 512usize;
     let mut batch_seqs = 8usize;
     let mut top_k = 64usize;
+    let mut tap_opts = Dsv41TapOptions::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -633,13 +634,34 @@ fn run_dsv41_tap(args: &[String]) -> Result<(), String> {
                 top_k = args[i + 1].parse().map_err(|_| "invalid --top-k")?;
                 i += 2;
             }
+            "--keep-harex" => {
+                tap_opts.keep_harex = true;
+                i += 1;
+            }
+            "--dspark-only" => {
+                tap_opts.dspark_only = true;
+                i += 1;
+            }
+            "--on-policy" => {
+                tap_opts.on_policy_rollouts = true;
+                i += 1;
+            }
+            "--mtp-path" if i + 1 < args.len() => {
+                tap_opts.mtp_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--val-batches" if i + 1 < args.len() => {
+                tap_opts.val_batch_count =
+                    args[i + 1].parse().map_err(|_| "invalid --val-batches")?;
+                i += 2;
+            }
             other => return Err(format!("unknown forge dsv41-tap argument: {other}")),
         }
     }
 
     let tdir = teacher_dir.ok_or("missing --teacher-dir")?;
     let odir = out_dir.ok_or("missing --out-dir")?;
-    let mf = capture_dsv41_teacher_bundles(
+    let mf = capture_dsv41_teacher_bundles_with_opts(
         &repo_root,
         &tdir,
         &odir,
@@ -647,6 +669,7 @@ fn run_dsv41_tap(args: &[String]) -> Result<(), String> {
         seq_len,
         batch_seqs,
         top_k,
+        &tap_opts,
     )?;
     println!(
         "dsv41-tap complete: {} sequences x {} tokens ({:.1}s) | parity {}/{} Top-1 | shards={}",

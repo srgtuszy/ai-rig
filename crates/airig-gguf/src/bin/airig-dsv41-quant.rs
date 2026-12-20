@@ -1069,21 +1069,64 @@ fn execute_customize(
 
 fn parse_dspark_moe_quant(spec: &str) -> Result<QuantType, String> {
     match spec.trim().to_ascii_lowercase().as_str() {
+        "mxfp4" => Ok(QuantType::MXFP4),
         "iq2_s" | "iq2s" => Ok(QuantType::IQ2_S),
         "iq2_xxs" | "iq2xxs" => Ok(QuantType::IQ2_XXS),
         "q2_0" | "q20" => Ok(QuantType::Q2_0),
         "iq3_xxs" | "iq3xxs" => Ok(QuantType::IQ3_XXS),
         "iq3_s" | "iq3s" => Ok(QuantType::IQ3_S),
         other => Err(format!(
-            "unsupported --dspark-quant '{other}'; choose iq2_s, iq2_xxs, q2_0, iq3_xxs, or iq3_s"
+            "unsupported --dspark-quant '{other}'; choose mxfp4, iq2_s, iq2_xxs, q2_0, iq3_xxs, or iq3_s"
         )),
     }
+}
+
+fn parse_dspark_blk_layer(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("blk.")?;
+    let (num, _) = rest.split_once('.')?;
+    num.parse::<usize>().ok()
+}
+
+fn parse_dspark_keep_spec(spec: &str) -> Result<Vec<Vec<usize>>, String> {
+    let mut layers = Vec::new();
+    for (li, part) in spec.split(';').enumerate() {
+        let mut ids = Vec::new();
+        for tok in part.split(',') {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let id = t
+                .parse::<usize>()
+                .map_err(|_| format!("invalid expert id '{t}' in layer {li} of --dspark-keep-spec"))?;
+            ids.push(id);
+        }
+        if ids.is_empty() {
+            return Err(format!("empty expert list in layer {li} of --dspark-keep-spec"));
+        }
+        layers.push(ids);
+    }
+    if layers.is_empty() {
+        return Err("empty --dspark-keep-spec".to_string());
+    }
+    let k0 = layers[0].len();
+    for (li, l) in layers.iter().enumerate() {
+        if l.len() != k0 {
+            return Err(format!(
+                "uniform expert count required across DSpark layers: layer 0 has {k0}, layer {li} has {}",
+                l.len()
+            ));
+        }
+    }
+    Ok(layers)
 }
 
 fn execute_dspark_compact(
     in_path: &Path,
     out_file: &Path,
     moe_qt: QuantType,
+    keep_dense_q8: bool,
+    keep_spec: Option<&[Vec<usize>]>,
     imat: Option<&GgufFile>,
     dry_run: bool,
 ) -> Result<(), String> {
@@ -1120,7 +1163,17 @@ fn execute_dspark_compact(
 
     let model = GgufModelSet::open(&[in_path.to_path_buf()])
         .map_err(|e| format!("open DSpark {}: {e}", in_path.display()))?;
-    let meta = collect_merged_metadata(&model);
+    let mut meta = collect_merged_metadata(&model);
+    let preserve_dense = keep_dense_q8 || moe_qt == QuantType::MXFP4;
+    if let Some(ks) = keep_spec {
+        let keep_k = ks[0].len();
+        meta.insert("dflash.expert_count".into(), MetaValue::U32(keep_k as u32));
+        meta.insert(
+            "general.size_label".into(),
+            MetaValue::Str(format!("{keep_k}x742M-AREX-{moe_qt:?}")),
+        );
+    }
+
     let mut overrides: BTreeMap<String, QuantType> = BTreeMap::new();
     let mut planned = Vec::new();
     let mut src_bytes_total = 0u64;
@@ -1128,10 +1181,37 @@ fn execute_dspark_compact(
 
     for shard in &model.shards {
         for desc in &shard.tensors {
-            let new_qt = if desc.name.ends_with(".ffn_gate_exps.weight")
+            let is_moe_exp = desc.name.ends_with(".ffn_gate_exps.weight")
                 || desc.name.ends_with(".ffn_up_exps.weight")
-                || desc.name.ends_with(".ffn_down_exps.weight")
+                || desc.name.ends_with(".ffn_down_exps.weight");
+            let is_router_w = desc.name.ends_with(".ffn_gate_inp.weight");
+            let is_router_b = desc.name.ends_with(".exp_probs_b.bias");
+
+            let mut out_dims = desc.dims.clone();
+            if let Some(ks) = keep_spec
+                && let Some(dl) = parse_dspark_blk_layer(&desc.name)
             {
+                let layer_ids = ks.get(dl).ok_or_else(|| {
+                    format!("--dspark-keep-spec missing layer {dl} for {}", desc.name)
+                })?;
+                let keep_k = layer_ids.len() as u64;
+                if is_moe_exp && out_dims.len() == 3 {
+                    let orig_e = out_dims[2] as usize;
+                    if let Some(&bad) = layer_ids.iter().find(|&&e| e >= orig_e) {
+                        return Err(format!(
+                            "expert id {bad} out of bounds {orig_e} on {}",
+                            desc.name
+                        ));
+                    }
+                    out_dims[2] = keep_k;
+                } else if is_router_w && out_dims.len() == 2 {
+                    out_dims[1] = keep_k;
+                } else if is_router_b && out_dims.len() == 1 {
+                    out_dims[0] = keep_k;
+                }
+            }
+
+            let new_qt = if is_moe_exp {
                 if matches!(
                     desc.quant,
                     QuantType::IQ2_XXS | QuantType::IQ2_XS | QuantType::IQ2_S | QuantType::Q2_0
@@ -1147,7 +1227,8 @@ fn execute_dspark_compact(
                 } else {
                     desc.quant
                 }
-            } else if desc.quant == QuantType::Q8_0
+            } else if !preserve_dense
+                && desc.quant == QuantType::Q8_0
                 && desc.dims.len() == 2
                 && desc.ne0().is_multiple_of(256)
             {
@@ -1155,18 +1236,19 @@ fn execute_dspark_compact(
             } else {
                 desc.quant
             };
-            if new_qt != desc.quant {
+            if new_qt != desc.quant || out_dims != desc.dims {
                 overrides.insert(desc.name.clone(), new_qt);
             }
             src_bytes_total += desc.byte_len as u64;
-            dst_bytes_total += new_qt.tensor_bytes(&desc.dims) as u64;
-            planned.push(PlannedWriteTensor::new(&desc.name, desc.dims.clone(), new_qt));
+            dst_bytes_total += new_qt.tensor_bytes(&out_dims) as u64;
+            planned.push(PlannedWriteTensor::new(&desc.name, out_dims, new_qt));
         }
     }
 
     let gib = 1024.0 * 1024.0 * 1024.0;
     println!(
-        "DSpark Compact Plan ({moe_qt:?}): {} tensors | source={:.2} GiB -> planned={:.2} GiB | requant={} | dry_run={dry_run}",
+        "DSpark Compact Plan ({moe_qt:?}, preserve_dense_q8={preserve_dense}, carved={}): {} tensors | source={:.2} GiB -> planned={:.2} GiB | modified={} | dry_run={dry_run}",
+        keep_spec.map_or(0, |k| k[0].len()),
         planned.len(),
         (src_bytes_total as f64) / gib,
         (dst_bytes_total as f64) / gib,
@@ -1199,8 +1281,82 @@ fn execute_dspark_compact(
             let tref = model.req_tensor(&pt.name)?;
             let src_qt = tref.desc.quant;
             let dst_qt = pt.quant;
+            let raw = tref.as_bytes();
+
+            if let Some(ks) = keep_spec
+                && let Some(dl) = parse_dspark_blk_layer(&pt.name)
+            {
+                let kept_ids = &ks[dl];
+                let is_moe_exp = pt.name.ends_with(".ffn_gate_exps.weight")
+                    || pt.name.ends_with(".ffn_up_exps.weight")
+                    || pt.name.ends_with(".ffn_down_exps.weight");
+                if is_moe_exp {
+                    let cols = tref.desc.ne0();
+                    let rows_per_exp = tref.desc.ne1();
+                    let src_rb = src_qt.row_bytes(cols);
+                    let dst_rb = dst_qt.row_bytes(cols);
+                    let out_rows = kept_ids.len() * rows_per_exp;
+                    let mut dst_buf = vec![0u8; out_rows * dst_rb];
+                    let dst_ptr = dst_buf.as_mut_ptr() as usize;
+                    let imat_row = build_dense_imatrix_row(imat, &pt.name, cols);
+                    let imat_ref = imat_row.as_deref();
+                    eprintln!(
+                        "  carve+quant {} ({src_qt:?} -> {dst_qt:?}, {} -> {} experts)...",
+                        pt.name,
+                        tref.desc.dims[2],
+                        kept_ids.len()
+                    );
+                    scope_par(out_rows, n_threads, |r0, r1| {
+                        let mut f32_row = vec![0.0f32; cols];
+                        for r_out in r0..r1 {
+                            let ki = r_out / rows_per_exp;
+                            let r_in_exp = r_out % rows_per_exp;
+                            let src_e = kept_ids[ki];
+                            let src_r = src_e * rows_per_exp + r_in_exp;
+                            let out_slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (dst_ptr as *mut u8).add(r_out * dst_rb),
+                                    dst_rb,
+                                )
+                            };
+                            if src_qt == dst_qt {
+                                out_slice.copy_from_slice(&raw[src_r * src_rb..(src_r + 1) * src_rb]);
+                            } else {
+                                dequantize_row(
+                                    src_qt,
+                                    &raw[src_r * src_rb..(src_r + 1) * src_rb],
+                                    &mut f32_row,
+                                );
+                                quantize_row_with_imatrix(dst_qt, &f32_row, imat_ref, out_slice)
+                                    .expect("quantize carved dspark row");
+                            }
+                        }
+                    });
+                    w.write_all(&dst_buf).map_err(io_err)?;
+                    if tref.desc.byte_len >= (32 << 20) {
+                        tref.advise_dontneed();
+                    }
+                    return Ok(dst_buf.len());
+                } else if pt.name.ends_with(".ffn_gate_inp.weight") {
+                    let rb = src_qt.row_bytes(tref.desc.ne0());
+                    let mut dst_buf = Vec::with_capacity(kept_ids.len() * rb);
+                    for &src_e in kept_ids {
+                        dst_buf.extend_from_slice(&raw[src_e * rb..(src_e + 1) * rb]);
+                    }
+                    w.write_all(&dst_buf).map_err(io_err)?;
+                    return Ok(dst_buf.len());
+                } else if pt.name.ends_with(".exp_probs_b.bias") {
+                    let elem_b = 4usize;
+                    let mut dst_buf = Vec::with_capacity(kept_ids.len() * elem_b);
+                    for &src_e in kept_ids {
+                        dst_buf.extend_from_slice(&raw[src_e * elem_b..(src_e + 1) * elem_b]);
+                    }
+                    w.write_all(&dst_buf).map_err(io_err)?;
+                    return Ok(dst_buf.len());
+                }
+            }
+
             if src_qt == dst_qt {
-                let raw = tref.as_bytes();
                 w.write_all(raw).map_err(io_err)?;
                 return Ok(raw.len());
             }
@@ -1208,7 +1364,6 @@ fn execute_dspark_compact(
             let rows = tref.desc.rows_total();
             let src_rb = src_qt.row_bytes(cols);
             let dst_rb = dst_qt.row_bytes(cols);
-            let raw = tref.as_bytes();
             let mut dst_buf = vec![0u8; rows * dst_rb];
             let dst_ptr = dst_buf.as_mut_ptr() as usize;
             let imat_row = build_dense_imatrix_row(imat, &pt.name, cols);
@@ -2217,6 +2372,8 @@ fn main() -> Result<(), String> {
     let mut profile = QuantProfile::TargetGib;
     let mut exclude_engram = true;
     let mut dspark_moe_qt = QuantType::IQ2_S;
+    let mut dspark_keep_dense_q8 = false;
+    let mut dspark_keep_spec: Option<Vec<Vec<usize>>> = None;
     let mut phase_b_deltas_dir: Option<PathBuf> = None;
     let mut fast_tail_spec: Option<String> = None;
     let mut base_arex_path: Option<PathBuf> = None;
@@ -2300,6 +2457,16 @@ fn main() -> Result<(), String> {
                     .ok_or_else(|| "missing value after --dspark-quant".to_string())?;
                 dspark_moe_qt = parse_dspark_moe_quant(spec)?;
             }
+            "--dspark-keep-dense-q8" => {
+                dspark_keep_dense_q8 = true;
+            }
+            "--dspark-keep-spec" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --dspark-keep-spec".to_string())?;
+                dspark_keep_spec = Some(parse_dspark_keep_spec(spec)?);
+            }
             "--apply-phase-b-deltas" => {
                 i += 1;
                 phase_b_deltas_dir = args.get(i).map(PathBuf::from);
@@ -2338,7 +2505,15 @@ fn main() -> Result<(), String> {
         } else {
             None
         };
-        return execute_dspark_compact(dp, &of, dspark_moe_qt, imat.as_ref(), dry_run);
+        return execute_dspark_compact(
+            dp,
+            &of,
+            dspark_moe_qt,
+            dspark_keep_dense_q8,
+            dspark_keep_spec.as_deref(),
+            imat.as_ref(),
+            dry_run,
+        );
     }
 
     let shards_spec = shards_spec.ok_or_else(|| {

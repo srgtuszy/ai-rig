@@ -6264,7 +6264,9 @@ impl DSparkDraftEngine {
                     vocab_size as i32,
                     1,
                 )?;
-                if let Some(ref cp) = self.conf_proj {
+                if spec_min_p > 0.0
+                    && let Some(ref cp) = self.conf_proj
+                {
                     k.dsv41_dspark_conf(
                         stream,
                         x_s,
@@ -6307,7 +6309,9 @@ impl DSparkDraftEngine {
                     vocab_size as i32,
                     self.dhp.markov_rank as i32,
                 )?;
-                if let Some(ref cp) = self.conf_proj {
+                if spec_min_p > 0.0
+                    && let Some(ref cp) = self.conf_proj
+                {
                     k.dsv41_dspark_conf(
                         stream,
                         unsafe { scratch.cur_norm.as_ptr().add(s * N_EMBD) },

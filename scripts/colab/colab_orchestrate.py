@@ -629,21 +629,29 @@ def run_dspark_job(args: argparse.Namespace) -> None:
     ensure_session(args.session, args.gpu)
     upload_code_and_taps(args.session, args.repo_root, args.taps_dir, tap_kind="dspark", upload_arex=False)
 
+    cmd_list = [
+        "python3",
+        "-u",
+        "/content/forge/scripts/train_dspark_h100.py",
+        "--taps-dir",
+        "/content/forge/taps",
+        "--work-dir",
+        "/content/dspark_forge",
+        "--keep-experts",
+        str(args.keep_experts),
+        "--epochs",
+        str(args.epochs),
+        "--stage2-epochs",
+        str(args.stage2_epochs),
+        "--stage3-epochs",
+        str(args.stage3_epochs),
+    ]
+    if args.out_name:
+        cmd_list.extend(["--out-name", args.out_name])
+
     run_detached_remote_job(
         args.session,
-        [
-            "python3",
-            "-u",
-            "/content/forge/scripts/train_dspark_h100.py",
-            "--taps-dir",
-            "/content/forge/taps",
-            "--work-dir",
-            "/content/dspark_forge",
-            "--keep-experts",
-            str(args.keep_experts),
-            "--epochs",
-            str(args.epochs),
-        ],
+        cmd_list,
         "/content/dspark_forge",
         "dspark_train",
     )
@@ -792,7 +800,10 @@ def main() -> None:
     ap.add_argument("--out-dir", type=Path, required=False, default=Path("/home/srgtuszy/models/deepseek-v4.1-flash-1214/forge_h100_work/out"))
     ap.add_argument("--keep-experts", type=int, default=36)
     ap.add_argument("--hot-experts", type=int, default=64)
-    ap.add_argument("--epochs", type=int, default=4)
+    ap.add_argument("--epochs", type=int, default=8)
+    ap.add_argument("--stage2-epochs", type=int, default=10)
+    ap.add_argument("--stage3-epochs", type=int, default=2)
+    ap.add_argument("--out-name", type=str, default="")
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--lambda-tier", type=float, default=0.06)
     ap.add_argument("--max-delta-kl", type=float, default=0.015)

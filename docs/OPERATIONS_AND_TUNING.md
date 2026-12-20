@@ -47,7 +47,7 @@ Recalibrate on a model via `airig-serve --calibrate-experts <OUT>`, blend/permut
 
 | Model ID | Aliases | `kv_pages` | `recr_slots` | `spec_k` | Context |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| `deepseek-v4.1-flash-1214-harex-h100-v1` | `deepseek-v4.1-harex-v1`, `dsv41-harex-v1` | `16384` | `1` | `4` (`min_p=0.0` `OASD-5`) | `256K` All-VRAM Self-Contained `190.3 GiB` Forged `H-AREX` + `DSpark-36E-MXFP4` (`17.90–18.17 tok/s` live `bench`, `15.86–16.52 tok/s` `<think>` Rust, `485.3 tok/s` cold `20.7K` prefill, `18.09+ tok/s` 6-pillar avg, `34.01 tok/s` Oracle, `2.537` PPL) |
+| `deepseek-v4.1-flash-1214-harex-h100-v1` | `deepseek-v4.1-harex-v1`, `dsv41-harex-v1` | `16384` | `1` | `4` (`min_p=0.0` `OASD-5`) | `256K` All-VRAM Self-Contained `190.3 GiB` Forged `H-AREX` + `DSpark-36E-V2-TrueMass-MXFP4` (`17.46–18.39 tok/s` `76.5–78.9%` accept live `bench`, `13.16–16.52 tok/s` `<think>` Rust, `485.3 tok/s` cold `20.7K` prefill, `18.09+ tok/s` 6-pillar avg, `34.01 tok/s` Oracle, `2.537` PPL) |
 | `deepseek-v4.1-flash-1214-harex-q8` | `deepseek-v4.1-harex`, `dsv41-harex` | `16384` | `1` | `4` (`min_p=0.0` `OASD-5`) | `256K` All-VRAM `100% Q8_0` Dense + `H-AREX` Dual-Bank (`22.98–28.98 tok/s`, `3.51–3.84` PPL) |
 | `deepseek-v4.1-flash-1214-arex-iq2` | `deepseek-v4.1-flash`, `dsv41` | `16384` | `1` | `4` (`min_p=0.30`) | `256K` All-VRAM (`27.90–30.32 tok/s`; `--kv-pages 65536` for `1M` Pinned-UVA) |
 | `qwen4-35b-a3b-abliterated-q5_k_xl` | `qwen4-35b-a3b`, `qwen4` | `14336` | `8` | `4` | `229K` (`100%` VRAM, `10,240/10,240` experts) |

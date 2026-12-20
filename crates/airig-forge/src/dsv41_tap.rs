@@ -1,14 +1,37 @@
 use crate::surgeon::discover_gguf_shards_in_dir;
 use airig_gguf::BpeTokenizer;
-use airig_models::{DeepSeekV41Engine, EngineConfig};
-use airig_router::dsv41_chat::{Dsv41PromptOptions, DSV41_EOS, format_dsv41_prompt};
+use airig_models::{DeepSeekV41Engine, EngineConfig, SamplingParams, SwarmStepItem};
+use airig_router::dsv41_chat::{
+    DSV41_EOS, Dsv41PromptOptions, format_dsv41_prompt, format_dsv41_prompt_opens_think,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct Dsv41TapOptions {
+    pub keep_harex: bool,
+    pub dspark_only: bool,
+    pub on_policy_rollouts: bool,
+    pub mtp_path: Option<PathBuf>,
+    pub val_batch_count: usize,
+}
+
+impl Default for Dsv41TapOptions {
+    fn default() -> Self {
+        Self {
+            keep_harex: false,
+            dspark_only: false,
+            on_policy_rollouts: false,
+            mtp_path: None,
+            val_batch_count: 1,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TapShardRecord {
@@ -570,6 +593,761 @@ pub fn build_dsv41_calibration_sequences(
     Ok(seqs)
 }
 
+struct OnPolicyRolloutSpec {
+    system: &'static str,
+    user1: String,
+    user2: String,
+    tool_result_turn2: Option<String>,
+    with_tools: bool,
+    enable_thinking: bool,
+    reasoning_budget: u32,
+}
+
+/// Build `n_seqs` (`default 64`) stratified on-policy rollout specifications with strictly `0%`
+/// overlap with `eval.rs`, `deepseek41_fidelity.rs`, `deepseek41_smoke.rs`, and `airig-ctl bench`.
+/// Every 8-sequence batch covers:
+///   0: Systems Rust `<think>` (`budget=65`)
+///   1: Low-Level Parsers / Codecs / Protocols `<think>` (`budget=50`)
+///   2: Polyglot Systems & Async Engineering `<think>` (`budget=50`)
+///   3: Math, Combinatorics & Bit-Manipulation `<think>` (`budget=75`)
+///   4: `｜DSML｜` Multi-Turn Tool-Calling `<think>` (`budget=50`, `with_tools=true`)
+///   5: Effort-Aware Terse `<think>` (`budget=15`, `minimal` effort phase-transition focus)
+///   6: Direct Non-`<think>` Code & Structured Output (`enable_thinking=false`)
+///   7: Computer Architecture, Hardware & Scientific Mechanisms `<think>` (`budget=65`)
+fn build_on_policy_rollout_specs(repo_root: &Path, n_seqs: usize) -> Vec<OnPolicyRolloutSpec> {
+    let rust_systems: [(&str, &str); 8] = [
+        (
+            "Implement a safe Rust `ArenaSlab<T>` fixed-capacity freelist slab allocator with `insert(&mut self, val: T) -> Option<u32>`, `get(&self, key: u32) -> Option<&T>`, and `remove(&mut self, key: u32) -> Option<T>` using generation counters to prevent ABA stale-handle aliasing.",
+            "Add an `iter(&self)` method yielding `(u32, &T)` for occupied generation-tagged slots in `O(cap)` without heap allocation.",
+        ),
+        (
+            "Implement a safe Rust `RobinHoodMap<u64, u64>` open-addressing hash table with power-of-two capacity, backward-shift deletion (no tombstones), and probe-distance tracking.",
+            "Write a deterministic property test verifying `insert`, `get`, and backward-shift `remove` across 64 colliding keys.",
+        ),
+        (
+            "Implement a safe Rust `SeqlockCell<T: Copy>` using an `AtomicUsize` odd/even sequence counter and `UnsafeCell<T>` (or safe `[AtomicU64; N]` words) with optimistic `read(&self) -> T` retry and single-writer `write(&self, val: T)`.",
+            "Explain the exact `Ordering::Acquire` / `Ordering::Release` fence requirements that prevent reader load tearing on weakly-ordered architectures.",
+        ),
+        (
+            "Implement a safe Rust `HierarchicalTimerWheel` with 4 levels of 64-slot bitmasked wheels (`u64::trailing_zeros`), `schedule(deadline: u64, id: u32)`, and `advance(now: u64) -> Vec<u32>`.",
+            "Analyze the `O(1)` amortized cascade cost when advancing across a 64-tick wheel boundary.",
+        ),
+        (
+            "Implement a safe Rust `RoaringRunContainer` supporting sorted `[start, len]` `u16` interval runs with binary-search `contains(x: u16) -> bool` and coalescing `insert(x: u16)`.",
+            "Add `cardinality(&self) -> u32` and `intersect(&self, other: &Self) -> Self` in `O(R_1 + R_2)` two-pointer time.",
+        ),
+        (
+            "Implement a safe Rust `BPlusLeaf<K: Ord + Copy, V: Copy, const B: usize>` fixed-array sorted leaf node supporting `search(&self, k: &K) -> Option<V>`, `insert(&mut self, k: K, v: V)`, and `split(&mut self) -> (K, Self)` when full.",
+            "Verify the split pivot invariant `left.max_key() < pivot <= right.min_key()` on even and odd `B`.",
+        ),
+        (
+            "Implement a safe Rust `CountMinSketch` with 4 pairwise-independent 64-bit multiply-shift hash rows, saturating `u32` counters, `add(&mut self, item: u64, count: u32)`, and `estimate(&self, item: u64) -> u32`.",
+            "Derive the `(epsilon, delta)` overestimation error bound as a function of width `W` and depth `D = 4`.",
+        ),
+        (
+            "Implement a safe Rust `BuddyAllocator` managing power-of-two blocks inside a `[0 .. 1 << MAX_ORDER)` address range using per-order bitmaps/freelists, `alloc(order: usize) -> Option<usize>`, and recursive coalescing `free(offset: usize, order: usize)`.",
+            "Show how `buddy = offset ^ (1 << order)` maintains alignment invariants during multi-level coalescing.",
+        ),
+    ];
+
+    let parsers_codecs: [(&str, &str); 8] = [
+        (
+            "Implement a streaming Rust HTTP/1.1 chunked transfer-encoding state-machine parser `ChunkedDecoder::feed(&mut self, src: &[u8], out: &mut Vec<u8>) -> Result<bool, &'static str>` handling split hex sizes, chunk extensions (`;ext=val`), CRLF validation, and terminal `0\\r\\n\\r\\n`.",
+            "Handle overflow protection when malicious hex chunk headers exceed `usize::MAX / 16`.",
+        ),
+        (
+            "Implement signed 64-bit ZigZag + Protobuf base-128 varint `encode_sint64(v: i64, out: &mut [u8; 10]) -> usize` and `decode_sint64(buf: &[u8]) -> Option<(i64, usize)>` in branch-minimal safe Rust.",
+            "Verify roundtrip boundary values `0`, `-1`, `1`, `i64::MIN`, and `i64::MAX`.",
+        ),
+        (
+            "Implement a zero-copy Rust `PcapNgSectionIter<'a>` binary framing parser reading little-endian `(block_type: u32, total_len: u32, body, trailing_len: u32)` blocks with 4-byte padding alignment and strict corrupted-length rejection.",
+            "Ensure `total_len < 12`, unaligned `total_len % 4 != 0`, and mismatched trailing block length return `Err` without panicking.",
+        ),
+        (
+            "Implement RFC 4648 URL-safe Base64 (`-` and `_`, optional no-pad) `encode_b64url(input: &[u8]) -> String` and `decode_b64url(s: &str) -> Result<Vec<u8>, &'static str>` rejecting non-canonical trailing bits in 2- and 3-char final quanta.",
+            "Explain why rejecting non-zero unused pad bits prevents malleable token encodings.",
+        ),
+        (
+            "Implement Myers `O(N D)` shortest-edit-script diff distance `myers_edit_distance<T: Eq>(a: &[T], b: &[T], max_d: usize) -> Option<usize>` using a flat `2 * max_d + 1` diagonal frontier array.",
+            "Trace the `k = -d ..= d` step-by-2 loop for `a = b\"ABCABBA\"` and `b = b\"CBABAC\"`.",
+        ),
+        (
+            "Implement an Aho-Corasick trie builder `AhoAutomaton::build(patterns: &[&[u8]])` over byte alphabets (`[u32; 256]` transitions or compact sorted edges) with BFS failure links and output-link union.",
+            "Show how `find_all(&self, haystack: &[u8]) -> Vec<(usize, usize)>` runs in linear `O(|haystack| + matches)` time.",
+        ),
+        (
+            "Implement an RFC 6901 JSON Pointer evaluator `resolve_pointer<'a>(root: &'a serde_json::Value, ptr: &str) -> Option<&'a serde_json::Value>` supporting `~1` -> `/` and `~0` -> `~` unescaping and strict array index rules (no leading zeros except `\"0\"`).",
+            "Explain why `~1` must be unescaped before `~0` so `~01` decodes to `~1` rather than `/`.",
+        ),
+        (
+            "Implement Castagnoli CRC-32C (`poly = 0x82F63B78` reflected) with a `const fn` 256-entry lookup table `CRC32C_TABLE: [u32; 256]` and `pub fn crc32c(init: u32, data: &[u8]) -> u32`.",
+            "Show how slice-by-4 table lookup increases ILP on superscalar cores.",
+        ),
+    ];
+
+    let polyglot_specs: [(&str, &str); 8] = [
+        (
+            "Write a Python 3.12 `AsyncTokenBucket` rate limiter using `asyncio.Condition` and `time.monotonic()` supporting `acquire(tokens: float) -> None` with fair FIFO waiter wakeup and burst clamping.",
+            "Add an `async with limiter.scoped(cost):` async context manager and cancellation safety if a waiter task is cancelled.",
+        ),
+        (
+            "Write a C++20 header-only `SmallVec<T, N>` supporting inline `std::aligned_storage` / union placement-new up to `N` elements, exception-safe heap spill growth, move semantics, and `constexpr` element access.",
+            "Verify strict-aliasing compliance via `std::launder` when reading inline elements.",
+        ),
+        (
+            "Write a TypeScript deterministic LRU-TTL cache `TtlLruCache<K, V>` backed by `Map<K, Entry<V>>` + monotonic clock injection, `get`, `set`, lazy expiration, and `pruneExpired(nowMs: number): number`.",
+            "Show how `Map` insertion-order re-insertion gives `O(1)` LRU promotion in V8 without wrapper node allocations.",
+        ),
+        (
+            "Write a Python 3.12 zero-dependency `TarHeaderReader` parsing 512-byte POSIX `ustar` headers (`name`, `prefix`, octal `size`, `typeflag`, unsigned byte `chksum` verification with space-filled checksum field).",
+            "Handle GNU base-256 high-bit size encoding when `size_field[0] & 0x80 != 0`.",
+        ),
+        (
+            "Write a C++20 lock-free `MpscIntrusiveStack<Node>` using `std::atomic<Node*>` `compare_exchange_weak` for `push(Node*)` and single-consumer list-reversal `pop_all_fifo() -> Node*`.",
+            "Explain why `pop_all_fifo` via `exchange(nullptr, std::memory_order_acquire)` avoids the ABA problem completely.",
+        ),
+        (
+            "Write a TypeScript incremental Myers line-diff hunk formatter `buildUnifiedPatch(oldText: string, newText: string, contextLines: number): string` emitting standard `@@ -l,s +l,s @@` hunks.",
+            "Handle files without trailing newlines (`\\ No newline at end of file`) cleanly.",
+        ),
+        (
+            "Write a Python 3.12 SQLite varint & record-header decoder `decode_sqlite_record(payload: memoryview) -> tuple[object, ...]` supporting 9-byte big-endian SQLite varints (full 8 bits in byte 9) and serial types `0..9`, blobs, and UTF-8 strings.",
+            "Highlight the difference between SQLite's big-endian 9th-byte varint and Protobuf's little-endian 10-byte varint.",
+        ),
+        (
+            "Write a C++20 `BitStreamReader` over `std::span<const uint8_t>` supporting cross-byte MSB-first `peek_bits(unsigned n) -> uint64_t` (`0 <= n <= 56`) and `consume_bits(unsigned n)` using a 64-bit refill reservoir.",
+            "Prove why `n <= 56` always fits after refilling whole bytes whenever `bit_count <= 56`.",
+        ),
+    ];
+
+    let math_bit_specs: [(&str, &str); 8] = [
+        (
+            "Derive Gosper's hack `c = x & -x; r = x + c; next = (((r ^ x) >> 2) / c) | r` for advancing to the next lexicographically larger `n`-bit integer with the exact same popcount `k`, and trace `x = 0b001110`.",
+            "Show how to replace the integer division `/ c` with `>> c.trailing_zeros()` (`tzcnt`) in 1 cycle on x86-64.",
+        ),
+        (
+            "Prove that the Vandermonde determinant `det([x_i^{j-1}]_{1<=i,j<=n})` equals `prod_{1 <= i < j <= n} (x_j - x_i)` and evaluate it for `x = [1, 2, 4, 7]`.",
+            "Explain why polynomial interpolation on `n` distinct nodes has a unique degree `< n` solution.",
+        ),
+        (
+            "Derive Barrett modular reduction for computing `a mod m` (`0 <= a < m^2`) using precomputed `mu = floor(2^{2k} / m)` with at most 2 conditional subtractions of `m`.",
+            "Verify the tight error bound `q - 2 <= q_hat <= q` for `k = ceil(log_2 m)`.",
+        ),
+        (
+            "Use André's reflection principle on lattice paths from `(0, 0)` to `(2n, 0)` to prove the `n`-th Catalan number is `C_n = (1 / (n + 1)) * binom(2n, n)` and compute `C_6`.",
+            "Give the recurrence `C_{n+1} = sum_{i=0}^n C_i C_{n-i}` and verify `C_6 = 132`.",
+        ),
+        (
+            "Design a linear-time `O(N)` multiplicative sieve computing Euler's totient `phi(1..=N)` where every composite integer is struck exactly once by its smallest prime factor `spf`.",
+            "Prove why `phi(i * p) = phi(i) * p` when `p | i` versus `phi(i) * (p - 1)` when `p` does not divide `i`.",
+        ),
+        (
+            "Derive Hensel's Lemma quadratic Newton iteration lifting a 64-bit odd modular inverse `x_0 * a = 1 (mod 2^4)` to `mod 2^{64}` in 4 steps `x_{k+1} = x_k * (2 - a * x_k)`.",
+            "Trace `a = 13` starting from `x_0 = 5` (`13 * 5 = 65 = 1 mod 16`) up to `mod 65536`.",
+        ),
+        (
+            "Derive the closed-form matrix exponentiation solution for `a_n = 4 a_{n-1} - 3 a_{n-2} + 2^n` with `a_0 = 1, a_1 = 5`, and compute `a_6`.",
+            "Check `a_2, a_3, a_4, a_5, a_6` directly from the recurrence to confirm the closed form.",
+        ),
+        (
+            "Prove Lucas's Theorem `binom(m, n) = prod_i binom(m_i, n_i) (mod p)` for prime `p` using `(1 + X)^p = 1 + X^p (mod p)` in `F_p[X]`, and compute `binom(1000, 300) mod 7`.",
+            "Convert `1000` and `300` to base `7` and multiply the digit binomials modulo `7`.",
+        ),
+    ];
+
+    let tool_files: [(&str, &str, i32, i32); 8] = [
+        ("crates/airig-gguf/src/quant.rs", "QuantType", 1, 55),
+        ("crates/airig-cpu/src/pool.rs", "PinnedPool", 1, 55),
+        ("crates/airig-scheduler/src/batch.rs", "CoalescingBatcher", 1, 50),
+        ("crates/airig-router/src/config.rs", "GatewayConfig", 1, 50),
+        ("crates/airig-hip/src/runtime.rs", "PinnedHostBuffer", 1, 55),
+        ("crates/airig-models/src/common.rs", "ScreenedLmHead", 1, 55),
+        ("crates/airig-trace/src/lib.rs", "TraceLane", 1, 55),
+        ("crates/airig-media/src/lib.rs", "MediaAsset", 1, 55),
+    ];
+
+    let terse_specs: [(&str, &str); 8] = [
+        (
+            "Write a succinct safe Rust `fn next_power_of_two_aligned(off: usize, align: usize) -> Option<usize>` requiring `align.is_power_of_two()` and returning `None` on overflow.",
+            "Now write `fn padding_needed(off: usize, align: usize) -> usize` assuming `align` is a valid power of two.",
+        ),
+        (
+            "In 4 bullet points, compare `epoll` level-triggered vs edge-triggered (`EPOLLET`) readiness semantics and why `EAGAIN` drain loops are mandatory under `EPOLLET`.",
+            "Give the 6-line non-blocking `accept4(..., SOCK_NONBLOCK | SOCK_CLOEXEC)` drain loop pattern.",
+        ),
+        (
+            "Write a concise Rust `fn parse_ipv4_octets(s: &str) -> Option<[u8; 4]>` rejecting leading zeros (like `01`), signs (`+1`), and more or fewer than 4 dot-separated octets.",
+            "Add `fn ipv4_in_cidr(ip: [u8; 4], net: [u8; 4], prefix_len: u8) -> Option<bool>` handling `prefix_len == 0` without a 32-bit shift panic.",
+        ),
+        (
+            "Write a concise Rust `fn utf8_truncate_floor(s: &str, max_bytes: usize) -> &str` returning the longest valid UTF-8 prefix of `s` with byte length `<= max_bytes` without panicking.",
+            "Show how UTF-8 continuation bytes (`(b & 0b1100_0000) == 0b1000_0000`) let you back up at most 3 bytes.",
+        ),
+        (
+            "Explain in 5 sentences why binary search `mid = (lo + hi) / 2` overflows signed/unsigned index types and compare `lo + (hi - lo) / 2` vs `(lo & hi) + ((lo ^ hi) >> 1)`.",
+            "Give a clean generic Rust `pub fn lower_bound<T: Ord>(xs: &[T], key: &T) -> usize`.",
+        ),
+        (
+            "Write a concise Rust `pub struct WelfordStats` computing numerically stable running `count`, `mean`, and sample `variance` via Welford's single-pass update.",
+            "Add `pub fn merge(&mut self, other: &Self)` using Chan's parallel variance combination formula.",
+        ),
+        (
+            "Write a safe Rust `pub fn hex_decode_into(hex: &str, dst: &mut [u8]) -> Result<usize, &'static str>` decoding even-length ASCII hex into `dst` without heap allocations.",
+            "Provide a branchless or `match`-LUT `nibble(b: u8) -> Option<u8>` helper.",
+        ),
+        (
+            "Explain why IEEE-754 `f32::total_cmp` defines a total order across `-0.0`, `+0.0`, and `-NaN`/`+NaN` via sign-magnitude bit flipping.",
+            "Write the exact 4-line bit-manipulation mapping `f32_order_key(x: f32) -> i32`.",
+        ),
+    ];
+
+    let direct_no_think: [(&str, &str); 8] = [
+        (
+            "Write a production-ready safe Rust `LruVecCache<K: Eq + Clone, V>` for small `N <= 32` associative sets using flat `Vec<(K, V)>` move-to-front ordering, `get(&mut self, k: &K) -> Option<&V>`, and `put(&mut self, k: K, v: V)`.",
+            "Add `remove(&mut self, k: &K) -> Option<V>` and `clear(&mut self)`.",
+        ),
+        (
+            "Write a clean Python 3.12 ` TopologicalSorter` using Kahn's in-degree queue algorithm that returns topological layers `list[list[str]]` for parallel DAG execution and raises `ValueError` naming a cycle node if cyclic.",
+            "Include a short runnable doctest/assertion block testing a 6-node build DAG.",
+        ),
+        (
+            "Write a clean TypeScript `CsvStreamParser` handling RFC 4180 quoted fields, escaped `\"\"` quotes, embedded newlines inside quotes, and configurable delimiter.",
+            "Add header-row object mapping `parseRecordsAsObjects(chunks: Iterable<string>): Record<string, string>[]`.",
+        ),
+        (
+            "Write a safe Rust `BitSet256([u64; 4])` with `insert(bit: u8)`, `remove(bit: u8)`, `contains(bit: u8) -> bool`, `count(&self) -> u32`, `union(&self, other: &Self) -> Self`, and `Iter` yielding set bit indices via `trailing_zeros`.",
+            "Implement `BitOr` and `BitAnd` traits cleanly for `BitSet256`.",
+        ),
+        (
+            "Output a clean Rust module implementing a minimal INI configuration parser `parse_ini(src: &str) -> Result<BTreeMap<String, BTreeMap<String, String>>, usize>` supporting `[section]`, `key = value`, `#`/`;` comments, and 1-based error line numbers.",
+            "Add typed helpers `get_u64` and `get_bool` (`true/false/1/0/yes/no`).",
+        ),
+        (
+            "Write a C++20 `RingLogBuffer` storing variable-length `[uint16_t len][payload]` records inside a fixed `std::array<uint8_t, 4096>`, evicting oldest whole records in FIFO order when space is needed.",
+            "Add `for_each_record(Fn&& cb) const` iterating oldest-to-newest valid records.",
+        ),
+        (
+            "Write a safe Rust `ExponentialHistogram` latency tracker with 64 power-of-sqrt(2) buckets, `record_ns(ns: u64)`, `p50_ns(&self) -> u64`, `p99_ns(&self) -> u64`, and `reset(&mut self)`.",
+            "Show how `u64::leading_zeros` maps `ns` to its bucket index in `O(1)` without floating-point `log2`.",
+        ),
+        (
+            "Write a Python 3.12 `MerkleTree` over SHA-256 leaf payloads with domain-separated leaf (`0x00 || data`) and internal (`0x01 || left || right`) prefixes to prevent second-preimage tree-depth attacks, plus `proof(idx)` and `verify_proof(...)`.",
+            "Explain in 3 lines why omitting `0x00` / `0x01` domain separation allows a 64-byte leaf to impersonate two 32-byte children.",
+        ),
+    ];
+
+    let arch_stem_specs: [(&str, &str); 8] = [
+        (
+            "Explain PCIe Gen4/Gen5 posted (`MWr`) vs non-posted (`MRd`) transaction-layer packet (TLP) flow-control credits, split-transaction completion tags, and how read-completion boundary (RCB) sizing affects DMA throughput.",
+            "Calculate maximum sustained payload bandwidth on PCIe 4.0 x16 (`31.5 GB/s` raw post-128b/130b) with 256-byte MaxPayloadSize and 24-byte TLP/DLLP overhead.",
+        ),
+        (
+            "Explain NVMe submission/completion queue circular rings, phase-bit inversion wrap detection without head-pointer MMIO reads, and PRP1/PRP2 4 KiB page-boundary alignment constraints.",
+            "Compare `O_DIRECT` `io_uring` `IORING_OP_READ_FIXED` pre-registered DMA buffers against dynamic `get_user_pages_fast` page pinning per I/O.",
+        ),
+        (
+            "Explain DDR5 dual 32-bit sub-channels per DIMM, bank-group (`tCCD_L` vs `tCCD_S`) interleaving, row-buffer hit/conflict latency (`tRCD + tRP`), and same-bank refresh (`REFsb`).",
+            "Explain why 64-byte cache-line strided accesses at `2^k` multiples cause bank-conflict thrashing.",
+        ),
+        (
+            "Explain AMD RDNA Wave32 SIMT execution mask (`EXEC_LO`) management across divergent `if/else` branches, scalar (`SGPR`) vs vector (`VGPR`) register files, and LDS 32-bank 4-byte conflict swizzling.",
+            "Show why XOR-swizzling `col ^ (row & 31)` eliminates 32-way LDS bank conflicts on transposed `f32`/`bf16` matrix tiles.",
+        ),
+        (
+            "Explain Finite State Entropy (tANS / Asymmetric Numeral Systems) used in Zstandard: state invariant `x in [L, 2L)`, symbol renormalization bit emission, and why table-driven decoding avoids division.",
+            "Contrast tANS single-state fractional-bit coding efficiency with Huffman integer-bit floor loss on skewed `p = 0.92` binary sources.",
+        ),
+        (
+            "Explain the TLS 1.3 (RFC 8446) 1-RTT ECDHE key schedule using HKDF-Extract and `HKDF-Expand-Label` from `(Early Secret -> Handshake Secret -> Master Secret)` and why RSA static key transport was removed.",
+            "Explain forward secrecy and transcript-hash binding against downgrade attacks.",
+        ),
+        (
+            "Explain IEEE-754 BFloat16 (`1` sign, `8` exponent, `7` mantissa bits) vs FP16 (`1-5-10`) dynamic range, round-to-nearest-even (`RNE`) tie breaking `(bits + 0x7FFF + ((bits >> 16) & 1)) >> 16`, and Kahan/FP32 accumulation in matrix engines.",
+            "Compute the maximum relative rounding error (machine epsilon) of BF16 and show an example tie value rounded to even.",
+        ),
+        (
+            "Explain Linux `io_uring` shared memory ring architecture (`sq_ring`, `cq_ring`, `sqes` array), `smp_store_release` / `smp_load_acquire` tail-head synchronization, and why `IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_SINGLE_ISSUER` eliminates cross-CPU IPIs.",
+            "Explain how batching multiple 1 MiB `O_DIRECT` SQEs per `io_uring_enter` syscall saturates dual NVMe queues.",
+        ),
+    ];
+
+    let mut out = Vec::with_capacity(n_seqs);
+    for seq_idx in 0..n_seqs {
+        let slot = seq_idx % 8;
+        let item = (seq_idx / 8) % 8;
+        let spec = match slot {
+            0 => {
+                let (u1, u2) = rust_systems[item];
+                OnPolicyRolloutSpec {
+                    system: "You are a principal Rust systems engineer. Think concisely and write clean, safe, zero-warning Rust.",
+                    user1: u1.to_owned(),
+                    user2: u2.to_owned(),
+                    tool_result_turn2: None,
+                    with_tools: false,
+                    enable_thinking: true,
+                    reasoning_budget: 65,
+                }
+            }
+            1 => {
+                let (u1, u2) = parsers_codecs[item];
+                OnPolicyRolloutSpec {
+                    system: "You are a low-level protocol and codec engineer. Reason step-by-step and give exact boundary-checked code.",
+                    user1: u1.to_owned(),
+                    user2: u2.to_owned(),
+                    tool_result_turn2: None,
+                    with_tools: false,
+                    enable_thinking: true,
+                    reasoning_budget: 50,
+                }
+            }
+            2 => {
+                let (u1, u2) = polyglot_specs[item];
+                OnPolicyRolloutSpec {
+                    system: "You are a principal polyglot software architect proficient in Python 3.12, C++20, TypeScript, and Rust.",
+                    user1: u1.to_owned(),
+                    user2: u2.to_owned(),
+                    tool_result_turn2: None,
+                    with_tools: false,
+                    enable_thinking: true,
+                    reasoning_budget: 50,
+                }
+            }
+            3 => {
+                let (u1, u2) = math_bit_specs[item];
+                OnPolicyRolloutSpec {
+                    system: "You are a mathematician and algorithms specialist. Derive results rigorously and verify with concrete examples.",
+                    user1: u1.to_owned(),
+                    user2: u2.to_owned(),
+                    tool_result_turn2: None,
+                    with_tools: false,
+                    enable_thinking: true,
+                    reasoning_budget: 75,
+                }
+            }
+            4 => {
+                let (rel, sym, s_l, e_l) = tool_files[item];
+                let raw = fs::read_to_string(repo_root.join(rel)).unwrap_or_default();
+                let excerpt: String = raw.lines().take(28).collect::<Vec<_>>().join("\n");
+                OnPolicyRolloutSpec {
+                    system: "You are an autonomous coding agent. Always inspect source files with tools before summarizing invariants.",
+                    user1: format!(
+                        "Inspect `{sym}` in `{rel}` (lines {s_l}..{e_l}) using `read_file`, then verify compilation with `run_check`."
+                    ),
+                    user2: "Summarize the type's invariants in 3 concise bullet points.".to_owned(),
+                    tool_result_turn2: Some(excerpt),
+                    with_tools: true,
+                    enable_thinking: true,
+                    reasoning_budget: 50,
+                }
+            }
+            5 => {
+                let (u1, u2) = terse_specs[item];
+                OnPolicyRolloutSpec {
+                    system: "Be concise, direct, and exact.",
+                    user1: u1.to_owned(),
+                    user2: u2.to_owned(),
+                    tool_result_turn2: None,
+                    with_tools: false,
+                    enable_thinking: true,
+                    reasoning_budget: 15,
+                }
+            }
+            6 => {
+                let (u1, u2) = direct_no_think[item];
+                OnPolicyRolloutSpec {
+                    system: "You are a senior software engineer. Output clean, self-contained production code and concise notes.",
+                    user1: u1.to_owned(),
+                    user2: u2.to_owned(),
+                    tool_result_turn2: None,
+                    with_tools: false,
+                    enable_thinking: false,
+                    reasoning_budget: 50,
+                }
+            }
+            _ => {
+                let (u1, u2) = arch_stem_specs[item];
+                OnPolicyRolloutSpec {
+                    system: "You are a computer architecture and systems hardware specialist. Give precise quantitative explanations.",
+                    user1: u1.to_owned(),
+                    user2: u2.to_owned(),
+                    tool_result_turn2: None,
+                    with_tools: false,
+                    enable_thinking: true,
+                    reasoning_budget: 65,
+                }
+            }
+        };
+        out.push(spec);
+    }
+    out
+}
+
+/// Generate `n_seqs` true greedy (`temperature=0`) on-policy multi-turn rollout trajectories of
+/// exact length `seq_len` directly on `engine`, returning `(seqs, loss_masks)` where each token's
+/// `loss_mask` is:
+///   - `0`: prompt / system / user / tool-result prefill token
+///   - `1`: on-policy generated non-`<think>` assistant token (code / answer / `｜DSML｜` tool call / EOS)
+///   - `2`: on-policy generated `<think>...</think>` scratchpad token
+fn harvest_on_policy_rollout_sequences(
+    repo_root: &Path,
+    engine: &mut DeepSeekV41Engine,
+    n_seqs: usize,
+    seq_len: usize,
+    spec_k: usize,
+) -> Result<(Vec<Vec<u32>>, Vec<Vec<u8>>), String> {
+    let specs = build_on_policy_rollout_specs(repo_root, n_seqs);
+    let greedy_params = SamplingParams {
+        max_tokens: 1,
+        temperature: 0.0,
+        top_k: 1,
+        top_p: 1.0,
+        min_p: 0.0,
+        ..SamplingParams::default()
+    };
+
+    struct ActiveSlot {
+        seq_idx: usize,
+        sid: String,
+        toks: Vec<u32>,
+        mask: Vec<u8>,
+        anchor_tok: u32,
+        in_think: bool,
+        think_toks_in_turn: usize,
+        gen_acc: String,
+        turn_idx: usize,
+    }
+
+    let par_slots = 1usize;
+    let max_think_per_turn = (seq_len * 38) / 100; // ~194 tokens: balances ~52% <think> + ~48% code/DSML & mirrors server.rs effort ceiling
+    let mut seqs_out = vec![Vec::new(); n_seqs];
+    let mut masks_out = vec![Vec::new(); n_seqs];
+    let mut next_seq = 0usize;
+    let mut active: Vec<ActiveSlot> = Vec::with_capacity(par_slots);
+    let t0 = Instant::now();
+    let mut total_gen_toks = 0usize;
+    let mut total_think_toks = 0usize;
+    let mut total_code_toks = 0usize;
+
+    let classify_and_push = |tok: u32,
+                             toks: &mut Vec<u32>,
+                             mask: &mut Vec<u8>,
+                             in_think: &mut bool,
+                             gen_acc: &mut String,
+                             tokenizer: &BpeTokenizer,
+                             think_cnt: &mut usize,
+                             code_cnt: &mut usize| {
+        if toks.len() >= seq_len {
+            return;
+        }
+        let m = if *in_think { 2u8 } else { 1u8 };
+        toks.push(tok);
+        mask.push(m);
+        if m == 2 {
+            *think_cnt += 1;
+        } else {
+            *code_cnt += 1;
+        }
+        if *in_think {
+            gen_acc.push_str(&tokenizer.decode(&[tok], false));
+            if gen_acc.contains("</think>") {
+                *in_think = false;
+                gen_acc.clear();
+            }
+        }
+    };
+
+    while next_seq < n_seqs || !active.is_empty() {
+        while active.len() < par_slots && next_seq < n_seqs {
+            let s_idx = next_seq;
+            next_seq += 1;
+            let sp = &specs[s_idx];
+            let opts = Dsv41PromptOptions {
+                tools: if sp.with_tools {
+                    dsv41_sample_tools()
+                } else {
+                    Vec::new()
+                },
+                enable_thinking: sp.enable_thinking,
+                reasoning_budget: sp.reasoning_budget,
+                drop_thinking: false,
+            };
+            let mut msgs = Vec::new();
+            if !sp.system.is_empty() {
+                msgs.push(json!({ "role": "system", "content": sp.system }));
+            }
+            msgs.push(json!({ "role": "user", "content": sp.user1 }));
+            let opens_think = format_dsv41_prompt_opens_think(&msgs, &opts);
+            let pfx = format_dsv41_prompt(&msgs, &opts, true);
+            let mut p_ids = engine.tokenizer.encode(&pfx, true);
+            // Leave at least 192 tokens of generation runway in `seq_len`.
+            let max_prompt = seq_len.saturating_sub(192).max(64);
+            if p_ids.len() > max_prompt {
+                p_ids = p_ids[..max_prompt].to_vec();
+            }
+            let sid = format!("__tap_onpol_{s_idx}__");
+            let (first_tok, _) = engine
+                .prefill_session(&sid, &p_ids, true, &greedy_params, None)
+                .map_err(|e| format!("on-policy prefill seq {s_idx}: {e}"))?;
+
+            let mut toks = Vec::with_capacity(seq_len);
+            let mut mask = vec![0u8; p_ids.len()];
+            toks.extend_from_slice(&p_ids);
+            let mut in_think = opens_think;
+            let mut think_toks_in_turn = usize::from(in_think);
+            let mut gen_acc = String::new();
+            classify_and_push(
+                first_tok,
+                &mut toks,
+                &mut mask,
+                &mut in_think,
+                &mut gen_acc,
+                &engine.tokenizer,
+                &mut total_think_toks,
+                &mut total_code_toks,
+            );
+            if !in_think {
+                think_toks_in_turn = 0;
+            }
+            total_gen_toks += 1;
+
+            if toks.len() >= seq_len {
+                engine.release_session(&sid);
+                seqs_out[s_idx] = toks;
+                masks_out[s_idx] = mask;
+            } else {
+                active.push(ActiveSlot {
+                    seq_idx: s_idx,
+                    sid,
+                    toks,
+                    mask,
+                    anchor_tok: first_tok,
+                    in_think,
+                    think_toks_in_turn,
+                    gen_acc,
+                    turn_idx: 0,
+                });
+            }
+        }
+
+        if active.is_empty() {
+            break;
+        }
+
+        let mut step_items: Vec<SwarmStepItem<'_>> = active
+            .iter()
+            .map(|a| SwarmStepItem {
+                session_id: a.sid.clone(),
+                anchor_tok: a.anchor_tok,
+                max_new_tokens: seq_len.saturating_sub(a.toks.len()).max(1),
+                spec_k,
+                temperature: 0.0,
+                top_k: 1,
+                top_p: 1.0,
+                min_p: 0.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                repetition_penalty: 1.0,
+                penalty_tokens: &[],
+                grammar: None,
+            })
+            .collect();
+
+        let step_outs = engine
+            .step_swarm_batch(&mut step_items)
+            .map_err(|e| format!("on-policy step_swarm_batch: {e}"))?;
+        drop(step_items);
+
+        let mut next_active = Vec::with_capacity(active.len());
+        for (mut slot, out) in active.into_iter().zip(step_outs.into_iter()) {
+            for &et in &out.emitted_tokens {
+                if slot.toks.len() >= seq_len {
+                    break;
+                }
+                let was_think = slot.in_think;
+                classify_and_push(
+                    et,
+                    &mut slot.toks,
+                    &mut slot.mask,
+                    &mut slot.in_think,
+                    &mut slot.gen_acc,
+                    &engine.tokenizer,
+                    &mut total_think_toks,
+                    &mut total_code_toks,
+                );
+                if was_think && slot.in_think {
+                    slot.think_toks_in_turn += 1;
+                } else if !slot.in_think {
+                    slot.think_toks_in_turn = 0;
+                }
+                total_gen_toks += 1;
+            }
+            slot.anchor_tok = out.next_anchor_tok;
+
+            // Mirror `server.rs` effort-aware `<think>` ceiling so long reasoning chains also transition cleanly
+            // into on-policy code / `｜DSML｜` tool / answer tokens within `seq_len`.
+            if !out.finished
+                && slot.in_think
+                && slot.think_toks_in_turn >= max_think_per_turn
+                && slot.toks.len() + 16 < seq_len
+            {
+                let close_ids = engine.tokenizer.encode("\n</think>\n", false);
+                let mut append_ids = Vec::with_capacity(1 + close_ids.len());
+                append_ids.push(slot.anchor_tok);
+                append_ids.extend_from_slice(&close_ids);
+                if slot.toks.len() + close_ids.len() + 2 < seq_len {
+                    // Note: `slot.anchor_tok` was already pushed to `slot.toks` when emitted,
+                    // while `engine.session_tokens(&slot.sid)` does not yet include `slot.anchor_tok`.
+                    let (next_first, _) = engine
+                        .prefill_session(&slot.sid, &append_ids, false, &greedy_params, None)
+                        .map_err(|e| format!("on-policy think-close prefill seq {}: {e}", slot.seq_idx))?;
+                    slot.toks.extend_from_slice(&close_ids);
+                    slot.mask.extend(std::iter::repeat_n(0u8, close_ids.len()));
+                    slot.in_think = false;
+                    slot.think_toks_in_turn = 0;
+                    slot.gen_acc.clear();
+                    classify_and_push(
+                        next_first,
+                        &mut slot.toks,
+                        &mut slot.mask,
+                        &mut slot.in_think,
+                        &mut slot.gen_acc,
+                        &engine.tokenizer,
+                        &mut total_think_toks,
+                        &mut total_code_toks,
+                    );
+                    total_gen_toks += 1;
+                    slot.anchor_tok = next_first;
+                }
+            }
+
+            if slot.toks.len() >= seq_len {
+                engine.release_session(&slot.sid);
+                let done_cnt = seqs_out.iter().filter(|v| !v.is_empty()).count() + 1;
+                if done_cnt.is_multiple_of(4) || done_cnt == n_seqs {
+                    let dt = t0.elapsed().as_secs_f64().max(1e-3);
+                    println!(
+                        "  [on-policy {done_cnt}/{n_seqs}] gen={total_gen_toks} toks ({:.1} agg tok/s | think={total_think_toks}, code/tool={total_code_toks})",
+                        total_gen_toks as f64 / dt,
+                    );
+                }
+                seqs_out[slot.seq_idx] = slot.toks;
+                masks_out[slot.seq_idx] = slot.mask;
+                continue;
+            }
+
+            if out.finished {
+                // `out.next_anchor_tok` is EOS and not yet in `engine.session_tokens(&slot.sid)`.
+                // Append EOS (`mask=1`) + multi-turn follow-up prompt (`mask=0`) into the live KV session!
+                let eos_id = out.next_anchor_tok;
+                let sp = &specs[slot.seq_idx];
+                slot.turn_idx += 1;
+                let followup_str = if slot.turn_idx == 1
+                    && let Some(ref tr) = sp.tool_result_turn2
+                {
+                    let think_tag = if sp.enable_thinking { "<think>" } else { "" };
+                    format!(
+                        "<｜User｜><tool_result>{tr}</tool_result>\n{}<｜Assistant｜>{think_tag}",
+                        sp.user2
+                    )
+                } else if slot.turn_idx == 1 {
+                    let think_tag = if sp.enable_thinking { "<think>" } else { "" };
+                    format!("<｜User｜>{}<｜Assistant｜>{think_tag}", sp.user2)
+                } else {
+                    let think_tag = if sp.enable_thinking { "<think>" } else { "" };
+                    format!(
+                        "<｜User｜>Provide a concise asymptotic time/space complexity check and edge-case summary.<｜Assistant｜>{think_tag}"
+                    )
+                };
+                let fu_ids = engine.tokenizer.encode(&followup_str, false);
+                let mut append_ids = Vec::with_capacity(1 + fu_ids.len());
+                append_ids.push(eos_id);
+                append_ids.extend_from_slice(&fu_ids);
+
+                let rem_space = seq_len - slot.toks.len();
+                if append_ids.len() >= rem_space {
+                    // Fill remaining tail strictly with `[eos_id, fu_ids..]` and finish cleanly.
+                    slot.toks.push(eos_id);
+                    slot.mask.push(1u8);
+                    total_code_toks += 1;
+                    let take_fu = (seq_len - slot.toks.len()).min(fu_ids.len());
+                    slot.toks.extend_from_slice(&fu_ids[..take_fu]);
+                    slot.mask.extend(std::iter::repeat_n(0u8, take_fu));
+                    while slot.toks.len() < seq_len {
+                        slot.toks.push(eos_id);
+                        slot.mask.push(0u8);
+                    }
+                    engine.release_session(&slot.sid);
+                    let done_cnt = seqs_out.iter().filter(|v| !v.is_empty()).count() + 1;
+                    if done_cnt.is_multiple_of(4) || done_cnt == n_seqs {
+                        let dt = t0.elapsed().as_secs_f64().max(1e-3);
+                        println!(
+                            "  [on-policy {done_cnt}/{n_seqs}] gen={total_gen_toks} toks ({:.1} agg tok/s | think={total_think_toks}, code/tool={total_code_toks})",
+                            total_gen_toks as f64 / dt,
+                        );
+                    }
+                    seqs_out[slot.seq_idx] = slot.toks;
+                    masks_out[slot.seq_idx] = slot.mask;
+                    continue;
+                }
+
+                let (next_first, _) = engine
+                    .prefill_session(&slot.sid, &append_ids, false, &greedy_params, None)
+                    .map_err(|e| format!("on-policy turn-{} prefill seq {}: {e}", slot.turn_idx, slot.seq_idx))?;
+                slot.toks.push(eos_id);
+                slot.mask.push(1u8);
+                total_code_toks += 1;
+                slot.toks.extend_from_slice(&fu_ids);
+                slot.mask.extend(std::iter::repeat_n(0u8, fu_ids.len()));
+                slot.in_think = sp.enable_thinking;
+                slot.think_toks_in_turn = usize::from(slot.in_think);
+                slot.gen_acc.clear();
+
+                classify_and_push(
+                    next_first,
+                    &mut slot.toks,
+                    &mut slot.mask,
+                    &mut slot.in_think,
+                    &mut slot.gen_acc,
+                    &engine.tokenizer,
+                    &mut total_think_toks,
+                    &mut total_code_toks,
+                );
+                if !slot.in_think {
+                    slot.think_toks_in_turn = 0;
+                }
+                total_gen_toks += 1;
+                slot.anchor_tok = next_first;
+
+                if slot.toks.len() >= seq_len {
+                    engine.release_session(&slot.sid);
+                    let done_cnt = seqs_out.iter().filter(|v| !v.is_empty()).count() + 1;
+                    if done_cnt.is_multiple_of(4) || done_cnt == n_seqs {
+                        let dt = t0.elapsed().as_secs_f64().max(1e-3);
+                        println!(
+                            "  [on-policy {done_cnt}/{n_seqs}] gen={total_gen_toks} toks ({:.1} agg tok/s | think={total_think_toks}, code/tool={total_code_toks})",
+                            total_gen_toks as f64 / dt,
+                        );
+                    }
+                    seqs_out[slot.seq_idx] = slot.toks;
+                    masks_out[slot.seq_idx] = slot.mask;
+                    continue;
+                }
+            }
+
+            next_active.push(slot);
+        }
+        active = next_active;
+    }
+
+    let dt = t0.elapsed().as_secs_f64().max(1e-3);
+    println!(
+        "dsv41-tap: harvested {n_seqs} on-policy rollouts ({total_gen_toks} assistant tokens: think={total_think_toks}, code/tool={total_code_toks}) in {:.2}s ({:.1} agg tok/s)",
+        dt,
+        total_gen_toks as f64 / dt,
+    );
+    Ok((seqs_out, masks_out))
+}
+
 /// Run the read-only Mega-Slab teacher tapper against `teacher_dir` (`AREX-MXFP4_LOSSLESS`) and emit
 /// chunked `<= 165 MiB` `.safetensors` shards (`dspark`, `pilot`, and `full40`) + `manifest.json`.
 pub fn capture_dsv41_teacher_bundles(
@@ -580,6 +1358,29 @@ pub fn capture_dsv41_teacher_bundles(
     seq_len: usize,
     batch_seqs: usize,
     top_k_logits: usize,
+) -> Result<Dsv41TapManifest, String> {
+    capture_dsv41_teacher_bundles_with_opts(
+        repo_root,
+        teacher_dir,
+        out_dir,
+        n_seqs,
+        seq_len,
+        batch_seqs,
+        top_k_logits,
+        &Dsv41TapOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn capture_dsv41_teacher_bundles_with_opts(
+    repo_root: &Path,
+    teacher_dir: &Path,
+    out_dir: &Path,
+    n_seqs: usize,
+    seq_len: usize,
+    batch_seqs: usize,
+    top_k_logits: usize,
+    opts: &Dsv41TapOptions,
 ) -> Result<Dsv41TapManifest, String> {
     if n_seqs == 0 || !n_seqs.is_multiple_of(batch_seqs) || batch_seqs == 0 {
         return Err(format!(
@@ -595,32 +1396,50 @@ pub fn capture_dsv41_teacher_bundles(
     let engram_path = teacher_dir
         .parent()
         .map(|p| p.join("engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file"))
-        .filter(|p| p.exists());
+        .filter(|p| p.exists())
+        .or_else(|| {
+            teacher_dir
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.join("engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file"))
+                .filter(|p| p.exists())
+        });
 
-    // Disable H-AREX fast-tier companion during teacher capture so 100% lossless MXFP4 weights run!
-    unsafe {
-        std::env::set_var("AIRIG_DISABLE_HAREX", "1");
+    if !opts.keep_harex {
+        // Disable H-AREX fast-tier companion during lossless teacher capture.
+        unsafe {
+            std::env::set_var("AIRIG_DISABLE_HAREX", "1");
+        }
     }
+
+    let use_mtp = opts.on_policy_rollouts && opts.mtp_path.is_some();
+    let recr_slots = 1usize;
+    let kv_pages = 16384usize;
+    let spec_k = if use_mtp { 4 } else { 0 };
 
     let cfg = EngineConfig {
         model_shards: shards,
-        mtp_path: None,
+        mtp_path: if use_mtp { opts.mtp_path.clone() } else { None },
         engram_path,
         expert_rank_path: rank_path.exists().then_some(rank_path),
-        kv_pages: 16384,
+        kv_pages,
         page_size: 16,
-        recr_slots: 1,
+        recr_slots,
         max_chunk_tokens: seq_len.max(512),
-        enable_mtp: false,
-        spec_k: 0,
+        enable_mtp: use_mtp,
+        spec_k,
         spec_min_p: 0.0,
         ..EngineConfig::default()
     };
 
     let t0 = Instant::now();
     println!(
-        "dsv41-tap: loading lossless teacher from {} (enable_mtp=false, AIRIG_DISABLE_HAREX=1)...",
-        teacher_dir.display()
+        "dsv41-tap: loading teacher from {} (keep_harex={}, on_policy={}, enable_mtp={}, recr_slots={})...",
+        teacher_dir.display(),
+        opts.keep_harex,
+        opts.on_policy_rollouts,
+        use_mtp,
+        recr_slots,
     );
     let mut engine =
         DeepSeekV41Engine::load(cfg).map_err(|e| format!("load teacher DeepSeekV41Engine: {e}"))?;
@@ -633,7 +1452,21 @@ pub fn capture_dsv41_teacher_bundles(
         st.free_vram_mb,
     );
 
-    let seqs = build_dsv41_calibration_sequences(repo_root, &engine.tokenizer, n_seqs, seq_len)?;
+    let (seqs, opt_masks): (Vec<Vec<u32>>, Option<Vec<u8>>) = if opts.on_policy_rollouts {
+        let (s_vec, m_vec) =
+            harvest_on_policy_rollout_sequences(repo_root, &mut engine, n_seqs, seq_len, spec_k)?;
+        let mut flat_m = Vec::with_capacity(n_seqs * seq_len);
+        for m in m_vec {
+            assert_eq!(m.len(), seq_len);
+            flat_m.extend_from_slice(&m);
+        }
+        (s_vec, Some(flat_m))
+    } else {
+        (
+            build_dsv41_calibration_sequences(repo_root, &engine.tokenizer, n_seqs, seq_len)?,
+            None,
+        )
+    };
     println!(
         "dsv41-tap: built {} BOS-anchored sequences x {} tokens = {} total tokens; running Mega-Slab capture...",
         seqs.len(),
@@ -677,9 +1510,10 @@ pub fn capture_dsv41_teacher_bundles(
     let mut shard_records = Vec::with_capacity(n_batches * 3);
     let mut train_batches = Vec::new();
     let mut val_batches = Vec::new();
+    let val_cnt = opts.val_batch_count.clamp(1, n_batches.saturating_sub(1).max(1));
 
     for b in 0..n_batches {
-        let is_val = n_batches >= 2 && b + 1 == n_batches;
+        let is_val = n_batches >= 2 && b + val_cnt >= n_batches;
         let split = if is_val { "val" } else { "train" };
         if is_val {
             val_batches.push(b);
@@ -699,47 +1533,53 @@ pub fn capture_dsv41_teacher_bundles(
         let tap0_sl = &tap.dspark_taps[0][t0_off * 5120..t1_off * 5120];
         let tap1_sl = &tap.dspark_taps[1][t0_off * 5120..t1_off * 5120];
         let tap2_sl = &tap.dspark_taps[2][t0_off * 5120..t1_off * 5120];
-        let (dsp_bytes, dsp_sha) = write_safetensors_file(
-            &dsp_path,
-            &[
-                SafetensorSpec {
-                    name: "token_ids",
-                    dtype: "I32",
-                    shape: vec![batch_seqs, seq_len],
-                    bytes: slice_as_le_bytes(tok_sl),
-                },
-                SafetensorSpec {
-                    name: "dspark_tap_l37",
-                    dtype: "BF16",
-                    shape: vec![batch_seqs, seq_len, 5120],
-                    bytes: slice_as_le_bytes(tap0_sl),
-                },
-                SafetensorSpec {
-                    name: "dspark_tap_l38",
-                    dtype: "BF16",
-                    shape: vec![batch_seqs, seq_len, 5120],
-                    bytes: slice_as_le_bytes(tap1_sl),
-                },
-                SafetensorSpec {
-                    name: "dspark_tap_l39",
-                    dtype: "BF16",
-                    shape: vec![batch_seqs, seq_len, 5120],
-                    bytes: slice_as_le_bytes(tap2_sl),
-                },
-                SafetensorSpec {
-                    name: "teacher_topk_ids",
-                    dtype: "I32",
-                    shape: vec![batch_seqs, seq_len, tk],
-                    bytes: slice_as_le_bytes(top_ids_sl),
-                },
-                SafetensorSpec {
-                    name: "teacher_topk_logprobs",
-                    dtype: "F32",
-                    shape: vec![batch_seqs, seq_len, tk],
-                    bytes: slice_as_le_bytes(top_lps_sl),
-                },
-            ],
-        )?;
+        let mut dsp_specs = vec![
+            SafetensorSpec {
+                name: "token_ids",
+                dtype: "I32",
+                shape: vec![batch_seqs, seq_len],
+                bytes: slice_as_le_bytes(tok_sl),
+            },
+            SafetensorSpec {
+                name: "dspark_tap_l37",
+                dtype: "BF16",
+                shape: vec![batch_seqs, seq_len, 5120],
+                bytes: slice_as_le_bytes(tap0_sl),
+            },
+            SafetensorSpec {
+                name: "dspark_tap_l38",
+                dtype: "BF16",
+                shape: vec![batch_seqs, seq_len, 5120],
+                bytes: slice_as_le_bytes(tap1_sl),
+            },
+            SafetensorSpec {
+                name: "dspark_tap_l39",
+                dtype: "BF16",
+                shape: vec![batch_seqs, seq_len, 5120],
+                bytes: slice_as_le_bytes(tap2_sl),
+            },
+            SafetensorSpec {
+                name: "teacher_topk_ids",
+                dtype: "I32",
+                shape: vec![batch_seqs, seq_len, tk],
+                bytes: slice_as_le_bytes(top_ids_sl),
+            },
+            SafetensorSpec {
+                name: "teacher_topk_logprobs",
+                dtype: "F32",
+                shape: vec![batch_seqs, seq_len, tk],
+                bytes: slice_as_le_bytes(top_lps_sl),
+            },
+        ];
+        if let Some(ref fm) = opt_masks {
+            dsp_specs.push(SafetensorSpec {
+                name: "loss_mask",
+                dtype: "U8",
+                shape: vec![batch_seqs, seq_len],
+                bytes: &fm[t0_off..t1_off],
+            });
+        }
+        let (dsp_bytes, dsp_sha) = write_safetensors_file(&dsp_path, &dsp_specs)?;
         shard_records.push(TapShardRecord {
             filename: dsp_name,
             kind: "dspark".into(),
@@ -751,6 +1591,10 @@ pub fn capture_dsv41_teacher_bundles(
             bytes: dsp_bytes,
             sha256: dsp_sha,
         });
+
+        if opts.dspark_only {
+            continue;
+        }
 
         // 2. Pilot L36..L39 exact-KL bundle (`~165 MiB` per 8x512 batch)
         let pil_name = format!("pilot_batch_{b:02}.safetensors");

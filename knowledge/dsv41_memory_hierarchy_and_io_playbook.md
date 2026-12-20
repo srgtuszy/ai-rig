@@ -8,7 +8,7 @@ Cross-referenced against [deepseek41.rs](file:///home/srgtuszy/.gemini/antigravi
 
 - **Backbone (`552B`)**: `40` layers, `N_EMBD = 5120`, `384` routed experts/layer (`15,360` total, `top_k = 8` active + `1` shared expert, `n_ff_exp = 1280` / `1536` / `2304` by pack), `hc_mult = 4` Sinkhorn Hyper-Connections, local `SWA-128` sliding-window rings (`10.5 MiB` fixed VRAM), and 4 cross-layer shared `FP8 E4M3` MLA-512 + Lightning Indexer KV pools.
 - **Engram (`196B`)**: `189 GiB` `MXFP8` n-gram table streamed via seqlock cache + `pread64` (`gather_token_engram_f32_into`, background `engram_prefetch_tx` before layer 0).
-- **`DSpark` Speculative Sidecar**: `100%` VRAM-resident **`DSpark-36E-MXFP4` (`2,679 MiB` VRAM, `-1,141 MiB` vs `3,851 MiB` `128E-IQ2_XXS`, `100%` frozen RoPE/MLA attention + Rank-32 LoRA/router/shared-expert distillation)**, block-diffusion `block_size = 5, sample_from_anchor = 1`, tapping target layers `[37, 38, 39]`.
+- **`DSpark` Speculative Sidecar**: `100%` VRAM-resident **`DSpark-36E-V2-TrueMass-MXFP4` (`2.59 GiB`, `2,679 MiB` VRAM, `-1,141 MiB` vs `3,851 MiB` `128E-IQ2_XXS`, `0`-ULP native `MXFP4` routed + `Q8_0` dense + `F32` router slice across 80 `<think>` + `code/DSML` sequences via `airig-dsv41-quant --dspark-compact --dspark-quant mxfp4 --dspark-keep-dense-q8 --dspark-keep-spec`)**, block-diffusion `block_size = 5, sample_from_anchor = 1`, tapping target layers `[37, 38, 39]`. Keep `36E` (`44E` takes `-430 MiB` / `-47` `ClassLRU` Bank B slots and lowers warm `bench` from `18.39` to `17.29 tok/s`) and avoid REAM SwiGLU linear expert averaging or tail-KL entropy smoothing (which damps `p_top1` below `OASD-5`'s `0.22` threshold).
 - **`H-AREX` Dual-Bank & Self-Contained `AREX-HAREX_H100_V1` Quantization Invariant (NEVER Downgrade!)**:
   1. **Dense Trunk (`7,569 MiB` VRAM)**: `100%` `Q8_0` + `F32` norms/routers/gates (`Q8_0` shared experts healed across all 40 layers in `AREX-HAREX_H100_V1`).
   2. **VRAM Bank A (`Dsv41GpuMoeHotBank`)**: **`380` permanently pinned Native `MXFP4` experts** (`38%` MoE VRAM cap, evaluated via `iu8` 4-bit WMMA; stored directly in `blk.{il}.ffn_{gate,up,down}_exps_hot.weight` with `MADV_DONTNEED` after upload on `190.34 GiB` `AREX-HAREX_H100_V1`). **Do NOT blindly raise default Bank A to `520` (`48%`) without freeing non-MoE VRAM**: starving Bank B `ClassLRU` from `1,381` down to `1,108` slots at `256K` KV regressed 6-pillar decode/score from `18.09 tok/s (12/18)` to `14.12 tok/s (9/18)`.
@@ -38,8 +38,8 @@ For each layer `il in 0..40` in `run_hybrid_moe_layer` → `run_regime_b_dual_en
 
 ## 3. `OASD-5` Speculative Draft Pruning (`DSpark`)
 
-- `head_argmax_512` writes `(top1_id, top1_softmax_prob)` directly to GTT (`h_draft_id_prob`) with zero SDMA copies.
-- **Offload-Aware Pruning**: When a tail draft token's Top-1 confidence `< 0.22` (`AIRIG_OASD_MIN_P`), pruning the doomed suffix avoids routing low-probability tokens to random cold NVMe experts during target verification.
+- `head_argmax_512` writes `(top1_id, top1_softmax_prob)` directly to GTT (`h_draft_id_prob`) with zero SDMA copies, and all 5 `dsv41_dspark_conf` launches are elided when `spec_min_p == 0.0`.
+- **Offload-Aware Pruning**: When a tail draft token's Top-1 confidence `< 0.22` (`AIRIG_OASD_MIN_P`), pruning the doomed suffix avoids routing low-probability tokens to random cold NVMe experts during target verification. Keep `0.22` uniform across `<think>` and `code` (bumping `<think>` `OASD` to `0.27` pruned valid `airig-ctl bench` Phase 2 `<think>` drafts and dropped `18.39 tok/s [78.9%]` to `17.10 tok/s [74.0%]`).
 - **5th Diffusion Slot (`d_5`)**: Because `DSpark` computes a 5-token diffusion block in one forward pass, when confidence `>= 0.48` (and `--spec-min-p 0.0`), `d_5` is appended at zero extra draft cost (`eff_spec_k = 5`).
 
 ---
