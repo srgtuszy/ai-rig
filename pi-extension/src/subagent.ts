@@ -908,7 +908,7 @@ export function registerAiRigSubagentTool(pi: ExtensionAPI, builtinAgentsDir: st
 		name: "delegate_recon",
 		label: "Delegate Recon",
 		description:
-			"Fan out 1-4 independent read-only codebase inspection tasks in parallel across AI-Rig's GPU slots and return compact summaries.",
+			"Run 1-4 independent read-only codebase inspection tasks in isolated subagents (parallel on multi-slot models, auto-serialized on 1-slot models like DeepSeek-V4.1) and return compact summaries.",
 		parameters: DelegateReconParams,
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const dispatchDefaults: DispatchDefaults = {
@@ -967,10 +967,9 @@ export function registerAiRigSubagentTool(pi: ExtensionAPI, builtinAgentsDir: st
 		name: "subagent",
 		label: "Subagent",
 		description: [
-			"Delegate tasks to isolated Pi subagents on AI-Rig's 4-slot GPU batcher.",
-			"Modes: single ({agent, task}), parallel ({tasks}), or chain ({chain} with {previous}, e.g. worker -> reviewer).",
-			"Roles: scout (low think, fast recon), researcher (low think, web/docs), runner (low think, CLI/logs), analyst (medium think, deep slice), mcp-analyst (medium think, MCP), reviewer (medium think, diff audit), worker (high think, edits).",
-			'Examples: {"agent":"scout","task":"Find where session cleanup runs"} | {"chain":[{"agent":"worker","task":"Fix bug"},{"agent":"reviewer","task":"Audit: {previous}"}]}',
+			"Delegate tasks to isolated Pi subagents (auto-clamped to AI-Rig slots; parallel on multi-slot models, serialized on 1-slot models like DeepSeek-V4.1).",
+			"Modes: single ({agent, task}), parallel ({tasks}), or chain ({chain} with {previous}).",
+			"Roles: scout, researcher, runner, analyst, mcp-analyst, reviewer, worker.",
 		].join(" "),
 		parameters: SubagentParams,
 
