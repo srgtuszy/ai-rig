@@ -42,6 +42,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 const N_EMBD: usize = 5120;
+const DSV41_IMAGE_TOKEN_ID: i32 = 129_264;
 const HC_COUNT: usize = 4;
 const HC_FLAT_DIM: usize = N_EMBD * HC_COUNT;
 const SWA_WINDOW: usize = 128;
@@ -3296,6 +3297,7 @@ struct Dsv41TrunkLayer {
     ffn_norm: Dsv41Tensor,
     gate_inp: Dsv41Tensor,
     exp_probs_b: Dsv41Tensor,
+    exp_probs_b_vl: Option<Dsv41Tensor>,
     gate_shexp: Dsv41Tensor,
     up_shexp: Dsv41Tensor,
     down_shexp: Dsv41Tensor,
@@ -7174,6 +7176,13 @@ impl DeepSeekV41Engine {
             let ffn_norm = Dsv41Tensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_norm.weight"))?, &mut staging, &stream)?;
             let gate_inp = Dsv41Tensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_gate_inp.weight"))?, &mut staging, &stream)?;
             let exp_probs_b = Dsv41Tensor::upload_staged(&gguf.req_tensor(&format!("{p}.exp_probs_b.bias"))?, &mut staging, &stream)?;
+            let exp_probs_b_vl = if let Ok(tr) = gguf.req_tensor(&format!("{p}.exp_probs_b_vl.bias")) {
+                let t = Dsv41Tensor::upload_staged(&tr, &mut staging, &stream)?;
+                dense_bytes += t.byte_len();
+                Some(t)
+            } else {
+                None
+            };
             let gate_shexp = Dsv41Tensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_gate_shexp.weight"))?, &mut staging, &stream)?;
             let up_shexp = Dsv41Tensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_up_shexp.weight"))?, &mut staging, &stream)?;
             let down_shexp = Dsv41Tensor::upload_staged(&gguf.req_tensor(&format!("{p}.ffn_down_shexp.weight"))?, &mut staging, &stream)?;
@@ -7244,6 +7253,7 @@ impl DeepSeekV41Engine {
                 ffn_norm,
                 gate_inp,
                 exp_probs_b,
+                exp_probs_b_vl,
                 gate_shexp,
                 up_shexp,
                 down_shexp,
@@ -8490,6 +8500,15 @@ impl DeepSeekV41Engine {
             self.tok_embd.qt,
             nt_i,
         )?;
+        let chunk_has_vl = !is_decode
+            && !self.active_prefill_spans.is_empty()
+            && slices.iter().any(|sl| {
+                let sl_end = sl.start_pos + sl.nt;
+                self.active_prefill_spans.iter().any(|(sp_start, enc)| {
+                    let sp_end = *sp_start + enc.n_tokens;
+                    sp_end > sl.start_pos && *sp_start < sl_end
+                })
+            });
         if !is_decode && !self.active_prefill_spans.is_empty() {
             let abs_refs: Vec<(usize, &EncodedImageEmbeddings)> = self
                 .active_prefill_spans
@@ -8639,6 +8658,7 @@ impl DeepSeekV41Engine {
                     .as_ref()
                     .map_or(0, |g| g.slot_to_exp.len());
             let probe_active = self.router_prefetch_enabled
+                && !chunk_has_vl
                 && (!self.psr_cfg.enabled || is_decode)
                 && nt <= REGIME_B_MAX_T
                 && self.calib_stats.is_none()
@@ -9487,6 +9507,7 @@ impl DeepSeekV41Engine {
                     &mut self.stats.moe_hits,
                     self.calib_stats.as_deref_mut(),
                     is_decode,
+                    chunk_has_vl,
                     &self.psr_cfg,
                     clamp_exp,
                     clamp_sh,
@@ -9559,6 +9580,7 @@ impl DeepSeekV41Engine {
         stat_hits: &mut u64,
         mut calib: Option<&mut Dsv41CalibStats>,
         is_decode: bool,
+        has_vl_tokens: bool,
         psr_cfg: &Dsv41PsrConfig,
         clamp_exp: f32,
         clamp_sh: f32,
@@ -9585,23 +9607,43 @@ impl DeepSeekV41Engine {
             n_embd,
             nt_u,
         )?;
+        let use_vl_bias = has_vl_tokens && layer.exp_probs_b_vl.is_some();
         let can_fuse_regime_b = small_cpu_path
+            && !use_vl_bias
             && layer.gpu_moe.is_some()
             && hp.n_expert <= 512
             && hp.n_expert_used <= 16;
         if !can_fuse_regime_b {
-            k.moe_topk_sqrtsoftplus_bias(
-                stream,
-                scratch.router_logits.as_ptr(),
-                layer.exp_probs_b.as_f32_ptr(),
-                scratch.top_idx.as_mut_ptr(),
-                scratch.top_wts.as_mut_ptr(),
-                nt_i,
-                n_exp,
-                top_k,
-                hp.expert_weights_norm,
-                hp.expert_weights_scale,
-            )?;
+            if let Some(ref b_vl) = layer.exp_probs_b_vl.as_ref().filter(|_| has_vl_tokens) {
+                k.moe_topk_sqrtsoftplus_bias_vl(
+                    stream,
+                    scratch.router_logits.as_ptr(),
+                    layer.exp_probs_b.as_f32_ptr(),
+                    b_vl.as_f32_ptr(),
+                    scratch.token_ids.as_ptr(),
+                    DSV41_IMAGE_TOKEN_ID,
+                    scratch.top_idx.as_mut_ptr(),
+                    scratch.top_wts.as_mut_ptr(),
+                    nt_i,
+                    n_exp,
+                    top_k,
+                    hp.expert_weights_norm,
+                    hp.expert_weights_scale,
+                )?;
+            } else {
+                k.moe_topk_sqrtsoftplus_bias(
+                    stream,
+                    scratch.router_logits.as_ptr(),
+                    layer.exp_probs_b.as_f32_ptr(),
+                    scratch.top_idx.as_mut_ptr(),
+                    scratch.top_wts.as_mut_ptr(),
+                    nt_i,
+                    n_exp,
+                    top_k,
+                    hp.expert_weights_norm,
+                    hp.expert_weights_scale,
+                )?;
+            }
         }
 
         let hot_slots = layer.gpu_moe_hot.as_ref().map_or(0, |h| h.n_slots);
@@ -12567,18 +12609,48 @@ impl DeepSeekV41Engine {
                         n_embd_i,
                         nt_cu,
                     )?;
-                    k.moe_topk_sqrtsoftplus_bias(
-                        stream,
-                        self.scratch.router_logits.as_ptr(),
-                        layer.exp_probs_b.as_f32_ptr(),
-                        self.scratch.top_idx.as_mut_ptr(),
-                        self.scratch.top_wts.as_mut_ptr(),
-                        nt_ci,
-                        n_exp,
-                        top_k,
-                        self.hp.expert_weights_norm,
-                        self.hp.expert_weights_scale,
-                    )?;
+                    let slab_chunk_has_vl = !abs_slab_spans.is_empty() && {
+                        let c_abs_start = base_start_pos + c_off;
+                        let c_abs_end = c_abs_start + nt_c;
+                        abs_slab_spans.iter().any(|&(sp_start, enc)| {
+                            sp_start + enc.n_tokens > c_abs_start && sp_start < c_abs_end
+                        })
+                    };
+                    if let Some(ref b_vl) = layer.exp_probs_b_vl.as_ref().filter(|_| slab_chunk_has_vl) {
+                        let tok_i32: Vec<i32> = slab_tokens[c_off..c_off + nt_c]
+                            .iter()
+                            .map(|&t| t as i32)
+                            .collect();
+                        self.scratch.token_ids.copy_chunk_from_host(0, &tok_i32, stream)?;
+                        k.moe_topk_sqrtsoftplus_bias_vl(
+                            stream,
+                            self.scratch.router_logits.as_ptr(),
+                            layer.exp_probs_b.as_f32_ptr(),
+                            b_vl.as_f32_ptr(),
+                            self.scratch.token_ids.as_ptr(),
+                            DSV41_IMAGE_TOKEN_ID,
+                            self.scratch.top_idx.as_mut_ptr(),
+                            self.scratch.top_wts.as_mut_ptr(),
+                            nt_ci,
+                            n_exp,
+                            top_k,
+                            self.hp.expert_weights_norm,
+                            self.hp.expert_weights_scale,
+                        )?;
+                    } else {
+                        k.moe_topk_sqrtsoftplus_bias(
+                            stream,
+                            self.scratch.router_logits.as_ptr(),
+                            layer.exp_probs_b.as_f32_ptr(),
+                            self.scratch.top_idx.as_mut_ptr(),
+                            self.scratch.top_wts.as_mut_ptr(),
+                            nt_ci,
+                            n_exp,
+                            top_k,
+                            self.hp.expert_weights_norm,
+                            self.hp.expert_weights_scale,
+                        )?;
+                    }
                 }
 
                 let topk_c = nt_c * top_k_u;
