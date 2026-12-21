@@ -16,7 +16,7 @@ use crate::media_router::{
 use crate::qwen_chat::{
     ParsedDelta, ParsedFullOutput, QwenPromptOptions, QwenStreamParser,
     canonical_assistant_output_digest, canonical_message_digest, canonical_tools_digest,
-    detect_content_loop, detect_thinking_loop, extract_qwen_options_for_model,
+    detect_content_loop_with_exempt, detect_thinking_loop, extract_qwen_options_for_model,
     format_qwen4_fork_delta, format_qwen4_prompt, format_qwen4_tail_messages,
     format_qwen38_prompt, format_qwen38_tail_messages, is_rich_openai_request,
     render_message_text, tool_call_to_openai_json,
@@ -3055,6 +3055,12 @@ fn engine_worker_loop(
         match step_res {
             Ok(outputs) => {
                 let end_think_tok = eng.tokenizer().token_id("</think>");
+                let mut tool_marker_ids: Vec<u32> = Vec::with_capacity(6);
+                for lit in ["｜DSML｜", "<tool_call>", "</tool_call>", "<|call|>", "invoke"] {
+                    if let Some(tid) = eng.tokenizer().token_id(lit) {
+                        tool_marker_ids.push(tid);
+                    }
+                }
                 let close_think_ids = if eng.is_qwen4() || eng.is_deepseek41() {
                     eng.tokenizer().encode("</think>", true)
                 } else if eng.is_glm5() {
@@ -3087,13 +3093,22 @@ fn engine_worker_loop(
                     let mut stopped_by_eos =
                         out.finished && eng.tokenizer().is_eos(out.next_anchor_tok);
 
-                    // Enforce `thinking_budget_tokens` AND online `<think>` loop breaker:
-                    // If the `<think>` phase hits its token ceiling or enters a periodic reasoning
-                    // loop, cleanly append `close_think_ids` (`</think>` on Qwen4) so the model
-                    // immediately transitions into streaming the visible answer or `<tool_call>`.
+                    // Enforce `thinking_budget_tokens` (with a +32-token soft sentence-boundary
+                    // landing window so `<think>` closes cleanly instead of chopping mid-word)
+                    // AND online `<think>` loop breaker:
                     let budget_hit = !slot.closed_think
                         && slot.thinking_budget > 0
-                        && slot.generated.len() >= slot.thinking_budget;
+                        && slot.generated.len() >= slot.thinking_budget
+                        && (slot.thinking_budget == 1
+                            || slot.generated.len() >= slot.thinking_budget + 32
+                            || slot.generated.last().is_some_and(|&tid| {
+                                let bytes = eng.tokenizer().decode_token_bytes(tid);
+                                let last_non_ws = bytes
+                                    .iter()
+                                    .rev()
+                                    .find(|&&b| !matches!(b, b' ' | b'\t' | b'\r'));
+                                matches!(last_non_ws, Some(b'.' | b'!' | b'?' | b'\n'))
+                            }));
                     let think_looped = !slot.closed_think && detect_thinking_loop(&slot.generated);
                     if !done
                         && (budget_hit || think_looped)
@@ -3140,12 +3155,17 @@ fn engine_worker_loop(
                         continue;
                     }
 
-                    // Online post-`</think>` visible content loop breaker:
+                    // Online post-`</think>` visible content loop breaker (exempting parallel
+                    // tool-call boilerplate tags from non-adjacent shingle matching):
                     if !done
                         && slot.closed_think
                         && slot.grammar.is_none()
                         && slot.post_think_start < slot.generated.len()
-                        && detect_content_loop(&slot.generated[slot.post_think_start..]).is_some()
+                        && detect_content_loop_with_exempt(
+                            &slot.generated[slot.post_think_start..],
+                            &tool_marker_ids,
+                        )
+                        .is_some()
                     {
                         done = true;
                         stopped_by_eos = true;

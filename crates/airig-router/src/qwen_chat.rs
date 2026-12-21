@@ -1417,13 +1417,14 @@ pub fn canonical_assistant_output_digest(parsed: &ParsedFullOutput) -> u64 {
 
 #[inline]
 fn has_min_distinct_tokens(slice: &[u32], min_distinct: usize) -> bool {
-    let mut seen = [0u32; 8];
+    let mut seen = [0u32; 16];
+    let target = min_distinct.clamp(1, seen.len());
     let mut cnt = 0usize;
     for &t in slice {
         if !seen[..cnt].contains(&t) {
             seen[cnt] = t;
             cnt += 1;
-            if cnt >= min_distinct {
+            if cnt >= target {
                 return true;
             }
         }
@@ -1487,10 +1488,16 @@ pub fn detect_thinking_loop(think_tokens: &[u32]) -> bool {
 /// Returns `Some(duplicate_tail_tokens)` on:
 /// - 4x consecutive block repeat (`L in 6..20`, `>= 4` distinct tokens),
 /// - 3x consecutive block repeat (`L in 20..=160`, `>= 4` distinct tokens), or
-/// - 4x non-overlapping occurrence of a 20-token trailing shingle (`>= 8` distinct tokens) within
-///   the last 2,048 post-think tokens (catches section-level rambling/re-summarization loops without
-///   false-positiving on short repeated code lines or Markdown table dividers).
+/// - 4x non-overlapping occurrence of a 32-token trailing prose shingle (`>= 14` distinct tokens,
+///   containing none of `tool_marker_tokens`) within the last 2,048 post-think tokens.
 pub fn detect_content_loop(post_think_tokens: &[u32]) -> Option<usize> {
+    detect_content_loop_with_exempt(post_think_tokens, &[])
+}
+
+pub fn detect_content_loop_with_exempt(
+    post_think_tokens: &[u32],
+    tool_marker_tokens: &[u32],
+) -> Option<usize> {
     let n = post_think_tokens.len();
     if n < 24 {
         return None;
@@ -1516,10 +1523,12 @@ pub fn detect_content_loop(post_think_tokens: &[u32]) -> Option<usize> {
             return Some(2 * l);
         }
     }
-    if n >= 100 {
-        const SHINGLE: usize = 20;
+    if n >= 160 {
+        const SHINGLE: usize = 32;
         let shingle = &post_think_tokens[n - SHINGLE..n];
-        if has_min_distinct_tokens(shingle, 8) {
+        let touches_tool_tag = !tool_marker_tokens.is_empty()
+            && shingle.iter().any(|t| tool_marker_tokens.contains(t));
+        if !touches_tool_tag && has_min_distinct_tokens(shingle, 14) {
             let scan_start = n.saturating_sub(2048);
             let end_limit = n - 2 * SHINGLE;
             let mut hits = 0usize;
