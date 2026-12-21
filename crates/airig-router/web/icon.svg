@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#090d16"/>
+    </linearGradient>
+    <linearGradient id="cyan" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="mint" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="24" y="24" width="464" height="464" rx="92" fill="none" stroke="#1e293b" stroke-width="4"/>
+  <!-- Outer neural-silicon hexagon -->
+  <polygon points="256,84 402,168 402,336 256,420 110,336 110,168" fill="#0f172a" stroke="url(#cyan)" stroke-width="14" stroke-linejoin="round"/>
+  <!-- Inner die frame -->
+  <polygon points="256,136 356,194 356,310 256,368 156,310 156,194" fill="#111c32" stroke="#1e3a5f" stroke-width="6" stroke-linejoin="round"/>
+  <!-- MoE routing lanes -->
+  <line x1="256" y1="136" x2="256" y2="212" stroke="url(#cyan)" stroke-width="10" stroke-linecap="round"/>
+  <line x1="356" y1="310" x2="294" y2="274" stroke="url(#cyan)" stroke-width="10" stroke-linecap="round"/>
+  <line x1="156" y1="310" x2="218" y2="274" stroke="url(#mint)" stroke-width="10" stroke-linecap="round"/>
+  <!-- Core spark / chat pulse -->
+  <circle cx="256" cy="252" r="42" fill="url(#cyan)"/>
+  <circle cx="256" cy="252" r="18" fill="#090d16"/>
+  <!-- Corner nodes -->
+  <circle cx="256" cy="84" r="12" fill="#38bdf8"/>
+  <circle cx="402" cy="168" r="12" fill="#38bdf8"/>
+  <circle cx="402" cy="336" r="12" fill="#6366f1"/>
+  <circle cx="256" cy="420" r="12" fill="#6366f1"/>
+  <circle cx="110" cy="336" r="12" fill="#34d399"/>
+  <circle cx="110" cy="168" r="12" fill="#38bdf8"/>
+</svg>

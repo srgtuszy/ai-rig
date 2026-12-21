@@ -14,6 +14,7 @@ A from-scratch local AI inference engine and multi-agent server built in pure Ru
   <a href="#how-it-works">How It Works</a> &bull;
   <a href="#supported-models">Models</a> &bull;
   <a href="#quickstart">Quickstart</a> &bull;
+  <a href="#built-in-chat-ui-pwa">Chat UI (PWA)</a> &bull;
   <a href="#documentation">Docs</a>
 </p>
 
@@ -44,7 +45,10 @@ General-purpose local engines still hit a wall on a **32 GB GPU + 64 GB RAM** de
 - **Branches parallel coding agents in under a millisecond** — Multiple agents working on the same codebase share prompt memory (Copy-on-Write) and fork in **0.3–0.65 ms**.
 - **Reads images, PDFs, and Office files natively** — Understands screenshots, diagrams, PDFs, Word, PowerPoint, and Excel documents with **zero permanent GPU memory overhead** when you return to text chat.
 
-On top sits `airig-serve`, a drop-in local HTTP/SSE server (`127.0.0.1:8091`) compatible with OpenAI and Anthropic clients, supporting streaming tool calls, adjustable reasoning effort, strict JSON-schema outputs, and live model hot-swapping.
+On top sits `airig-serve`, a drop-in local HTTP/SSE server (`127.0.0.1:8091`) compatible with OpenAI and Anthropic clients — complete with a **built-in responsive Chat Web UI (installable PWA)**, streaming tool calls, adjustable reasoning effort, strict JSON-schema outputs, and live model hot-swapping.
+
+> [!WARNING]
+> **Local-Only Deployment (No Authentication):** `airig-serve` and its built-in Chat PWA intentionally do **not** implement authentication, user accounts, or rate limiting. **Do NOT expose `airig-serve` directly to the public internet.** Keep it bound to `127.0.0.1` or restrict access strictly to your private, trusted local network (e.g., home LAN or private Tailscale tailnet).
 
 | At a Glance *(1× 32 GB AMD GPU + 8-Core Ryzen CPU + 64 GB RAM)* | Measured Result |
 | :--- | :--- |
@@ -226,7 +230,7 @@ sudo ./sys/install-root.sh   # Install persistent kernel/GPU tuning & systemd se
 AIRIG_DSV41_PSR=balanced ./target/release/airig-serve --config config/nodes.toml
 ```
 
-In a second terminal, use the built-in CLI (`airig-ctl`) or any OpenAI-compatible client:
+In a second terminal, open **`http://127.0.0.1:8091/`** in your browser for the built-in Chat PWA, or use the built-in CLI (`airig-ctl`) / any OpenAI-compatible client:
 ```bash
 # Check live GPU/RAM status and loaded models
 ./target/release/airig-ctl status
@@ -246,6 +250,21 @@ curl http://127.0.0.1:8091/v1/chat/completions \
     "temperature": 0.6
   }'
 ```
+
+---
+
+## Built-in Chat UI (PWA)
+
+Opening **`http://127.0.0.1:8091/`** (or `/chat`) launches the zero-dependency **AI-Rig Local Inference Chat** web app embedded directly in `airig-serve` — no separate frontend server or Node process required.
+
+- **Installable Progressive Web App (PWA) & Responsive Layout**: Adapts cleanly across desktops, tablets, and phones (collapsible sidebar & parameter drawer, touch-friendly controls, safe-area support, Dark & Light themes, offline shell caching via `/sw.js`, and 1-click **Install** via `/manifest.webmanifest`).
+- **Multimodal Files & Drag-and-Drop**: Attach, drag-and-drop, or `Ctrl+V` paste images (`PNG`, `JPEG`, `WebP`, `GIF`, `SVG`), PDFs (with per-file `hybrid` / `vision` / `text` mode & page-range selector), Office documents (`.docx`, `.pptx`, `.xlsx`, `.odt`, `.epub`), spreadsheets, and code files — plus a sidebar **Files Library** backed by `/v1/files`.
+- **Live Model Hot-Swap & Hardware Telemetry**: Switch between any model registered in `config/nodes.toml` directly from the header while monitoring live GPU VRAM allocation, KV cache usage, MoE hit rate, and vision `mmproj` readiness.
+- **Full Parameter Tuning & Structured Outputs**: Tune `temperature`, `max_tokens`, `top_p`, `top_k`, `min_p`, token penalties, `enable_thinking`, `reasoning_effort`, `thinking_budget_tokens`, `spec_k`, stateful KV session reuse/reset, `SchemaDfa` JSON/schema constraints, custom OpenAI tool definitions, and per-conversation system prompts.
+- **Persistent Recent Conversation History**: Conversations are saved locally on the server (`/v1/conversations` under `~/.cache/ai-rig/conversations/`) and cached in the browser for offline viewing, with search, pin, rename, export (Markdown/JSON), import, regenerate, edit & resend, and sub-millisecond CoW conversation branching (`/v1/swarm/fork`).
+
+> [!CAUTION]
+> **Not for Public Internet Deployment:** There is **no authentication** on the Chat UI, `/v1/conversations`, `/v1/files`, or `/v1/chat/completions`. Deploy **locally only** (`127.0.0.1` or an isolated private LAN/VPN).
 
 ---
 

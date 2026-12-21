@@ -1053,3 +1053,113 @@ fn test_multimodal_vision_span_formatting_and_digest_separation() {
     assert!(d_prompt.contains("<｜deepseek_image｜><｜deepseek_image｜><｜deepseek_image｜>"));
     assert!(d_prompt.contains("Summarize slide 1"));
 }
+
+#[test]
+fn test_local_conversation_store_crud_and_limits() {
+    use airig_router::{ConversationRecord, LocalConversationStore};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "airig_conv_store_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let store = LocalConversationStore::with_dir(tmp.clone(), 3);
+
+    // Reject path traversal / invalid IDs
+    assert!(LocalConversationStore::sanitize_id("../etc/passwd").is_none());
+    assert!(LocalConversationStore::sanitize_id("a").is_none());
+    assert!(LocalConversationStore::sanitize_id("conv_valid-123").is_some());
+
+    let mk = |id: &str, title: &str, pinned: bool, ts: u64, msg: &str| ConversationRecord {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        model: Some("deepseek-v4.1-flash-1214-harex-h100-v1".to_owned()),
+        session_id: format!("chat-{id}"),
+        pinned,
+        created_at: ts,
+        updated_at: ts,
+        system_prompt: String::new(),
+        settings: json!({"temperature": 0.6}),
+        messages: vec![json!({"role": "user", "content": msg})],
+    };
+
+    store.upsert(mk("conv_1", "First", false, 1000, "hello one")).unwrap();
+    store.upsert(mk("conv_2", "Pinned", true, 900, "pinned msg")).unwrap();
+    store.upsert(mk("conv_3", "Newest", false, 2000, "latest msg")).unwrap();
+
+    let list = store.list();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0].id, "conv_2"); // pinned first
+    assert_eq!(list[1].id, "conv_3"); // then newest updated_at
+    assert_eq!(list[2].id, "conv_1");
+    assert_eq!(list[1].preview, "latest msg");
+
+    // Exceed max_items (3) -> oldest unpinned ("conv_1") is evicted
+    store.upsert(mk("conv_4", "Fourth", false, 3000, "fourth msg")).unwrap();
+    let list2 = store.list();
+    assert_eq!(list2.len(), 3);
+    assert!(store.get("conv_1").is_none());
+    assert!(store.get("conv_2").is_some());
+    assert!(store.get("conv_4").is_some());
+
+    // Clear unpinned preserves pinned
+    let cleared = store.clear(false);
+    assert_eq!(cleared, 2);
+    let list3 = store.list();
+    assert_eq!(list3.len(), 1);
+    assert_eq!(list3[0].id, "conv_2");
+
+    // Delete pinned explicitly
+    assert_eq!(store.delete("conv_2").as_deref(), Some("conv_2"));
+    assert!(store.list().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_pwa_web_ui_assets_and_manifest() {
+    use airig_router::web_ui::{infer_mime_type, resolve_web_asset};
+
+    for route in [
+        "/",
+        "/index.html",
+        "/chat",
+        "/styles.css",
+        "/app.js",
+        "/markdown.js",
+        "/manifest.webmanifest",
+        "/sw.js",
+        "/icon.svg",
+        "/icon-192.png",
+        "/icon-512.png",
+    ] {
+        let asset = resolve_web_asset(route).unwrap_or_else(|| panic!("missing asset {route}"));
+        assert!(!asset.body.is_empty(), "empty asset {route}");
+    }
+    assert!(resolve_web_asset("/v1/status").is_none());
+
+    // Validate PWA manifest JSON
+    let manifest_asset = resolve_web_asset("/manifest.webmanifest").unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&manifest_asset.body).expect("valid manifest JSON");
+    assert_eq!(manifest["display"], json!("standalone"));
+    assert_eq!(manifest["start_url"], json!("/"));
+    assert!(manifest["icons"].as_array().unwrap().len() >= 3);
+
+    // Validate PNG magic bytes for both icons
+    for icon_route in ["/icon-192.png", "/icon-512.png"] {
+        let png = resolve_web_asset(icon_route).unwrap();
+        assert_eq!(&png.body[..8], b"\x89PNG\r\n\x1a\n", "invalid PNG header {icon_route}");
+    }
+
+    // Validate Service Worker skips live /v1/ inference & SSE endpoints
+    let sw = resolve_web_asset("/sw.js").unwrap();
+    let sw_text = std::str::from_utf8(&sw.body).unwrap();
+    assert!(sw_text.contains("/v1/"));
+    assert!(sw.extra_headers.contains("Service-Worker-Allowed: /"));
+
+    // Validate MIME inference
+    assert_eq!(infer_mime_type(None, "photo.png"), "image/png");
+    assert_eq!(infer_mime_type(None, "paper.pdf"), "application/pdf");
+    assert_eq!(infer_mime_type(Some("image/webp"), "blob"), "image/webp");
+}
