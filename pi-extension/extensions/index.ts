@@ -28,7 +28,11 @@ import {
 	resolveAutoCompactThreshold,
 	resolveLiveContextTrashPolicy,
 } from "../src/context_trash.ts";
-import { ToolLoopGuard, applyAntiLoopSamplingBoost } from "../src/loop_guard.ts";
+import {
+	MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE,
+	ToolLoopGuard,
+	applyAntiLoopSamplingBoost,
+} from "../src/loop_guard.ts";
 import { processLargeObservation, shouldInspectToolForOffload } from "../src/offload.ts";
 import { readWorkingState, registerWorkingStateTool } from "../src/state_ledger.ts";
 import {
@@ -129,6 +133,8 @@ export default function (pi: ExtensionAPI) {
 		swarmCalls: 0,
 		parallelSwarmBatches: 0,
 		compactions: 0,
+		compactInFlight: false,
+		autoCompactResumes: 0,
 		totalTurnsObserved: 0,
 		lastAutoCompactTurn: -100,
 		pendingForceTrash: false,
@@ -143,6 +149,8 @@ export default function (pi: ExtensionAPI) {
 	if (!isSubagent) {
 		pi.on("session_start", async (event, ctx) => {
 			loopGuard.reset();
+			stats.compactInFlight = false;
+			stats.autoCompactResumes = 0;
 			if (event.reason !== "reload") return;
 			try {
 				const prevThinking = pi.getThinkingLevel();
@@ -198,10 +206,11 @@ export default function (pi: ExtensionAPI) {
 		});
 		if (!decision.block) return undefined;
 		if (ctx.hasUI) {
+			const streak = decision.consecutiveBlocks ?? 1;
 			ctx.ui.notify(
 				decision.terminate
-					? `pi-ai-rig: Circuit breaker halted repeated ${event.toolName} loop (${decision.exactHits}x exact / ${decision.coreHits}x core).`
-					: `pi-ai-rig: Blocked duplicate ${event.toolName} call (${decision.exactHits}x exact / ${decision.coreHits}x core).`,
+					? `pi-ai-rig: Circuit breaker halted ${event.toolName} after ${streak} consecutive blocked call(s) (${decision.exactHits}x exact / ${decision.coreHits}x core).`
+					: `pi-ai-rig: Soft-blocked duplicate ${event.toolName} (${streak}/${MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE} before halt; agent recovering).`,
 				"warning",
 			);
 		}
@@ -353,11 +362,38 @@ export default function (pi: ExtensionAPI) {
 			const compactThreshold = resolveAutoCompactThreshold(ctxWindow);
 			if (
 				!isSubagent &&
+				!stats.compactInFlight &&
 				ctxTokens >= compactThreshold &&
 				stats.totalTurnsObserved - stats.lastAutoCompactTurn >= 6
 			) {
 				stats.lastAutoCompactTurn = stats.totalTurnsObserved;
-				ctx.compact();
+				stats.compactInFlight = true;
+				const allowAutoResume = stats.autoCompactResumes < 6;
+				ctx.compact({
+					onComplete: () => {
+						stats.compactInFlight = false;
+						loopGuard.onContextCompact();
+						if (allowAutoResume && ctx.isIdle() && !ctx.hasPendingMessages()) {
+							stats.autoCompactResumes++;
+							pi.sendMessage(
+								{
+									customType: "airig-compact-resume",
+									display: false,
+									content:
+										"[AI-RIG AUTO-COMPACT COMPLETE] Context compacted cleanly to preserve the KV window. " +
+										"Resume the active task immediately from your last verified step and execute the next concrete action — do not stop to ask the user.",
+								},
+								{ triggerTurn: true, deliverAs: "followUp" },
+							);
+						}
+					},
+					onError: (err) => {
+						stats.compactInFlight = false;
+						if (ctx.hasUI && !/cancel|abort/i.test(err.message)) {
+							ctx.ui.notify(`pi-ai-rig: Auto-compaction failed (${err.message}).`, "warning");
+						}
+					},
+				});
 			}
 		}
 
@@ -444,8 +480,12 @@ export default function (pi: ExtensionAPI) {
 		return p;
 	});
 
-	// 4. Real Engine Token & Prefix-Cache Hit Accounting
+	// 4. Real Engine Token & Prefix-Cache Hit Accounting (plus user-turn auto-resume budget reset)
 	pi.on("message_end", (event) => {
+		if (event.message.role === "user") {
+			stats.autoCompactResumes = 0;
+			return;
+		}
 		if (event.message.role !== "assistant") return;
 		const u = event.message.usage;
 		if (!u) return;

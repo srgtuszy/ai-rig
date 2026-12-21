@@ -608,14 +608,15 @@ fn resolve_dsv41_thinking_budget(
     let high_cap = match high_cap_env.and_then(|s| s.trim().parse::<usize>().ok()) {
         Some(0) => None,
         Some(n) => Some(n),
-        None => Some(1536usize),
+        None => Some(2560usize),
     };
     let eff_norm = raw_effort.map(|s| s.trim().to_ascii_lowercase());
     let dsv_cap = match eff_norm.as_deref() {
         Some("minimal") => Some(128usize),
         Some("low") => Some(384usize),
         Some("medium") => Some(640usize),
-        Some("max") | Some("xhigh") => Some(3072usize),
+        Some("xhigh") => Some(3072usize),
+        Some("max") => Some(4096usize),
         _ => high_cap,
     };
     if let Some(cap) = dsv_cap {
@@ -3077,6 +3078,11 @@ fn engine_worker_loop(
                 } else {
                     eng.tokenizer().encode("\n</think>\n\n", true)
                 };
+                let close_think_ids_nl = if eng.is_qwen4() || eng.is_deepseek41() {
+                    eng.tokenizer().encode("\n</think>", true)
+                } else {
+                    close_think_ids.clone()
+                };
                 let mut completed_indices: Vec<(usize, Option<(String, bool)>)> = Vec::new();
                 for (idx, out) in outputs.into_iter().enumerate() {
                     let slot = &mut active_slots[idx];
@@ -3131,33 +3137,52 @@ fn engine_worker_loop(
                     let mut stopped_by_eos =
                         out.finished && eng.tokenizer().is_eos(out.next_anchor_tok);
 
-                    // Enforce `thinking_budget_tokens` (with a +32-token soft sentence-boundary
-                    // landing window so `<think>` closes cleanly instead of chopping mid-word)
-                    // AND online `<think>` loop breaker:
+                    // Enforce `thinking_budget_tokens` (with a +64-token soft sentence/paragraph
+                    // landing window so `<think>` closes cleanly instead of chopping mid-word or
+                    // mid-code-line on a bare `\n`) AND online `<think>` loop breaker:
                     let budget_hit = !slot.closed_think
                         && slot.thinking_budget > 0
                         && slot.generated.len() >= slot.thinking_budget
                         && (slot.thinking_budget == 1
-                            || slot.generated.len() >= slot.thinking_budget + 32
+                            || slot.generated.len() >= slot.thinking_budget + 64
                             || slot.generated.last().is_some_and(|&tid| {
                                 let bytes = eng.tokenizer().decode_token_bytes(tid);
-                                let last_non_ws = bytes
+                                let ends_sentence = bytes
                                     .iter()
                                     .rev()
-                                    .find(|&&b| !matches!(b, b' ' | b'\t' | b'\r'));
-                                matches!(last_non_ws, Some(b'.' | b'!' | b'?' | b'\n'))
+                                    .find(|&&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                                    .is_some_and(|&b| matches!(b, b'.' | b'!' | b'?'));
+                                if ends_sentence {
+                                    return true;
+                                }
+                                // Paragraph break (`\n\n` inside the last token or across last 2 tokens)
+                                if bytes.windows(2).any(|w| w == b"\n\n") {
+                                    return true;
+                                }
+                                if bytes.first() == Some(&b'\n') && slot.generated.len() >= 2 {
+                                    let prev_bytes = eng
+                                        .tokenizer()
+                                        .decode_token_bytes(slot.generated[slot.generated.len() - 2]);
+                                    return prev_bytes.last() == Some(&b'\n');
+                                }
+                                false
                             }));
                     let think_looped = !slot.closed_think && detect_thinking_loop(&slot.generated);
+                    let active_close_ids = if slot.last_think_byte == Some(b'\n') {
+                        &close_think_ids
+                    } else {
+                        &close_think_ids_nl
+                    };
                     if !done
                         && (budget_hit || think_looped)
                         && !is_request_cancelled(&slot.cancel, &slot.event_tx)
-                        && slot.generated.len() + close_think_ids.len() + 1
+                        && slot.generated.len() + active_close_ids.len() + 1
                             < slot.sampling.max_tokens
                     {
-                        let mut force_seq = Vec::with_capacity(1 + close_think_ids.len());
+                        let mut force_seq = Vec::with_capacity(1 + active_close_ids.len());
                         force_seq.push(slot.anchor_tok);
-                        force_seq.extend_from_slice(&close_think_ids);
-                        for &ct in &close_think_ids {
+                        force_seq.extend_from_slice(active_close_ids);
+                        for &ct in active_close_ids {
                             slot.penalty_tracker.push(ct);
                         }
                         if slot.penalty_tracker.active {
@@ -3171,7 +3196,7 @@ fn engine_worker_loop(
                             slot.grammar.as_mut(),
                             Some(&slot.cancel),
                         ) {
-                            slot.generated.extend_from_slice(&close_think_ids);
+                            slot.generated.extend_from_slice(active_close_ids);
                             slot.pending_think_close = None;
                             slot.closed_think = true;
                             slot.post_think_start = slot.generated.len();
@@ -6324,11 +6349,11 @@ mod tests {
         assert_eq!(resolve_dsv41_thinking_budget(Some(2048), Some("minimal"), true, None), 128);
         assert_eq!(resolve_dsv41_thinking_budget(Some(2048), Some("low"), true, None), 384);
         assert_eq!(resolve_dsv41_thinking_budget(Some(4096), Some("medium"), true, None), 640);
-        assert_eq!(resolve_dsv41_thinking_budget(Some(8192), Some("high"), true, None), 1536);
-        assert_eq!(resolve_dsv41_thinking_budget(None, Some("high"), true, None), 1536);
+        assert_eq!(resolve_dsv41_thinking_budget(Some(8192), Some("high"), true, None), 2560);
+        assert_eq!(resolve_dsv41_thinking_budget(None, Some("high"), true, None), 2560);
         assert_eq!(resolve_dsv41_thinking_budget(Some(512), Some("high"), true, None), 512);
         assert_eq!(resolve_dsv41_thinking_budget(Some(16384), Some("xhigh"), true, None), 3072);
-        assert_eq!(resolve_dsv41_thinking_budget(Some(16384), Some("max"), true, None), 3072);
+        assert_eq!(resolve_dsv41_thinking_budget(Some(16384), Some("max"), true, None), 4096);
         // Explicit AIRIG_DSV41_HIGH_THINK_CAP override & 0 (uncapped) opt-out:
         assert_eq!(resolve_dsv41_thinking_budget(Some(8192), Some("high"), true, Some("2048")), 2048);
         assert_eq!(resolve_dsv41_thinking_budget(Some(8192), Some("high"), true, Some("0")), 8192);
