@@ -1812,6 +1812,231 @@ fn dsv41_crf_decay(dt: u32) -> f32 {
 /// `idx_k_fp8` tail VRAM and reclaimed instantaneously when any session grows past the watermark).
 const DSV41_LENT_SENTINEL: i32 = i32::MAX - 1;
 
+/// Opt-in Deterministic Tiered Prefetch-Steered Routing (`PSR`, `arXiv:2610.34721`) configuration
+/// for `DeepSeekV41Engine` decode (`is_decode == true`, `0`-ULP exact routing during prefill & default).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Dsv41PsrConfig {
+    enabled: bool,
+    use_probe: bool,
+    lambda_host: f32,
+    lambda_vram: f32,
+    draft_slope: f32,
+    cold_min_p_ratio: f32,
+    cold_skip_w: f32,
+    nvme_budget: usize,
+    pci_budget: usize,
+    protect_top_j: usize,
+    protect_rows: usize,
+}
+
+impl Dsv41PsrConfig {
+    const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            use_probe: false,
+            lambda_host: 0.0,
+            lambda_vram: 0.0,
+            draft_slope: 0.0,
+            cold_min_p_ratio: 0.0,
+            cold_skip_w: 0.0,
+            nvme_budget: 0,
+            pci_budget: 0,
+            protect_top_j: 0,
+            protect_rows: 0,
+        }
+    }
+
+    fn from_vars<F>(mut get_var: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let raw_mode = get_var("AIRIG_DSV41_PSR")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let parse_f32 = |v: Option<String>, lo: f32, hi: f32| -> Option<f32> {
+            v.and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|x| x.is_finite())
+                .map(|x| x.clamp(lo, hi))
+        };
+        let parse_usize = |v: Option<String>, hi: usize| -> Option<usize> {
+            v.and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|x| x.min(hi))
+        };
+
+        let ov_host = parse_f32(get_var("AIRIG_PSR_HOST_LAMBDA"), 0.0, 2.0);
+        let ov_vram = parse_f32(get_var("AIRIG_PSR_VRAM_LAMBDA"), 0.0, 2.0);
+        let ov_slope = parse_f32(get_var("AIRIG_PSR_DRAFT_SLOPE"), 0.0, 1.5);
+        let ov_cold_p = parse_f32(get_var("AIRIG_PSR_COLD_MIN_P"), 0.0, 0.95);
+        let ov_nvme_bgt = parse_usize(get_var("AIRIG_PSR_NVME_BUDGET"), 2);
+        let ov_pci_bgt = parse_usize(get_var("AIRIG_PSR_PCI_BUDGET"), 2);
+        let ov_top_j = parse_usize(get_var("AIRIG_PSR_PROTECT_TOP_J"), 8);
+        let ov_rows = parse_usize(get_var("AIRIG_PSR_PROTECT_ROWS"), 16);
+        let ov_probe = get_var("AIRIG_PSR_PREFETCH").map(|s| {
+            let t = s.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+        });
+
+        let mut cfg = match raw_mode.as_deref() {
+            Some("0" | "off" | "false" | "exact" | "none") => return Self::disabled(),
+            Some("nvme") => Self {
+                enabled: true,
+                use_probe: false,
+                lambda_host: 0.26,
+                lambda_vram: 0.26,
+                draft_slope: 0.20,
+                cold_min_p_ratio: 0.34,
+                cold_skip_w: 0.0,
+                nvme_budget: 0,
+                pci_budget: 2,
+                protect_top_j: 1,
+                protect_rows: 2,
+            },
+            Some("1" | "on" | "true" | "balanced") => Self {
+                enabled: true,
+                use_probe: false,
+                lambda_host: 0.30,
+                lambda_vram: 0.40,
+                draft_slope: 0.22,
+                cold_min_p_ratio: 0.38,
+                cold_skip_w: 0.0,
+                nvme_budget: 0,
+                pci_budget: 2,
+                protect_top_j: 1,
+                protect_rows: 2,
+            },
+            Some("fast") => Self {
+                enabled: true,
+                use_probe: false,
+                lambda_host: 0.42,
+                lambda_vram: 0.56,
+                draft_slope: 0.28,
+                cold_min_p_ratio: 0.48,
+                cold_skip_w: 0.0,
+                nvme_budget: 0,
+                pci_budget: 2,
+                protect_top_j: 1,
+                protect_rows: 1,
+            },
+            Some("turbo") => Self {
+                enabled: true,
+                use_probe: false,
+                lambda_host: 0.55,
+                lambda_vram: 0.72,
+                draft_slope: 0.28,
+                cold_min_p_ratio: 0.60,
+                cold_skip_w: 0.0,
+                nvme_budget: 0,
+                pci_budget: 2,
+                protect_top_j: 0,
+                protect_rows: 0,
+            },
+            Some("psr" | "prefetch") => Self {
+                enabled: true,
+                use_probe: true,
+                lambda_host: 0.30,
+                lambda_vram: 0.40,
+                draft_slope: 0.22,
+                cold_min_p_ratio: 0.36,
+                cold_skip_w: 0.0,
+                nvme_budget: 1,
+                pci_budget: 2,
+                protect_top_j: 1,
+                protect_rows: 2,
+            },
+            Some(num_str) => {
+                if let Ok(v) = num_str.parse::<f32>()
+                    && v.is_finite()
+                    && v > 0.0
+                {
+                    let lh = v.clamp(0.0, 2.0);
+                    Self {
+                        enabled: true,
+                        use_probe: false,
+                        lambda_host: lh,
+                        lambda_vram: (lh * 1.30).clamp(lh, 2.0),
+                        draft_slope: 0.20,
+                        cold_min_p_ratio: 0.34,
+                        cold_skip_w: 0.0,
+                        nvme_budget: 0,
+                        pci_budget: 2,
+                        protect_top_j: 1,
+                        protect_rows: 2,
+                    }
+                } else {
+                    Self::disabled()
+                }
+            }
+            None => {
+                let any_lambda = ov_host.unwrap_or(0.0) > 0.0
+                    || ov_vram.unwrap_or(0.0) > 0.0
+                    || ov_cold_p.unwrap_or(0.0) > 0.0;
+                if any_lambda {
+                    let lh = ov_host.or(ov_vram).unwrap_or(0.0);
+                    Self {
+                        enabled: true,
+                        use_probe: false,
+                        lambda_host: lh,
+                        lambda_vram: ov_vram.unwrap_or(lh),
+                        draft_slope: 0.20,
+                        cold_min_p_ratio: 0.0,
+                        cold_skip_w: 0.0,
+                        nvme_budget: 0,
+                        pci_budget: 2,
+                        protect_top_j: 1,
+                        protect_rows: 2,
+                    }
+                } else {
+                    return Self::disabled();
+                }
+            }
+        };
+
+        if !cfg.enabled {
+            return Self::disabled();
+        }
+        if let Some(v) = ov_host {
+            cfg.lambda_host = v;
+            if ov_vram.is_none() && cfg.lambda_vram < v {
+                cfg.lambda_vram = v;
+            }
+        }
+        if let Some(v) = ov_vram {
+            cfg.lambda_vram = v;
+        }
+        if let Some(v) = ov_slope {
+            cfg.draft_slope = v;
+        }
+        if let Some(v) = ov_cold_p {
+            cfg.cold_min_p_ratio = v;
+        }
+        if let Some(v) = ov_nvme_bgt {
+            cfg.nvme_budget = v;
+        }
+        if let Some(v) = ov_pci_bgt {
+            cfg.pci_budget = v;
+        }
+        if let Some(v) = ov_top_j {
+            cfg.protect_top_j = v;
+        }
+        if let Some(v) = ov_rows {
+            cfg.protect_rows = v;
+        }
+        if let Some(v) = ov_probe {
+            cfg.use_probe = v;
+        }
+        cfg.cold_skip_w = dsv41_nvme_tail_skip_w();
+        if cfg.lambda_host <= 0.0 && cfg.lambda_vram <= 0.0 && cfg.cold_min_p_ratio <= 0.0 {
+            Self::disabled()
+        } else {
+            cfg
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::from_vars(|k| std::env::var(k).ok())
+    }
+}
+
 struct Dsv41GpuMoeLentBank {
     /// Raw borrowed VRAM pointers inside `Dsv41SessionSlot` (`comp_kv_fp8` / `idx_k_fp8` upper tail).
     /// Owned by `Dsv41SessionPool` — never freed by `Dsv41GpuMoeLentBank`.
@@ -1865,6 +2090,8 @@ struct Dsv41GpuMoeWeights {
     exp_to_slot_host: Vec<i32>,
     combined_e2s: DeviceBuffer<i32>,
     combined_e2s_host: Vec<i32>,
+    host_res_bits_dev: DeviceBuffer<u64>,
+    host_res_bits_cached: [u64; 8],
     slot_to_exp: Vec<u16>,
     slot_ref: Vec<u8>,
     slot_stamp: Vec<u32>,
@@ -1961,6 +2188,7 @@ impl Dsv41GpuMoeWeights {
             + self.down.byte_len()
             + self.exp_to_slot.byte_len()
             + self.combined_e2s.byte_len()
+            + self.host_res_bits_dev.byte_len()
     }
 }
 
@@ -2097,6 +2325,7 @@ struct Dsv41DecodeTailCache {
     cur_stamp: Vec<u32>,
     clock_hand: Vec<usize>,
     exp_to_cold: Vec<i32>,
+    res_bits: Vec<[u64; 8]>,
 }
 
 impl Dsv41DecodeTailCache {
@@ -2137,6 +2366,7 @@ impl Dsv41DecodeTailCache {
             cur_stamp: vec![0u32; n_layer],
             clock_hand: vec![0usize; n_layer],
             exp_to_cold: vec![-1i32; n_expert],
+            res_bits: vec![[0u64; 8]; n_layer],
         }
     }
 
@@ -2204,13 +2434,27 @@ impl Dsv41DecodeTailCache {
         (local_slot >= 0).then_some(local_slot as usize)
     }
 
+    #[inline]
+    fn evict_local_slot(&mut self, il: usize, local_slot: usize) -> usize {
+        let g = il * self.slots_per_layer + local_slot;
+        let old_ex = self.slot_exp[g];
+        if old_ex >= 0 && (old_ex as usize) < self.n_expert {
+            let oex = old_ex as usize;
+            self.key_to_slot[il * self.n_expert + oex] = -1;
+            if (oex >> 6) < 8 {
+                self.res_bits[il][oex >> 6] &= !(1u64 << (oex & 63));
+            }
+        }
+        self.slot_exp[g] = -1;
+        local_slot
+    }
+
     fn alloc_victim(&mut self, il: usize, protect_stamp: u32) -> usize {
         let spl = self.slots_per_layer;
         if spl == 0 {
             return 0;
         }
         let base = il * spl;
-        let key_base = il * self.n_expert;
 
         // 1. Empty slot first
         for k in 0..spl {
@@ -2233,12 +2477,7 @@ impl Dsv41DecodeTailCache {
             }
             let rf = self.slot_ref[g];
             if rf == 0 {
-                let old_ex = self.slot_exp[g];
-                if old_ex >= 0 && (old_ex as usize) < self.n_expert {
-                    self.key_to_slot[key_base + old_ex as usize] = -1;
-                }
-                self.slot_exp[g] = -1;
-                return s;
+                return self.evict_local_slot(il, s);
             }
             self.slot_ref[g] = rf - 1;
             if best.is_none_or(|(b_rf, _)| rf < b_rf) {
@@ -2246,13 +2485,7 @@ impl Dsv41DecodeTailCache {
             }
         }
         if let Some((_, s)) = best {
-            let g = base + s;
-            let old_ex = self.slot_exp[g];
-            if old_ex >= 0 && (old_ex as usize) < self.n_expert {
-                self.key_to_slot[key_base + old_ex as usize] = -1;
-            }
-            self.slot_exp[g] = -1;
-            return s;
+            return self.evict_local_slot(il, s);
         }
 
         // 3. Fallback if all `win` slots had `protect_stamp`
@@ -2272,19 +2505,16 @@ impl Dsv41DecodeTailCache {
         }
         let victim = fb.map_or(0, |(_, s)| s);
         self.clock_hand[il] = (victim + 1) % spl;
-        let g = base + victim;
-        let old_ex = self.slot_exp[g];
-        if old_ex >= 0 && (old_ex as usize) < self.n_expert {
-            self.key_to_slot[key_base + old_ex as usize] = -1;
-        }
-        self.slot_exp[g] = -1;
-        victim
+        self.evict_local_slot(il, victim)
     }
 
     #[inline]
     fn commit_slot(&mut self, il: usize, local_slot: usize, ex: usize, stamp: u32, high_val: bool) {
         let g = il * self.slots_per_layer + local_slot;
         self.key_to_slot[il * self.n_expert + ex] = local_slot as i32;
+        if (ex >> 6) < 8 {
+            self.res_bits[il][ex >> 6] |= 1u64 << (ex & 63);
+        }
         self.slot_exp[g] = ex as i32;
         self.slot_ref[g] = if high_val { 1 } else { 0 };
         self.slot_stamp[g] = stamp;
@@ -5232,6 +5462,7 @@ pub struct DeepSeekV41Engine {
     probe_ev: HipEvent,
     trace_ring: Dsv41GpuTraceRing,
     router_prefetch_enabled: bool,
+    psr_cfg: Dsv41PsrConfig,
     kernels: HipKernels,
     state_pool: Dsv41SessionPool,
     staging: PinnedHostBuffer<u8>,
@@ -6782,8 +7013,26 @@ impl DeepSeekV41Engine {
         let stream = HipStream::new_non_blocking()?;
         let d2h_ev = HipEvent::new_disable_timing()?;
         let probe_ev = HipEvent::new_disable_timing()?;
-        let router_prefetch_enabled =
-            std::env::var("AIRIG_ROUTER_PREFETCH").ok().as_deref() == Some("1");
+        let psr_cfg = Dsv41PsrConfig::from_env();
+        let router_prefetch_enabled = std::env::var("AIRIG_ROUTER_PREFETCH")
+            .ok()
+            .as_deref()
+            == Some("1")
+            || (psr_cfg.enabled && psr_cfg.use_probe);
+        if psr_cfg.enabled {
+            eprintln!(
+                "DeepSeekV41 Deterministic Tiered PSR enabled: lambda_host={:.3}, lambda_vram={:.3}, draft_slope={:.3}, cold_min_p={:.3}, nvme_budget={}, pci_budget={}, protect_top_j={} (rows={}), use_probe={}",
+                psr_cfg.lambda_host,
+                psr_cfg.lambda_vram,
+                psr_cfg.draft_slope,
+                psr_cfg.cold_min_p_ratio,
+                psr_cfg.nvme_budget,
+                psr_cfg.pci_budget,
+                psr_cfg.protect_top_j,
+                psr_cfg.protect_rows,
+                psr_cfg.use_probe,
+            );
+        }
         let kernels = HipKernels::load(hip.clone())?;
         let dev_info = hip.info()?;
         let mut staging = PinnedHostBuffer::<u8>::alloc(STAGING_BYTES)?;
@@ -7346,6 +7595,7 @@ impl DeepSeekV41Engine {
             exp_to_slot.copy_chunk_from_host(0, &exp_to_slot_host, &stream)?;
             let mut combined_e2s = DeviceBuffer::<i32>::alloc(hp.n_expert)?;
             combined_e2s.copy_chunk_from_host(0, &combined_e2s_host, &stream)?;
+            let host_res_bits_dev = DeviceBuffer::<u64>::alloc(8)?;
             stream.synchronize()?;
 
             let mut swappable_exps = Vec::new();
@@ -7367,6 +7617,8 @@ impl DeepSeekV41Engine {
                 exp_to_slot_host,
                 combined_e2s,
                 combined_e2s_host,
+                host_res_bits_dev,
+                host_res_bits_cached: [u64::MAX; 8],
                 slot_to_exp,
                 slot_ref,
                 slot_stamp: vec![0u32; k_slots],
@@ -7693,6 +7945,16 @@ impl DeepSeekV41Engine {
             }
         }
         let hot_skip_ranks = contiguous_hot_ranks.min(SIDECAR_HOT_SKIP_RANKS);
+        for layer in &mut layers {
+            if let Some(ref mut gm) = layer.gpu_moe
+                && gm.host_res_bits_dev.len() >= 8
+            {
+                gm.host_res_bits_dev
+                    .copy_chunk_from_host(0, &layer.cpu_moe.ddr_warm_bits, &stream)?;
+                gm.host_res_bits_cached = layer.cpu_moe.ddr_warm_bits;
+            }
+        }
+        stream.synchronize()?;
         if let Some((sc, s0_io, s1_io)) = build_or_load_cold_sidecar(
             moe_tail_gguf,
             &hp,
@@ -8018,6 +8280,7 @@ impl DeepSeekV41Engine {
             probe_ev,
             trace_ring,
             router_prefetch_enabled,
+            psr_cfg,
             kernels,
             state_pool,
             staging,
@@ -8376,6 +8639,7 @@ impl DeepSeekV41Engine {
                     .as_ref()
                     .map_or(0, |g| g.slot_to_exp.len());
             let probe_active = self.router_prefetch_enabled
+                && (!self.psr_cfg.enabled || is_decode)
                 && nt <= REGIME_B_MAX_T
                 && self.calib_stats.is_none()
                 && self.layers[il].gpu_moe.is_some()
@@ -9223,6 +9487,7 @@ impl DeepSeekV41Engine {
                     &mut self.stats.moe_hits,
                     self.calib_stats.as_deref_mut(),
                     is_decode,
+                    &self.psr_cfg,
                     clamp_exp,
                     clamp_sh,
                 )?;
@@ -9294,6 +9559,7 @@ impl DeepSeekV41Engine {
         stat_hits: &mut u64,
         mut calib: Option<&mut Dsv41CalibStats>,
         is_decode: bool,
+        psr_cfg: &Dsv41PsrConfig,
         clamp_exp: f32,
         clamp_sh: f32,
     ) -> Result<(), ModelError> {
@@ -9345,31 +9611,88 @@ impl DeepSeekV41Engine {
 
             if small_cpu_path {
                 cold_moe.drain_lookahead()?;
+                let use_psr = psr_cfg.enabled && is_decode && !all_gpu && calib.is_none();
                 if can_fuse_regime_b {
                     let out_u32 = if all_gpu {
                         std::ptr::null_mut()
                     } else {
                         scratch.h_moe_xfer.as_mut_ptr()
                     };
-                    k.moe_topk_sqrtsoftplus_buckets_pack(
-                        stream,
-                        scratch.router_logits.as_ptr(),
-                        layer.exp_probs_b.as_f32_ptr(),
-                        gm.exp_to_slot.as_ptr(),
-                        scratch.top_idx.as_mut_ptr(),
-                        scratch.top_wts.as_mut_ptr(),
-                        scratch.act_slots.as_mut_ptr(),
-                        scratch.bkt_offs.as_mut_ptr(),
-                        scratch.bkt_assigns.as_mut_ptr(),
-                        scratch.d_n_act.as_mut_ptr(),
-                        scratch.d_miss.as_mut_ptr(),
-                        out_u32,
-                        n_exp,
-                        top_k,
-                        hp.expert_weights_norm,
-                        hp.expert_weights_scale,
-                        nt_i,
-                    )?;
+                    if use_psr && gm.host_res_bits_dev.len() >= 8 {
+                        let mut host_bits = cpu_moe.ddr_warm_bits;
+                        if let Some(ref tc) = cold_moe.tail_cache
+                            && il < tc.res_bits.len()
+                        {
+                            for (dst, &src) in host_bits.iter_mut().zip(tc.res_bits[il].iter()) {
+                                *dst |= src;
+                            }
+                        }
+                        if host_bits != gm.host_res_bits_cached {
+                            gm.host_res_bits_dev
+                                .copy_chunk_from_host(0, &host_bits, stream)?;
+                            gm.host_res_bits_cached = host_bits;
+                        }
+                        let (p_idx_ptr, p_wts_ptr) = if probe_ev.is_some() {
+                            (
+                                scratch.probe_top_idx.as_ptr(),
+                                scratch.probe_top_wts.as_ptr(),
+                            )
+                        } else {
+                            (std::ptr::null(), std::ptr::null())
+                        };
+                        k.moe_topk_sqrtsoftplus_psr_buckets_pack(
+                            stream,
+                            scratch.router_logits.as_ptr(),
+                            layer.exp_probs_b.as_f32_ptr(),
+                            gm.exp_to_slot.as_ptr(),
+                            gm.combined_e2s.as_ptr(),
+                            gm.host_res_bits_dev.as_ptr(),
+                            p_idx_ptr,
+                            p_wts_ptr,
+                            scratch.top_idx.as_mut_ptr(),
+                            scratch.top_wts.as_mut_ptr(),
+                            scratch.act_slots.as_mut_ptr(),
+                            scratch.bkt_offs.as_mut_ptr(),
+                            scratch.bkt_assigns.as_mut_ptr(),
+                            scratch.d_n_act.as_mut_ptr(),
+                            scratch.d_miss.as_mut_ptr(),
+                            out_u32,
+                            n_exp,
+                            top_k,
+                            hp.expert_weights_norm,
+                            hp.expert_weights_scale,
+                            nt_i,
+                            psr_cfg.lambda_host,
+                            psr_cfg.lambda_vram,
+                            psr_cfg.draft_slope,
+                            psr_cfg.cold_min_p_ratio,
+                            psr_cfg.cold_skip_w,
+                            psr_cfg.nvme_budget as i32,
+                            psr_cfg.pci_budget as i32,
+                            psr_cfg.protect_top_j as i32,
+                            psr_cfg.protect_rows as i32,
+                        )?;
+                    } else {
+                        k.moe_topk_sqrtsoftplus_buckets_pack(
+                            stream,
+                            scratch.router_logits.as_ptr(),
+                            layer.exp_probs_b.as_f32_ptr(),
+                            gm.exp_to_slot.as_ptr(),
+                            scratch.top_idx.as_mut_ptr(),
+                            scratch.top_wts.as_mut_ptr(),
+                            scratch.act_slots.as_mut_ptr(),
+                            scratch.bkt_offs.as_mut_ptr(),
+                            scratch.bkt_assigns.as_mut_ptr(),
+                            scratch.d_n_act.as_mut_ptr(),
+                            scratch.d_miss.as_mut_ptr(),
+                            out_u32,
+                            n_exp,
+                            top_k,
+                            hp.expert_weights_norm,
+                            hp.expert_weights_scale,
+                            nt_i,
+                        )?;
+                    }
                     if !all_gpu {
                         d2h_ev.record(stream)?;
                     }
@@ -9607,6 +9930,7 @@ impl DeepSeekV41Engine {
                             hp,
                             nt,
                             is_decode,
+                            psr_cfg,
                         )?)
                     } else {
                         None
@@ -9746,14 +10070,44 @@ impl DeepSeekV41Engine {
                                 }
                             }
                         }
+                        let mut crf_touched = [0u64; 8];
+                        let mut probe_tok_hits = [0u8; 512];
+                        if use_psr && probe_ev.is_some() && psr_cfg.lambda_vram > psr_cfg.lambda_host
+                        {
+                            let hp_u32 = scratch.h_probe_xfer.as_slice();
+                            let h_p_idx = unsafe {
+                                std::slice::from_raw_parts(
+                                    hp_u32[1..].as_ptr() as *const i32,
+                                    topk_len,
+                                )
+                            };
+                            for &ex_i in h_p_idx {
+                                if ex_i >= 0 && (ex_i as usize) < n_exp_u {
+                                    let ex = ex_i as usize;
+                                    probe_tok_hits[ex] = probe_tok_hits[ex].saturating_add(1);
+                                }
+                            }
+                        }
                         for &ex in &unique_active[..n_unique_active] {
                             let comb = gm.combined_e2s_host[ex];
                             if comb != i32::MAX && comb != DSV41_LENT_SENTINEL {
-                                gm.touch_crf(ex, tok_hits[ex]);
+                                gm.touch_crf(ex, tok_hits[ex].max(probe_tok_hits[ex]));
+                                crf_touched[ex >> 6] |= 1u64 << (ex & 63);
                             }
                             let slot = gm.exp_to_slot_host[ex];
                             if slot >= 0 {
                                 gm.slot_stamp[slot as usize] = stamp;
+                            }
+                        }
+                        if use_psr && probe_ev.is_some() && psr_cfg.lambda_vram > psr_cfg.lambda_host
+                        {
+                            for (ex, &ph) in probe_tok_hits[..n_exp_u].iter().enumerate() {
+                                if ph > 0 && ((crf_touched[ex >> 6] >> (ex & 63)) & 1) == 0 {
+                                    let comb = gm.combined_e2s_host[ex];
+                                    if comb != i32::MAX && comb != DSV41_LENT_SENTINEL {
+                                        gm.touch_crf(ex, ph);
+                                    }
+                                }
                             }
                         }
 
@@ -16267,11 +16621,14 @@ fn start_prestaged_regime_b(
     hp: &DeepSeekV41HyperParams,
     nt: usize,
     is_decode: bool,
+    psr_cfg: &Dsv41PsrConfig,
 ) -> Result<PrestagedRegimeB, ModelError> {
     let n_exp_u = hp.n_expert.min(512);
     let top_k_u = hp.n_expert_used.max(1);
+    let psr_active = psr_cfg.enabled && is_decode;
     let mut probe_hits = [0u8; 512];
     let mut best_rank = [u8::MAX; 512];
+    let mut protected_cold = [0u64; 8];
     let mut max_rel_w = [0.0f32; 512];
     let mut sum_rel_w = [0.0f32; 512];
     let mut probe_anchor = [0u64; 8];
@@ -16305,6 +16662,9 @@ fn start_prestaged_regime_b(
                 }
                 probe_hits[ex] = probe_hits[ex].saturating_add(1);
                 best_rank[ex] = best_rank[ex].min(col as u8);
+                if psr_active && row < psr_cfg.protect_rows && col < psr_cfg.protect_top_j {
+                    protected_cold[ex >> 6] |= 1u64 << (ex & 63);
+                }
                 let rel_w = wt.max(0.0) * inv_sum;
                 max_rel_w[ex] = max_rel_w[ex].max(rel_w);
                 sum_rel_w[ex] += rel_w;
@@ -16345,7 +16705,17 @@ fn start_prestaged_regime_b(
     //      overlap GPU Attention + Bank B/A + Zen 4 Phase 1a/2a; loosening to 3-way / `0.145`
     //      added `+1.33 MB/visit` false-positive NVMe reads and `+524 ms` wait).
     let nvme_skip_w = if is_decode { dsv41_nvme_tail_skip_w() } else { 0.0 };
-    if cold_moe.tail_cache.is_some() {
+    let allow_p2a = !psr_active
+        || psr_cfg.nvme_budget > 0
+        || (psr_cfg.protect_top_j > 0 && psr_cfg.protect_rows > 0);
+    let max_p2a = if !psr_active {
+        if nt >= 2 { 2 } else { 1 }
+    } else if psr_cfg.nvme_budget > 0 {
+        psr_cfg.nvme_budget.min(if nt >= 2 { 2 } else { 1 })
+    } else {
+        (psr_cfg.protect_rows * psr_cfg.protect_top_j).clamp(1, if nt >= 2 { 2 } else { 1 })
+    };
+    if cold_moe.tail_cache.is_some() && allow_p2a {
         let mut best_cold: Option<(u8, f32, usize, bool, u8)> = None;
         let mut cold_cands = [(0u8, 0.0f32, 0usize, false, 0u8); 64];
         let mut n_cold_cands = 0usize;
@@ -16354,6 +16724,12 @@ fn start_prestaged_regime_b(
             let sc_opt = cold_moe.sidecar.as_ref();
             for &ex in &unique_miss[..n_unique_miss] {
                 if cpu_moe.is_ddr_warm(ex) || tc.peek_slot(il, ex).is_some() {
+                    continue;
+                }
+                if psr_active
+                    && psr_cfg.nvme_budget == 0
+                    && ((protected_cold[ex >> 6] >> (ex & 63)) & 1) == 0
+                {
                     continue;
                 }
                 let mw = max_rel_w[ex];
@@ -16379,7 +16755,7 @@ fn start_prestaged_regime_b(
                 }) {
                     best_cold = Some((key0, sw, ex, high_val, stripe));
                 }
-                if nt >= 2 && n_cold_cands < cold_cands.len() {
+                if max_p2a >= 2 && n_cold_cands < cold_cands.len() {
                     let strong_second =
                         (hits >= 2 && mw >= 0.175) || (rank <= 1 && mw >= 0.20) || mw >= 0.24;
                     if strong_second {
@@ -16393,7 +16769,7 @@ fn start_prestaged_regime_b(
         if let Some((_, _, ex1, hv1, stripe1)) = best_cold {
             let mut picked = [(ex1, hv1); 2];
             let mut n_picked = 1usize;
-            if nt >= 2 && n_cold_cands >= 2 {
+            if max_p2a >= 2 && n_cold_cands >= 2 {
                 let mut best2: Option<(bool, u8, f32, usize, bool)> = None;
                 for &(k0, sw, ex, hv, st) in &cold_cands[..n_cold_cands] {
                     if ex == ex1 {
@@ -16458,8 +16834,14 @@ fn start_prestaged_regime_b(
 
     // P2b: Pre-stream high-confidence promotable or multi-miss DDR5 / GTT `tail_cache` experts
     //      onto `cold_moe.bufs[gslot]` via otherwise-idle PCIe x16 `h2d_stream` during GPU Attention!
+    let psr_pci_cap = if psr_active {
+        psr_cfg.pci_budget
+    } else {
+        REGIME_B_MAX_PCI_EXPS
+    };
     let max_fit = (cold_moe.slot_cap_bytes.saturating_sub(cold_moe.hdr_bytes) / raw_eb.max(1))
-        .min(REGIME_B_MAX_PCI_EXPS);
+        .min(REGIME_B_MAX_PCI_EXPS)
+        .min(psr_pci_cap);
     let mut pci_exps: Vec<(usize, Option<usize>, bool)> = Vec::new();
     let mut pci_ring = 0usize;
 
@@ -18158,6 +18540,8 @@ mod linux_uring_tests {
             exp_to_slot_host: vec![0, 1, 2, 3, -1, -1],
             combined_e2s: DeviceBuffer::empty(),
             combined_e2s_host: vec![0, 1, 2, 3, -1, -1],
+            host_res_bits_dev: DeviceBuffer::empty(),
+            host_res_bits_cached: [0u64; 8],
             slot_to_exp: vec![0, 1, 2, 3],
             // slot 0 frozen (255), slots 1..=3 adaptable
             slot_ref: vec![255, 1, 1, 1],
@@ -18186,5 +18570,59 @@ mod linux_uring_tests {
         gm.advance_crf_clock(); // 22
         let c2 = gm.touch_crf(4, 2); // 1.5 * 2^(-1/128) + 1.25 > 2.7
         assert!(c2 > 2.7 && c2 < 2.8);
+    }
+
+    #[test]
+    fn test_psr_config_parsing_and_tail_cache_res_bits() {
+        let off = Dsv41PsrConfig::from_vars(|_| None);
+        assert!(!off.enabled);
+
+        let bal = Dsv41PsrConfig::from_vars(|k| match k {
+            "AIRIG_DSV41_PSR" => Some("balanced".into()),
+            _ => None,
+        });
+        assert!(bal.enabled);
+        assert!(!bal.use_probe);
+        assert!(bal.lambda_vram >= bal.lambda_host && bal.lambda_host > 0.0);
+        assert_eq!(bal.protect_top_j, 1);
+
+        let turbo = Dsv41PsrConfig::from_vars(|k| match k {
+            "AIRIG_DSV41_PSR" => Some("turbo".into()),
+            _ => None,
+        });
+        assert!(turbo.enabled && !turbo.use_probe);
+        assert_eq!(turbo.protect_top_j, 0);
+        assert!((turbo.lambda_host - 0.55).abs() < 1e-6);
+        assert!((turbo.lambda_vram - 0.72).abs() < 1e-6);
+
+        let ov = Dsv41PsrConfig::from_vars(|k| match k {
+            "AIRIG_DSV41_PSR" => Some("psr".into()),
+            "AIRIG_PSR_HOST_LAMBDA" => Some("0.22".into()),
+            "AIRIG_PSR_VRAM_LAMBDA" => Some("0.34".into()),
+            "AIRIG_PSR_NVME_BUDGET" => Some("2".into()),
+            _ => None,
+        });
+        assert!(ov.enabled && ov.use_probe);
+        assert!((ov.lambda_host - 0.22).abs() < 1e-6);
+        assert!((ov.lambda_vram - 0.34).abs() < 1e-6);
+        assert_eq!(ov.nvme_budget, 2);
+
+        let pool = PinnedPool::new(&[]);
+        let mut tc = Dsv41DecodeTailCache::alloc(2, 384, &[(4096, 0, 0, 4096); 2], 2, &pool);
+        assert_eq!(tc.res_bits[0], [0u64; 8]);
+        let st1 = tc.next_stamp(0);
+        let s0 = tc.alloc_victim(0, st1);
+        tc.commit_slot(0, s0, 70, st1, true);
+        let s1 = tc.alloc_victim(0, st1);
+        tc.commit_slot(0, s1, 200, st1, false);
+        assert_ne!(tc.res_bits[0][70 >> 6] & (1u64 << (70 & 63)), 0);
+        assert_ne!(tc.res_bits[0][200 >> 6] & (1u64 << (200 & 63)), 0);
+
+        let st2 = tc.next_stamp(0);
+        tc.mark_stamp(0, s0, st2);
+        let vic = tc.alloc_victim(0, st2);
+        assert_eq!(vic, s1);
+        assert_eq!(tc.res_bits[0][200 >> 6] & (1u64 << (200 & 63)), 0);
+        assert_ne!(tc.res_bits[0][70 >> 6] & (1u64 << (70 & 63)), 0);
     }
 }
