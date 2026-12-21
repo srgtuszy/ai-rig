@@ -38,7 +38,8 @@ General-purpose local engines still hit a wall on a **32 GB GPU + 64 GB RAM** de
 **`ai-rig` is built specifically to break that wall by treating your GPU, CPU, RAM, and SSDs as one coordinated engine:**
 
 - **Uses your whole machine in parallel** — Your GPU runs the core model and most frequently used experts, your CPU simultaneously computes medium-traffic experts pinned in DDR5 RAM, and dual NVMe SSDs stream rare experts directly without evicting RAM.
-- **Preserves precision where quality lives** — Every always-active layer (attention, shared reasoning blocks, vision, and the hottest experts) stays at crisp 8-bit or 4-bit precision in GPU memory. Only the rarely triggered "long-tail" experts use 2–3 bit compression so they stream quickly.
+- **Flips 748B generation from SSD-bound to GPU-compute bound** — Pretraining load-balancing biases (`exp_probs_b`) normally drag low-weight cold SSD experts into every decode step. A fused 1-block GPU 4-tier cache-aware router (**Deterministic `PSR`**) plus dynamic KV-to-expert VRAM lending cuts cold NVMe traffic by **78%**, lifting live `748B` generation from **`18.4 → 37.7 tokens/s`** (`2.1×`) with **zero loss on 18-task 6-pillar quality (`12/18` teacher parity)** — and up to **`47.1 tokens/s`** (`2.6×`, **`33.6 tokens/s`** inside `<think>` reasoning) in `turbo` mode.
+- **Preserves precision where quality lives** — Every always-active layer (attention, shared reasoning blocks, vision, and the hottest experts) stays at crisp 8-bit or native RDNA 4 FP8-WMMA 4-bit precision in GPU memory. Only the rarely triggered "long-tail" experts use 2–3 bit compression so they stream quickly.
 - **Remembers long contexts across restarts** — Processed conversation history is saved in content-addressed blocks on SSD, so resuming a 16,000+ token coding session takes ~1.5 seconds instead of re-reading the prompt from scratch.
 - **Branches parallel coding agents in under a millisecond** — Multiple agents working on the same codebase share prompt memory (Copy-on-Write) and fork in **0.3–0.65 ms**.
 - **Reads images, PDFs, and Office files natively** — Understands screenshots, diagrams, PDFs, Word, PowerPoint, and Excel documents with **zero permanent GPU memory overhead** when you return to text chat.
@@ -48,7 +49,7 @@ On top sits `airig-serve`, a drop-in local HTTP/SSE server (`127.0.0.1:8091`) co
 | At a Glance *(1× 32 GB AMD GPU + 8-Core Ryzen CPU + 64 GB RAM)* | Measured Result |
 | :--- | :--- |
 | **Fastest daily coding (`35B` MoE, 100% in GPU)** | **`140.6 tokens/s`** solo &bull; **`220.6 tokens/s`** across 4 parallel agents |
-| **Largest frontier model (`748B` MoE, zero pruned experts)** | **`18.1 – 34.0 tokens/s`** exact (**`30.6 – 47.1 tokens/s`** opt-in `PSR`) &bull; **`485 tokens/s`** cold `20.7K` prompt reading |
+| **Largest frontier model (`748B` MoE, zero pruned experts)** | **`37.7 tokens/s`** (`12/18` lossless parity) &bull; **`47.1 tokens/s`** (`turbo`, `33.6` `<think>`) &bull; **`485 tokens/s`** cold `20.7K` prefill |
 | **Maximum context window** | **`256,000` tokens** in GPU memory *(up to **`1,000,000` tokens** spilling to RAM)* |
 | **Cloning a live session for a sub-agent** | **`0.26 – 0.65 ms`** *(shared Copy-on-Write memory)* |
 | **Built-in image & document support** | **PNG, JPEG, WebP, SVG, PDF, DOCX, PPTX, XLSX, EPUB** |
@@ -68,7 +69,17 @@ Every number below was measured on **a single desktop workstation**:
 | :--- | :--- | :--- | :--- | :--- |
 | **Qwen4-35B-A3B** | `35B` (`3B` active) | **`2,496 tok/s`** | **`140.6 tok/s`** solo (`220.6 tok/s` 4-agent swarm) | Instant daily coding & parallel agent swarms |
 | **Qwen3.8-Flash-Next** | `~80B+` sparse MoE | **`1,475 tok/s`** | **`72.6 tok/s`** solo (`114.0 tok/s` swarm) | Mid-size MoE exceeding 32 GB VRAM |
-| **DeepSeek-V4.1-Flash** *(hardware-tuned)* | **`748B`** (`552B` MoE + `196B` memory) | **`485 tok/s`** cold `20.7K` (`10,642 eff tok/s` cached) | **`18.1 tok/s`** exact / **`27.0 – 32.7 tok/s`** `PSR` 18-task avg (up to **`47.1 tok/s`**) | Frontier reasoning, tool use, vision & 256K–1M context |
+| **DeepSeek-V4.1-Flash** *(hardware-tuned + PSR)* | **`748B`** (`552B` MoE + `196B` memory) | **`485 tok/s`** cold `20.7K` (`10,642 eff tok/s` cached) | **`37.7 tok/s`** solo (`12/18` parity) &bull; **`47.1 tok/s`** `turbo` (**`29.9 – 33.6 tok/s`** `<think>` Rust) | Frontier reasoning, tool use, vision & 256K–1M context |
+
+#### Breaking the Single-GPU `748B` NVMe/RAM Wall (`DeepSeek-V4.1-Flash-1214`, All `15,360` Experts Intact)
+
+Even workstations with **503 GiB of 8-channel server RAM and 24 CPU cores** top out around **`~19 tok/s`** single-stream on DeepSeek-V4.1 under exact routing. On a **32 GB R9700 + 64 GB DDR5 + Dual NVMe** desktop, combining `H-AREX V1`, `DSpark-36E-V2`, dynamic `>64K` KV→VRAM lending (`1,790` GPU experts), and **Deterministic 4-Tier Prefetch-Steered Routing (`PSR`, [arXiv:2610.34721](https://arxiv.org/abs/2610.34721))** eliminates 78% of cold SSD traffic and makes the 748B model **GPU-compute bound**:
+
+| Operating Mode (`1× R9700 32 GB + 64 GB DDR5`) | Live `:8091` `bench` (`256`-tok Cold → Warm) | Live `:8091` `<think>` Rust (`256`-tok Cold → Warm) | 18-Task 6-Pillar Avg Speed | 18-Task 6-Pillar Quality *(`0` LLM-as-Judge)* |
+| :--- | :---: | :---: | :---: | :---: |
+| **Strict `0`-ULP Exact (`AIRIG_DSV41_PSR=off`)** | `16.5 → 18.4 tok/s` *(`34.0` Oracle)* | `12.5 → 16.5 tok/s` | `18.1 tok/s` (`1.28×`) | **`12 / 18` (`67%`)** *(matches `277.5 GiB` teacher)* |
+| **`AIRIG_DSV41_PSR=balanced`** *(recommended)* | **`30.6 → 37.7 tok/s` (`2.1×`)** | **`25.9 → 29.9 tok/s` (`2.1×`)** | **`27.0 tok/s` (`1.92×`)** | **`12 / 18` (`67%`) — Full 6-pillar teacher parity** |
+| **`AIRIG_DSV41_PSR=turbo`** *(max speed, `J=0`)* | **`41.5 → 47.1 tok/s` (`2.6×`)** | **`31.4 → 33.6 tok/s` (`2.5×`)** | **`32.7 tok/s` (`2.32×`)** | **`11 / 18` (`61%`)** *(5 of 6 pillars identical)* |
 
 <details>
 <summary><b>Detailed benchmark breakdown (memory splits, quality parity & configurations)</b></summary>
@@ -111,33 +122,41 @@ Comparing three local configurations of the same 748B model:
   <img src="docs/assets/memory-hierarchy.png" alt="How ai-rig splits a 748B model across 32 GB GPU VRAM, 64 GB DDR5 RAM, and Dual NVMe SSDs" width="100%">
 </div>
 
-Rather than wrapping an existing C++ library, `ai-rig` combines five systems techniques tailored to single-workstation hardware:
+Rather than wrapping an existing C++ library, `ai-rig` combines six systems techniques tailored to single-workstation hardware:
 
-### 1. Mixed Precision Inside Every Layer (Hot in 4-Bit/8-Bit, Tail in 2–3 Bit)
+### 1. Mixed Precision Inside Every Layer + Dynamic KV→Expert VRAM Lending
 Standard quantized files pick a single bit-width for an entire layer. On a 748B model, keeping all 15,360 experts at 4-bit makes cold SSD reads too heavy (~7 tokens/s), while shrinking everything to 2-bit hurts reasoning and coding accuracy.
 
 `ai-rig` sorts experts inside each layer from most-used to least-used:
 - **Always-on layers** (attention, norms, routers, and shared experts) stay at **8-bit / 32-bit** in GPU memory.
-- **The most popular experts** are pinned in GPU memory at native **4-bit (`MXFP4`)**, alongside a dynamic GPU frequency/recency cache of fast experts.
-- **Rarely used tail experts** use compact **2–3 bit** formats so thousands fit in DDR5 RAM and the coldest tail streams briskly from SSD.
-- **Optional hardware-aware weight tuning** (`airig-ctl forge` + `scripts/colab/`) trains tiny routing adjustments and rank-64 LoRA heals on a cloud GPU so the model prefers experts already living in VRAM/RAM — boosting real-world speed by **+28%** without losing benchmark accuracy.
+- **The most popular experts** are pinned in GPU memory at native **4-bit (`MXFP4`)** — unpacked in 3 instructions (`v_perm_b32`) straight into hardware **RDNA 4 FP8 E4M3 WMMA** matrix cores — alongside a dynamic GPU frequency/recency cache (`ClassLRU`) that automatically **borrows unused `>64K` KV cache VRAM** (`+29` extra GPU experts, reclaimed in `< 0.2 ms` whenever a conversation grows past `64K`).
+- **Rarely used tail experts** use compact **2–3 bit** formats so `3,780` warm experts fit in DDR5 RAM (`+ 1,440` zero-copy GTT slots) and the coldest tail streams briskly from SSD.
+- **Optional hardware-aware weight tuning** (`airig-ctl forge` + `scripts/colab/`) trains tiny routing adjustments and rank-64 LoRA heals on a cloud GPU so the model concentrates mass onto VRAM/RAM experts without losing teacher accuracy (`2.537` PPL).
 
-### 2. GPU, CPU, and Dual SSDs Computing Together
+### 2. Deterministic 4-Tier Cache-Aware Routing (`PSR`) — Flipping `748B` from SSD-Bound to GPU-Bound
+During pretraining on thousands of datacenter GPUs, DeepSeek adds an auxiliary-loss-free load-balancing bias (`exp_probs_b`) that deliberately nudges under-used tail experts into top-8 slots with tiny weights (`4–7%`) so no expert starves. On a single desktop GPU, those low-weight tail picks trigger ~73 synchronous SSD reads per step (`40.7 GB` per 256 tokens), even though the top `174 / 384` GPU + DDR5 + GTT experts per layer already hold **over 91% of real routing mass**.
+
+`ai-rig` solves this inside a single fused 8-warp GPU router kernel (`moe_topk_sqrtsoftplus_psr_buckets_pack_f32`, building on [arXiv:2610.34721](https://arxiv.org/abs/2610.34721)):
+- **4-tier logical residency in 1 VGPR**: Ranks `VRAM` > `in-flight PCIe` > `DDR5 / GTT` > `Cold NVMe` using scale-invariant $\Delta_t = p_{\max} - \bar{p}$ bonuses and a cold-tail activation floor *before* top-8 selection, while leaving prompt prefill `0`-ULP exact.
+- **Top-`J` anchor rescue + exact weight renormalization**: In `balanced` mode (`J = 1`), leading tokens always keep their exact `#1` specialist expert even if it sits on SSD, while all 8 selected experts are renormalized from unmodified `sqrt(softplus(logit))` activations so layer output norms never drift.
+- **Result**: Cold NVMe reads drop by **78%** (`40.7 → 9.05 GB` cold, `< 2 GB` warm), flipping the critical hardware path from `nvme_io` to **`gpu_compute` (`74.4%` GPU utilization)** and doubling speed to **`30.6–37.7 tok/s`** at **full `12/18` 6-pillar parity** (or **`41.5–47.1 tok/s`** in `J = 0` `turbo` mode).
+
+### 3. GPU, CPU, and Dual SSDs Computing Together
 During each step of generation, nobody waits idle:
 - The **AMD RDNA 4 GPU** runs attention, shared layers, and all GPU-resident experts using custom Wave32 matrix kernels.
 - **7 pinned Zen 4 CPU cores** simultaneously compute warm RAM experts (both gate/up and down projections overlapped behind background SSD reads) using hand-tuned AVX-512 vector instructions, while a makespan-balanced PCIe DMA stream offloads cached tail experts and promotes hot misses into GPU memory.
-- **Linux `io_uring` (`O_DIRECT` with pre-registered files and pinned buffers)** stripes any cold-expert reads across two NVMe SSDs directly into pre-registered GPU-accessible memory buffers without interrupting CPU math or touching the Linux page cache (`0 KB` swap used).
+- **Linux `io_uring` (`O_DIRECT` with pre-registered files and pinned buffers)** stripes any remaining cold-expert reads across two NVMe SSDs directly into pre-registered GPU-accessible memory buffers without interrupting CPU math or touching the Linux page cache (`0 KB` swap used).
 
-### 3. Draft-and-Verify Speculative Decoding
-Reading massive model weights one word at a time wastes memory bandwidth. `ai-rig` keeps a compact companion "drafter" model (`MTP` / `DSpark`) 100% inside GPU memory to guess the next 4–5 tokens in milliseconds, then verifies all of them in a single pass of the main model:
-- **Mathematically lossless**: Rejected guesses are rolled back cleanly, producing the exact same quality as one-by-one decoding at **2–3× the speed**.
-- **SSD-aware pruning**: If a drafted tail token has low confidence, `ai-rig` drops it *before* verification so uncertain guesses don't trigger unnecessary SSD reads.
+### 4. Lossless Draft-and-Verify Speculative Decoding (Greedy & Sampled)
+Reading massive model weights one word at a time wastes memory bandwidth. `ai-rig` keeps a compact companion "drafter" model (`MTP` / `DSpark-36E-V2`) 100% inside GPU memory to guess the next 4–7 tokens in milliseconds, then verifies all of them in a single pass of the main model:
+- **Mathematically lossless at every temperature**: Uses exact greedy rollback at `temperature = 0` and **Exact Coupled Block / Traversal Verification** ([arXiv:2505.12398](https://arxiv.org/abs/2505.12398)) at `temperature > 0`, matching single-token sampling distributions while running **2–3× faster**.
+- **SSD-aware pruning (`OASD-5`)**: Low-confidence tail guesses are pruned on-GPU *before* verification so uncertain drafts never trigger wasted SSD or RAM reads.
 
-### 4. Persistent SSD Context Cache & Instant Agent Forking
-- **Persistent prompt cache**: Conversation prefixes and large tool definitions are saved to SSD in content-hashed 128-token blocks. Even after a reboot, resuming a huge coding thread skips re-computing prior tokens.
+### 5. Persistent SSD Context Cache & Instant Agent Forking
+- **Persistent prompt cache**: Conversation prefixes and large tool definitions are saved to SSD in content-hashed 128-token blocks. Even after a reboot, resuming a huge coding thread skips re-computing prior tokens (`1.55 s` for `16.5K` tokens).
 - **Copy-on-Write sessions**: When a coding agent spawns parallel sub-agents to inspect files or review code, `ai-rig` shares the parent's GPU context pages instead of copying them — forking a session in **under 0.7 milliseconds**.
 
-### 5. Zero-Memory-Tax Vision & Pure-Rust Document Parsing
+### 6. Zero-Memory-Tax Vision & Pure-Rust Document Parsing
 Images (`PNG`, `JPEG`, `WebP`, `GIF`, `TIFF`, `SVG`), PDFs (both digital text and rendered pages), and Office files (`.docx`, `.pptx`, `.xlsx`, `.odt`, `.epub`) are parsed in 100% safe/pure Rust without external C++ dependencies like Poppler or MuPDF. Vision encoder weights stream through temporary scratch buffers before generation starts, occupying **0 bytes of permanent GPU memory**.
 
 ```mermaid
@@ -160,7 +179,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`qwen4exp`** | `Qwen4-35B-A3B` (`Q5_K_XL`) | `40.2 GiB` | `229K` | Images, PDF, Office | Fastest coding & 4-agent swarms (`140–221 tok/s`) |
 | **`qwen4exp`** | `Qwen3.8-Flash-Next` (`IQ3_S`) | `78.1 GiB` | `131K` | Images, PDF, Office | Fast large MoE larger than 32 GB VRAM (`72.6 tok/s`) |
-| **`deepseek41`** | `DeepSeek-V4.1-Flash-1214` (`748B`) | `142–278 GiB` + Engram | `256K` / `1M` | Images, PDF, Office | Frontier reasoning, tool calling & massive context (`18–34 tok/s`) |
+| **`deepseek41`** | `DeepSeek-V4.1-Flash-1214` (`748B`) | `142–278 GiB` + Engram | `256K` / `1M` | Images, PDF, Office | Frontier reasoning, tool calling & massive context (**`30.6–47.1 tok/s`** `PSR`; `18.4–34.0` `0`-ULP) |
 | **`glm5-next`** | `GLM-5.3-Flash` (`IQ2` repacked) | `89.1 GiB` | `131K` | PDF & Office text | Sparse MLA + Delta Attention architecture |
 
 ### Who Should *(and Shouldn't)* Use `ai-rig`
@@ -202,7 +221,9 @@ sudo ./sys/install-root.sh   # Install persistent kernel/GPU tuning & systemd se
 
 ### 4. Start the Server & Chat
 ```bash
-./target/release/airig-serve --config config/nodes.toml
+# Recommended for DeepSeek-V4.1 748B: 30.6-37.7 tok/s at full 12/18 quality parity
+# (use AIRIG_DSV41_PSR=turbo for 41.5-47.1 tok/s, or omit for strict 0-ULP exact routing)
+AIRIG_DSV41_PSR=balanced ./target/release/airig-serve --config config/nodes.toml
 ```
 
 In a second terminal, use the built-in CLI (`airig-ctl`) or any OpenAI-compatible client:
