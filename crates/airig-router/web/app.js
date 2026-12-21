@@ -8,7 +8,7 @@ const DEFAULT_SYSTEM_PROMPT =
 
 const DEFAULT_SETTINGS = {
   temperature: 0.6,
-  max_tokens: 2048,
+  max_tokens: 4096,
   top_p: 0.95,
   top_k: 20,
   min_p: 0.0,
@@ -30,7 +30,7 @@ const DEFAULT_SETTINGS = {
 const PRESETS = {
   balanced: {
     temperature: 0.6,
-    max_tokens: 2048,
+    max_tokens: 4096,
     top_p: 0.95,
     top_k: 20,
     min_p: 0.0,
@@ -84,6 +84,7 @@ const PRESETS = {
 
 const SYSTEM_TEMPLATES = {
   default: DEFAULT_SYSTEM_PROMPT,
+  ste100: 'Write in ASD-STE100 Simplified Technical English: use active voice, simple tense, short sentences (<=20-25 words), one meaning per word, explicit subjects and verbs, and lists for 3+ items. Always respond in the same language as the user\'s message (default: English).',
   rust: 'You are a senior Rust and GPU systems engineer. Give precise, idiomatic, warning-free solutions grounded in hardware mechanics and memory safety. Always respond in the same language as the user\'s message.',
   analyst: 'You are a meticulous document and visual analyst. Extract facts accurately, summarize structured tables clearly, and call out any ambiguities. Always respond in the same language as the user\'s message.',
   concise: 'Be direct, concise, and technical. Avoid filler and focus on actionable answers. Always respond in the same language as the user\'s message.',
@@ -1588,6 +1589,8 @@ async function runAssistantTurn(conv) {
   const maxRounds = Math.max(1, Math.min(16, Number(state.toolsSettings?.max_tool_rounds) || 6));
   const liveMessages = [...basePayload.messages];
   const registeredToolNames = new Set((state.tools || []).map((t) => t.name));
+  const seenToolCalls = new Set();
+  let blockedDupRounds = 0;
 
   try {
     for (let round = 0; round < maxRounds; round += 1) {
@@ -1724,6 +1727,7 @@ async function runAssistantTurn(conv) {
         },
       }));
 
+      let roundBlockedAll = normalizedCalls.length > 0;
       for (const tc of normalizedCalls) {
         let parsedArgs = {};
         try {
@@ -1731,6 +1735,15 @@ async function runAssistantTurn(conv) {
         } catch {
           parsedArgs = { raw: tc.function.arguments };
         }
+        const canonicalArgs = JSON.stringify(
+          Object.keys(parsedArgs && typeof parsedArgs === 'object' ? parsedArgs : {})
+            .sort()
+            .reduce((acc, k) => {
+              acc[k] = parsedArgs[k];
+              return acc;
+            }, {}),
+        );
+        const callSig = `${tc.function.name}:${canonicalArgs}`;
         const step = {
           id: tc.id,
           name: tc.function.name,
@@ -1745,7 +1758,13 @@ async function runAssistantTurn(conv) {
         scheduleUpdate();
 
         let execOut = '';
-        if (registeredToolNames.has(tc.function.name)) {
+        if (seenToolCalls.has(callSig)) {
+          step.status = 'error';
+          step.output = `[AI-RIG WEB LOOP GUARD] Blocked duplicate '${tc.function.name}' call with identical arguments. Synthesize existing tool output instead of retrying.`;
+          execOut = step.output;
+        } else if (registeredToolNames.has(tc.function.name)) {
+          seenToolCalls.add(callSig);
+          roundBlockedAll = false;
           const tRes = await fetch('/v1/tools/execute', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1762,6 +1781,7 @@ async function runAssistantTurn(conv) {
           step.truncated = Boolean(tData.truncated);
           execOut = step.output;
         } else {
+          roundBlockedAll = false;
           step.status = 'error';
           step.output = `Tool '${tc.function.name}' is not registered on the server.`;
           execOut = step.output;
@@ -1772,6 +1792,12 @@ async function runAssistantTurn(conv) {
           name: tc.function.name,
           content: execOut,
         });
+      }
+
+      if (roundBlockedAll) {
+        blockedDupRounds += 1;
+      } else {
+        blockedDupRounds = 0;
       }
 
       asstMsg.tool_rounds.push({
@@ -1791,6 +1817,9 @@ async function runAssistantTurn(conv) {
           name: r.name,
           content: r.content,
         });
+      }
+      if (blockedDupRounds >= 2) {
+        break;
       }
       // Clear intermediate content so the final answer renders cleanly beneath tool cards
       asstMsg.content = '';

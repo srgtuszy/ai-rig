@@ -132,18 +132,23 @@ export default function (pi: ExtensionAPI) {
 		lastTotalPromptTokens: 0,
 	};
 
-	// 0. Hot-refresh `models.json` on `/reload` & startup so contextWindow, samplingParams,
-	//    and compat flags take effect without requiring a full TUI exit.
+	// 0. Hot-refresh `models.json` on `/reload` so contextWindow, samplingParams,
+	//    and compat flags take effect without requiring a full TUI exit, while preserving
+	//    the active thinking level (never clobbering `--thinking <level>` on startup).
 	if (!isSubagent) {
 		pi.on("session_start", async (event, ctx) => {
 			loopGuard.reset();
-			if (event.reason !== "reload" && event.reason !== "startup") return;
+			if (event.reason !== "reload") return;
 			try {
+				const prevThinking = pi.getThinkingLevel();
 				await ctx.modelRegistry.refresh();
 				if (ctx.model) {
 					const fresh = ctx.modelRegistry.find(ctx.model.provider, ctx.model.id);
 					if (fresh) {
 						await pi.setModel(fresh).catch(() => false);
+						if (pi.getThinkingLevel() !== prevThinking) {
+							pi.setThinkingLevel(prevThinking);
+						}
 					}
 				}
 			} catch {

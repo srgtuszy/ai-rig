@@ -8,7 +8,7 @@ use airig_router::glm_chat::{
 };
 use airig_router::qwen_chat::{
     ParsedDelta, QwenStreamParser, canonical_assistant_output_digest, canonical_message_digest,
-    detect_content_loop, detect_thinking_loop, extract_qwen_options,
+    detect_content_loop, detect_content_loop_with_exempt, detect_thinking_loop, extract_qwen_options,
     extract_qwen_options_for_model, format_qwen4_fork_delta, format_qwen4_prompt,
     format_qwen4_tail_messages, format_qwen38_prompt, is_rich_openai_request,
 };
@@ -634,17 +634,31 @@ fn test_online_thinking_and_content_loop_detectors() {
     }
     assert_eq!(detect_content_loop(&post_think), Some(44));
 
-    // 6. Post-think non-adjacent 20-token section shingle loop (3 occurrences OK, 4th triggers)
-    let shingle20: Vec<u32> = (900..920).collect();
+    // 6. Post-think non-adjacent 32-token prose shingle loop (3 occurrences OK, 4th triggers)
+    let shingle32: Vec<u32> = (900..932).collect();
     let mut section_loop: Vec<u32> = Vec::new();
     for step in 0..3 {
-        section_loop.extend((1000 + step * 30..1025 + step * 30).map(|x| x as u32));
-        section_loop.extend_from_slice(&shingle20);
+        section_loop.extend((1000 + step * 40..1035 + step * 40).map(|x| x as u32));
+        section_loop.extend_from_slice(&shingle32);
     }
     assert_eq!(detect_content_loop(&section_loop), None);
-    section_loop.extend(1200..1225);
-    section_loop.extend_from_slice(&shingle20);
-    assert_eq!(detect_content_loop(&section_loop), Some(20));
+    section_loop.extend(1300..1335);
+    section_loop.extend_from_slice(&shingle32);
+    assert_eq!(detect_content_loop(&section_loop), Some(32));
+
+    // 7. Parallel tool-call boilerplate containing a tool marker token (e.g. `｜DSML｜`)
+    //    must NEVER false-positive on 4+ parallel `read` calls with distinct offsets.
+    const DSML_TOK: u32 = 9999;
+    let mut parallel_tools: Vec<u32> = Vec::new();
+    let tool_boilerplate: Vec<u32> = std::iter::once(DSML_TOK).chain(2000..2031).collect();
+    for step in 0..5u32 {
+        parallel_tools.extend_from_slice(&tool_boilerplate);
+        parallel_tools.push(3000 + step); // distinct offset argument per call
+    }
+    assert_eq!(
+        detect_content_loop_with_exempt(&parallel_tools, &[DSML_TOK]),
+        None
+    );
 }
 
 #[test]
