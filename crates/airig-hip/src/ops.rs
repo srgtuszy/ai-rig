@@ -275,6 +275,7 @@ pub struct HipKernels {
     pub vision_unfold_pad_f32: HipFunction,
     pub vision_dsv41_frame_tokens_f32: HipFunction,
     pub qkv_prep_mrope3d_kv_fp8_f32: HipFunction,
+    pub moe_topk_sqrtsoftplus_bias_vl_f32: HipFunction,
 }
 
 impl HipKernels {
@@ -538,6 +539,7 @@ impl HipKernels {
             vision_unfold_pad_f32: ctx.function("vision_unfold_pad_f32")?,
             vision_dsv41_frame_tokens_f32: ctx.function("vision_dsv41_frame_tokens_f32")?,
             qkv_prep_mrope3d_kv_fp8_f32: ctx.function("qkv_prep_mrope3d_kv_fp8_f32")?,
+            moe_topk_sqrtsoftplus_bias_vl_f32: ctx.function("moe_topk_sqrtsoftplus_bias_vl_f32")?,
             ctx,
         })
     }
@@ -6125,6 +6127,50 @@ impl HipKernels {
         unsafe {
             self.vision_dsv41_frame_tokens_f32
                 .launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_sqrtsoftplus_bias_vl(
+        &self,
+        stream: &HipStream,
+        logits: *const f32,
+        bias_tx: *const f32,
+        bias_vl: *const f32,
+        token_ids: *const i32,
+        vl_token_id: i32,
+        top_idx: *mut i32,
+        top_wts: *mut f32,
+        nt: i32,
+        n_experts: i32,
+        top_k: i32,
+        norm_weights: bool,
+        routed_scale: f32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 {
+            return Ok(());
+        }
+        assert!(
+            (1..=512).contains(&n_experts) && (1..=16).contains(&top_k) && top_k <= n_experts,
+            "moe_topk_sqrtsoftplus_bias_vl expects 1 <= top_k <= 16 and 1 <= n_experts <= 512, got k={top_k}, e={n_experts}"
+        );
+        let norm_i: i32 = if norm_weights { 1 } else { 0 };
+        let mut args: [*mut c_void; 11] = [
+            &logits as *const _ as *mut c_void,
+            &bias_tx as *const _ as *mut c_void,
+            &bias_vl as *const _ as *mut c_void,
+            &token_ids as *const _ as *mut c_void,
+            &vl_token_id as *const _ as *mut c_void,
+            &top_idx as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &n_experts as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+            &norm_i as *const _ as *mut c_void,
+            &routed_scale as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_topk_sqrtsoftplus_bias_vl_f32
+                .launch((nt as u32, 1, 1), (32, 1, 1), 0, stream, &mut args)
         }
     }
 

@@ -23,7 +23,7 @@ Status legend:
 - [x] DeepSeek-V4.1 `FP8 E4M3` compressed MLA + Lightning Indexer kernels, `BF16` UVA casts, `nt > 256` SWA ring guard, deterministic 512-element bitonic Radix top-k, zero-SDMA `dsv41_hc_apply_pre_dual`, and 1-block 8-warp fused `moe_topk_sqrtsoftplus_buckets_pack_f32` (`6,212 B` LDS)
 - [x] Gated DeltaNet (`GDN`), Kimi Delta Attention (`KDA`), Sinkhorn-20 mHC, QSA sparse attention, and GQA-8/12 Split-KV FP8 Flash-Decoding (`__builtin_amdgcn_cvt_f32_fp8`)
 - [x] 2-stage GPU `topk_logits` (`< 1 KB` D2H) & compact-vocab speculative argmax
-- [x] Isolated RDNA4 vision & 3D M-RoPE kernels (`gfx1201_vision.hiph`: `vision_patch_linear_f32`, `vision_full_attn_wmma_gfx12` `5,888 B` LDS / `0` spill, `vision_qkv_split_rope2d_f32`, `vision_unfold_pad_f32`, `vision_dsv41_frame_tokens_f32`, `qkv_prep_mrope3d_kv_fp8_f32` — `0.0%` baseline drift across all 227 LLM kernels)
+- [x] Isolated RDNA4 vision, 3D M-RoPE & VL routing kernels (`gfx1201_vision.hiph`: `vision_patch_linear_f32`, `vision_full_attn_wmma_gfx12` `5,888 B` LDS / `0` spill, `vision_qkv_split_rope2d_f32`, `vision_unfold_pad_f32`, `vision_dsv41_frame_tokens_f32`, `qkv_prep_mrope3d_kv_fp8_f32`, `moe_topk_sqrtsoftplus_bias_vl_f32` `0 B` LDS / `0` spill — `0.0%` baseline drift across all 237 LLM kernels)
 - [ ] Hand-scheduled RDNA4 ISA (`s_waitcnt` / `ds_load_b128`) for VRAM-bound `Qwen4-35B-A3B` prefill
 - [ ] Full HIP Graph capture of decode verify windows
 
