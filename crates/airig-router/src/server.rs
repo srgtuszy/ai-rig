@@ -47,6 +47,7 @@ const SYSCACHE_PREFIX: &str = "__syscache_";
 const MAX_SYSCACHE_SLOTS: usize = 2;
 const DEFAULT_DISK_CACHE_MB: u64 = 16 * 1024;
 const HEADER_CAP_BYTES: usize = 256 * 1024;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_MAX_HTTP_BODY_MB: usize = 128;
 const MEDIA_INGEST_CONCURRENCY: usize = 2;
 
@@ -3280,8 +3281,36 @@ pub async fn start_background(
 
 enum HttpReadResult {
     Request((String, String, HashMap<String, String>, Vec<u8>)),
+    BadRequest(&'static str),
     PayloadTooLarge(usize),
     Eof,
+}
+
+/// Fast-reject non-HTTP/TLS prefixes (such as a browser HTTPS-First TLS `ClientHello`
+/// starting with `0x16 0x03`) before waiting indefinitely for `\r\n\r\n`.
+pub fn classify_http_request_prefix(buf: &[u8]) -> Option<&'static str> {
+    if buf.is_empty() {
+        return None;
+    }
+    if buf[0] == 0x16 || (buf.len() >= 3 && buf[0] == 0x80 && buf[2] == 0x01) {
+        return Some(
+            "Plain HTTP server received an HTTPS/TLS handshake; use http:// or terminate TLS via a local proxy (e.g. tailscale serve).",
+        );
+    }
+    if !buf[0].is_ascii_uppercase() {
+        return Some("Malformed HTTP request line (expected plain HTTP/1.x).");
+    }
+    let req_line_end = buf
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(buf.len());
+    if buf[..req_line_end]
+        .iter()
+        .any(|&b| b < 0x20 || b == 0x7f)
+    {
+        return Some("Malformed HTTP request line (invalid control bytes).");
+    }
+    None
 }
 
 fn max_http_body_bytes() -> usize {
@@ -3297,21 +3326,33 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<HttpReadRe
     let max_body = max_http_body_bytes();
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = vec![0u8; 64 * 1024];
-    let header_end;
-    loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(HttpReadResult::Eof);
+    let header_end = match tokio::time::timeout(HEADER_READ_TIMEOUT, async {
+        loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok::<Result<usize, HttpReadResult>, std::io::Error>(Err(
+                    HttpReadResult::Eof,
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Ok(pos + 4));
+            }
+            if let Some(reason) = classify_http_request_prefix(&buf) {
+                return Ok(Err(HttpReadResult::BadRequest(reason)));
+            }
+            if buf.len() > HEADER_CAP_BYTES {
+                return Ok(Err(HttpReadResult::Eof));
+            }
         }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos + 4;
-            break;
-        }
-        if buf.len() > HEADER_CAP_BYTES {
-            return Ok(HttpReadResult::Eof);
-        }
-    }
+    })
+    .await
+    {
+        Ok(Ok(Ok(end))) => end,
+        Ok(Ok(Err(early))) => return Ok(early),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Ok(HttpReadResult::Eof),
+    };
 
     let head_str = String::from_utf8_lossy(&buf[..header_end]);
     let mut lines = head_str.lines();
@@ -3450,6 +3491,15 @@ fn parse_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io::Result<()> {
     let (method, path, headers, body) = match read_http_request(&mut stream).await? {
         HttpReadResult::Request(r) => r,
+        HttpReadResult::BadRequest(reason) => {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                reason.as_bytes(),
+            )
+            .await;
+        }
         HttpReadResult::PayloadTooLarge(max_b) => {
             let msg = json!({
                 "error": format!(
