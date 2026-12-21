@@ -3,8 +3,9 @@
 Pi extension package wiring local **Pi** (`v1.7.0+`) directly to **AI-Rig** (`http://127.0.0.1:8091/v1`).
 
 ## Features
-- **Automatic Harness Guidance (`before_agent_start`)**: Teaches Pi's parent session when and how to use `subagent` (`parallel` read-only bursts across AI-Rig's 4 GPU slots, `chain` sequential `worker -> reviewer` pipelines, and `single` isolated delegates) without mutating the prefix across turns.
-- **Telemetry-Driven `subagent` Tool (`scout`, `analyst`, `reviewer`, `worker`)**:
+- **Static Skill & ASD-STE100 Guidelines (`before_agent_start`)**: Appends turn-invariant `promptGuidelines` (zero KV prefix invalidation) directing Pi to check `<available_skills>` on turn 1, write prose in ASD-STE100 Simplified Technical English, and keep `<think>` concise.
+- **Deterministic Tool-Loop Guard (`loop_guard.ts`)**: Collapses `/tmp` heredoc script rewrites, strips volatile URL query/frame IDs from output hashes, enforces a `30`-turn default parent burst limit (`PI_AIRIG_MAX_BURST_TURNS`) with clean `boostLevel = 0` summary halt, bounds anti-loop sampling nudges (`frequency_penalty <= 0.08`), and emits a one-shot stagnation notice after 18 read/probe calls with zero workspace edits.
+- **Telemetry-Driven `subagent` Tool (`scout`, `analyst`, `reviewer`, `worker`, `researcher`, `runner`, `mcp-analyst`)**:
   - Polls AI-Rig `GET /v1/status` (`active_decode_slots`, `kv_pages_used/total`, `free_vram_mb`) + `/proc/meminfo` and clamps concurrency automatically.
   - Assigns each child a dedicated `PI_AIRIG_SESSION_ID` so multi-turn subagent tool loops reuse KV+GDN cache, then calls `POST /v1/swarm/release` immediately when the child exits so zero KV pages or recurrent slots leak.
   - Spawns children with `nice -n 10`, `--no-mcp`, and `PI_AIRIG_SUBAGENT=1` (preventing nested fork bombs).

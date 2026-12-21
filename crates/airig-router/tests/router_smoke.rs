@@ -633,6 +633,18 @@ fn test_online_thinking_and_content_loop_detectors() {
         post_think.extend_from_slice(&block22);
     }
     assert_eq!(detect_content_loop(&post_think), Some(44));
+
+    // 6. Post-think non-adjacent 20-token section shingle loop (3 occurrences OK, 4th triggers)
+    let shingle20: Vec<u32> = (900..920).collect();
+    let mut section_loop: Vec<u32> = Vec::new();
+    for step in 0..3 {
+        section_loop.extend((1000 + step * 30..1025 + step * 30).map(|x| x as u32));
+        section_loop.extend_from_slice(&shingle20);
+    }
+    assert_eq!(detect_content_loop(&section_loop), None);
+    section_loop.extend(1200..1225);
+    section_loop.extend_from_slice(&shingle20);
+    assert_eq!(detect_content_loop(&section_loop), Some(20));
 }
 
 #[test]

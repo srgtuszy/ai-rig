@@ -18,7 +18,9 @@ import {
 	resolveLiveContextTrashPolicy,
 } from "../src/context_trash.ts";
 import {
+	DEFAULT_MAX_BURST_TURNS,
 	ToolLoopGuard,
+	applyAntiLoopSamplingBoost,
 	normalizeBashCoreCommand,
 	normalizeBashShapeCommand,
 	normalizeToolOutputForHash,
@@ -345,17 +347,73 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 			guard.recordToolResult({ toolCallId: `b${e}`, toolName: "bash", rawText: `fail test_${e} ${"a".repeat(30)}` });
 		}
 
-		// Turn burst checkpoint@25 & halt@60 + armBurstHalt
+		// Turn burst checkpoint@25 & halt@60 + armBurstHalt resets boostLevel to 0 for clean summary
 		const burstGuard = new ToolLoopGuard();
+		assert.equal(burstGuard.recordTurnEnd().maxBurstTurns, DEFAULT_MAX_BURST_TURNS);
+		burstGuard.onNewAgentRun();
 		for (let t = 1; t <= 60; t++) {
 			const st = burstGuard.recordTurnEnd(25, 60);
 			assert.equal(st.shouldCheckpoint, t === 25 || t === 50);
 			assert.equal(st.shouldHalt, t === 60);
 		}
 		burstGuard.armBurstHalt();
+		assert.equal(burstGuard.getBoostLevel(), 0);
 		const afterHalt = burstGuard.inspectToolCall({ toolCallId: "z1", toolName: "bash", input: { command: "ls" } });
 		assert.equal(afterHalt.block, true);
 		assert.equal(afterHalt.terminate, true);
+	});
+
+	it("collapses /tmp heredoc loops, strips URL query tokens, bounds boost penalties, and warns on long probe streaks", () => {
+		// /tmp heredoc rewrites & inline patches share a shape key; real workspace heredocs stay distinct
+		const h1 = "cat > /tmp/cdp_probe4.mjs <<'EOF'\nconsole.log('v1');\nEOF";
+		const h2 = "cat > /tmp/cdp_probe5.mjs <<'EOF'\nconst port = 9222; console.log('v2');\nEOF";
+		assert.equal(normalizeBashShapeCommand(h1), normalizeBashShapeCommand(h2));
+
+		const p1 = "python3 - <<'PY'\np='/tmp/cdp_probe4.mjs'\ns=open(p).read()\nPY";
+		const p2 = "python3 - <<'PY'\np='/tmp/stealth_nocdp.mjs'\nprint(123)\nPY";
+		assert.equal(normalizeBashShapeCommand(p1), normalizeBashShapeCommand(p2));
+
+		const ws1 = "python3 - <<'PY'\nprint(open('crates/a.rs').read())\nPY";
+		const ws2 = "python3 - <<'PY'\nprint(open('crates/b.rs').read())\nPY";
+		assert.notEqual(normalizeBashShapeCommand(ws1), normalizeBashShapeCommand(ws2));
+
+		// Volatile URL query params and frame hex IDs normalize identically across repeated blocks
+		const out1 = "RESP root frame=FFAA2999 200 https://geo.captcha-delivery.com/captcha/?initialCid=AHrlqAAAAAMA1&hash=77DC0FFBAA0B";
+		const out2 = "RESP root frame=3460938C 200 https://geo.captcha-delivery.com/captcha/?initialCid=AHrlqAAAAAMA9&hash=99AA11CCDD22";
+		assert.equal(normalizeToolOutputForHash(out1), normalizeToolOutputForHash(out2));
+
+		// Anti-loop boost stays safely bounded (never injects frequency_penalty=0.45 / presence_penalty=1.1)
+		const pBoost1: Record<string, unknown> = { temperature: 0.4, presence_penalty: 0.2, repetition_penalty: 1.0 };
+		applyAntiLoopSamplingBoost(pBoost1, 1);
+		assert.equal(pBoost1.temperature, 0.55);
+		assert.equal(pBoost1.presence_penalty, 0.4);
+		assert.equal(pBoost1.frequency_penalty, 0.04);
+		assert.equal(pBoost1.repetition_penalty, 1.03);
+
+		const pBoost2: Record<string, unknown> = { temperature: 0.4, presence_penalty: 0.2, repetition_penalty: 1.0 };
+		applyAntiLoopSamplingBoost(pBoost2, 2);
+		assert.equal(pBoost2.temperature, 0.65);
+		assert.equal(pBoost2.presence_penalty, 0.55);
+		assert.equal(pBoost2.frequency_penalty, 0.08);
+		assert.equal(pBoost2.repetition_penalty, 1.05);
+
+		// One-shot probe streak stagnation warning at 18 probes without workspace edits
+		const streakGuard = new ToolLoopGuard();
+		let warnedAt = -1;
+		for (let i = 1; i <= 20; i++) {
+			const id = `ps${i}`;
+			streakGuard.inspectToolCall({ toolCallId: id, toolName: "read", input: { path: `src/file_${i}.rs` } });
+			const out = streakGuard.recordToolResult({
+				toolCallId: id,
+				toolName: "read",
+				rawText: `unique content for file ${i}: ${"k".repeat(30)}`,
+			});
+			if (out.appendWarning?.includes("AI-RIG PROBE STREAK WARNING")) {
+				assert.equal(warnedAt, -1, "probe streak warning must be one-shot");
+				warnedAt = i;
+			}
+		}
+		assert.equal(warnedAt, 18);
 	});
 
 	it("broadens offload coverage, summary header, and per-tool thresholds", async () => {
