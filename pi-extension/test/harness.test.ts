@@ -19,6 +19,9 @@ import {
 } from "../src/context_trash.ts";
 import {
 	DEFAULT_MAX_BURST_TURNS,
+	EXACT_WINDOW_SIZE,
+	MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE,
+	PROBE_STREAK_WARN_THRESHOLD,
 	ToolLoopGuard,
 	applyAntiLoopSamplingBoost,
 	normalizeBashCoreCommand,
@@ -171,7 +174,7 @@ describe("pi-ai-rig built-in agents & offload", () => {
 		assert.match(block, /<modified-files>\ncrates\/airig-router\/src\/server\.rs\n<\/modified-files>/);
 	});
 
-	it("blocks 2nd duplicate probe, terminates on 3rd repeat, and resets after file edit", () => {
+	it("soft-blocks duplicates for 3 recovery turns, halts on 4th consecutive block, recovers on novel call, and resets on edit", () => {
 		const guard = new ToolLoopGuard();
 		const cmd1 = 'cd /workspace/app\necho "=== Check service install state ==="\nsystemctl --user status demo-srv --no-pager | grep active | tail -20';
 		const cmdBannerOnly = 'cd /workspace/app\necho "=== Check service full state ==="\nsystemctl --user status demo-srv --no-pager | grep active | tail -20';
@@ -182,20 +185,45 @@ describe("pi-ai-rig built-in agents & offload", () => {
 		assert.equal(d1.block, false);
 		guard.recordToolResult({ toolCallId: "c1", toolName: "bash", rawText: "demo-srv daemon started" });
 
-		// 2nd identical call is blocked (terminate=false) and raises sampling boost to 1
+		// 2nd identical call soft-blocks (1/4) and raises sampling boost to 1
 		const d2 = guard.inspectToolCall({ toolCallId: "c2", toolName: "bash", input: { command: cmd1 } });
 		assert.equal(d2.block, true);
 		assert.equal(d2.terminate, false);
+		assert.equal(d2.consecutiveBlocks, 1);
 		assert.equal(guard.getBoostLevel(), 1);
 		assert.doesNotMatch(d2.reason ?? "", /delegate_recon|run_isolated|subagent/i);
 
-		// 3rd identical call triggers hard circuit breaker (terminate=true) and boost=2
-		const d3 = guard.inspectToolCall({ toolCallId: "c3", toolName: "bash", input: { command: cmd1 } });
-		assert.equal(d3.block, true);
-		assert.equal(d3.terminate, true);
+		// Executing a genuinely novel tool call resets consecutiveBlocks to 0 so a later slip does NOT hard-terminate!
+		const dNovel = guard.inspectToolCall({ toolCallId: "c2n", toolName: "bash", input: { command: "git status --short" } });
+		assert.equal(dNovel.block, false);
+		guard.recordToolResult({ toolCallId: "c2n", toolName: "bash", rawText: "M crates/airig-router/src/tools.rs" });
+
+		const dAfterNovel = guard.inspectToolCall({ toolCallId: "c2r", toolName: "bash", input: { command: cmd1 } });
+		assert.equal(dAfterNovel.block, true);
+		assert.equal(dAfterNovel.terminate, false);
+		assert.equal(dAfterNovel.consecutiveBlocks, 1);
+
+		// Consecutive blocked calls 2 and 3 remain soft recovery turns (terminate=false), escalating boost=2
+		const dBlock2 = guard.inspectToolCall({ toolCallId: "c3a", toolName: "bash", input: { command: cmd1 } });
+		assert.equal(dBlock2.block, true);
+		assert.equal(dBlock2.terminate, false);
+		assert.equal(dBlock2.consecutiveBlocks, 2);
 		assert.equal(guard.getBoostLevel(), 2);
 
-		// Editing a file resets probe counts so re-running verification is permitted
+		const dBlock3 = guard.inspectToolCall({ toolCallId: "c3b", toolName: "bash", input: { command: cmd1 } });
+		assert.equal(dBlock3.block, true);
+		assert.equal(dBlock3.terminate, false);
+		assert.equal(dBlock3.consecutiveBlocks, 3);
+		assert.match(dBlock3.reason ?? "", /FINAL RECOVERY CHANCE 3\/4/);
+
+		// 4th consecutive blocked call with zero recovery triggers hard circuit breaker (terminate=true)
+		const dBlock4 = guard.inspectToolCall({ toolCallId: "c3c", toolName: "bash", input: { command: cmd1 } });
+		assert.equal(dBlock4.block, true);
+		assert.equal(dBlock4.terminate, true);
+		assert.equal(dBlock4.consecutiveBlocks, MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE);
+		assert.equal(guard.getBoostLevel(), 2);
+
+		// Editing a workspace file resets probe windows so re-running verification is permitted
 		const dEdit = guard.inspectToolCall({
 			toolCallId: "c4",
 			toolName: "edit",
@@ -292,9 +320,9 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 		}
 		assert.equal(sawCycleWarn, true);
 
-		// Shape window: warn@4, block@6, halt@8 even with distinct numeric ports
+		// Shape window: warn@4-5, soft-block@6-8 (3 recovery turns), hard halt on 4th consecutive block (@9)
 		const shapeGuard = new ToolLoopGuard();
-		for (let i = 1; i <= 8; i++) {
+		for (let i = 1; i <= 9; i++) {
 			const id = `s${i}`;
 			const dec = shapeGuard.inspectToolCall({
 				toolCallId: id,
@@ -312,7 +340,7 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 					assert.match(resOut.appendWarning ?? "", /AI-RIG SHAPE WARNING/);
 					assert.doesNotMatch(resOut.appendWarning ?? "", /delegate_recon|run_isolated|subagent/i);
 				}
-			} else if (i <= 7) {
+			} else if (i <= 8) {
 				assert.equal(dec.block, true);
 				assert.equal(dec.terminate, false);
 				assert.doesNotMatch(dec.reason ?? "", /delegate_recon|run_isolated|subagent/i);
@@ -321,6 +349,56 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 				assert.equal(dec.terminate, true);
 			}
 		}
+
+		// Rolling 24-probe exact window ages out old commands naturally across long autonomous runs
+		const rollingGuard = new ToolLoopGuard();
+		assert.equal(
+			rollingGuard.inspectToolCall({ toolCallId: "old0", toolName: "bash", input: { command: "git log -n 5" } }).block,
+			false,
+		);
+		for (let i = 0; i < EXACT_WINDOW_SIZE; i++) {
+			assert.equal(
+				rollingGuard.inspectToolCall({ toolCallId: `nov_${i}`, toolName: "read", input: { path: `src/mod_${i}.rs` } }).block,
+				false,
+			);
+		}
+		assert.equal(
+			rollingGuard.inspectToolCall({ toolCallId: "old1", toolName: "bash", input: { command: "git log -n 5" } }).block,
+			false,
+		);
+
+		// Stagnant identical outputs arm soft-block on retries, while allowing a genuinely novel recovery probe
+		const stagGuard = new ToolLoopGuard();
+		for (let i = 1; i <= 4; i++) {
+			const id = `st${i}`;
+			assert.equal(
+				stagGuard.inspectToolCall({ toolCallId: id, toolName: "bash", input: { command: `curl -sf https://example.com/p${i}` } }).block,
+				false,
+			);
+			const out = stagGuard.recordToolResult({
+				toolCallId: id,
+				toolName: "bash",
+				rawText: "HTTP/2 403 Forbidden - identical automated bot block page",
+			});
+			if (i === 4) {
+				assert.match(out.appendWarning ?? "", /AI-RIG STAGNATION WARNING/);
+			}
+		}
+		// Another same-shape curl retry is soft-blocked (not instant hard death)
+		const stagRetry = stagGuard.inspectToolCall({
+			toolCallId: "st5",
+			toolName: "bash",
+			input: { command: "curl -sf https://example.com/p5" },
+		});
+		assert.equal(stagRetry.block, true);
+		assert.equal(stagRetry.terminate, false);
+		// Switching to a genuinely novel recovery command clears stagnation and succeeds
+		const stagRecover = stagGuard.inspectToolCall({
+			toolCallId: "st6",
+			toolName: "bash",
+			input: { command: "cargo test -p airig-router --lib" },
+		});
+		assert.equal(stagRecover.block, false);
 	});
 
 	it("enforces /tmp edit immunity, 3rd-edit halving, no probe swarm nudge, & burst turn budgets", () => {
@@ -348,8 +426,9 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 			guard.recordToolResult({ toolCallId: `b${e}`, toolName: "bash", rawText: `fail test_${e} ${"a".repeat(30)}` });
 		}
 
-		// Turn burst checkpoint@25 & halt@60 + armBurstHalt resets boostLevel to 0 for clean summary
+		// Turn burst defaults to 120 for autonomous parent runs; compaction clears burst state cleanly
 		const burstGuard = new ToolLoopGuard();
+		assert.equal(DEFAULT_MAX_BURST_TURNS, 120);
 		assert.equal(burstGuard.recordTurnEnd().maxBurstTurns, DEFAULT_MAX_BURST_TURNS);
 		burstGuard.onNewAgentRun();
 		for (let t = 1; t <= 60; t++) {
@@ -362,6 +441,16 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 		const afterHalt = burstGuard.inspectToolCall({ toolCallId: "z1", toolName: "bash", input: { command: "ls" } });
 		assert.equal(afterHalt.block, true);
 		assert.equal(afterHalt.terminate, true);
+
+		// onContextCompact resets burstTurns, burstHalted, boostLevel, and probe windows
+		burstGuard.armBurstHalt();
+		burstGuard.onContextCompact();
+		assert.equal(burstGuard.getBurstTurns(), 0);
+		assert.equal(burstGuard.getBoostLevel(), 0);
+		assert.equal(
+			burstGuard.inspectToolCall({ toolCallId: "z2", toolName: "bash", input: { command: "ls" } }).block,
+			false,
+		);
 	});
 
 	it("collapses /tmp heredoc loops, strips URL query tokens, bounds boost penalties, and warns on long probe streaks", () => {
@@ -398,10 +487,10 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 		assert.equal(pBoost2.frequency_penalty, 0.08);
 		assert.equal(pBoost2.repetition_penalty, 1.05);
 
-		// One-shot probe streak stagnation warning at 18 probes without workspace edits
+		// One-shot probe streak stagnation notice at 24 probes without workspace edits
 		const streakGuard = new ToolLoopGuard();
 		let warnedAt = -1;
-		for (let i = 1; i <= 20; i++) {
+		for (let i = 1; i <= 26; i++) {
 			const id = `ps${i}`;
 			streakGuard.inspectToolCall({ toolCallId: id, toolName: "read", input: { path: `src/file_${i}.rs` } });
 			const out = streakGuard.recordToolResult({
@@ -409,12 +498,12 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 				toolName: "read",
 				rawText: `unique content for file ${i}: ${"k".repeat(30)}`,
 			});
-			if (out.appendWarning?.includes("AI-RIG PROBE STREAK WARNING")) {
-				assert.equal(warnedAt, -1, "probe streak warning must be one-shot");
+			if (out.appendWarning?.includes("AI-RIG PROBE STREAK NOTICE")) {
+				assert.equal(warnedAt, -1, "probe streak notice must be one-shot");
 				warnedAt = i;
 			}
 		}
-		assert.equal(warnedAt, 18);
+		assert.equal(warnedAt, PROBE_STREAK_WARN_THRESHOLD);
 
 		// Static Turn-0 tool pruning removes dead codegraph_* tools and out-of-repo AI-Rig intel tools
 		const allTools = [

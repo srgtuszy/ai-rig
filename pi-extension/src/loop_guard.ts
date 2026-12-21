@@ -7,6 +7,7 @@ export interface LoopCheckDecision {
 	exactHits: number;
 	coreHits: number;
 	shapeHits?: number;
+	consecutiveBlocks?: number;
 }
 
 export interface LoopResultOutcome {
@@ -37,11 +38,13 @@ const GUARDED_PROBE_TOOLS = new Set([
 ]);
 const MUTATING_RESET_TOOLS = new Set(["edit", "write"]);
 const SWARM_RESET_TOOLS = new Set(["subagent", "delegate_research", "delegate_recon", "run_isolated"]);
+export const EXACT_WINDOW_SIZE = 24;
 const SHAPE_WINDOW_SIZE = 12;
 const OUTPUT_RING_SIZE = 6;
-const PROBE_STREAK_WARN_THRESHOLD = 18;
-export const DEFAULT_MAX_BURST_TURNS = 30;
-export const DEFAULT_CHECKPOINT_TURNS = 20;
+export const PROBE_STREAK_WARN_THRESHOLD = 24;
+export const MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE = 4;
+export const DEFAULT_MAX_BURST_TURNS = 120;
+export const DEFAULT_CHECKPOINT_TURNS = 40;
 
 /**
  * Applies bounded anti-loop sampling nudges when ToolLoopGuard detects active repetition.
@@ -182,6 +185,16 @@ export function normalizeToolOutputForHash(rawText: string): string {
 		.trim();
 }
 
+function extractStagnantSignature(toolName: string, input: unknown): string {
+	if ((toolName === "bash" || toolName === "powershell") && input && typeof input === "object") {
+		const rawCmd = String((input as Record<string, unknown>).command ?? "");
+		const shape = normalizeBashShapeCommand(rawCmd);
+		const firstTok = shape.split(/\s+/)[0]?.toLowerCase() ?? "";
+		return firstTok ? `${toolName}:${firstTok}` : toolName;
+	}
+	return toolName;
+}
+
 export function fingerprintToolCall(
 	toolName: string,
 	input: unknown,
@@ -208,21 +221,23 @@ export function fingerprintToolCall(
 }
 
 export class ToolLoopGuard {
-	private exactCounts = new Map<string, number>();
-	private coreCounts = new Map<string, number>();
+	private exactWindow: string[] = [];
+	private coreWindow: string[] = [];
 	private shapeWindow: string[] = [];
 	private readKeysByPath = new Map<string, Set<string>>();
 	private editCountsByFile = new Map<string, number>();
 	private pendingCalls = new Map<
 		string,
-		{ exactKey: string; coreKey: string; shapeKey: string; shapeHits: number; novel: boolean }
+		{ exactKey: string; coreKey: string; shapeKey: string; stagnantSig: string; shapeHits: number; novel: boolean }
 	>();
 	private consecutiveBlocks = 0;
 	private lastOutputDigest: string | null = null;
 	private recentOutputDigests: string[] = [];
 	private identicalOutputStreak = 0;
 	private alternatingStreak = 0;
-	private forceTerminateNextProbe = false;
+	private burstHalted = false;
+	private stagnantOutputArmed = false;
+	private stagnantSignature: string | null = null;
 	private boostLevel = 0;
 	private blockedTotal = 0;
 	private circuitBreaksTotal = 0;
@@ -238,8 +253,8 @@ export class ToolLoopGuard {
 
 	/** Reset per-run counters on a new user turn. */
 	onNewAgentRun(): void {
-		this.exactCounts.clear();
-		this.coreCounts.clear();
+		this.exactWindow = [];
+		this.coreWindow = [];
 		this.shapeWindow = [];
 		this.readKeysByPath.clear();
 		this.editCountsByFile.clear();
@@ -249,7 +264,9 @@ export class ToolLoopGuard {
 		this.recentOutputDigests = [];
 		this.identicalOutputStreak = 0;
 		this.alternatingStreak = 0;
-		this.forceTerminateNextProbe = false;
+		this.burstHalted = false;
+		this.stagnantOutputArmed = false;
+		this.stagnantSignature = null;
 		this.boostLevel = 0;
 		this.burstTurns = 0;
 		this.mainProbeStreak = 0;
@@ -295,7 +312,7 @@ export class ToolLoopGuard {
 	 * Resets sampling boost to 0 so the final summary turn uses clean, coherent default sampling.
 	 */
 	armBurstHalt(): void {
-		this.forceTerminateNextProbe = true;
+		this.burstHalted = true;
 		this.boostLevel = 0;
 	}
 
@@ -304,19 +321,20 @@ export class ToolLoopGuard {
 		for (const p of paths) {
 			const keys = this.readKeysByPath.get(p);
 			if (!keys) continue;
-			for (const k of keys) {
-				this.exactCounts.delete(k);
-				this.coreCounts.delete(k);
-				this.shapeWindow = this.shapeWindow.filter((sk) => sk !== k);
-			}
+			this.exactWindow = this.exactWindow.filter((k) => !keys.has(k));
+			this.coreWindow = this.coreWindow.filter((k) => !keys.has(k));
+			this.shapeWindow = this.shapeWindow.filter((k) => !keys.has(k));
 			this.readKeysByPath.delete(p);
 		}
 	}
 
-	/** Clears prior probe fingerprints at compaction boundaries since old outputs left active context. */
+	/**
+	 * Clears prior probe fingerprints, burst counters, and recovery flags at compaction boundaries
+	 * since old outputs left active context and a fresh autonomous phase is starting.
+	 */
 	onContextCompact(): void {
-		this.exactCounts.clear();
-		this.coreCounts.clear();
+		this.exactWindow = [];
+		this.coreWindow = [];
 		this.shapeWindow = [];
 		this.readKeysByPath.clear();
 		this.consecutiveBlocks = 0;
@@ -324,7 +342,11 @@ export class ToolLoopGuard {
 		this.recentOutputDigests = [];
 		this.identicalOutputStreak = 0;
 		this.alternatingStreak = 0;
-		this.forceTerminateNextProbe = false;
+		this.burstHalted = false;
+		this.stagnantOutputArmed = false;
+		this.stagnantSignature = null;
+		this.boostLevel = 0;
+		this.burstTurns = 0;
 		this.probeStagnationWarned = false;
 	}
 
@@ -344,15 +366,86 @@ export class ToolLoopGuard {
 		};
 	}
 
-	private halveMapCounts(counts: Map<string, number>): void {
-		for (const [k, v] of counts.entries()) {
-			const next = Math.floor(v / 2);
-			if (next <= 0) {
-				counts.delete(k);
-			} else {
-				counts.set(k, next);
-			}
+	private countInWindow(window: string[], key: string): number {
+		let count = 0;
+		for (const k of window) {
+			if (k === key) count++;
 		}
+		return count;
+	}
+
+	private pushWindow(window: string[], key: string, maxLen: number): void {
+		window.push(key);
+		if (window.length > maxLen) {
+			window.shift();
+		}
+	}
+
+	private buildRecoveryBlockDecision(params: {
+		toolName: string;
+		exactHits: number;
+		coreHits: number;
+		shapeHits: number;
+		kind: "duplicate" | "shape" | "stagnant";
+	}): LoopCheckDecision {
+		this.consecutiveBlocks++;
+		this.blockedTotal++;
+
+		if (this.consecutiveBlocks >= MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE) {
+			this.boostLevel = 2;
+			this.circuitBreaksTotal++;
+			this.stagnantOutputArmed = false;
+			this.stagnantSignature = null;
+			return {
+				block: true,
+				terminate: true,
+				exactHits: params.exactHits,
+				coreHits: params.coreHits,
+				shapeHits: params.shapeHits,
+				consecutiveBlocks: this.consecutiveBlocks,
+				reason:
+					`[AI-RIG CIRCUIT BREAKER] Halted runaway ${params.toolName} loop after ` +
+					`${this.consecutiveBlocks} consecutive blocked calls without recovery.`,
+			};
+		}
+
+		this.boostLevel = this.consecutiveBlocks >= 2 ? 2 : Math.max(this.boostLevel, 1);
+		const prefix =
+			this.consecutiveBlocks === MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE - 1
+				? `[AI-RIG LOOP GUARD — FINAL RECOVERY CHANCE ${this.consecutiveBlocks}/${MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE}] `
+				: this.consecutiveBlocks >= 2
+					? `[AI-RIG LOOP GUARD — ESCALATION ${this.consecutiveBlocks}/${MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE}] `
+					: "[AI-RIG LOOP GUARD — RECOVER] ";
+
+		let detail: string;
+		if (params.kind === "shape") {
+			detail =
+				`Blocked ${params.shapeHits}th same-shape ${params.toolName} probe in the last ${SHAPE_WINDOW_SIZE} executed probes. ` +
+				"Stop iterating variations manually — consolidate into one bounded script, use existing context, or call edit/write directly.";
+		} else if (params.kind === "stagnant") {
+			detail =
+				`Blocked stagnant ${params.toolName} retry after repeated identical outputs. ` +
+				"Switch strategy now: inspect a different target, apply an edit/write directly, or run a genuinely different command.";
+		} else {
+			detail =
+				`Blocked duplicate ${params.toolName} call: you already ran this exact probe recently and its output is already in context above. ` +
+				"Do NOT repeat or tweak this command. Use the data already in context to call edit/write, run a different targeted check, or advance to the next step.";
+		}
+
+		const finalWarn =
+			this.consecutiveBlocks === MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE - 1
+				? " One more blocked call will halt the turn."
+				: "";
+
+		return {
+			block: true,
+			terminate: false,
+			exactHits: params.exactHits,
+			coreHits: params.coreHits,
+			shapeHits: params.shapeHits,
+			consecutiveBlocks: this.consecutiveBlocks,
+			reason: `${prefix}${detail}${finalWarn}`,
+		};
 	}
 
 	private handleMutationTool(input: unknown): void {
@@ -368,20 +461,20 @@ export class ToolLoopGuard {
 		this.recentOutputDigests = [];
 		this.identicalOutputStreak = 0;
 		this.alternatingStreak = 0;
-		this.forceTerminateNextProbe = false;
+		this.stagnantOutputArmed = false;
+		this.stagnantSignature = null;
 		this.boostLevel = Math.max(0, this.boostLevel - 1);
 		this.mainProbeStreak = 0;
 		this.probeStagnationWarned = false;
 
 		if (editsForFile >= 3) {
 			// Prevent tight edit-test-edit thrashing on the same file from wiping loop memory completely.
-			this.halveMapCounts(this.exactCounts);
-			this.halveMapCounts(this.coreCounts);
-			const keepFrom = Math.floor(this.shapeWindow.length / 2);
-			this.shapeWindow = this.shapeWindow.slice(keepFrom);
+			this.exactWindow = this.exactWindow.slice(Math.floor(this.exactWindow.length / 2));
+			this.coreWindow = this.coreWindow.slice(Math.floor(this.coreWindow.length / 2));
+			this.shapeWindow = this.shapeWindow.slice(Math.floor(this.shapeWindow.length / 2));
 		} else {
-			this.exactCounts.clear();
-			this.coreCounts.clear();
+			this.exactWindow = [];
+			this.coreWindow = [];
 			this.shapeWindow = [];
 		}
 	}
@@ -394,28 +487,53 @@ export class ToolLoopGuard {
 	}): LoopCheckDecision {
 		// Nested calls inside a `codemode` script are bounded by the script itself.
 		if (params.parentToolCallId) {
-			return { block: false, exactHits: 0, coreHits: 0, shapeHits: 0 };
+			return { block: false, exactHits: 0, coreHits: 0, shapeHits: 0, consecutiveBlocks: 0 };
 		}
 
 		if (SWARM_RESET_TOOLS.has(params.toolName)) {
 			this.consecutiveBlocks = 0;
+			this.stagnantOutputArmed = false;
+			this.stagnantSignature = null;
 			this.mainProbeStreak = 0;
-			return { block: false, exactHits: 1, coreHits: 1, shapeHits: 1 };
+			return { block: false, exactHits: 1, coreHits: 1, shapeHits: 1, consecutiveBlocks: 0 };
 		}
 
 		if (MUTATING_RESET_TOOLS.has(params.toolName)) {
 			this.handleMutationTool(params.input);
-			return { block: false, exactHits: 1, coreHits: 1, shapeHits: 1 };
+			return { block: false, exactHits: 1, coreHits: 1, shapeHits: 1, consecutiveBlocks: 0 };
 		}
 
 		if (!GUARDED_PROBE_TOOLS.has(params.toolName)) {
 			this.consecutiveBlocks = 0;
-			return { block: false, exactHits: 1, coreHits: 1, shapeHits: 1 };
+			this.stagnantOutputArmed = false;
+			this.stagnantSignature = null;
+			return { block: false, exactHits: 1, coreHits: 1, shapeHits: 1, consecutiveBlocks: 0 };
+		}
+
+		// Hard stop only if the max autonomous burst ceiling already fired and the agent ignored the summary directive.
+		if (this.burstHalted) {
+			this.consecutiveBlocks++;
+			this.blockedTotal++;
+			this.circuitBreaksTotal++;
+			this.burstHalted = false;
+			this.boostLevel = 0;
+			return {
+				block: true,
+				terminate: true,
+				exactHits: 1,
+				coreHits: 1,
+				shapeHits: 1,
+				consecutiveBlocks: this.consecutiveBlocks,
+				reason:
+					"[AI-RIG CIRCUIT BREAKER] Autonomous turn budget exhausted. " +
+					"Stopping tool execution immediately.",
+			};
 		}
 
 		this.mainProbeStreak++;
 
 		const { exactKey, coreKey, shapeKey } = fingerprintToolCall(params.toolName, params.input);
+		const stagnantSig = extractStagnantSignature(params.toolName, params.input);
 		if (params.toolName === "read") {
 			const fp = extractTargetPath(params.input);
 			if (fp) {
@@ -429,84 +547,64 @@ export class ToolLoopGuard {
 				set.add(shapeKey);
 			}
 		}
-		const exactHits = (this.exactCounts.get(exactKey) ?? 0) + 1;
-		const coreHits = (this.coreCounts.get(coreKey) ?? 0) + 1;
-		this.exactCounts.set(exactKey, exactHits);
-		this.coreCounts.set(coreKey, coreHits);
 
-		this.shapeWindow.push(shapeKey);
-		if (this.shapeWindow.length > SHAPE_WINDOW_SIZE) {
-			this.shapeWindow.shift();
-		}
-		let shapeHits = 0;
-		for (const k of this.shapeWindow) {
-			if (k === shapeKey) shapeHits++;
+		const exactHits = this.countInWindow(this.exactWindow, exactKey) + 1;
+		const coreHits = this.countInWindow(this.coreWindow, coreKey) + 1;
+		const shapeHits = this.countInWindow(this.shapeWindow, shapeKey) + 1;
+
+		if (this.stagnantOutputArmed) {
+			// Allow a genuinely novel recovery probe (different command verb/tool and non-repeating);
+			// soft-block continued retries of the stagnant command pattern.
+			const sameStagnantVerb = this.stagnantSignature !== null && stagnantSig === this.stagnantSignature;
+			if (!sameStagnantVerb && exactHits === 1 && coreHits === 1 && shapeHits === 1) {
+				this.stagnantOutputArmed = false;
+				this.stagnantSignature = null;
+			} else {
+				return this.buildRecoveryBlockDecision({
+					toolName: params.toolName,
+					exactHits,
+					coreHits,
+					shapeHits,
+					kind: "stagnant",
+				});
+			}
 		}
 
-		if (
-			this.forceTerminateNextProbe ||
-			exactHits >= 3 ||
-			coreHits >= 4 ||
-			shapeHits >= 8 ||
-			(exactHits >= 2 && this.consecutiveBlocks >= 1)
-		) {
-			this.consecutiveBlocks++;
-			this.boostLevel = 2;
-			this.blockedTotal++;
-			this.circuitBreaksTotal++;
-			this.forceTerminateNextProbe = false;
-			return {
-				block: true,
-				terminate: true,
+		if (exactHits >= 2 || coreHits >= 3) {
+			return this.buildRecoveryBlockDecision({
+				toolName: params.toolName,
 				exactHits,
 				coreHits,
 				shapeHits,
-				reason:
-					"[AI-RIG CIRCUIT BREAKER] Halted runaway tool loop (repeated exact or same-shape probes without progress). " +
-					"Stopping turn immediately to protect context window — summarize confirmed facts and exact blocker for the user.",
-			};
-		}
-
-		if (exactHits === 2 || coreHits === 3) {
-			this.consecutiveBlocks++;
-			this.boostLevel = Math.max(this.boostLevel, 1);
-			this.blockedTotal++;
-			return {
-				block: true,
-				terminate: false,
-				exactHits,
-				coreHits,
-				shapeHits,
-				reason:
-					"[AI-RIG LOOP GUARD] Blocked duplicate tool call: you already ran this exact probe in the current run and its output is in context above. " +
-					"Do NOT re-run the same command or minor variations. Synthesize existing evidence, read a different target, or apply an edit directly.",
-			};
+				kind: "duplicate",
+			});
 		}
 
 		if (shapeHits >= 6) {
-			this.consecutiveBlocks++;
-			this.boostLevel = Math.max(this.boostLevel, 1);
-			this.blockedTotal++;
-			return {
-				block: true,
-				terminate: false,
+			return this.buildRecoveryBlockDecision({
+				toolName: params.toolName,
 				exactHits,
 				coreHits,
 				shapeHits,
-				reason:
-					`[AI-RIG LOOP GUARD] Blocked ${shapeHits}th same-shape ${params.toolName} probe in the last ${SHAPE_WINDOW_SIZE} probes. ` +
-					"Stop iterating variations manually — consolidate into one bounded command/script, synthesize confirmed findings, or mutate code directly.",
-			};
+				kind: "shape",
+			});
 		}
+
+		// Executed (non-blocked) call: record into rolling windows and reset consecutive block streak.
+		this.pushWindow(this.exactWindow, exactKey, EXACT_WINDOW_SIZE);
+		this.pushWindow(this.coreWindow, coreKey, EXACT_WINDOW_SIZE);
+		this.pushWindow(this.shapeWindow, shapeKey, SHAPE_WINDOW_SIZE);
+		this.consecutiveBlocks = 0;
 
 		this.pendingCalls.set(params.toolCallId, {
 			exactKey,
 			coreKey,
 			shapeKey,
+			stagnantSig,
 			shapeHits,
 			novel: exactHits === 1 && coreHits === 1 && shapeHits === 1,
 		});
-		return { block: false, exactHits, coreHits, shapeHits };
+		return { block: false, exactHits, coreHits, shapeHits, consecutiveBlocks: 0 };
 	}
 
 	recordToolResult(params: {
@@ -566,13 +664,14 @@ export class ToolLoopGuard {
 
 		if (this.identicalOutputStreak >= 4 || this.alternatingStreak >= 3) {
 			this.boostLevel = 2;
-			this.forceTerminateNextProbe = true;
+			this.stagnantOutputArmed = true;
+			this.stagnantSignature = pending.stagnantSig;
 			return {
 				identicalResultStreak: this.identicalOutputStreak,
 				alternatingCycle,
 				appendWarning:
-					"\n\n[AI-RIG CIRCUIT BREAKER WARNING] Repeated/oscillating probes produced identical output. " +
-					"Any further redundant probe will terminate the turn — stop probing and report findings or change strategy now.",
+					"\n\n[AI-RIG STAGNATION WARNING] Repeated/oscillating probes produced identical output. " +
+					"Repeating this probe pattern will be blocked — switch to a genuinely different command, apply an edit/write directly, or act on confirmed findings now.",
 			};
 		}
 
@@ -602,7 +701,7 @@ export class ToolLoopGuard {
 				identicalResultStreak: this.identicalOutputStreak,
 				appendWarning:
 					`\n\n[AI-RIG SHAPE WARNING] ${pending.shapeHits} same-shape ${params.toolName} probes in the last ${SHAPE_WINDOW_SIZE} calls. ` +
-					"Avoid repetitive manual variations (6th will be blocked) — consolidate into a single bounded command/script or act on what you already have.",
+					"Avoid repetitive manual variations (6th will be soft-blocked) — consolidate into a single bounded command/script or act on what you already have.",
 			};
 		}
 
@@ -612,14 +711,16 @@ export class ToolLoopGuard {
 			return {
 				identicalResultStreak: this.identicalOutputStreak,
 				appendWarning:
-					`\n\n[AI-RIG PROBE STREAK WARNING] ${this.mainProbeStreak} consecutive probe calls with zero workspace edits. ` +
-					"Stop iterative probing; synthesize confirmed findings and either apply a concrete edit or report the exact blocker concisely.",
+					`\n\n[AI-RIG PROBE STREAK NOTICE] ${this.mainProbeStreak} consecutive probe calls with zero workspace edits. ` +
+					"Consolidate confirmed findings and transition to editing/implementing now unless a critical unknown remains.",
 			};
 		}
 
 		// Genuine novel probe with distinct output decays loop escalation smoothly.
 		if (pending.novel && !params.isError) {
 			this.consecutiveBlocks = 0;
+			this.stagnantOutputArmed = false;
+			this.stagnantSignature = null;
 			this.boostLevel = Math.max(0, this.boostLevel - 1);
 		}
 		return { identicalResultStreak: this.identicalOutputStreak };
