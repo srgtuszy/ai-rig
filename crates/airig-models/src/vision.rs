@@ -559,7 +559,7 @@ impl StreamedVisionEncoder {
                 d_norm.as_mut_f32_ptr(),
                 n_p_u,
                 n_embd_i,
-                n_embd_i,
+                1,
                 hp.ln_eps,
             )?;
 
@@ -678,7 +678,7 @@ impl StreamedVisionEncoder {
                 d_norm.as_mut_f32_ptr(),
                 n_p_u,
                 n_embd_i,
-                n_embd_i,
+                1,
                 hp.ln_eps,
             )?;
 
@@ -744,7 +744,7 @@ impl StreamedVisionEncoder {
             d_norm.as_mut_f32_ptr(),
             n_p_u,
             n_embd_i,
-            n_embd_i,
+            1,
             hp.ln_eps,
         )?;
 
