@@ -92,7 +92,7 @@
         <div class="conn-row">
           <span class="status-dot" id="conn-dot"></span>
           <span class="conn-label" id="conn-label">Connecting…</span>
-          <span class="local-pill" title="No authentication enabled — intended for localhost or trusted LAN use only, never public internet.">Local · No Auth</span>
+          <span class="local-pill" id="auth-status-pill" title="Authentication & transport status">Local</span>
         </div>
         <div class="footer-actions">
           <button type="button" class="btn-text" id="btn-import-chat" title="Import JSON conversation">Import</button>
@@ -166,6 +166,14 @@
             <span>Install</span>
           </button>
 
+          <button type="button" class="icon-btn" id="btn-tools-modal" title="Web & Custom Tools Studio" aria-label="Open Tools Studio">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+          </button>
+
+          <button type="button" class="icon-btn" id="btn-auth-modal" title="Passkey Auth & SSL" aria-label="Passkey Authentication Settings">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v4"/></svg>
+          </button>
+
           <button type="button" class="icon-btn" id="btn-theme" title="Switch light / dark theme" aria-label="Toggle theme">
             <svg id="icon-sun" class="hidden" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
             <svg id="icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
@@ -211,8 +219,8 @@
                 <span class="starter-desc">SchemaDfa grammar-constrained JSON output</span>
               </button>
             </div>
-            <p class="welcome-note">
-              No authentication is enabled — run on <code>127.0.0.1</code> or a private LAN only.
+            <p class="welcome-note" id="welcome-note">
+              Private local inference with built-in web tools, custom tools, SSL, and Passkey authentication.
             </p>
           </section>
 
@@ -268,8 +276,13 @@
                   </select>
                 </label>
 
+                <button type="button" class="tool-btn" id="btn-composer-tools" title="Configure Web Search, Web Fetch, Web Browse, and custom tools">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                  <span id="composer-tools-label">Tools</span>
+                </button>
+
                 <button type="button" class="tool-pill hidden" id="pill-format-active" title="Structured output format active — click to edit"></button>
-                <button type="button" class="tool-pill hidden" id="pill-tools-active" title="Custom JSON tools active — click to edit"></button>
+                <button type="button" class="tool-pill hidden" id="pill-tools-active" title="Extra raw JSON tools active — click to edit"></button>
               </div>
 
               <div class="composer-right">
@@ -494,6 +507,243 @@
         </details>
       </div>
     </aside>
+  </div>
+
+  <!-- PASSKEY-ONLY AUTH GATE OVERLAY -->
+  <div class="auth-gate hidden" id="auth-gate" role="dialog" aria-modal="true" aria-label="Passkey Sign In">
+    <div class="auth-card">
+      <div class="auth-emblem">
+        <img src="/icon.svg" alt="AI-Rig" width="46" height="46" />
+      </div>
+      <h1 id="auth-gate-title">Unlock AI-Rig Studio</h1>
+      <p class="auth-sub" id="auth-gate-sub">Passkey-only authentication (WebAuthn / FIDO2). No passwords.</p>
+
+      <div class="auth-warn hidden" id="auth-origin-warn"></div>
+      <div class="auth-err hidden" id="auth-gate-err"></div>
+
+      <!-- Sign-in Mode -->
+      <div id="auth-login-pane">
+        <button type="button" class="btn-primary btn-full btn-lg" id="btn-passkey-login">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v4"/></svg>
+          <span>Sign in with Passkey</span>
+        </button>
+        <button type="button" class="btn-text btn-full auth-switch-link" id="btn-show-enroll-pane">
+          Register a new passkey with a setup / invite code
+        </button>
+      </div>
+
+      <!-- First-time / Invite Enrollment Mode -->
+      <div id="auth-enroll-pane" class="hidden">
+        <div class="field-stack">
+          <label for="enroll-label">Passkey Label</label>
+          <input type="text" id="enroll-label" placeholder="e.g. MacBook Pro Touch ID" maxlength="64" />
+        </div>
+        <div class="field-stack" id="enroll-token-wrap">
+          <label for="enroll-token">One-Time Setup / Invite Code</label>
+          <input type="text" id="enroll-token" class="mono-input" placeholder="airig_setup_… or airig_inv_…" autocomplete="off" />
+          <div class="field-hint">Run <code>airig-ctl auth invite</code> or read <code>~/.local/share/ai-rig/enroll_token</code> on the host.</div>
+        </div>
+        <button type="button" class="btn-primary btn-full btn-lg" id="btn-passkey-enroll">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="16" y1="11" x2="22" y2="11"/></svg>
+          <span>Create &amp; Register Passkey</span>
+        </button>
+        <button type="button" class="btn-text btn-full auth-switch-link hidden" id="btn-show-login-pane">
+          Back to Passkey Sign In
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PASSKEY & SSL MANAGER MODAL -->
+  <div class="modal-overlay hidden" id="auth-modal" role="dialog" aria-modal="true" aria-label="Passkey & SSL settings">
+    <div class="studio-modal">
+      <div class="studio-modal-hdr">
+        <div>
+          <h2>Passkey Auth &amp; SSL</h2>
+          <p class="studio-modal-sub" id="auth-modal-summary">WebAuthn Passkeys &amp; Transport Security</p>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-auth-modal" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="studio-modal-body">
+        <div class="info-strip" id="auth-tls-strip"></div>
+
+        <div class="studio-section">
+          <div class="studio-section-hdr">
+            <h3>Registered Passkeys</h3>
+            <button type="button" class="btn-primary btn-xs" id="btn-add-device-passkey">+ Register This Device</button>
+          </div>
+          <div id="passkeys-list" class="studio-list"></div>
+        </div>
+
+        <div class="studio-section">
+          <div class="studio-section-hdr">
+            <h3>Enroll Another Device (Phone / Laptop)</h3>
+          </div>
+          <div class="inline-form-row">
+            <input type="text" id="invite-device-label" placeholder="Device label (e.g. iPhone Face ID)" maxlength="64" />
+            <button type="button" class="btn-subtle btn-xs" id="btn-create-invite">Generate 10m Invite</button>
+          </div>
+          <div class="invite-box hidden" id="invite-result-box"></div>
+        </div>
+
+        <div class="studio-footer-bar">
+          <a href="/v1/tls/ca.crt" class="btn-subtle btn-xs hidden" id="btn-download-ca" download>Download Local CA Cert</a>
+          <button type="button" class="btn-danger btn-xs hidden" id="btn-auth-logout">Sign Out</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOOLS STUDIO MODAL -->
+  <div class="modal-overlay hidden" id="tools-modal" role="dialog" aria-modal="true" aria-label="Tools Studio">
+    <div class="studio-modal studio-modal-wide">
+      <div class="studio-modal-hdr">
+        <div>
+          <h2>Tools Studio</h2>
+          <p class="studio-modal-sub">Built-in web browsing/fetch + custom HTTP webhook &amp; CLI tools</p>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-tools-modal" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <div class="studio-tabs" role="tablist">
+        <button type="button" class="seg-tab active" data-tools-tab="list">Tools Registry</button>
+        <button type="button" class="seg-tab" data-tools-tab="builder">+ Roll Your Own</button>
+        <button type="button" class="seg-tab" data-tools-tab="settings">Search &amp; Browser</button>
+      </div>
+
+      <div class="studio-modal-body">
+        <!-- Tab 1: Active & Custom Tools List -->
+        <div class="tools-tab-panel active" id="tools-panel-list">
+          <div class="studio-list" id="tools-registry-list"></div>
+          <div class="tools-dir-hint" id="tools-dir-hint"></div>
+        </div>
+
+        <!-- Tab 2: Custom Tool Builder -->
+        <div class="tools-tab-panel" id="tools-panel-builder">
+          <div class="preset-grid builder-tpl-row">
+            <button type="button" class="preset-btn" id="btn-tpl-http">Template: HTTP / REST API</button>
+            <button type="button" class="preset-btn" id="btn-tpl-cmd">Template: Local CLI Script</button>
+          </div>
+          <div class="builder-grid">
+            <div class="field-stack">
+              <label for="ct-name">Tool Name (<code>[a-zA-Z0-9_-]</code>)</label>
+              <input type="text" id="ct-name" class="mono-input" placeholder="e.g. get_weather or run_pytest" />
+            </div>
+            <div class="field-stack">
+              <label for="ct-kind">Execution Type</label>
+              <select id="ct-kind">
+                <option value="http">HTTP Webhook / REST API</option>
+                <option value="command">Local CLI Command / Script</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-stack">
+            <label for="ct-desc">Description (shown to the LLM)</label>
+            <input type="text" id="ct-desc" placeholder="Describe when and how the model should call this tool…" />
+          </div>
+
+          <!-- HTTP Config -->
+          <div id="ct-http-fields" class="sub-box">
+            <div class="builder-grid">
+              <div class="field-stack">
+                <label for="ct-http-method">HTTP Method</label>
+                <select id="ct-http-method">
+                  <option value="GET">GET</option>
+                  <option value="POST">POST</option>
+                  <option value="PUT">PUT</option>
+                  <option value="PATCH">PATCH</option>
+                  <option value="DELETE">DELETE</option>
+                </select>
+              </div>
+              <div class="field-stack">
+                <label for="ct-http-url">URL (supports <code>{{arg}}</code> placeholders)</label>
+                <input type="text" id="ct-http-url" class="mono-input" placeholder="https://wttr.in/{{city}}?format=3" />
+              </div>
+            </div>
+            <div class="field-stack">
+              <label for="ct-http-headers">Headers JSON (optional)</label>
+              <textarea id="ct-http-headers" class="mono-input" rows="2" placeholder='{"Accept": "application/json"}'></textarea>
+            </div>
+            <div class="field-stack">
+              <label for="ct-http-body">Body Template (optional for POST/PUT; defaults to raw JSON args)</label>
+              <textarea id="ct-http-body" class="mono-input" rows="2" placeholder='Optional: {"query":"{{query}}"}'></textarea>
+            </div>
+            <label class="toggle-row">
+              <span>Allow Private / LAN Network Targets (e.g. Home Assistant, local APIs)</span>
+              <input type="checkbox" id="ct-http-private" />
+            </label>
+          </div>
+
+          <!-- Command Config -->
+          <div id="ct-cmd-fields" class="sub-box hidden">
+            <div class="builder-grid">
+              <div class="field-stack">
+                <label for="ct-cmd-program">Executable / Script Path</label>
+                <input type="text" id="ct-cmd-program" class="mono-input" placeholder="/usr/bin/python3" />
+              </div>
+              <div class="field-stack">
+                <label for="ct-cmd-args">Fixed Arguments (JSON array)</label>
+                <input type="text" id="ct-cmd-args" class="mono-input" placeholder='["/path/to/tool.py"]' />
+              </div>
+            </div>
+            <div class="field-stack">
+              <label for="ct-cmd-cwd">Working Directory (optional)</label>
+              <input type="text" id="ct-cmd-cwd" class="mono-input" placeholder="/home/srgtuszy/projects" />
+            </div>
+            <div class="field-hint">
+              Arguments are passed safely via <code>stdin</code> JSON, <code>AIRIG_TOOL_ARGS</code>, and <code>AIRIG_ARG_&lt;NAME&gt;</code> env vars (no shell interpolation).
+            </div>
+          </div>
+
+          <div class="field-stack">
+            <label for="ct-schema">Parameters JSON Schema</label>
+            <textarea id="ct-schema" class="mono-input" rows="5">{"type":"object","properties":{"query":{"type":"string","description":"Input parameter"}},"required":["query"]}</textarea>
+          </div>
+          <div class="validation-msg hidden" id="ct-error"></div>
+          <div class="studio-footer-bar">
+            <button type="button" class="btn-subtle btn-xs" id="btn-ct-clear">Reset Form</button>
+            <button type="button" class="btn-primary btn-xs" id="btn-ct-save">Save Custom Tool</button>
+          </div>
+        </div>
+
+        <!-- Tab 3: Search & Browser Settings -->
+        <div class="tools-tab-panel" id="tools-panel-settings">
+          <div class="field-stack">
+            <label for="ts-provider">Web Search Provider</label>
+            <select id="ts-provider">
+              <option value="duckduckgo">DuckDuckGo (Zero-config, no API key)</option>
+              <option value="searxng">SearXNG (Self-hosted URL)</option>
+              <option value="brave">Brave Search API</option>
+              <option value="tavily">Tavily Search API</option>
+            </select>
+          </div>
+          <div class="field-stack" id="ts-url-wrap">
+            <label for="ts-url">SearXNG Base URL</label>
+            <input type="text" id="ts-url" class="mono-input" placeholder="http://127.0.0.1:8888" />
+          </div>
+          <div class="field-stack" id="ts-key-wrap">
+            <label for="ts-key">Search API Key (leave blank to keep existing)</label>
+            <input type="password" id="ts-key" class="mono-input" placeholder="API key for Brave or Tavily" autocomplete="off" />
+          </div>
+          <div class="field-stack">
+            <label for="ts-max-rounds">Max Automatic Tool Rounds per Turn (1–16)</label>
+            <input type="number" id="ts-max-rounds" min="1" max="16" value="6" />
+          </div>
+          <label class="toggle-row">
+            <span>Persistent Browser Profile for <code>web_browse</code> (keeps cookies/session state)</span>
+            <input type="checkbox" id="ts-persist-profile" checked />
+          </label>
+          <div class="info-strip" id="ts-browser-status"></div>
+          <div class="studio-footer-bar">
+            <button type="button" class="btn-primary btn-xs" id="btn-save-tool-settings">Save Settings</button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- Image Lightbox Modal -->

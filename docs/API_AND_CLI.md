@@ -84,6 +84,10 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--listen <HOST:PORT>` | `config/nodes.toml` (`127.0.0.1:8091`) | Override HTTP bind address |
+| `--tls-listen <HOST:PORT>` | `None` (`AIRIG_TLS_LISTEN`) | Optional native rustls HTTPS bind address (e.g. `0.0.0.0:8443`) |
+| `--tls-cert` / `--tls-key` | auto local CA or `tls/tailscale.{crt,key}` | Explicit PEM certificate chain and private key paths (`AIRIG_TLS_CERT`, `AIRIG_TLS_KEY`) |
+| `--auth-passkey` / `--no-auth` | `config/nodes.toml` (`AIRIG_AUTH_PASSKEY`) | Enable/disable Passkey-only (WebAuthn) auth for remote/proxied traffic (direct `127.0.0.1` loopback with no proxy headers stays exempt by default) |
+| `--auth-rp-id <DOMAIN>` | auto-discovered (`localhost`, `.local`, `.ts.net`) | Additional allowed WebAuthn RP ID domain (repeatable; `AIRIG_AUTH_RP_IDS`) |
 | `--config <PATH>` | `config/nodes.toml` | Path to model registry TOML |
 | `--model <ID_OR_ALIAS>` | `default_model` | Select which `[[models]]` entry loads on startup |
 | `--shard <PATH>` | from model entry / auto-discover | Explicit GGUF shard path(s) (repeatable) |
@@ -104,6 +108,8 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 **Environment Variables**:
 - `AIRIG_DATA_DIR`, `AIRIG_MODEL_SHARDS`, `AIRIG_MTP_PATH`, `AIRIG_MMPROJ_PATH`, `AIRIG_DISABLE_VISION`, `AIRIG_DSPARK_PATH`, `AIRIG_ENGRAM_PATH`, `AIRIG_EXPERT_RANK_PATH`, `AIRIG_DSV41_DIR`: Shard/sidecar/`mmproj` discovery overrides.
 - `AIRIG_VISION_LRU_MB`, `AIRIG_FILE_STORE_DIR`, `AIRIG_FILE_STORE_MB`, `AIRIG_MAX_BODY_MB`, `AIRIG_MAX_PDF_VISUAL_PAGES`, `AIRIG_ALLOW_LOCAL_FILE_URLS`, `AIRIG_CONVERSATIONS_DIR`, `AIRIG_MAX_CONVERSATIONS`, `AIRIG_WEB_DIR`: Host BF16 vision embedding LRU size (`64` MiB), local `/v1/files` dir (`~/.cache/ai-rig/files`) & cap (`2048` MiB), HTTP upload cap (`128` MiB), default PDF visual page cap (`16`), opt-in `file://` URL reads (`1`), local `/v1/conversations` dir (`~/.cache/ai-rig/conversations`) & cap (`500`), and optional dev override directory for the embedded Chat PWA assets.
+- `AIRIG_TLS_LISTEN`, `AIRIG_TLS_CERT`, `AIRIG_TLS_KEY`, `AIRIG_TLS_DIR`, `AIRIG_AUTH_PASSKEY`, `AIRIG_AUTH_RP_IDS`: Native rustls HTTPS listener, PEM/local-CA directory (`~/.local/share/ai-rig/tls`), and WebAuthn Passkey-only auth overrides.
+- `AIRIG_TOOLS_DIR`, `AIRIG_SEARCH_PROVIDER`, `AIRIG_SEARCH_URL`, `AIRIG_SEARCH_API_KEY`, `AIRIG_CHROMIUM_BIN`: Custom tool manifest directory (`~/.config/ai-rig/tools.d/*.json`), web search backend (`duckduckgo` | `searxng` | `brave` | `tavily`), and Chromium binary override for `web_browse`.
 - `AIRIG_CACHE_DIR`: Base cache dir (default `~/.cache/ai-rig`) storing `sessions/*.airs`, `dsv41_cold_v1_*.{bin,idx}`, and `dsv41_radix_kv_v1/*.{rkv,swa}`.
 - `AIRIG_RADIX_KV_DIR`: Override DeepSeek-V4.1 persistent NVMe Radix KV directory.
 - `AIRIG_DISK_CACHE_MB`: `.airs` LRU cap in MiB (default `16384`; `0` disables).
@@ -117,9 +123,11 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 
 ### `airig-ctl` (`bins/airig-ctl`)
 ```bash
-./target/release/airig-ctl [--addr 127.0.0.1:8091] <status|models|upload|chat|fork|release|bench|repack-glm5|forge>
+./target/release/airig-ctl [--addr 127.0.0.1:8091] <status|models|upload|chat|auth|tools|fork|release|bench|repack-glm5|forge>
 ```
 - `status`, `models`, `fork <PARENT> <CHILD>`, `release <--all | SESSION_ID>`, `repack-glm5`, and `bench` (5-phase gated benchmark verifying placement, prefill, solo MTP decode, `SchemaDfa` JSON, `4×` CoW forks, 4-agent barrier swarm, SSE chunks, and zero-leak cleanup).
+- `auth <status | invite [--label NAME] | list | revoke PASSKEY_ID [--force]>`: Inspect Passkey/TLS status, mint a single-use 10-minute enrollment code for a new device, list registered passkeys, or revoke a passkey and its sessions.
+- `tools <list | test TOOL_NAME JSON_ARGS>`: List built-in (`web_search`, `web_fetch`, `web_browse`) + custom tools and execute a live tool test.
 - `upload <FILE>`: Uploads a binary file to `POST /v1/files` (auto-detecting MIME from extension) and prints the `file_<sha256>` JSON receipt.
 - `chat [--image IMG] [--file DOC] [--pages RANGE] [--pdf-mode hybrid|vision|text] [--max-tokens N] <PROMPT...>`: Sends text or multimodal queries (`< 1 MiB` images inline via `data:` URI; `>= 1 MiB` images & `--file` documents uploaded once via `POST /v1/files`).
 - `forge <eval | dsv41-tap | run | status>`:

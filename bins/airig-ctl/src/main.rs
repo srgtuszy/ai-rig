@@ -842,8 +842,69 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("auth") => {
+            match rest.get(1).map(|s| s.as_str()) {
+                Some("status") | None => {
+                    println!("{}", http_req(&addr, "GET", "/v1/auth/status", None));
+                }
+                Some("invite") => {
+                    let mut label: Option<String> = None;
+                    let mut i = 2;
+                    while i < rest.len() {
+                        if rest[i] == "--label" && i + 1 < rest.len() {
+                            label = Some(rest[i + 1].clone());
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let body = json!({ "label": label }).to_string();
+                    println!("{}", http_req(&addr, "POST", "/v1/auth/invite", Some(&body)));
+                }
+                Some("list") => {
+                    println!("{}", http_req(&addr, "GET", "/v1/auth/passkeys", None));
+                }
+                Some("revoke") if rest.len() >= 3 => {
+                    let force = rest.iter().any(|a| a == "--force");
+                    let path = if force {
+                        format!("/v1/auth/passkeys/{}?force=1", rest[2])
+                    } else {
+                        format!("/v1/auth/passkeys/{}", rest[2])
+                    };
+                    println!("{}", http_req(&addr, "DELETE", &path, None));
+                }
+                _ => {
+                    eprintln!("Usage: airig-ctl auth <status|invite [--label NAME]|list|revoke PASSKEY_ID [--force]>");
+                    std::process::exit(2);
+                }
+            }
+        }
+        Some("tools") => {
+            match rest.get(1).map(|s| s.as_str()) {
+                Some("list") | None => {
+                    println!("{}", http_req(&addr, "GET", "/v1/tools", None));
+                }
+                Some("test") if rest.len() >= 3 => {
+                    let name = &rest[2];
+                    let args_str = rest.get(3).map(|s| s.as_str()).unwrap_or("{}");
+                    let args_val: Value = serde_json::from_str(args_str).unwrap_or_else(|e| {
+                        eprintln!("Invalid JSON arguments '{args_str}': {e}");
+                        std::process::exit(2);
+                    });
+                    let body = json!({ "arguments": args_val }).to_string();
+                    println!(
+                        "{}",
+                        http_req(&addr, "POST", &format!("/v1/tools/{name}/test"), Some(&body))
+                    );
+                }
+                _ => {
+                    eprintln!("Usage: airig-ctl tools <list|test TOOL_NAME JSON_ARGS>");
+                    std::process::exit(2);
+                }
+            }
+        }
         _ => {
-            eprintln!("Usage: airig-ctl [--addr 127.0.0.1:8091] <status|models|load MODEL_ID|fork PARENT CHILD|release <--all|SESSION_ID>|upload FILE|chat [--image IMG] [--file DOC] [--pages RANGE] [--pdf-mode hybrid|vision|text] PROMPT|bench|repack-glm5 ...|forge <build|prune|merge|ingest|verify-rust|re-factory|learn> ...>");
+            eprintln!("Usage: airig-ctl [--addr 127.0.0.1:8091] <status|models|load MODEL_ID|fork PARENT CHILD|release <--all|SESSION_ID>|upload FILE|chat [--image IMG] [--file DOC] [--pages RANGE] [--pdf-mode hybrid|vision|text] PROMPT|auth <status|invite|list|revoke>|tools <list|test>|bench|repack-glm5 ...|forge <build|prune|merge|ingest|verify-rust|re-factory|learn> ...>");
             std::process::exit(2);
         }
     }

@@ -1181,3 +1181,293 @@ fn test_classify_http_request_prefix_rejects_tls_client_hello() {
     assert!(classify_http_request_prefix(b"POST /v1/files HTTP/1.1\r\nX-File-Name: zdj\xc4\x99cie.png").is_none());
     assert!(classify_http_request_prefix(b"OPTIONS").is_none());
 }
+
+#[test]
+fn test_passkey_webauthn_es256_roundtrip_and_loopback_guards() {
+    use airig_router::auth::{
+        PasskeyAuthStore, SESSION_COOKIE_NAME, is_direct_loopback_request,
+    };
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ciborium::Value as Cbor;
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    // 1. Direct loopback vs proxied Tailscale/LAN anti-spoofing checks
+    let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 45123);
+    let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 115, 217, 94)), 45123);
+    let mut h_local = HashMap::new();
+    h_local.insert("host".into(), "127.0.0.1:8091".into());
+    assert!(is_direct_loopback_request(lo, &h_local));
+    assert!(!is_direct_loopback_request(lan, &h_local));
+
+    let mut h_proxied = h_local.clone();
+    h_proxied.insert("x-forwarded-for".into(), "100.115.217.94".into());
+    assert!(!is_direct_loopback_request(lo, &h_proxied));
+
+    let mut h_ts = HashMap::new();
+    h_ts.insert("host".into(), "gigachad.tail4e9d64.ts.net".into());
+    assert!(!is_direct_loopback_request(lo, &h_ts));
+
+    // 2. Full ES256 WebAuthn registration + assertion + signCount rollback test
+    let tmp = std::env::temp_dir().join(format!(
+        "airig_auth_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let store = PasskeyAuthStore::new(
+        true,
+        true,
+        vec!["gigachad.tail4e9d64.ts.net".into()],
+        Some(tmp.clone()),
+    );
+
+    let origin = "https://gigachad.tail4e9d64.ts.net";
+    let rp_id = "gigachad.tail4e9d64.ts.net";
+    // Unauthenticated without invite token must fail
+    assert!(
+        store
+            .begin_registration(origin, Some("MacBook"), None, false)
+            .is_err()
+    );
+
+    // Bootstrap enroll_token file exists on disk
+    let bootstrap_token = std::fs::read_to_string(store.enroll_token_path())
+        .expect("bootstrap enroll_token")
+        .trim()
+        .to_owned();
+    let reg_opts = store
+        .begin_registration(origin, Some("MacBook Touch ID"), Some(&bootstrap_token), false)
+        .expect("begin_registration with bootstrap token");
+    let challenge = reg_opts["publicKey"]["challenge"].as_str().unwrap().to_owned();
+
+    // Generate P-256 passkey keypair and build authentic CBOR attestationObject
+    let signing_key = SigningKey::from_bytes(&[7u8; 32].into()).unwrap();
+    let pub_point = signing_key.verifying_key().to_encoded_point(false);
+    let x_bytes = pub_point.x().unwrap().as_slice().to_vec();
+    let y_bytes = pub_point.y().unwrap().as_slice().to_vec();
+
+    let cose_map = Cbor::Map(vec![
+        (Cbor::Integer(1.into()), Cbor::Integer(2.into())),   // kty = EC2
+        (Cbor::Integer(3.into()), Cbor::Integer((-7).into())), // alg = ES256
+        (Cbor::Integer((-1).into()), Cbor::Integer(1.into())), // crv = P-256
+        (Cbor::Integer((-2).into()), Cbor::Bytes(x_bytes)),
+        (Cbor::Integer((-3).into()), Cbor::Bytes(y_bytes)),
+    ]);
+    let mut cose_bytes = Vec::new();
+    ciborium::into_writer(&cose_map, &mut cose_bytes).unwrap();
+
+    let cred_id = b"test_passkey_cred_001".to_vec();
+    let mut auth_data = Vec::new();
+    auth_data.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+    auth_data.push(0x45); // UP | UV | AT
+    auth_data.extend_from_slice(&1u32.to_be_bytes()); // signCount = 1
+    auth_data.extend_from_slice(&[0u8; 16]); // AAGUID
+    auth_data.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+    auth_data.extend_from_slice(&cred_id);
+    auth_data.extend_from_slice(&cose_bytes);
+
+    let att_obj = Cbor::Map(vec![
+        (Cbor::Text("fmt".into()), Cbor::Text("none".into())),
+        (Cbor::Text("authData".into()), Cbor::Bytes(auth_data)),
+    ]);
+    let mut att_bytes = Vec::new();
+    ciborium::into_writer(&att_obj, &mut att_bytes).unwrap();
+
+    let reg_cd = serde_json::to_vec(&json!({
+        "type": "webauthn.create",
+        "challenge": challenge,
+        "origin": origin,
+    }))
+    .unwrap();
+
+    let (pk_info, reg_cookie) = store
+        .finish_registration(
+            origin,
+            &json!({
+                "label": "MacBook Touch ID",
+                "response": {
+                    "clientDataJSON": URL_SAFE_NO_PAD.encode(&reg_cd),
+                    "attestationObject": URL_SAFE_NO_PAD.encode(&att_bytes),
+                    "transports": ["internal"],
+                }
+            }),
+        )
+        .expect("finish_registration");
+    assert_eq!(pk_info.label, "MacBook Touch ID");
+    assert_eq!(pk_info.algorithm, -7);
+
+    // Verify session cookie authenticates remote request
+    let mut h_cookie = HashMap::new();
+    h_cookie.insert("host".into(), rp_id.into());
+    h_cookie.insert("cookie".into(), format!("{SESSION_COOKIE_NAME}={reg_cookie}"));
+    let check = store.check_request(lan, &h_cookie);
+    assert!(check.authenticated && !check.via_loopback);
+
+    // Login assertion with signCount = 2 must succeed
+    let login_opts = store.begin_login(origin).expect("begin_login");
+    let login_chal = login_opts["publicKey"]["challenge"].as_str().unwrap().to_owned();
+    let login_cd = serde_json::to_vec(&json!({
+        "type": "webauthn.get",
+        "challenge": login_chal,
+        "origin": origin,
+    }))
+    .unwrap();
+    let mut login_auth_data = Vec::new();
+    login_auth_data.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+    login_auth_data.push(0x05); // UP | UV
+    login_auth_data.extend_from_slice(&2u32.to_be_bytes()); // signCount = 2
+    let mut signed = login_auth_data.clone();
+    signed.extend_from_slice(&Sha256::digest(&login_cd));
+    let sig: Signature = signing_key.sign(&signed);
+    let sig_der = sig.to_der();
+
+    let (_pk2, login_cookie) = store
+        .finish_login(
+            origin,
+            &json!({
+                "rawId": URL_SAFE_NO_PAD.encode(&cred_id),
+                "response": {
+                    "clientDataJSON": URL_SAFE_NO_PAD.encode(&login_cd),
+                    "authenticatorData": URL_SAFE_NO_PAD.encode(&login_auth_data),
+                    "signature": URL_SAFE_NO_PAD.encode(sig_der.as_bytes()),
+                }
+            }),
+        )
+        .expect("finish_login with signCount=2");
+    assert!(!login_cookie.is_empty());
+
+    // Sign-count regression (signCount = 1 <= stored 2) must be rejected
+    let login_opts2 = store.begin_login(origin).expect("begin_login 2");
+    let login_chal2 = login_opts2["publicKey"]["challenge"].as_str().unwrap().to_owned();
+    let login_cd2 = serde_json::to_vec(&json!({
+        "type": "webauthn.get",
+        "challenge": login_chal2,
+        "origin": origin,
+    }))
+    .unwrap();
+    let mut bad_auth_data = Vec::new();
+    bad_auth_data.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+    bad_auth_data.push(0x05);
+    bad_auth_data.extend_from_slice(&1u32.to_be_bytes());
+    let mut bad_signed = bad_auth_data.clone();
+    bad_signed.extend_from_slice(&Sha256::digest(&login_cd2));
+    let bad_sig: Signature = signing_key.sign(&bad_signed);
+    assert!(
+        store
+            .finish_login(
+                origin,
+                &json!({
+                    "rawId": URL_SAFE_NO_PAD.encode(&cred_id),
+                    "response": {
+                        "clientDataJSON": URL_SAFE_NO_PAD.encode(&login_cd2),
+                        "authenticatorData": URL_SAFE_NO_PAD.encode(&bad_auth_data),
+                        "signature": URL_SAFE_NO_PAD.encode(bad_sig.to_der().as_bytes()),
+                    }
+                })
+            )
+            .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_tls_local_ca_and_leaf_generation() {
+    use airig_router::tls::ensure_local_ca_and_leaf;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "airig_tls_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let (leaf, key, ca, ca_pem, dns) =
+        ensure_local_ca_and_leaf(&tmp, &["custom.local".into()]).expect("generate local CA & leaf");
+    assert!(leaf.exists() && key.exists() && ca.exists());
+    assert!(ca_pem.contains("BEGIN CERTIFICATE"));
+    assert!(dns.iter().any(|d| d == "localhost"));
+    assert!(dns.iter().any(|d| d == "custom.local"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_tools_registry_html_ssrf_and_custom_command() {
+    use airig_router::tools::{
+        CommandToolConfig, CustomToolDef, ToolKind, ToolRegistry, check_ip_ssrf,
+        detect_bot_challenge, html_to_markdown, parse_ddg_html_results,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+
+    // SSRF checks
+    assert!(check_ip_ssrf(IpAddr::V4(Ipv4Addr::LOCALHOST), false).is_err());
+    assert!(check_ip_ssrf(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)), false).is_err());
+    assert!(check_ip_ssrf(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), true).is_err());
+    assert!(check_ip_ssrf(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)), true).is_ok());
+    assert!(check_ip_ssrf(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), false).is_ok());
+
+    // HTML-to-Markdown + bot-challenge detection + DDG parser
+    let html = "<html><head><title>AI-Rig Docs</title><script>bad()</script></head><body><h1>Heading</h1><p>Hello <a href=\"/guide\">Guide</a> &amp; world.</p></body></html>";
+    let ext = html_to_markdown(html, "https://example.com/start", true);
+    assert_eq!(ext.title, "AI-Rig Docs");
+    assert!(ext.markdown.contains("# Heading"));
+    assert!(ext.markdown.contains("[Guide](https://example.com/guide)"));
+    assert!(!ext.markdown.contains("bad()"));
+
+    assert!(detect_bot_challenge(403, "<html><div class=\"cf-turnstile\"></div></html>").is_some());
+    assert!(detect_bot_challenge(200, html).is_none());
+
+    let ddg = r#"<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Frust-lang.org%2F&amp;rut=1">Rust Lang</a><a class="result__snippet">Systems programming</a>"#;
+    let items = parse_ddg_html_results(ddg, 5);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].url, "https://rust-lang.org/");
+    assert_eq!(items[0].title, "Rust Lang");
+
+    // Custom CLI command tool upsert + execution + persistence + delete
+    let tmp = std::env::temp_dir().join(format!(
+        "airig_tools_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let reg = ToolRegistry::with_paths(
+        tmp.join("tools.d"),
+        tmp.join("tools_settings.json"),
+        tmp.join("browser-profile"),
+    );
+    let base_tools = reg.list_tools();
+    assert!(base_tools.iter().any(|t| t.name == "web_search"));
+    assert!(base_tools.iter().any(|t| t.name == "web_fetch"));
+    assert!(base_tools.iter().any(|t| t.name == "web_browse"));
+
+    reg.upsert_custom_tool(CustomToolDef {
+        name: "echo_env_tool".into(),
+        description: "Echoes AIRIG_ARG_MSG".into(),
+        enabled: true,
+        kind: ToolKind::Command,
+        parameters: json!({"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}),
+        http: None,
+        command: Some(CommandToolConfig {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf 'arg=%s' \"$AIRIG_ARG_MSG\"".into()],
+            working_dir: None,
+            timeout_ms: 5000,
+        }),
+    })
+    .expect("upsert custom tool");
+
+    let exec = reg
+        .execute_tool("echo_env_tool", &json!({"msg": "hello_airig"}))
+        .await;
+    assert!(exec.ok, "custom tool failed: {:?}", exec.error);
+    assert_eq!(exec.output, "arg=hello_airig");
+    assert!(reg.delete_custom_tool("echo_env_tool").unwrap());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
