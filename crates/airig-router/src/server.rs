@@ -1,4 +1,5 @@
 use crate::config::{ColabCircuitBreaker, LocalModelConfig, SwarmConfig};
+use crate::conversations::{ConversationRecord, LocalConversationStore};
 use crate::dsv41_chat::{
     Dsv41PromptOptions, Dsv41StreamParser, extract_dsv41_options, format_dsv41_fork_delta,
     format_dsv41_prompt, format_dsv41_prompt_opens_think, format_dsv41_tail_messages,
@@ -19,6 +20,7 @@ use crate::qwen_chat::{
     format_qwen38_prompt, format_qwen38_tail_messages, is_rich_openai_request,
     render_message_text, tool_call_to_openai_json,
 };
+use crate::web_ui::{infer_mime_type, resolve_web_asset};
 use airig_gguf::{ChatMessage, MmprojHyperParams, resolve_cache_home, resolve_data_home};
 use airig_grammar::{CompiledGrammar, SchemaDfa};
 use airig_media::RgbImageU8;
@@ -424,6 +426,7 @@ pub struct RouterState {
     pub metrics: RouterMetrics,
     pub session_counter: AtomicU64,
     pub file_store: Arc<LocalFileStore>,
+    pub conversation_store: Arc<LocalConversationStore>,
     pub media_ingest_sem: Arc<Semaphore>,
     cmd_tx: mpsc::Sender<EngineCmd>,
     pub telemetry: Arc<RwLock<TelemetrySnapshot>>,
@@ -3204,6 +3207,7 @@ pub async fn serve_with_base_config(
         metrics: RouterMetrics::default(),
         session_counter: AtomicU64::new(1),
         file_store: Arc::new(LocalFileStore::from_env()),
+        conversation_store: Arc::new(LocalConversationStore::from_env()),
         media_ingest_sem: Arc::new(Semaphore::new(MEDIA_INGEST_CONCURRENCY)),
         cmd_tx,
         telemetry,
@@ -3249,6 +3253,7 @@ pub async fn start_background(
         metrics: RouterMetrics::default(),
         session_counter: AtomicU64::new(1),
         file_store: Arc::new(LocalFileStore::from_env()),
+        conversation_store: Arc::new(LocalConversationStore::from_env()),
         media_ingest_sem: Arc::new(Semaphore::new(MEDIA_INGEST_CONCURRENCY)),
         cmd_tx,
         telemetry,
@@ -3407,7 +3412,23 @@ async fn write_http_response<W: AsyncWrite + Unpin>(
     body: &[u8],
 ) -> std::io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Airig-Trace-Tag, X-File-Name, X-File-Purpose\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Airig-Trace-Tag, X-File-Name, X-File-Purpose\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await
+}
+
+async fn write_http_response_with_headers<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    status: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Airig-Trace-Tag, X-File-Name, X-File-Purpose\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -4033,8 +4054,58 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
             .await?;
         }
         ("GET", p) if p.starts_with("/v1/files/") => {
-            let fid = &p["/v1/files/".len()..];
-            if let Some(meta) = state.file_store.get_meta(fid) {
+            let rest = &p["/v1/files/".len()..];
+            if let Some(fid) = rest.strip_suffix("/content") {
+                let store = Arc::clone(&state.file_store);
+                let fid_owned = fid.to_owned();
+                let res = tokio::task::spawn_blocking(move || store.read_file(&fid_owned))
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                match res {
+                    Ok((meta, bytes)) => {
+                        let ctype = infer_mime_type(meta.mime_type.as_deref(), &meta.filename);
+                        let safe_name: String = meta
+                            .filename
+                            .chars()
+                            .filter(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\\' | ';'))
+                            .take(120)
+                            .collect();
+                        let disp_name = if safe_name.is_empty() {
+                            "file.bin"
+                        } else {
+                            safe_name.as_str()
+                        };
+                        let extra = if ctype.starts_with("image/") && ctype != "image/svg+xml" {
+                            format!(
+                                "Cache-Control: public, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\nContent-Disposition: inline; filename=\"{disp_name}\"\r\n"
+                            )
+                        } else {
+                            format!(
+                                "Cache-Control: public, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nContent-Disposition: inline; filename=\"{disp_name}\"\r\n"
+                            )
+                        };
+                        write_http_response_with_headers(
+                            &mut stream,
+                            "200 OK",
+                            ctype,
+                            &extra,
+                            &bytes,
+                        )
+                        .await?;
+                    }
+                    Err(_) => {
+                        write_http_response(
+                            &mut stream,
+                            "404 Not Found",
+                            "application/json",
+                            json!({"error": format!("file '{fid}' not found")})
+                                .to_string()
+                                .as_bytes(),
+                        )
+                        .await?;
+                    }
+                }
+            } else if let Some(meta) = state.file_store.get_meta(rest) {
                 write_http_response(
                     &mut stream,
                     "200 OK",
@@ -4047,7 +4118,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
                     &mut stream,
                     "404 Not Found",
                     "application/json",
-                    json!({"error": format!("file '{fid}' not found")})
+                    json!({"error": format!("file '{rest}' not found")})
                         .to_string()
                         .as_bytes(),
                 )
@@ -4081,10 +4152,201 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
                 .await?;
             }
         }
+        ("GET", "/v1/conversations") => {
+            let store = Arc::clone(&state.conversation_store);
+            let list = tokio::task::spawn_blocking(move || store.list())
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let resp = json!({
+                "object": "list",
+                "data": list,
+            });
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                resp.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("POST", "/v1/conversations") => {
+            let rec: ConversationRecord = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": e.to_string()}).to_string().as_bytes(),
+                    )
+                    .await;
+                }
+            };
+            let store = Arc::clone(&state.conversation_store);
+            let res = tokio::task::spawn_blocking(move || store.upsert(rec))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            match res {
+                Ok(saved) => {
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        serde_json::to_string(&saved).unwrap().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": err}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("DELETE", "/v1/conversations") => {
+            let include_pinned = parse_query_param(query_str, "all") == Some("true");
+            let store = Arc::clone(&state.conversation_store);
+            let deleted_count =
+                tokio::task::spawn_blocking(move || store.clear(include_pinned))
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let resp = json!({
+                "object": "list",
+                "deleted_count": deleted_count,
+            });
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                resp.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", p) if p.starts_with("/v1/conversations/") => {
+            let cid = p["/v1/conversations/".len()..].to_owned();
+            let store = Arc::clone(&state.conversation_store);
+            let found = tokio::task::spawn_blocking(move || store.get(&cid))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if let Some(rec) = found {
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    serde_json::to_string(&rec).unwrap().as_bytes(),
+                )
+                .await?;
+            } else {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"error":"conversation_not_found"}"#,
+                )
+                .await?;
+            }
+        }
+        ("PUT", p) if p.starts_with("/v1/conversations/") => {
+            let cid = p["/v1/conversations/".len()..].to_owned();
+            let mut rec: ConversationRecord = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": e.to_string()}).to_string().as_bytes(),
+                    )
+                    .await;
+                }
+            };
+            rec.id = cid;
+            let store = Arc::clone(&state.conversation_store);
+            let res = tokio::task::spawn_blocking(move || store.upsert(rec))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            match res {
+                Ok(saved) => {
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        serde_json::to_string(&saved).unwrap().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": err}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("DELETE", p) if p.starts_with("/v1/conversations/") => {
+            let cid = p["/v1/conversations/".len()..].to_owned();
+            let store = Arc::clone(&state.conversation_store);
+            let deleted = tokio::task::spawn_blocking(move || store.delete(&cid))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if let Some(deleted_id) = deleted {
+                let resp = json!({
+                    "id": deleted_id,
+                    "object": "conversation",
+                    "deleted": true,
+                });
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    resp.to_string().as_bytes(),
+                )
+                .await?;
+            } else {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"error":"conversation_not_found"}"#,
+                )
+                .await?;
+            }
+        }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(&mut stream, state, &headers, &body).await?
         }
         ("POST", "/v1/messages") => handle_anthropic_messages(&mut stream, state, &body).await?,
+        ("GET", p) => {
+            if let Some(asset) = resolve_web_asset(p) {
+                let extra = format!(
+                    "Cache-Control: {}\r\n{}",
+                    asset.cache_control, asset.extra_headers
+                );
+                write_http_response_with_headers(
+                    &mut stream,
+                    "200 OK",
+                    asset.content_type,
+                    &extra,
+                    asset.body.as_ref(),
+                )
+                .await?;
+            } else {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"error":"not_found"}"#,
+                )
+                .await?;
+            }
+        }
         _ => {
             write_http_response(
                 &mut stream,
@@ -4649,7 +4911,7 @@ async fn handle_chat_completions(
                         let parsed = p.push(&delta);
                         for item in parsed {
                             if !headers_sent {
-                                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
                                 wr.write_all(hdr.as_bytes()).await?;
                                 headers_sent = true;
                             }
@@ -4678,7 +4940,7 @@ async fn handle_chat_completions(
                         }
                     } else {
                         if !headers_sent {
-                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
                             wr.write_all(hdr.as_bytes()).await?;
                             headers_sent = true;
                         }
@@ -4705,7 +4967,7 @@ async fn handle_chat_completions(
                         .tokens_generated_total
                         .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
                     if !headers_sent {
-                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
                         wr.write_all(hdr.as_bytes()).await?;
                     }
                     let mut tool_calls_emitted = 0usize;

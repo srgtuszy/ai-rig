@@ -1,0 +1,2296 @@
+import { escapeHtml, renderMarkdown } from './markdown.js';
+
+const LS_CONVS_KEY = 'airig_chat_convs_v1';
+const LS_PREFS_KEY = 'airig_chat_prefs_v1';
+
+const DEFAULT_SETTINGS = {
+  temperature: 0.6,
+  max_tokens: 2048,
+  top_p: 0.95,
+  top_k: 20,
+  min_p: 0.0,
+  presence_penalty: 0.0,
+  frequency_penalty: 0.0,
+  repetition_penalty: 1.0,
+  enable_thinking: true,
+  reasoning_effort: 'high',
+  thinking_budget_tokens: 0,
+  spec_k: '',
+  stateful_kv: true,
+  stream: true,
+  auto_collapse_think: false,
+  response_format: 'text',
+  json_schema: '',
+  tools_json: '',
+};
+
+const PRESETS = {
+  balanced: {
+    temperature: 0.6,
+    max_tokens: 2048,
+    top_p: 0.95,
+    top_k: 20,
+    min_p: 0.0,
+    presence_penalty: 0.0,
+    frequency_penalty: 0.0,
+    repetition_penalty: 1.0,
+    enable_thinking: true,
+    reasoning_effort: 'high',
+    thinking_budget_tokens: 0,
+  },
+  coding: {
+    temperature: 0.0,
+    max_tokens: 4096,
+    top_p: 0.95,
+    top_k: 20,
+    min_p: 0.0,
+    presence_penalty: 0.0,
+    frequency_penalty: 0.0,
+    repetition_penalty: 1.0,
+    enable_thinking: true,
+    reasoning_effort: 'medium',
+    thinking_budget_tokens: 0,
+  },
+  creative: {
+    temperature: 0.95,
+    max_tokens: 3072,
+    top_p: 0.95,
+    top_k: 50,
+    min_p: 0.05,
+    presence_penalty: 0.3,
+    frequency_penalty: 0.15,
+    repetition_penalty: 1.05,
+    enable_thinking: true,
+    reasoning_effort: 'low',
+    thinking_budget_tokens: 0,
+  },
+  fast: {
+    temperature: 0.2,
+    max_tokens: 1024,
+    top_p: 0.9,
+    top_k: 20,
+    min_p: 0.0,
+    presence_penalty: 0.0,
+    frequency_penalty: 0.0,
+    repetition_penalty: 1.0,
+    enable_thinking: false,
+    reasoning_effort: 'off',
+    thinking_budget_tokens: 0,
+  },
+};
+
+const SYSTEM_TEMPLATES = {
+  default: 'You are a helpful, accurate, and clear AI assistant running locally on AI-Rig.',
+  rust: 'You are a senior Rust and GPU systems engineer. Give precise, idiomatic, warning-free solutions grounded in hardware mechanics and memory safety.',
+  analyst: 'You are a meticulous document and visual analyst. Extract facts accurately, summarize structured tables clearly, and call out any ambiguities.',
+  concise: 'Be direct, concise, and technical. Avoid filler and focus on actionable answers.',
+};
+
+const state = {
+  online: false,
+  status: null,
+  models: [],
+  files: [],
+  summaries: [],
+  activeConv: null,
+  stagedAttachments: [],
+  streaming: false,
+  abortController: null,
+  deferredInstallPrompt: null,
+  swappingModel: false,
+  resetKvNextTurn: false,
+  prefs: {
+    theme: 'dark',
+    sidebarCollapsed: false,
+    paramsCollapsed: true,
+  },
+};
+
+const $ = (id) => document.getElementById(id);
+
+function uid(prefix = 'id') {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function formatBytes(bytes) {
+  const b = Number(bytes) || 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatRelTime(tsMs) {
+  const diff = Math.max(0, Date.now() - (Number(tsMs) || 0));
+  const sec = Math.floor(diff / 1000);
+  if (sec < 45) return 'just now';
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  const days = Math.floor(hr / 24);
+  if (days < 7) return `${days}d ago`;
+  return new Date(tsMs).toLocaleDateString();
+}
+
+function isImageFile(mime, filename) {
+  const m = String(mime || '').toLowerCase();
+  if (m.startsWith('image/')) return true;
+  return /\.(png|jpe?g|webp|gif|bmp|tiff?|svg)$/i.test(String(filename || ''));
+}
+
+function isPdfFile(mime, filename) {
+  const m = String(mime || '').toLowerCase();
+  if (m === 'application/pdf') return true;
+  return /\.pdf$/i.test(String(filename || ''));
+}
+
+function fileBadgeExt(filename, mime) {
+  const ext = String(filename || '').split('.').pop();
+  if (ext && ext.length <= 5 && ext !== filename) return ext.toUpperCase();
+  if (String(mime || '').includes('pdf')) return 'PDF';
+  return 'FILE';
+}
+
+function toast(message, kind = 'info', durationMs = 3400) {
+  const stack = $('toast-stack');
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = message;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transform = 'translateY(6px)';
+    el.style.transition = 'opacity 0.2s, transform 0.2s';
+    setTimeout(() => el.remove(), 220);
+  }, durationMs);
+}
+
+// ============================================================
+// Preferences, Theme & Responsive Drawers
+// ============================================================
+
+function loadPrefs() {
+  try {
+    const raw = localStorage.getItem(LS_PREFS_KEY);
+    if (raw) Object.assign(state.prefs, JSON.parse(raw));
+  } catch {
+    // ignore storage errors
+  }
+  applyTheme(state.prefs.theme || 'dark', false);
+  const shell = $('app-shell');
+  if (state.prefs.sidebarCollapsed) shell.classList.add('sidebar-collapsed');
+  if (state.prefs.paramsCollapsed) shell.classList.add('params-collapsed');
+}
+
+function savePrefs() {
+  try {
+    localStorage.setItem(LS_PREFS_KEY, JSON.stringify(state.prefs));
+  } catch {
+    // ignore
+  }
+}
+
+function applyTheme(theme, persist = true) {
+  const resolved = theme === 'light' ? 'light' : 'dark';
+  state.prefs.theme = resolved;
+  document.documentElement.setAttribute('data-theme', resolved);
+  const meta = $('meta-theme-color');
+  if (meta) meta.setAttribute('content', resolved === 'light' ? '#f6f8fb' : '#090c12');
+  $('icon-sun').classList.toggle('hidden', resolved !== 'dark');
+  $('icon-moon').classList.toggle('hidden', resolved !== 'light');
+  if (persist) savePrefs();
+}
+
+function isMobileWidth() {
+  return window.innerWidth <= 860;
+}
+function isTabletWidth() {
+  return window.innerWidth <= 1160;
+}
+
+function updateBackdrop() {
+  const shell = $('app-shell');
+  const open =
+    shell.classList.contains('sidebar-open-mobile') ||
+    shell.classList.contains('params-open-mobile');
+  $('drawer-backdrop').classList.toggle('hidden', !open);
+}
+
+function closeAllOverlays() {
+  const shell = $('app-shell');
+  shell.classList.remove('sidebar-open-mobile', 'params-open-mobile');
+  $('model-popover').classList.add('hidden');
+  $('hw-popover').classList.add('hidden');
+  $('btn-model-menu').setAttribute('aria-expanded', 'false');
+  updateBackdrop();
+}
+
+function toggleSidebar() {
+  const shell = $('app-shell');
+  if (isMobileWidth()) {
+    shell.classList.remove('params-open-mobile');
+    shell.classList.toggle('sidebar-open-mobile');
+    updateBackdrop();
+  } else {
+    shell.classList.toggle('sidebar-collapsed');
+    state.prefs.sidebarCollapsed = shell.classList.contains('sidebar-collapsed');
+    savePrefs();
+  }
+}
+
+function toggleParamsDrawer(forceOpen = null) {
+  const shell = $('app-shell');
+  if (isTabletWidth()) {
+    shell.classList.remove('sidebar-open-mobile');
+    if (forceOpen === true) shell.classList.add('params-open-mobile');
+    else if (forceOpen === false) shell.classList.remove('params-open-mobile');
+    else shell.classList.toggle('params-open-mobile');
+    updateBackdrop();
+  } else {
+    if (forceOpen === true) shell.classList.remove('params-collapsed');
+    else if (forceOpen === false) shell.classList.add('params-collapsed');
+    else shell.classList.toggle('params-collapsed');
+    state.prefs.paramsCollapsed = shell.classList.contains('params-collapsed');
+    savePrefs();
+  }
+}
+
+// ============================================================
+// Local Cache + Server Sync for Conversations
+// ============================================================
+
+function readLocalConvCache() {
+  try {
+    return JSON.parse(localStorage.getItem(LS_CONVS_KEY) || '{}');
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalConvCache(map) {
+  try {
+    // Keep at most 120 recent conversations in localStorage to stay well below quota.
+    const entries = Object.values(map).sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+    const trimmed = {};
+    for (const c of entries.slice(0, 120)) {
+      trimmed[c.id] = c;
+    }
+    localStorage.setItem(LS_CONVS_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function makeFreshConversation(modelId = null) {
+  const id = uid('conv');
+  const now = Date.now();
+  return {
+    id,
+    title: 'New Conversation',
+    model: modelId || state.status?.model || null,
+    session_id: `chat-${id}`,
+    pinned: false,
+    created_at: now,
+    updated_at: now,
+    system_prompt: '',
+    settings: { ...DEFAULT_SETTINGS },
+    messages: [],
+  };
+}
+
+function summarizeConversation(conv) {
+  let preview = '';
+  for (let i = (conv.messages || []).length - 1; i >= 0; i -= 1) {
+    const m = conv.messages[i];
+    if (m.content && m.content.trim()) {
+      preview = m.content.trim().replace(/\s+/g, ' ').slice(0, 140);
+      break;
+    }
+    if (m.attachments && m.attachments.length) {
+      preview = `[Attachment: ${m.attachments.map((a) => a.filename).join(', ')}]`;
+      break;
+    }
+  }
+  return {
+    id: conv.id,
+    title: conv.title || 'New Conversation',
+    model: conv.model || null,
+    session_id: conv.session_id || `chat-${conv.id}`,
+    pinned: Boolean(conv.pinned),
+    created_at: conv.created_at || Date.now(),
+    updated_at: conv.updated_at || Date.now(),
+    message_count: (conv.messages || []).length,
+    preview,
+  };
+}
+
+async function fetchConversationList() {
+  try {
+    const res = await fetch('/v1/conversations');
+    if (res.ok) {
+      const json = await res.json();
+      state.summaries = Array.isArray(json.data) ? json.data : [];
+      renderConversationList();
+      return;
+    }
+  } catch {
+    // fallback to localStorage cache
+  }
+  const cache = readLocalConvCache();
+  state.summaries = Object.values(cache)
+    .map(summarizeConversation)
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updated_at - a.updated_at);
+  renderConversationList();
+}
+
+async function loadConversationById(id) {
+  let conv = null;
+  try {
+    const res = await fetch(`/v1/conversations/${encodeURIComponent(id)}`);
+    if (res.ok) conv = await res.json();
+  } catch {
+    // offline fallback
+  }
+  if (!conv) {
+    const cache = readLocalConvCache();
+    conv = cache[id] || null;
+  }
+  if (!conv) {
+    toast('Conversation not found', 'error');
+    return;
+  }
+  conv.settings = { ...DEFAULT_SETTINGS, ...(conv.settings || {}) };
+  conv.messages = Array.isArray(conv.messages) ? conv.messages : [];
+  state.activeConv = conv;
+  state.resetKvNextTurn = false;
+  syncParamsUiFromConv();
+  renderChatView();
+  renderConversationList();
+  if (isMobileWidth()) closeAllOverlays();
+}
+
+async function saveConversation(conv) {
+  if (!conv) return;
+  conv.updated_at = Date.now();
+  const cache = readLocalConvCache();
+  cache[conv.id] = conv;
+  writeLocalConvCache(cache);
+
+  // Optimistically update summary list
+  const sum = summarizeConversation(conv);
+  const idx = state.summaries.findIndex((s) => s.id === conv.id);
+  if (idx >= 0) state.summaries[idx] = sum;
+  else state.summaries.unshift(sum);
+  state.summaries.sort(
+    (a, b) => Number(b.pinned) - Number(a.pinned) || b.updated_at - a.updated_at
+  );
+  renderConversationList();
+
+  try {
+    await fetch(`/v1/conversations/${encodeURIComponent(conv.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(conv),
+    });
+  } catch {
+    // cached locally; will remain available offline
+  }
+}
+
+async function deleteConversation(id) {
+  const cache = readLocalConvCache();
+  delete cache[id];
+  writeLocalConvCache(cache);
+  state.summaries = state.summaries.filter((s) => s.id !== id);
+
+  try {
+    await fetch(`/v1/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  } catch {
+    // ignore offline delete error
+  }
+
+  if (state.activeConv && state.activeConv.id === id) {
+    startNewChat();
+  } else {
+    renderConversationList();
+  }
+  toast('Conversation deleted', 'info', 2200);
+}
+
+function startNewChat() {
+  if (state.streaming) stopGeneration();
+  state.activeConv = makeFreshConversation(state.status?.model || null);
+  state.stagedAttachments = [];
+  state.resetKvNextTurn = false;
+  syncParamsUiFromConv();
+  renderAttachmentsTray();
+  renderChatView();
+  renderConversationList();
+  $('chat-input').focus();
+  if (isMobileWidth()) closeAllOverlays();
+}
+
+// ============================================================
+// Server Status, Telemetry & Model Selection / Hot-Swap
+// ============================================================
+
+async function pollStatus() {
+  try {
+    const res = await fetch('/v1/status', { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    state.online = true;
+    state.status = data;
+    state.models = Array.isArray(data.available_models) ? data.available_models : [];
+    state.swappingModel = Boolean(data.swapping_to);
+    renderStatusUi();
+  } catch {
+    state.online = false;
+    renderStatusUi();
+  }
+}
+
+function renderStatusUi() {
+  const dot = $('conn-dot');
+  const lbl = $('conn-label');
+  const banner = $('status-banner');
+  const mDot = $('model-status-dot');
+  const mName = $('active-model-name');
+  const mMeta = $('active-model-meta');
+
+  if (!state.online || !state.status) {
+    dot.className = 'status-dot err';
+    lbl.textContent = 'Offline · Cached Mode';
+    mDot.className = 'model-dot swapping';
+    mName.textContent = state.activeConv?.model || 'Disconnected';
+    mMeta.textContent = 'Waiting for local airig-serve…';
+    banner.textContent = 'Cannot reach local AI-Rig server. Cached conversations remain readable offline.';
+    banner.className = 'status-banner error';
+    return;
+  }
+
+  const s = state.status;
+  dot.className = 'status-dot ok';
+  lbl.textContent = `Connected · ${location.host}`;
+
+  if (s.swapping_to) {
+    mDot.className = 'model-dot swapping';
+    mName.textContent = `Swapping → ${s.swapping_to}`;
+    mMeta.textContent = 'Draining slots & loading weights…';
+    banner.textContent = `Hot-swapping GPU model to ${s.swapping_to}…`;
+    banner.className = 'status-banner';
+  } else {
+    mDot.className = 'model-dot';
+    mName.textContent = s.model || 'Unknown model';
+    const ctxK = s.scheduler?.max_context_tokens
+      ? `${Math.round(s.scheduler.max_context_tokens / 1024)}K ctx`
+      : '';
+    const vis = s.vision?.enabled ? 'Vision' : 'Text';
+    const spec = s.speculative?.mtp_enabled ? `Spec K=${s.speculative.default_spec_k}` : 'No Spec';
+    mMeta.textContent = [s.arch, ctxK, vis, spec].filter(Boolean).join(' · ');
+    banner.className = 'status-banner hidden';
+  }
+
+  // Hardware pill
+  const g = s.gpu || {};
+  const usedMb = Math.max(0, (g.total_vram_mb || 0) - (g.free_vram_mb || 0));
+  const usedGb = (usedMb / 1024).toFixed(1);
+  const totGb = ((g.total_vram_mb || 0) / 1024).toFixed(0);
+  $('hw-vram-text').textContent = `VRAM ${usedGb}/${totGb}G`;
+
+  const kvUsed = s.scheduler?.kv_pages_used || 0;
+  const kvTot = s.scheduler?.kv_pages_total || 1;
+  const kvPct = Math.round((kvUsed / kvTot) * 100);
+  $('hw-kv-text').textContent = `KV ${kvPct}%`;
+  $('hw-vision-chip').classList.toggle('hidden', !s.vision?.enabled);
+
+  // Hardware popover detail
+  $('hw-arch-lbl').textContent = s.arch || '--';
+  $('hw-device-name').textContent = g.device || 'AMD RDNA 4';
+  const moePct = s.moe?.lookups ? `${(s.moe.hit_rate * 100).toFixed(1)}%` : '--';
+  const specPct = s.speculative?.drafts_proposed
+    ? `${(s.speculative.accept_rate * 100).toFixed(1)}%`
+    : '--';
+  $('hw-detail-grid').innerHTML = `
+    <div class="hw-kpi"><span class="hw-kpi-lbl">GPU Experts</span><span class="hw-kpi-val">${g.moe_gpu_experts ?? 0} / ${g.moe_total_experts ?? 0}</span></div>
+    <div class="hw-kpi"><span class="hw-kpi-lbl">MoE VRAM Hit</span><span class="hw-kpi-val">${moePct}</span></div>
+    <div class="hw-kpi"><span class="hw-kpi-lbl">Draft Accept</span><span class="hw-kpi-val">${specPct}</span></div>
+    <div class="hw-kpi"><span class="hw-kpi-lbl">KV / Sessions</span><span class="hw-kpi-val">${kvUsed}/${kvTot} · ${s.scheduler?.active_sessions ?? 0}</span></div>
+  `;
+
+  const total = Math.max(1, g.total_vram_mb || 1);
+  const segs = [
+    { v: g.dense_vram_mb || 0, c: '#38bdf8', lbl: 'Dense' },
+    { v: g.moe_vram_mb || 0, c: '#6366f1', lbl: 'MoE' },
+    { v: g.mtp_vram_mb || 0, c: '#f59e0b', lbl: 'Draft' },
+    { v: g.kv_state_vram_mb || 0, c: '#22c55e', lbl: 'KV' },
+  ];
+  $('hw-vram-summary').textContent = `${usedMb} / ${g.total_vram_mb || 0} MiB (${g.free_vram_mb || 0} free)`;
+  $('hw-vram-bar').innerHTML = segs
+    .map((x) => `<div class="hw-seg" style="width:${((x.v / total) * 100).toFixed(2)}%;background:${x.c}" title="${x.lbl}: ${x.v} MiB"></div>`)
+    .join('');
+
+  // Welcome capabilities pills
+  const caps = [];
+  if (s.model) caps.push(s.model);
+  if (s.scheduler?.max_context_tokens) {
+    caps.push(`${Math.round(s.scheduler.max_context_tokens / 1024)}K Context`);
+  }
+  if (s.vision?.enabled) caps.push(`Vision (${s.vision.projector_type || 'mmproj'})`);
+  caps.push('PDF · Office · Images');
+  if (s.speculative?.mtp_enabled) caps.push(`Speculative K=${s.speculative.default_spec_k}`);
+  $('welcome-caps').innerHTML = caps.map((c) => `<span class="cap-pill">${escapeHtml(c)}</span>`).join('');
+
+  renderModelOptions();
+}
+
+function renderModelOptions() {
+  const box = $('model-options');
+  if (!state.models.length) {
+    box.innerHTML = `<div class="empty-list-msg">No models reported by server.</div>`;
+    return;
+  }
+  box.innerHTML = state.models
+    .map((m) => {
+      const loaded = Boolean(m.loaded);
+      const aliases = (m.aliases || []).join(', ');
+      return `
+        <button type="button" class="model-opt ${loaded ? 'loaded' : ''}" data-model-id="${escapeHtml(m.id)}">
+          <div>
+            <div class="model-opt-id">${escapeHtml(m.id)}</div>
+            ${aliases ? `<div class="model-opt-aliases">Aliases: ${escapeHtml(aliases)}</div>` : ''}
+          </div>
+          <span class="model-badge ${loaded ? 'live' : 'swap'}">${loaded ? 'Loaded' : 'Load'}</span>
+        </button>
+      `;
+    })
+    .join('');
+}
+
+async function hotSwapModel(modelId) {
+  if (state.streaming) {
+    toast('Stop active generation before swapping models.', 'error');
+    return;
+  }
+  closeAllOverlays();
+  if (state.status?.model === modelId) {
+    if (state.activeConv) state.activeConv.model = modelId;
+    return;
+  }
+
+  state.swappingModel = true;
+  const banner = $('status-banner');
+  banner.textContent = `Hot-swapping GPU model to ${modelId}… this may take 10–30 seconds.`;
+  banner.className = 'status-banner';
+  $('model-status-dot').className = 'model-dot swapping';
+  $('active-model-name').textContent = `Loading ${modelId}…`;
+  toast(`Loading ${modelId}…`, 'info', 4000);
+
+  try {
+    const res = await fetch('/v1/models/load', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: modelId }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (state.activeConv) {
+      state.activeConv.model = data.loaded_model || modelId;
+      state.resetKvNextTurn = true;
+      await saveConversation(state.activeConv);
+    }
+    toast(
+      `Loaded ${data.loaded_model} in ${((data.swap_ms || 0) / 1000).toFixed(1)}s`,
+      'ok',
+      3800
+    );
+  } catch (err) {
+    toast(`Model swap failed: ${err.message}`, 'error', 5000);
+  } finally {
+    state.swappingModel = false;
+    await pollStatus();
+  }
+}
+
+// ============================================================
+// Files Library & Attachment Staging
+// ============================================================
+
+async function refreshFileLibrary() {
+  try {
+    const res = await fetch('/v1/files');
+    if (!res.ok) return;
+    const json = await res.json();
+    state.files = Array.isArray(json.data) ? json.data : [];
+    renderFileLibrary();
+  } catch {
+    // offline
+  }
+}
+
+function renderFileLibrary() {
+  $('file-count-badge').textContent = String(state.files.length);
+  const el = $('file-library-list');
+  if (!state.files.length) {
+    el.innerHTML = `<div class="empty-list-msg">No uploaded files yet.<br/>Attach or drop images, PDFs, Office docs, or code files.</div>`;
+    return;
+  }
+  el.innerHTML = state.files
+    .map((f) => {
+      const img = isImageFile(f.mime_type, f.filename);
+      const url = `/v1/files/${encodeURIComponent(f.id)}/content`;
+      return `
+        <div class="file-lib-item" data-file-id="${escapeHtml(f.id)}">
+          ${
+            img
+              ? `<img src="${url}" class="file-thumb" data-lightbox-src="${url}" data-lightbox-name="${escapeHtml(f.filename)}" alt="" loading="lazy"/>`
+              : `<div class="file-icon-box">${escapeHtml(fileBadgeExt(f.filename, f.mime_type))}</div>`
+          }
+          <div class="file-lib-info">
+            <div class="file-lib-name" title="${escapeHtml(f.filename)}">${escapeHtml(f.filename)}</div>
+            <div class="file-lib-meta">${formatBytes(f.bytes)}</div>
+          </div>
+          <div class="file-lib-acts">
+            <button type="button" class="conv-act-btn" data-attach-stored="${escapeHtml(f.id)}" title="Attach to message">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+            <button type="button" class="conv-act-btn danger" data-delete-stored="${escapeHtml(f.id)}" title="Delete from local store">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+            </button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+async function uploadAndStageFiles(fileList, attachToComposer = true) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+
+  for (const file of files) {
+    const tempId = uid('att');
+    const isImg = isImageFile(file.type, file.name);
+    const isPdf = isPdfFile(file.type, file.name);
+
+    if (isImg && state.status && !state.status.vision?.enabled) {
+      toast(
+        `Heads up: loaded model (${state.status.model}) has no vision mmproj enabled.`,
+        'info',
+        4200
+      );
+    }
+
+    const staged = {
+      tempId,
+      file_id: null,
+      filename: file.name || 'attachment.bin',
+      mime_type: file.type || '',
+      bytes: file.size || 0,
+      isImage: isImg,
+      isPdf,
+      pdf_mode: state.status?.vision?.enabled ? 'hybrid' : 'text',
+      pages: '',
+      max_visual_pages: 16,
+      previewUrl: isImg ? URL.createObjectURL(file) : null,
+      uploading: true,
+      error: null,
+    };
+
+    if (attachToComposer) {
+      state.stagedAttachments.push(staged);
+      renderAttachmentsTray();
+    }
+
+    try {
+      const form = new FormData();
+      form.append('file', file, staged.filename);
+      form.append('purpose', 'user_data');
+      const res = await fetch('/v1/files', { method: 'POST', body: form });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
+      staged.file_id = data.id;
+      staged.bytes = data.bytes || staged.bytes;
+      staged.mime_type = data.mime_type || staged.mime_type;
+      staged.uploading = false;
+      if (staged.previewUrl) {
+        URL.revokeObjectURL(staged.previewUrl);
+        staged.previewUrl = `/v1/files/${encodeURIComponent(data.id)}/content`;
+      }
+      if (!attachToComposer) toast(`Uploaded ${staged.filename}`, 'ok', 2200);
+    } catch (err) {
+      staged.uploading = false;
+      staged.error = err.message;
+      toast(`Failed to upload ${staged.filename}: ${err.message}`, 'error', 4500);
+    }
+    if (attachToComposer) renderAttachmentsTray();
+  }
+  await refreshFileLibrary();
+}
+
+function stageExistingStoredFile(fileId) {
+  const f = state.files.find((x) => x.id === fileId);
+  if (!f) return;
+  if (state.stagedAttachments.some((a) => a.file_id === f.id)) {
+    toast(`${f.filename} is already attached`, 'info', 2000);
+    return;
+  }
+  const isImg = isImageFile(f.mime_type, f.filename);
+  const isPdf = isPdfFile(f.mime_type, f.filename);
+  state.stagedAttachments.push({
+    tempId: uid('att'),
+    file_id: f.id,
+    filename: f.filename,
+    mime_type: f.mime_type || '',
+    bytes: f.bytes || 0,
+    isImage: isImg,
+    isPdf,
+    pdf_mode: state.status?.vision?.enabled ? 'hybrid' : 'text',
+    pages: '',
+    max_visual_pages: 16,
+    previewUrl: isImg ? `/v1/files/${encodeURIComponent(f.id)}/content` : null,
+    uploading: false,
+    error: null,
+  });
+  renderAttachmentsTray();
+  toast(`Attached ${f.filename}`, 'ok', 1800);
+  if (isMobileWidth()) closeAllOverlays();
+}
+
+function renderAttachmentsTray() {
+  const tray = $('attachments-tray');
+  if (!state.stagedAttachments.length) {
+    tray.classList.add('hidden');
+    tray.innerHTML = '';
+    return;
+  }
+  tray.classList.remove('hidden');
+  tray.innerHTML = state.stagedAttachments
+    .map((att) => {
+      const cls = `att-chip ${att.uploading ? 'uploading' : ''} ${att.error ? 'error' : ''}`;
+      const thumb = att.isImage && att.previewUrl
+        ? `<img src="${escapeHtml(att.previewUrl)}" class="att-chip-thumb" data-lightbox-src="${escapeHtml(att.previewUrl)}" data-lightbox-name="${escapeHtml(att.filename)}" alt=""/>`
+        : `<div class="file-icon-box">${escapeHtml(fileBadgeExt(att.filename, att.mime_type))}</div>`;
+      const statusText = att.uploading
+        ? 'Uploading…'
+        : att.error
+          ? att.error
+          : formatBytes(att.bytes);
+      const pdfControls = att.isPdf
+        ? `
+          <div class="att-pdf-opts">
+            <select data-att-pdf-mode="${att.tempId}" title="PDF ingestion mode">
+              <option value="hybrid" ${att.pdf_mode === 'hybrid' ? 'selected' : ''}>Hybrid</option>
+              <option value="vision" ${att.pdf_mode === 'vision' ? 'selected' : ''}>Vision</option>
+              <option value="text" ${att.pdf_mode === 'text' ? 'selected' : ''}>Text</option>
+            </select>
+            <input type="text" data-att-pages="${att.tempId}" value="${escapeHtml(att.pages)}" placeholder="Pages 1-8" title="Optional page range (e.g. 1-6,12)" />
+          </div>
+        `
+        : '';
+      return `
+        <div class="${cls}">
+          ${thumb}
+          <div class="att-chip-body">
+            <div class="att-chip-top">
+              <span class="att-chip-name" title="${escapeHtml(att.filename)}">${escapeHtml(att.filename)}</span>
+              <span class="att-chip-size">${escapeHtml(statusText)}</span>
+            </div>
+            ${pdfControls}
+          </div>
+          <button type="button" class="att-rm-btn" data-att-remove="${att.tempId}" title="Remove attachment" aria-label="Remove attachment">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+// ============================================================
+// Conversation Sidebar Rendering
+// ============================================================
+
+function groupSummaries(list) {
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startYest = startToday - 86400 * 1000;
+  const start7d = startToday - 7 * 86400 * 1000;
+
+  const groups = [
+    { label: 'Pinned', items: [] },
+    { label: 'Today', items: [] },
+    { label: 'Yesterday', items: [] },
+    { label: 'Previous 7 Days', items: [] },
+    { label: 'Older', items: [] },
+  ];
+
+  for (const item of list) {
+    if (item.pinned) groups[0].items.push(item);
+    else if (item.updated_at >= startToday) groups[1].items.push(item);
+    else if (item.updated_at >= startYest) groups[2].items.push(item);
+    else if (item.updated_at >= start7d) groups[3].items.push(item);
+    else groups[4].items.push(item);
+  }
+  return groups.filter((g) => g.items.length > 0);
+}
+
+function renderConversationList() {
+  const q = ($('chat-search').value || '').trim().toLowerCase();
+  const filtered = q
+    ? state.summaries.filter(
+        (s) =>
+          (s.title || '').toLowerCase().includes(q) ||
+          (s.preview || '').toLowerCase().includes(q) ||
+          (s.model || '').toLowerCase().includes(q)
+      )
+    : state.summaries;
+
+  $('chat-count-badge').textContent = String(state.summaries.length);
+  const el = $('conv-list');
+
+  if (!filtered.length) {
+    el.innerHTML = `<div class="empty-list-msg">${q ? 'No matching conversations.' : 'Your recent local conversations will appear here.'}</div>`;
+    return;
+  }
+
+  const activeId = state.activeConv?.id;
+  const groups = groupSummaries(filtered);
+  el.innerHTML = groups
+    .map(
+      (g) => `
+      <div class="conv-group-lbl">${g.label}</div>
+      ${g.items
+        .map(
+          (c) => `
+        <div class="conv-item ${c.id === activeId ? 'active' : ''}" data-conv-id="${escapeHtml(c.id)}" role="listitem" tabindex="0">
+          <div class="conv-item-top">
+            ${c.pinned ? '<span class="conv-pin-ic" title="Pinned">★</span>' : ''}
+            <span class="conv-title">${escapeHtml(c.title || 'New Conversation')}</span>
+          </div>
+          <div class="conv-meta">
+            <span class="conv-preview">${escapeHtml(c.preview || 'Empty conversation')}</span>
+            <span>${formatRelTime(c.updated_at)}</span>
+          </div>
+          <div class="conv-actions">
+            <button type="button" class="conv-act-btn" data-conv-pin="${escapeHtml(c.id)}" title="${c.pinned ? 'Unpin' : 'Pin'}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="${c.pinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+            </button>
+            <button type="button" class="conv-act-btn" data-conv-rename="${escapeHtml(c.id)}" title="Rename">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+            </button>
+            <button type="button" class="conv-act-btn danger" data-conv-del="${escapeHtml(c.id)}" title="Delete">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/></svg>
+            </button>
+          </div>
+        </div>
+      `
+        )
+        .join('')}
+    `
+    )
+    .join('');
+}
+
+// ============================================================
+// Parameter Controls Sync
+// ============================================================
+
+function getSettings() {
+  if (!state.activeConv) state.activeConv = makeFreshConversation();
+  state.activeConv.settings = { ...DEFAULT_SETTINGS, ...(state.activeConv.settings || {}) };
+  return state.activeConv.settings;
+}
+
+function bindSliderPair(rangeId, numId, key, parseFn = parseFloat) {
+  const range = $(rangeId);
+  const num = $(numId);
+  const apply = (val) => {
+    const parsed = parseFn(val);
+    if (Number.isNaN(parsed)) return;
+    const s = getSettings();
+    s[key] = parsed;
+    range.value = String(parsed);
+    num.value = String(parsed);
+    if (state.activeConv.messages.length) saveConversation(state.activeConv);
+  };
+  range.addEventListener('input', () => apply(range.value));
+  num.addEventListener('change', () => apply(num.value));
+}
+
+function syncParamsUiFromConv() {
+  const s = getSettings();
+  $('param-system').value = state.activeConv.system_prompt || '';
+  $('param-temp').value = String(s.temperature);
+  $('num-temp').value = String(s.temperature);
+  $('param-max-tokens').value = String(Math.min(16384, s.max_tokens));
+  $('num-max-tokens').value = String(s.max_tokens);
+  $('param-top-p').value = String(s.top_p);
+  $('num-top-p').value = String(s.top_p);
+  $('param-top-k').value = String(s.top_k);
+  $('num-top-k').value = String(s.top_k);
+  $('param-min-p').value = String(s.min_p);
+  $('num-min-p').value = String(s.min_p);
+  $('param-presence').value = String(s.presence_penalty);
+  $('num-presence').value = String(s.presence_penalty);
+  $('param-frequency').value = String(s.frequency_penalty);
+  $('num-frequency').value = String(s.frequency_penalty);
+  $('param-repetition').value = String(s.repetition_penalty);
+  $('num-repetition').value = String(s.repetition_penalty);
+  $('param-enable-thinking').checked = Boolean(s.enable_thinking);
+  $('param-effort').value = s.enable_thinking ? s.reasoning_effort || 'high' : 'off';
+  $('quick-effort').value = s.enable_thinking
+    ? ['minimal', 'low', 'medium', 'high', 'max'].includes(s.reasoning_effort)
+      ? s.reasoning_effort
+      : 'high'
+    : 'off';
+  $('param-think-budget').value = String(s.thinking_budget_tokens || 0);
+  $('param-spec-k').value = s.spec_k === '' || s.spec_k == null ? '' : String(s.spec_k);
+  $('param-stateful-kv').checked = Boolean(s.stateful_kv);
+  $('param-stream').checked = Boolean(s.stream);
+  $('param-autocollapse-think').checked = Boolean(s.auto_collapse_think);
+  $('param-resp-format').value = s.response_format || 'text';
+  $('param-json-schema').value = s.json_schema || '';
+  $('param-tools-json').value = s.tools_json || '';
+  $('json-schema-wrap').classList.toggle('hidden', s.response_format !== 'json_schema');
+  updateComposerPills();
+}
+
+function updateComposerPills() {
+  const s = getSettings();
+  const fmtPill = $('pill-format-active');
+  if (s.response_format && s.response_format !== 'text') {
+    const labels = {
+      json_object: 'JSON Object',
+      json_schema: 'JSON Schema',
+      compact_v1: 'Compact V1',
+    };
+    fmtPill.textContent = labels[s.response_format] || s.response_format;
+    fmtPill.classList.remove('hidden');
+  } else {
+    fmtPill.classList.add('hidden');
+  }
+
+  const toolsPill = $('pill-tools-active');
+  const trimmedTools = (s.tools_json || '').trim();
+  if (trimmedTools) {
+    try {
+      const arr = JSON.parse(trimmedTools);
+      if (Array.isArray(arr) && arr.length) {
+        toolsPill.textContent = `Tools (${arr.length})`;
+        toolsPill.classList.remove('hidden');
+      } else {
+        toolsPill.classList.add('hidden');
+      }
+    } catch {
+      toolsPill.textContent = 'Tools (invalid JSON)';
+      toolsPill.classList.remove('hidden');
+    }
+  } else {
+    toolsPill.classList.add('hidden');
+  }
+
+  $('composer-session-badge').textContent = s.stateful_kv
+    ? `KV: ${(state.activeConv?.session_id || 'chat').slice(-8)}`
+    : 'KV: Ephemeral';
+}
+
+// ============================================================
+// Chat Rendering
+// ============================================================
+
+function renderMessageAttachmentsHtml(attachments) {
+  if (!attachments || !attachments.length) return '';
+  return `<div class="msg-attachments">${attachments
+    .map((att) => {
+      const url = `/v1/files/${encodeURIComponent(att.file_id)}/content`;
+      if (isImageFile(att.mime_type, att.filename)) {
+        return `<img src="${url}" class="msg-att-img" data-lightbox-src="${url}" data-lightbox-name="${escapeHtml(att.filename)}" alt="${escapeHtml(att.filename)}" loading="lazy"/>`;
+      }
+      const extra =
+        isPdfFile(att.mime_type, att.filename)
+          ? `<span class="att-badge">${escapeHtml(att.pdf_mode || 'hybrid')}${att.pages ? ` p.${escapeHtml(att.pages)}` : ''}</span>`
+          : '';
+      return `<a href="${url}" target="_blank" rel="noopener noreferrer" class="msg-att-file"><span>${escapeHtml(att.filename)}</span>${extra}<span class="muted">${formatBytes(att.bytes)}</span></a>`;
+    })
+    .join('')}</div>`;
+}
+
+function renderToolCallsHtml(toolCalls) {
+  if (!toolCalls || !toolCalls.length) return '';
+  return `<div class="tool-calls-list">${toolCalls
+    .map((tc) => {
+      const name = tc.function?.name || tc.name || 'tool_call';
+      let args = tc.function?.arguments ?? tc.arguments ?? '';
+      if (typeof args === 'string') {
+        try {
+          args = JSON.stringify(JSON.parse(args), null, 2);
+        } catch {
+          // keep raw
+        }
+      } else {
+        args = JSON.stringify(args, null, 2);
+      }
+      return `
+        <div class="tool-call-card">
+          <div class="tool-call-hdr">
+            <span>fn ${escapeHtml(name)}</span>
+            <span class="muted">${escapeHtml(tc.id || '')}</span>
+          </div>
+          <pre class="tool-call-args">${escapeHtml(args)}</pre>
+        </div>
+      `;
+    })
+    .join('')}</div>`;
+}
+
+function renderStatsHtml(msg) {
+  const parts = [];
+  const st = msg.stats;
+  const u = msg.usage;
+  if (st?.decode_tok_s > 0) {
+    parts.push(`<span class="stat-accent">${st.decode_tok_s.toFixed(1)} tok/s</span>`);
+  }
+  if (st?.prefill_ms > 0) {
+    parts.push(`<span>TTFT ${st.prefill_ms >= 1000 ? `${(st.prefill_ms / 1000).toFixed(2)}s` : `${Math.round(st.prefill_ms)}ms`}</span>`);
+  }
+  if (u?.prompt_tokens != null) {
+    const cached = u.prompt_tokens_details?.cached_tokens || 0;
+    parts.push(
+      cached > 0
+        ? `<span>${u.prompt_tokens} in (<span class="stat-cache">${cached} cached</span>)</span>`
+        : `<span>${u.prompt_tokens} in</span>`
+    );
+  }
+  if (u?.completion_tokens != null) {
+    parts.push(`<span>${u.completion_tokens} out</span>`);
+  }
+  if (st?.drafts_proposed > 0) {
+    parts.push(`<span>draft ${(st.draft_accept_rate * 100).toFixed(0)}%</span>`);
+  }
+  if (st?.moe_lookups > 0) {
+    parts.push(`<span>MoE ${(st.moe_hit_rate * 100).toFixed(0)}%</span>`);
+  }
+  return parts.join('');
+}
+
+function buildMessageElement(msg, index, isStreamingThis = false) {
+  const row = document.createElement('div');
+  row.className = `msg-row ${msg.role}`;
+  row.dataset.msgIndex = String(index);
+
+  if (msg.role === 'user') {
+    const attHtml = renderMessageAttachmentsHtml(msg.attachments);
+    row.innerHTML = `
+      <div class="msg-bubble-user">
+        ${attHtml}
+        <div class="user-text">${escapeHtml(msg.content || '')}</div>
+      </div>
+      <div class="msg-footer">
+        <div class="msg-actions">
+          <button type="button" class="msg-act-btn" data-msg-copy="${index}">Copy</button>
+          <button type="button" class="msg-act-btn" data-msg-edit="${index}">Edit</button>
+          <button type="button" class="msg-act-btn" data-msg-fork="${index}">Fork</button>
+        </div>
+      </div>
+    `;
+    return row;
+  }
+
+  const thinkText = msg.reasoning || '';
+  const hasThink = thinkText.length > 0;
+  const thinkOpen =
+    isStreamingThis && !msg.content
+      ? 'open'
+      : !getSettings().auto_collapse_think && isStreamingThis
+        ? 'open'
+        : '';
+  const thinkLabel =
+    isStreamingThis && !msg.content
+      ? `Thinking… ${msg.think_ms ? `(${(msg.think_ms / 1000).toFixed(1)}s)` : ''}`
+      : msg.think_ms
+        ? `Thought for ${(msg.think_ms / 1000).toFixed(1)}s`
+        : 'Reasoning';
+
+  const thinkHtml = hasThink
+    ? `
+      <details class="think-box" ${thinkOpen}>
+        <summary>
+          ${isStreamingThis && !msg.content ? '<span class="think-pulse"></span>' : ''}
+          <span>${escapeHtml(thinkLabel)}</span>
+        </summary>
+        <div class="think-body">${escapeHtml(thinkText)}</div>
+      </details>
+    `
+    : '';
+
+  const contentHtml = msg.content
+    ? renderMarkdown(msg.content) + (isStreamingThis ? '<span class="stream-cursor"></span>' : '')
+    : isStreamingThis && !hasThink
+      ? '<span class="muted">Prefilling prompt…</span><span class="stream-cursor"></span>'
+      : '';
+
+  const toolsHtml = renderToolCallsHtml(msg.tool_calls);
+  const statsHtml = renderStatsHtml(msg);
+
+  row.innerHTML = `
+    <div class="msg-asst-card">
+      <div class="msg-asst-hdr">
+        <span class="asst-avatar"><img src="/icon.svg" alt="" width="15" height="15"/></span>
+        <span class="asst-model-lbl">${escapeHtml(msg.model || state.status?.model || 'AI-Rig')}</span>
+      </div>
+      ${thinkHtml}
+      ${contentHtml ? `<div class="md-body">${contentHtml}</div>` : ''}
+      ${toolsHtml}
+      <div class="msg-footer">
+        <div class="msg-actions">
+          <button type="button" class="msg-act-btn" data-msg-copy="${index}">Copy</button>
+          <button type="button" class="msg-act-btn" data-msg-regen="${index}">Regenerate</button>
+          <button type="button" class="msg-act-btn" data-msg-fork="${index}">Fork</button>
+        </div>
+        <div class="msg-stats">${statsHtml}</div>
+      </div>
+    </div>
+  `;
+  return row;
+}
+
+function renderChatView(scrollToEnd = true) {
+  const conv = state.activeConv;
+  const msgs = conv?.messages || [];
+  const welcome = $('welcome-view');
+  const container = $('messages-container');
+
+  if (!msgs.length) {
+    welcome.classList.remove('hidden');
+    container.classList.add('hidden');
+    container.innerHTML = '';
+    return;
+  }
+
+  welcome.classList.add('hidden');
+  container.classList.remove('hidden');
+  container.innerHTML = '';
+  msgs.forEach((m, idx) => {
+    const isLastStreaming = state.streaming && idx === msgs.length - 1 && m.role === 'assistant';
+    container.appendChild(buildMessageElement(m, idx, isLastStreaming));
+  });
+  if (scrollToEnd) scrollChatToBottom();
+}
+
+function scrollChatToBottom(force = false) {
+  const sc = $('chat-scroll');
+  if (force || sc.scrollHeight - sc.scrollTop - sc.clientHeight < 180) {
+    sc.scrollTop = sc.scrollHeight;
+  }
+}
+
+// ============================================================
+// Payload Building & Streaming Inference
+// ============================================================
+
+function buildApiMessages(conv) {
+  const out = [];
+  const sys = (conv.system_prompt || '').trim();
+  if (sys) {
+    out.push({ role: 'system', content: sys });
+  }
+  for (const m of conv.messages) {
+    if (m.role === 'user') {
+      if (m.attachments && m.attachments.length) {
+        const parts = [];
+        for (const att of m.attachments) {
+          if (isImageFile(att.mime_type, att.filename)) {
+            parts.push({
+              type: 'image_url',
+              image_url: { file_id: att.file_id },
+            });
+          } else {
+            const fobj = {
+              file_id: att.file_id,
+              filename: att.filename,
+            };
+            if (isPdfFile(att.mime_type, att.filename)) {
+              if (att.pdf_mode) fobj.pdf_mode = att.pdf_mode;
+              if (att.pages && att.pages.trim()) fobj.pages = att.pages.trim();
+              if (att.max_visual_pages) fobj.max_visual_pages = Number(att.max_visual_pages);
+            }
+            parts.push({ type: 'file', file: fobj });
+          }
+        }
+        if (m.content && m.content.trim()) {
+          parts.push({ type: 'text', text: m.content });
+        }
+        out.push({ role: 'user', content: parts });
+      } else {
+        out.push({ role: 'user', content: m.content || '' });
+      }
+    } else if (m.role === 'assistant') {
+      const obj = { role: 'assistant', content: m.content || '' };
+      if (m.reasoning) obj.reasoning_content = m.reasoning;
+      if (m.tool_calls && m.tool_calls.length) obj.tool_calls = m.tool_calls;
+      out.push(obj);
+    }
+  }
+  return out;
+}
+
+function buildChatPayload(conv) {
+  const s = getSettings();
+  const payload = {
+    model: conv.model || state.status?.model || 'default',
+    messages: buildApiMessages(conv),
+    stream: Boolean(s.stream),
+    temperature: Number(s.temperature),
+    max_tokens: Number(s.max_tokens),
+    top_p: Number(s.top_p),
+    top_k: Number(s.top_k),
+    min_p: Number(s.min_p),
+    presence_penalty: Number(s.presence_penalty),
+    frequency_penalty: Number(s.frequency_penalty),
+    repetition_penalty: Number(s.repetition_penalty),
+    enable_thinking: Boolean(s.enable_thinking),
+  };
+
+  if (s.enable_thinking) {
+    payload.reasoning_effort = s.reasoning_effort || 'high';
+    if (Number(s.thinking_budget_tokens) > 0) {
+      payload.thinking_budget_tokens = Number(s.thinking_budget_tokens);
+    }
+  } else {
+    payload.reasoning_effort = 'off';
+    payload.thinking_budget_tokens = 0;
+  }
+
+  if (s.spec_k !== '' && s.spec_k != null) {
+    payload.spec_k = Number(s.spec_k);
+  }
+
+  if (s.stateful_kv) {
+    payload.session_id = conv.session_id;
+    payload.ephemeral = false;
+    if (state.resetKvNextTurn) {
+      payload.reset_session = true;
+    }
+  } else {
+    payload.ephemeral = true;
+  }
+
+  // Response format / SchemaDfa
+  if (s.response_format === 'json_object') {
+    payload.response_format = { type: 'json_object' };
+  } else if (s.response_format === 'compact_v1') {
+    payload.compact_grammar = true;
+  } else if (s.response_format === 'json_schema') {
+    const raw = (s.json_schema || '').trim();
+    if (!raw) throw new Error('JSON Schema response format requires a valid JSON schema.');
+    let parsedSchema;
+    try {
+      parsedSchema = JSON.parse(raw);
+    } catch (e) {
+      throw new Error(`Invalid JSON Schema: ${e.message}`);
+    }
+    payload.response_format = {
+      type: 'json_schema',
+      json_schema: { name: 'response', schema: parsedSchema },
+    };
+  }
+
+  // Optional tools JSON
+  const rawTools = (s.tools_json || '').trim();
+  if (rawTools) {
+    let parsedTools;
+    try {
+      parsedTools = JSON.parse(rawTools);
+    } catch (e) {
+      throw new Error(`Invalid Custom Tools JSON: ${e.message}`);
+    }
+    if (!Array.isArray(parsedTools)) {
+      throw new Error('Custom Tools JSON must be an array of OpenAI tool definitions.');
+    }
+    if (parsedTools.length) payload.tools = parsedTools;
+  }
+
+  return payload;
+}
+
+function setStreamingUi(active) {
+  state.streaming = active;
+  const btn = $('btn-send');
+  btn.classList.toggle('streaming', active);
+  btn.title = active ? 'Stop generation' : 'Send message (Enter)';
+  btn.setAttribute('aria-label', active ? 'Stop generation' : 'Send message');
+  $('icon-send').classList.toggle('hidden', active);
+  $('icon-stop').classList.toggle('hidden', !active);
+}
+
+function stopGeneration() {
+  if (state.abortController) {
+    state.abortController.abort();
+    state.abortController = null;
+  }
+}
+
+async function sendCurrentMessage() {
+  if (state.streaming) {
+    stopGeneration();
+    return;
+  }
+  if (state.swappingModel) {
+    toast('Wait for model hot-swap to finish.', 'info');
+    return;
+  }
+
+  const input = $('chat-input');
+  const text = input.value.trim();
+  const pendingUploads = state.stagedAttachments.some((a) => a.uploading);
+  if (pendingUploads) {
+    toast('Wait for file upload to complete…', 'info');
+    return;
+  }
+  const readyAtts = state.stagedAttachments.filter((a) => a.file_id && !a.error);
+  if (!text && !readyAtts.length) return;
+
+  if (!state.activeConv) state.activeConv = makeFreshConversation();
+  const conv = state.activeConv;
+  conv.model = state.status?.model || conv.model || 'default';
+
+  const userMsg = {
+    id: uid('msg'),
+    role: 'user',
+    content: text,
+    attachments: readyAtts.map((a) => ({
+      file_id: a.file_id,
+      filename: a.filename,
+      mime_type: a.mime_type,
+      bytes: a.bytes,
+      pdf_mode: a.isPdf ? a.pdf_mode : undefined,
+      pages: a.isPdf && a.pages ? a.pages : undefined,
+      max_visual_pages: a.isPdf ? a.max_visual_pages : undefined,
+    })),
+    created_at: Date.now(),
+  };
+
+  if (conv.messages.length === 0 || conv.title === 'New Conversation') {
+    const titleSeed = text || readyAtts.map((a) => a.filename).join(', ');
+    conv.title = titleSeed.replace(/\s+/g, ' ').slice(0, 68);
+  }
+
+  conv.messages.push(userMsg);
+  input.value = '';
+  autoResizeTextarea();
+  state.stagedAttachments = [];
+  renderAttachmentsTray();
+
+  await runAssistantTurn(conv);
+}
+
+async function runAssistantTurn(conv) {
+  let payload;
+  try {
+    payload = buildChatPayload(conv);
+  } catch (err) {
+    toast(err.message, 'error', 4500);
+    return;
+  }
+
+  const asstMsg = {
+    id: uid('msg'),
+    role: 'assistant',
+    model: state.status?.model || conv.model || 'AI-Rig',
+    content: '',
+    reasoning: '',
+    tool_calls: [],
+    stats: null,
+    usage: null,
+    think_ms: 0,
+    created_at: Date.now(),
+  };
+  conv.messages.push(asstMsg);
+  const asstIndex = conv.messages.length - 1;
+
+  setStreamingUi(true);
+  renderChatView(true);
+  scrollChatToBottom(true);
+
+  const ac = new AbortController();
+  state.abortController = ac;
+  const thinkStart = { t: null };
+  let rafScheduled = false;
+
+  const scheduleUpdate = () => {
+    if (rafScheduled) return;
+    rafScheduled = true;
+    requestAnimationFrame(() => {
+      rafScheduled = false;
+      const container = $('messages-container');
+      const existing = container.children[asstIndex];
+      const fresh = buildMessageElement(asstMsg, asstIndex, state.streaming);
+      if (existing) {
+        // Preserve user's manual open/close toggle on think box once content starts
+        const prevDetails = existing.querySelector('.think-box');
+        const nextDetails = fresh.querySelector('.think-box');
+        if (prevDetails && nextDetails && asstMsg.content) {
+          nextDetails.open = prevDetails.open;
+        }
+        container.replaceChild(fresh, existing);
+      } else {
+        container.appendChild(fresh);
+      }
+      scrollChatToBottom(false);
+    });
+  };
+
+  try {
+    const res = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: ac.signal,
+    });
+
+    if (!res.ok) {
+      let errMsg = `HTTP ${res.status}`;
+      try {
+        const errJson = await res.json();
+        errMsg = errJson.error?.message || errJson.error || errMsg;
+      } catch {
+        // ignore
+      }
+      throw new Error(errMsg);
+    }
+
+    state.resetKvNextTurn = false;
+
+    if (!payload.stream) {
+      const data = await res.json();
+      const choice = data.choices?.[0]?.message || {};
+      asstMsg.content = choice.content || '';
+      asstMsg.reasoning = choice.reasoning_content || '';
+      if (choice.tool_calls) asstMsg.tool_calls = choice.tool_calls;
+      asstMsg.usage = data.usage || null;
+      asstMsg.stats = data.airig_stats || null;
+      if (data.model) asstMsg.model = data.model;
+    } else {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const toolCallMap = new Map();
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payloadStr = line.slice(5).trim();
+          if (!payloadStr || payloadStr === '[DONE]') continue;
+          let chunk;
+          try {
+            chunk = JSON.parse(payloadStr);
+          } catch {
+            continue;
+          }
+          if (chunk.model) asstMsg.model = chunk.model;
+          const delta = chunk.choices?.[0]?.delta;
+          if (delta) {
+            if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+              if (thinkStart.t == null) thinkStart.t = performance.now();
+              asstMsg.reasoning += delta.reasoning_content;
+              asstMsg.think_ms = performance.now() - thinkStart.t;
+            }
+            if (typeof delta.content === 'string' && delta.content) {
+              if (thinkStart.t != null && asstMsg.think_ms === 0) {
+                asstMsg.think_ms = performance.now() - thinkStart.t;
+              }
+              asstMsg.content += delta.content;
+            }
+            if (Array.isArray(delta.tool_calls)) {
+              for (const tc of delta.tool_calls) {
+                const key = tc.index ?? toolCallMap.size;
+                const prev = toolCallMap.get(key) || {
+                  id: tc.id || '',
+                  type: tc.type || 'function',
+                  function: { name: '', arguments: '' },
+                };
+                if (tc.id) prev.id = tc.id;
+                if (tc.function?.name) prev.function.name += tc.function.name;
+                if (tc.function?.arguments) prev.function.arguments += tc.function.arguments;
+                toolCallMap.set(key, prev);
+              }
+              asstMsg.tool_calls = Array.from(toolCallMap.values());
+            }
+          }
+          if (chunk.usage) asstMsg.usage = chunk.usage;
+          if (chunk.airig_stats) asstMsg.stats = chunk.airig_stats;
+          scheduleUpdate();
+        }
+      }
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      if (!asstMsg.content && !asstMsg.reasoning) {
+        asstMsg.content = '*Generation stopped.*';
+      }
+      toast('Generation stopped', 'info', 2000);
+    } else {
+      asstMsg.content += `${asstMsg.content ? '\n\n' : ''}**Error:** ${err.message}`;
+      toast(`Inference error: ${err.message}`, 'error', 5000);
+    }
+  } finally {
+    state.abortController = null;
+    setStreamingUi(false);
+    renderChatView(false);
+    await saveConversation(conv);
+    pollStatus();
+  }
+}
+
+// ============================================================
+// Message Actions: Regenerate, Edit, Fork (with CoW /v1/swarm/fork)
+// ============================================================
+
+async function regenerateAt(index) {
+  if (state.streaming || !state.activeConv) return;
+  const conv = state.activeConv;
+  conv.messages = conv.messages.slice(0, index);
+  state.resetKvNextTurn = true;
+  await saveConversation(conv);
+  await runAssistantTurn(conv);
+}
+
+function editUserMessage(index) {
+  if (state.streaming || !state.activeConv) return;
+  const conv = state.activeConv;
+  const msg = conv.messages[index];
+  if (!msg || msg.role !== 'user') return;
+  $('chat-input').value = msg.content || '';
+  autoResizeTextarea();
+  if (msg.attachments && msg.attachments.length) {
+    state.stagedAttachments = msg.attachments.map((a) => ({
+      tempId: uid('att'),
+      file_id: a.file_id,
+      filename: a.filename,
+      mime_type: a.mime_type || '',
+      bytes: a.bytes || 0,
+      isImage: isImageFile(a.mime_type, a.filename),
+      isPdf: isPdfFile(a.mime_type, a.filename),
+      pdf_mode: a.pdf_mode || 'hybrid',
+      pages: a.pages || '',
+      max_visual_pages: a.max_visual_pages || 16,
+      previewUrl: isImageFile(a.mime_type, a.filename)
+        ? `/v1/files/${encodeURIComponent(a.file_id)}/content`
+        : null,
+      uploading: false,
+      error: null,
+    }));
+    renderAttachmentsTray();
+  }
+  conv.messages = conv.messages.slice(0, index);
+  state.resetKvNextTurn = true;
+  saveConversation(conv);
+  renderChatView();
+  $('chat-input').focus();
+}
+
+async function forkFromMessage(index) {
+  if (state.streaming || !state.activeConv) return;
+  const src = state.activeConv;
+  const forked = makeFreshConversation(src.model);
+  forked.title = `${src.title} (Fork)`;
+  forked.system_prompt = src.system_prompt;
+  forked.settings = { ...src.settings };
+  forked.messages = JSON.parse(JSON.stringify(src.messages.slice(0, index + 1)));
+
+  // If forking from the tail of a live stateful KV session, invoke AI-Rig's sub-ms CoW fork!
+  let cowInfo = '';
+  if (index === src.messages.length - 1 && src.settings?.stateful_kv && state.online) {
+    try {
+      const res = await fetch('/v1/swarm/fork', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          parent_session_id: src.session_id,
+          child_session_id: forked.session_id,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        cowInfo = ` (CoW KV fork in ${data.fork_latency_us} µs)`;
+      }
+    } catch {
+      // ignore; will prefill normally
+    }
+  }
+
+  state.activeConv = forked;
+  state.resetKvNextTurn = !cowInfo;
+  await saveConversation(forked);
+  syncParamsUiFromConv();
+  renderChatView();
+  toast(`Branched conversation${cowInfo}`, 'ok', 3200);
+}
+
+// ============================================================
+// Export / Import Conversations
+// ============================================================
+
+function downloadBlob(filename, content, mime) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportActiveMarkdown() {
+  const c = state.activeConv;
+  if (!c || !c.messages.length) {
+    toast('Nothing to export yet.', 'info');
+    return;
+  }
+  const lines = [`# ${c.title}\n`, `- Model: \`${c.model || 'unknown'}\``, `- Exported: ${new Date().toISOString()}\n`];
+  if (c.system_prompt) lines.push(`## System Prompt\n\n${c.system_prompt}\n`);
+  for (const m of c.messages) {
+    lines.push(`## ${m.role === 'user' ? 'User' : 'Assistant'}\n`);
+    if (m.reasoning) lines.push(`<details><summary>Reasoning</summary>\n\n${m.reasoning}\n\n</details>\n`);
+    if (m.content) lines.push(`${m.content}\n`);
+  }
+  const safe = (c.title || 'chat').replace(/[^a-z0-9_-]+/gi, '_').slice(0, 48);
+  downloadBlob(`${safe}.md`, lines.join('\n'), 'text/markdown;charset=utf-8');
+}
+
+function exportActiveJson() {
+  const c = state.activeConv;
+  if (!c || !c.messages.length) {
+    toast('Nothing to export yet.', 'info');
+    return;
+  }
+  const safe = (c.title || 'chat').replace(/[^a-z0-9_-]+/gi, '_').slice(0, 48);
+  downloadBlob(`${safe}.json`, JSON.stringify(c, null, 2), 'application/json;charset=utf-8');
+}
+
+async function importConversationFile(file) {
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const conv = makeFreshConversation(parsed.model || null);
+    conv.title = parsed.title || file.name.replace(/\.json$/i, '');
+    conv.system_prompt = parsed.system_prompt || '';
+    conv.settings = { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) };
+    conv.messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+    state.activeConv = conv;
+    await saveConversation(conv);
+    syncParamsUiFromConv();
+    renderChatView();
+    toast(`Imported "${conv.title}"`, 'ok');
+  } catch (err) {
+    toast(`Import failed: ${err.message}`, 'error');
+  }
+}
+
+// ============================================================
+// Textarea Auto-Resize & Lightbox
+// ============================================================
+
+function autoResizeTextarea() {
+  const ta = $('chat-input');
+  ta.style.height = 'auto';
+  ta.style.height = `${Math.min(200, Math.max(28, ta.scrollHeight))}px`;
+}
+
+function openLightbox(src, name) {
+  $('lightbox-img').src = src;
+  $('lightbox-title').textContent = name || 'Preview';
+  $('lightbox-download').href = src;
+  $('lightbox-download').download = name || 'image';
+  $('lightbox-modal').classList.remove('hidden');
+}
+
+function closeLightbox() {
+  $('lightbox-modal').classList.add('hidden');
+  $('lightbox-img').removeAttribute('src');
+}
+
+// ============================================================
+// Event Wiring & PWA Registration
+// ============================================================
+
+function setupEvents() {
+  $('btn-toggle-sidebar').addEventListener('click', toggleSidebar);
+  $('btn-close-sidebar').addEventListener('click', closeAllOverlays);
+  $('btn-toggle-params').addEventListener('click', () => toggleParamsDrawer());
+  $('btn-close-params').addEventListener('click', () => toggleParamsDrawer(false));
+  $('drawer-backdrop').addEventListener('click', closeAllOverlays);
+  $('btn-new-chat').addEventListener('click', startNewChat);
+
+  $('btn-theme').addEventListener('click', () => {
+    applyTheme(state.prefs.theme === 'dark' ? 'light' : 'dark');
+  });
+
+  // Sidebar tabs (Chats / Files)
+  document.querySelectorAll('[data-sidebar-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.sidebarTab;
+      document.querySelectorAll('[data-sidebar-tab]').forEach((b) => {
+        const active = b.dataset.sidebarTab === target;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+      });
+      $('sidebar-panel-chats').classList.toggle('active', target === 'chats');
+      $('sidebar-panel-files').classList.toggle('active', target === 'files');
+      if (target === 'files') refreshFileLibrary();
+    });
+  });
+
+  $('chat-search').addEventListener('input', renderConversationList);
+
+  // Conversation list delegation
+  $('conv-list').addEventListener('click', async (e) => {
+    const pinBtn = e.target.closest('[data-conv-pin]');
+    if (pinBtn) {
+      e.stopPropagation();
+      const id = pinBtn.dataset.convPin;
+      const isCur = state.activeConv?.id === id;
+      let conv = isCur ? state.activeConv : null;
+      if (!conv) {
+        const r = await fetch(`/v1/conversations/${encodeURIComponent(id)}`).catch(() => null);
+        conv = r && r.ok ? await r.json() : readLocalConvCache()[id];
+      }
+      if (conv) {
+        conv.pinned = !conv.pinned;
+        await saveConversation(conv);
+      }
+      return;
+    }
+
+    const renBtn = e.target.closest('[data-conv-rename]');
+    if (renBtn) {
+      e.stopPropagation();
+      const id = renBtn.dataset.convRename;
+      const curSummary = state.summaries.find((s) => s.id === id);
+      const next = prompt('Rename conversation:', curSummary?.title || '');
+      if (next && next.trim()) {
+        let conv = state.activeConv?.id === id ? state.activeConv : null;
+        if (!conv) {
+          const r = await fetch(`/v1/conversations/${encodeURIComponent(id)}`).catch(() => null);
+          conv = r && r.ok ? await r.json() : readLocalConvCache()[id];
+        }
+        if (conv) {
+          conv.title = next.trim();
+          await saveConversation(conv);
+        }
+      }
+      return;
+    }
+
+    const delBtn = e.target.closest('[data-conv-del]');
+    if (delBtn) {
+      e.stopPropagation();
+      await deleteConversation(delBtn.dataset.convDel);
+      return;
+    }
+
+    const row = e.target.closest('[data-conv-id]');
+    if (row) await loadConversationById(row.dataset.convId);
+  });
+
+  // Files library delegation
+  $('btn-upload-library').addEventListener('click', () => {
+    const picker = $('file-picker');
+    picker.dataset.mode = 'library';
+    picker.click();
+  });
+  $('btn-refresh-files').addEventListener('click', refreshFileLibrary);
+  $('file-library-list').addEventListener('click', async (e) => {
+    const img = e.target.closest('[data-lightbox-src]');
+    if (img) {
+      openLightbox(img.dataset.lightboxSrc, img.dataset.lightboxName);
+      return;
+    }
+    const attachBtn = e.target.closest('[data-attach-stored]');
+    if (attachBtn) {
+      stageExistingStoredFile(attachBtn.dataset.attachStored);
+      return;
+    }
+    const delBtn = e.target.closest('[data-delete-stored]');
+    if (delBtn) {
+      const fid = delBtn.dataset.deleteStored;
+      try {
+        const res = await fetch(`/v1/files/${encodeURIComponent(fid)}`, { method: 'DELETE' });
+        if (res.ok) {
+          state.stagedAttachments = state.stagedAttachments.filter((a) => a.file_id !== fid);
+          renderAttachmentsTray();
+          await refreshFileLibrary();
+          toast('File deleted from local store', 'info', 2000);
+        }
+      } catch (err) {
+        toast(`Delete failed: ${err.message}`, 'error');
+      }
+    }
+  });
+
+  // Import / Clear recent
+  $('btn-import-chat').addEventListener('click', () => $('import-file-input').click());
+  $('import-file-input').addEventListener('change', (e) => {
+    const f = e.target.files?.[0];
+    if (f) importConversationFile(f);
+    e.target.value = '';
+  });
+  $('btn-clear-unpinned').addEventListener('click', async () => {
+    if (!confirm('Clear all unpinned recent conversations?')) return;
+    const cache = readLocalConvCache();
+    for (const [k, v] of Object.entries(cache)) {
+      if (!v.pinned) delete cache[k];
+    }
+    writeLocalConvCache(cache);
+    try {
+      await fetch('/v1/conversations', { method: 'DELETE' });
+    } catch {
+      // ignore offline
+    }
+    await fetchConversationList();
+    if (state.activeConv && !state.activeConv.pinned) startNewChat();
+    toast('Cleared unpinned conversations', 'info');
+  });
+
+  // Model & Hardware Popovers
+  $('btn-model-menu').addEventListener('click', (e) => {
+    e.stopPropagation();
+    $('hw-popover').classList.add('hidden');
+    const pop = $('model-popover');
+    const willOpen = pop.classList.contains('hidden');
+    pop.classList.toggle('hidden', !willOpen);
+    $('btn-model-menu').setAttribute('aria-expanded', String(willOpen));
+  });
+  $('model-options').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-model-id]');
+    if (btn) hotSwapModel(btn.dataset.modelId);
+  });
+
+  $('btn-hw-popover').addEventListener('click', (e) => {
+    e.stopPropagation();
+    $('model-popover').classList.add('hidden');
+    $('hw-popover').classList.toggle('hidden');
+  });
+  $('btn-release-all-kv').addEventListener('click', async () => {
+    try {
+      const res = await fetch('/v1/swarm/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ all: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Release failed');
+      toast(`Released ${data.released_count} KV session(s)`, 'ok');
+      pollStatus();
+    } catch (err) {
+      toast(`KV release failed: ${err.message}`, 'error');
+    }
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#model-picker')) {
+      $('model-popover').classList.add('hidden');
+      $('btn-model-menu').setAttribute('aria-expanded', 'false');
+    }
+    if (!e.target.closest('.hw-wrap')) {
+      $('hw-popover').classList.add('hidden');
+    }
+  });
+
+  // Starter cards
+  document.querySelectorAll('.starter-card').forEach((card) => {
+    card.addEventListener('click', () => {
+      if (card.dataset.presetJson === '1') {
+        const s = getSettings();
+        s.response_format = 'json_object';
+        syncParamsUiFromConv();
+      }
+      $('chat-input').value = card.dataset.prompt || '';
+      autoResizeTextarea();
+      $('chat-input').focus();
+    });
+  });
+
+  // Composer input & attachments
+  const chatInput = $('chat-input');
+  chatInput.addEventListener('input', autoResizeTextarea);
+  chatInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      sendCurrentMessage();
+    }
+  });
+  chatInput.addEventListener('paste', (e) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const files = items
+      .filter((it) => it.kind === 'file')
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+    if (files.length) {
+      e.preventDefault();
+      uploadAndStageFiles(files, true);
+    }
+  });
+
+  $('btn-send').addEventListener('click', sendCurrentMessage);
+  $('btn-attach').addEventListener('click', () => {
+    const picker = $('file-picker');
+    picker.dataset.mode = 'compose';
+    picker.click();
+  });
+  $('file-picker').addEventListener('change', (e) => {
+    const attach = e.target.dataset.mode !== 'library';
+    if (e.target.files?.length) uploadAndStageFiles(e.target.files, attach);
+    e.target.value = '';
+  });
+
+  $('attachments-tray').addEventListener('click', (e) => {
+    const rm = e.target.closest('[data-att-remove]');
+    if (rm) {
+      state.stagedAttachments = state.stagedAttachments.filter(
+        (a) => a.tempId !== rm.dataset.attRemove
+      );
+      renderAttachmentsTray();
+      return;
+    }
+    const img = e.target.closest('[data-lightbox-src]');
+    if (img) openLightbox(img.dataset.lightboxSrc, img.dataset.lightboxName);
+  });
+  $('attachments-tray').addEventListener('change', (e) => {
+    if (e.target.dataset.attPdfMode) {
+      const att = state.stagedAttachments.find((a) => a.tempId === e.target.dataset.attPdfMode);
+      if (att) att.pdf_mode = e.target.value;
+    }
+  });
+  $('attachments-tray').addEventListener('input', (e) => {
+    if (e.target.dataset.attPages) {
+      const att = state.stagedAttachments.find((a) => a.tempId === e.target.dataset.attPages);
+      if (att) att.pages = e.target.value;
+    }
+  });
+
+  // Drag & drop anywhere on window
+  let dragDepth = 0;
+  window.addEventListener('dragenter', (e) => {
+    if (e.dataTransfer?.types?.includes('Files')) {
+      dragDepth += 1;
+      $('drop-overlay').classList.remove('hidden');
+    }
+  });
+  window.addEventListener('dragover', (e) => {
+    if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+  });
+  window.addEventListener('dragleave', () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) $('drop-overlay').classList.add('hidden');
+  });
+  window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    $('drop-overlay').classList.add('hidden');
+    if (e.dataTransfer?.files?.length) {
+      uploadAndStageFiles(e.dataTransfer.files, true);
+    }
+  });
+
+  // Chat canvas actions (copy code, copy msg, edit, regen, fork, lightbox)
+  $('messages-container').addEventListener('click', async (e) => {
+    const copyCodeBtn = e.target.closest('[data-copy-code]');
+    if (copyCodeBtn) {
+      const raw = decodeURIComponent(copyCodeBtn.dataset.copyCode || '');
+      await navigator.clipboard.writeText(raw).catch(() => {});
+      const sp = copyCodeBtn.querySelector('span');
+      if (sp) {
+        sp.textContent = 'Copied!';
+        setTimeout(() => {
+          sp.textContent = 'Copy';
+        }, 1400);
+      }
+      return;
+    }
+    const lb = e.target.closest('[data-lightbox-src]');
+    if (lb) {
+      openLightbox(lb.dataset.lightboxSrc, lb.dataset.lightboxName);
+      return;
+    }
+    const copyMsg = e.target.closest('[data-msg-copy]');
+    if (copyMsg) {
+      const msg = state.activeConv?.messages[Number(copyMsg.dataset.msgCopy)];
+      if (msg) {
+        await navigator.clipboard.writeText(msg.content || '').catch(() => {});
+        toast('Copied message to clipboard', 'ok', 1600);
+      }
+      return;
+    }
+    const editBtn = e.target.closest('[data-msg-edit]');
+    if (editBtn) {
+      editUserMessage(Number(editBtn.dataset.msgEdit));
+      return;
+    }
+    const regenBtn = e.target.closest('[data-msg-regen]');
+    if (regenBtn) {
+      await regenerateAt(Number(regenBtn.dataset.msgRegen));
+      return;
+    }
+    const forkBtn = e.target.closest('[data-msg-fork]');
+    if (forkBtn) {
+      await forkFromMessage(Number(forkBtn.dataset.msgFork));
+    }
+  });
+
+  // Scroll to bottom button visibility
+  const chatScroll = $('chat-scroll');
+  chatScroll.addEventListener('scroll', () => {
+    const dist = chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight;
+    $('btn-scroll-bottom').classList.toggle('hidden', dist < 240);
+  });
+  $('btn-scroll-bottom').addEventListener('click', () => scrollChatToBottom(true));
+
+  // Composer quick pills
+  $('quick-effort').addEventListener('change', (e) => {
+    const v = e.target.value;
+    const s = getSettings();
+    if (v === 'off') {
+      s.enable_thinking = false;
+      s.reasoning_effort = 'off';
+    } else {
+      s.enable_thinking = true;
+      s.reasoning_effort = v;
+    }
+    syncParamsUiFromConv();
+  });
+  $('pill-format-active').addEventListener('click', () => toggleParamsDrawer(true));
+  $('pill-tools-active').addEventListener('click', () => toggleParamsDrawer(true));
+
+  // Parameter Drawer bindings
+  document.querySelectorAll('[data-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = PRESETS[btn.dataset.preset];
+      if (!p) return;
+      Object.assign(getSettings(), p);
+      syncParamsUiFromConv();
+      toast(`Applied ${btn.textContent} preset`, 'ok', 1800);
+    });
+  });
+
+  $('btn-reset-params').addEventListener('click', () => {
+    if (!state.activeConv) return;
+    state.activeConv.settings = { ...DEFAULT_SETTINGS };
+    syncParamsUiFromConv();
+    toast('Parameters reset to defaults', 'info', 1800);
+  });
+
+  $('system-template').addEventListener('change', (e) => {
+    const tpl = SYSTEM_TEMPLATES[e.target.value];
+    if (tpl && state.activeConv) {
+      state.activeConv.system_prompt = tpl;
+      $('param-system').value = tpl;
+      state.resetKvNextTurn = true;
+      if (state.activeConv.messages.length) saveConversation(state.activeConv);
+    }
+    e.target.value = '';
+  });
+
+  $('param-system').addEventListener('input', (e) => {
+    if (!state.activeConv) return;
+    state.activeConv.system_prompt = e.target.value;
+    state.resetKvNextTurn = true;
+  });
+
+  bindSliderPair('param-temp', 'num-temp', 'temperature');
+  bindSliderPair('param-max-tokens', 'num-max-tokens', 'max_tokens', (v) => parseInt(v, 10));
+  bindSliderPair('param-top-p', 'num-top-p', 'top_p');
+  bindSliderPair('param-top-k', 'num-top-k', 'top_k', (v) => parseInt(v, 10));
+  bindSliderPair('param-min-p', 'num-min-p', 'min_p');
+  bindSliderPair('param-presence', 'num-presence', 'presence_penalty');
+  bindSliderPair('param-frequency', 'num-frequency', 'frequency_penalty');
+  bindSliderPair('param-repetition', 'num-repetition', 'repetition_penalty');
+
+  document.querySelectorAll('[data-max-tok]').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const n = Number(chip.dataset.maxTok);
+      getSettings().max_tokens = n;
+      syncParamsUiFromConv();
+    });
+  });
+
+  $('param-enable-thinking').addEventListener('change', (e) => {
+    const s = getSettings();
+    s.enable_thinking = e.target.checked;
+    if (s.enable_thinking && s.reasoning_effort === 'off') s.reasoning_effort = 'high';
+    syncParamsUiFromConv();
+  });
+  $('param-effort').addEventListener('change', (e) => {
+    const s = getSettings();
+    const val = e.target.value;
+    s.enable_thinking = val !== 'off';
+    s.reasoning_effort = val;
+    syncParamsUiFromConv();
+  });
+  $('param-think-budget').addEventListener('change', (e) => {
+    getSettings().thinking_budget_tokens = Math.max(0, parseInt(e.target.value, 10) || 0);
+  });
+  $('param-spec-k').addEventListener('change', (e) => {
+    getSettings().spec_k = e.target.value === '' ? '' : parseInt(e.target.value, 10);
+  });
+  $('param-stateful-kv').addEventListener('change', (e) => {
+    getSettings().stateful_kv = e.target.checked;
+    updateComposerPills();
+  });
+  $('param-stream').addEventListener('change', (e) => {
+    getSettings().stream = e.target.checked;
+  });
+  $('param-autocollapse-think').addEventListener('change', (e) => {
+    getSettings().auto_collapse_think = e.target.checked;
+  });
+
+  $('param-resp-format').addEventListener('change', (e) => {
+    const s = getSettings();
+    s.response_format = e.target.value;
+    $('json-schema-wrap').classList.toggle('hidden', s.response_format !== 'json_schema');
+    updateComposerPills();
+  });
+  $('param-json-schema').addEventListener('input', (e) => {
+    const raw = e.target.value;
+    getSettings().json_schema = raw;
+    const errEl = $('schema-error');
+    if (!raw.trim()) {
+      errEl.classList.add('hidden');
+      return;
+    }
+    try {
+      JSON.parse(raw);
+      errEl.classList.add('hidden');
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  });
+  $('param-tools-json').addEventListener('input', (e) => {
+    const raw = e.target.value;
+    getSettings().tools_json = raw;
+    const errEl = $('tools-error');
+    if (!raw.trim()) {
+      errEl.classList.add('hidden');
+      updateComposerPills();
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) throw new Error('Must be a JSON array');
+      errEl.classList.add('hidden');
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+    updateComposerPills();
+  });
+
+  $('btn-reset-session').addEventListener('click', async () => {
+    if (!state.activeConv) return;
+    state.resetKvNextTurn = true;
+    try {
+      await fetch('/v1/swarm/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: state.activeConv.session_id }),
+      });
+      toast('KV session cleared for this chat', 'ok', 2200);
+      pollStatus();
+    } catch {
+      toast('KV reset scheduled for next turn', 'info', 2200);
+    }
+  });
+  $('btn-export-md').addEventListener('click', exportActiveMarkdown);
+  $('btn-export-json').addEventListener('click', exportActiveJson);
+
+  // Lightbox
+  $('btn-close-lightbox').addEventListener('click', closeLightbox);
+  $('lightbox-modal').addEventListener('click', (e) => {
+    if (e.target === $('lightbox-modal')) closeLightbox();
+  });
+
+  // Global keyboard shortcuts
+  window.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      startNewChat();
+    } else if (e.key === 'Escape') {
+      if (!$('lightbox-modal').classList.contains('hidden')) closeLightbox();
+      else closeAllOverlays();
+    }
+  });
+
+  // PWA Install Prompt
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    state.deferredInstallPrompt = e;
+    $('btn-install-pwa').classList.remove('hidden');
+  });
+  $('btn-install-pwa').addEventListener('click', async () => {
+    if (!state.deferredInstallPrompt) return;
+    state.deferredInstallPrompt.prompt();
+    const choice = await state.deferredInstallPrompt.userChoice.catch(() => null);
+    state.deferredInstallPrompt = null;
+    $('btn-install-pwa').classList.add('hidden');
+    if (choice?.outcome === 'accepted') {
+      toast('AI-Rig Chat installed as a local app', 'ok');
+    }
+  });
+  window.addEventListener('appinstalled', () => {
+    $('btn-install-pwa').classList.add('hidden');
+    state.deferredInstallPrompt = null;
+  });
+}
+
+function registerServiceWorker() {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
+      // Service worker registration requires localhost or HTTPS
+    });
+  }
+}
+
+async function boot() {
+  loadPrefs();
+  setupEvents();
+  registerServiceWorker();
+
+  state.activeConv = makeFreshConversation();
+  syncParamsUiFromConv();
+  renderChatView();
+
+  await Promise.all([pollStatus(), fetchConversationList(), refreshFileLibrary()]);
+
+  // Handle PWA shortcut `/?new=1`
+  const params = new URLSearchParams(location.search);
+  if (params.get('new') === '1') {
+    history.replaceState({}, '', '/');
+    startNewChat();
+  } else if (state.summaries.length && state.activeConv.messages.length === 0) {
+    // Keep welcome screen ready for instant chatting while showing recent history in sidebar
+    if (state.status?.model) state.activeConv.model = state.status.model;
+  }
+
+  setInterval(() => {
+    if (document.visibilityState === 'visible') {
+      pollStatus();
+    }
+  }, 4000);
+}
+
+boot();

@@ -2,9 +2,21 @@
 
 Default local bind address: `http://127.0.0.1:8091` (configured via `[gateway].listen` in `config/nodes.toml` or `airig-serve --listen`).
 
+> **Security Note (Local Only — No Auth):** `airig-serve` and its built-in Chat PWA do not perform authentication. **Never expose `:8091` to the public internet**; bind only to `127.0.0.1` or a private, trusted local network.
+
 ---
 
 ## 1. Local HTTP Endpoints
+
+### Built-in Inference Chat PWA (`GET /`, `/chat`, `/manifest.webmanifest`, `/sw.js`)
+Embedded zero-dependency responsive Progressive Web App served directly by `airig-serve` (override assets during UI development via `AIRIG_WEB_DIR`). Supports streaming chat with collapsible `<think>` blocks, live model hot-swap, multimodal file uploads & PDF page/mode controls, full sampling/penalty/reasoning/grammar parameter tuning, hardware telemetry, and persistent recent conversation history.
+
+### `GET /v1/conversations`, `POST /v1/conversations`, `GET/PUT/DELETE /v1/conversations/{id}`, `DELETE /v1/conversations`
+Local persistent conversation history store under `${AIRIG_CONVERSATIONS_DIR:-~/.cache/ai-rig/conversations/}` (bounded by `AIRIG_MAX_CONVERSATIONS`, default `500`).
+- **`GET /v1/conversations`**: Lists conversation summaries (`id`, `title`, `model`, `session_id`, `pinned`, `created_at`, `updated_at`, `message_count`, `preview`) sorted by pinned then newest.
+- **`POST /v1/conversations`** / **`PUT /v1/conversations/{id}`**: Creates or updates a conversation record atomically on disk.
+- **`GET /v1/conversations/{id}`** / **`DELETE /v1/conversations/{id}`**: Retrieves or deletes a single conversation.
+- **`DELETE /v1/conversations`**: Clears unpinned conversations (pass `?all=true` to delete pinned entries too).
 
 ### `GET /v1/status` and `GET /health`
 Non-blocking read of the latest `TelemetrySnapshot` (never locks the GPU or stalls active batches).
@@ -20,10 +32,11 @@ Triggers an in-place GPU model hot-swap (`EngineCmd::SwapModel`) to any model ID
 ### `GET /metrics`
 Non-blocking Prometheus text exposition (`airig_vram_*`, `airig_kv_pages_*`, `airig_active_*`, `airig_moe_*`, `airig_mtp_*`, `airig_requests_total`, `airig_tokens_generated_total`, `airig_forks_total`).
 
-### `POST /v1/files`, `GET /v1/files`, `GET /v1/files/{id}`, and `DELETE /v1/files/{id}`
+### `POST /v1/files`, `GET /v1/files`, `GET /v1/files/{id}`, `GET /v1/files/{id}/content`, and `DELETE /v1/files/{id}`
 Content-addressed local attachment store (`file_<sha256>`) persisted under `${AIRIG_FILE_STORE_DIR:-~/.cache/ai-rig/files/}` (bounded by `AIRIG_FILE_STORE_MB`, default `2048 MiB`). Supports:
 - **`POST /v1/files`**: Accepts `multipart/form-data` (`file`, optional `purpose`), `application/json` (`{"filename": "...", "data": "<base64 or data: URI>", "purpose": "user_data", "mime_type": "..."}`), or raw binary uploads with `Content-Type` + optional `X-File-Name` / `X-File-Purpose` headers (up to `AIRIG_MAX_BODY_MB`, default `128 MiB`; oversized requests return `413 Payload Too Large`). Returns `{"id": "file_<sha256>", "object": "file", "bytes": N, "created_at": TS, "filename": "...", "purpose": "...", "mime_type": "..."}`.
 - **`GET /v1/files`** / **`GET /v1/files/{id}`**: List stored file metadata or retrieve one entry by ID.
+- **`GET /v1/files/{id}/content`**: Streams the raw stored payload with inferred `Content-Type` (immutable cache headers + `Content-Security-Policy: sandbox` for non-raster files) for inline image previews and downloads in the Chat PWA.
 - **`DELETE /v1/files/{id}`**: Delete stored payload + metadata (`{"id": "file_...", "object": "file", "deleted": true}`).
 
 ### `POST /v1/chat/completions`
@@ -90,7 +103,7 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 
 **Environment Variables**:
 - `AIRIG_DATA_DIR`, `AIRIG_MODEL_SHARDS`, `AIRIG_MTP_PATH`, `AIRIG_MMPROJ_PATH`, `AIRIG_DISABLE_VISION`, `AIRIG_DSPARK_PATH`, `AIRIG_ENGRAM_PATH`, `AIRIG_EXPERT_RANK_PATH`, `AIRIG_DSV41_DIR`: Shard/sidecar/`mmproj` discovery overrides.
-- `AIRIG_VISION_LRU_MB`, `AIRIG_FILE_STORE_DIR`, `AIRIG_FILE_STORE_MB`, `AIRIG_MAX_BODY_MB`, `AIRIG_MAX_PDF_VISUAL_PAGES`, `AIRIG_ALLOW_LOCAL_FILE_URLS`: Host BF16 vision embedding LRU size (`64` MiB), local `/v1/files` dir (`~/.cache/ai-rig/files`) & cap (`2048` MiB), HTTP upload cap (`128` MiB), default PDF visual page cap (`16`), and opt-in `file://` URL reads (`1`).
+- `AIRIG_VISION_LRU_MB`, `AIRIG_FILE_STORE_DIR`, `AIRIG_FILE_STORE_MB`, `AIRIG_MAX_BODY_MB`, `AIRIG_MAX_PDF_VISUAL_PAGES`, `AIRIG_ALLOW_LOCAL_FILE_URLS`, `AIRIG_CONVERSATIONS_DIR`, `AIRIG_MAX_CONVERSATIONS`, `AIRIG_WEB_DIR`: Host BF16 vision embedding LRU size (`64` MiB), local `/v1/files` dir (`~/.cache/ai-rig/files`) & cap (`2048` MiB), HTTP upload cap (`128` MiB), default PDF visual page cap (`16`), opt-in `file://` URL reads (`1`), local `/v1/conversations` dir (`~/.cache/ai-rig/conversations`) & cap (`500`), and optional dev override directory for the embedded Chat PWA assets.
 - `AIRIG_CACHE_DIR`: Base cache dir (default `~/.cache/ai-rig`) storing `sessions/*.airs`, `dsv41_cold_v1_*.{bin,idx}`, and `dsv41_radix_kv_v1/*.{rkv,swa}`.
 - `AIRIG_RADIX_KV_DIR`: Override DeepSeek-V4.1 persistent NVMe Radix KV directory.
 - `AIRIG_DISK_CACHE_MB`: `.airs` LRU cap in MiB (default `16384`; `0` disables).
