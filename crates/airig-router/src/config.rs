@@ -8,6 +8,16 @@ pub struct GatewayConfig {
     pub listen: String,
     pub max_concurrent_prefill: usize,
     pub default_model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_listen: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<String>,
+    pub tls_auto_self_signed: bool,
+    pub auth_passkey_enabled: bool,
+    pub auth_allow_loopback: bool,
+    pub auth_rp_ids: Vec<String>,
 }
 
 impl Default for GatewayConfig {
@@ -16,6 +26,13 @@ impl Default for GatewayConfig {
             listen: "127.0.0.1:8091".into(),
             max_concurrent_prefill: 1,
             default_model: "qwen3.8-flash-next".into(),
+            tls_listen: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_auto_self_signed: true,
+            auth_passkey_enabled: false,
+            auth_allow_loopback: true,
+            auth_rp_ids: Vec::new(),
         }
     }
 }
@@ -117,6 +134,22 @@ impl SwarmConfig {
                     }
                 }
                 "default_model" => cfg.gateway.default_model = unquote(val),
+                "tls_listen" => {
+                    let s = unquote(val);
+                    cfg.gateway.tls_listen = if s.is_empty() { None } else { Some(s) };
+                }
+                "tls_cert" => {
+                    let s = unquote(val);
+                    cfg.gateway.tls_cert = if s.is_empty() { None } else { Some(s) };
+                }
+                "tls_key" => {
+                    let s = unquote(val);
+                    cfg.gateway.tls_key = if s.is_empty() { None } else { Some(s) };
+                }
+                "tls_auto_self_signed" => cfg.gateway.tls_auto_self_signed = val == "true",
+                "auth_passkey_enabled" => cfg.gateway.auth_passkey_enabled = val == "true",
+                "auth_allow_loopback" => cfg.gateway.auth_allow_loopback = val == "true",
+                "auth_rp_ids" => cfg.gateway.auth_rp_ids = parse_str_array(val),
                 _ => {}
             },
             Section::Node(idx) => {

@@ -37,19 +37,29 @@ ahash = "0.8"
 base64 = "0.22"
 bytemuck = "1.25"
 calamine = "0.40"
+ciborium = "0.2"
+ed25519-dalek = "2.1"
 half = "2.7"
 hayro = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
 libc = "0.2"
 lopdf = "0.36"
 memmap2 = "0.9"
+p256 = { version = "0.13", features = ["ecdsa"] }
 quick-xml = "0.37"
+rand = "0.8"
+rcgen = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "json"] }
 resvg = "0.45"
+rsa = { version = "0.9", features = ["sha2"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pemfile = "2.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros", "process"] }
+tokio-rustls = "0.26"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]

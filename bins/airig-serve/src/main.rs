@@ -6,6 +6,30 @@ use std::path::PathBuf;
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut listen: Option<String> = None;
+    let mut tls_listen: Option<String> = std::env::var("AIRIG_TLS_LISTEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let mut tls_cert: Option<String> = std::env::var("AIRIG_TLS_CERT")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let mut tls_key: Option<String> = std::env::var("AIRIG_TLS_KEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let mut auth_passkey_override: Option<bool> = std::env::var("AIRIG_AUTH_PASSKEY")
+        .ok()
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    let mut auth_rp_ids_extra: Vec<String> = std::env::var("AIRIG_AUTH_RP_IDS")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_owned())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let mut model_override: Option<String> = None;
     let mut config_path = PathBuf::from("config/nodes.toml");
     let mut calibrate_out: Option<PathBuf> = None;
@@ -32,6 +56,30 @@ async fn main() {
         match args[i].as_str() {
             "--listen" if i + 1 < args.len() => {
                 listen = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--tls-listen" if i + 1 < args.len() => {
+                tls_listen = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--tls-cert" if i + 1 < args.len() => {
+                tls_cert = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--tls-key" if i + 1 < args.len() => {
+                tls_key = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--auth-passkey" => {
+                auth_passkey_override = Some(true);
+                i += 1;
+            }
+            "--no-auth" => {
+                auth_passkey_override = Some(false);
+                i += 1;
+            }
+            "--auth-rp-id" if i + 1 < args.len() => {
+                auth_rp_ids_extra.push(args[i + 1].clone());
                 i += 2;
             }
             "--model" if i + 1 < args.len() => {
@@ -141,7 +189,13 @@ async fn main() {
                     "Usage: airig-serve [OPTIONS]\n\
                      \n\
                      Options:\n\
-                       --listen <HOST:PORT>         Bind address (default: config/nodes.toml or 127.0.0.1:8091)\n\
+                       --listen <HOST:PORT>         Bind HTTP address (default: config/nodes.toml or 127.0.0.1:8091)\n\
+                       --tls-listen <HOST:PORT>     Optional native HTTPS/TLS bind address (e.g. 0.0.0.0:8443)\n\
+                       --tls-cert <PATH>            TLS certificate PEM path (auto local CA / tailscale.crt if omitted)\n\
+                       --tls-key <PATH>             TLS private key PEM path\n\
+                       --auth-passkey               Enable Passkey-only (WebAuthn) auth for remote/proxied requests\n\
+                       --no-auth                    Disable Passkey auth\n\
+                       --auth-rp-id <DOMAIN>        Additional allowed WebAuthn RP ID domain (repeatable)\n\
                        --config <PATH>              Swarm TOML config path (default: config/nodes.toml)\n\
                        --model <ID>                 Initial local model ID/alias from [[models]] in config\n\
                        --shard <PATH>               GGUF shard path (repeatable; overrides AIRIG_MODEL_SHARDS)\n\
@@ -211,6 +265,23 @@ async fn main() {
     }
     if let Some(l) = listen {
         swarm_cfg.gateway.listen = l;
+    }
+    if let Some(tl) = tls_listen {
+        swarm_cfg.gateway.tls_listen = Some(tl);
+    }
+    if let Some(tc) = tls_cert {
+        swarm_cfg.gateway.tls_cert = Some(tc);
+    }
+    if let Some(tk) = tls_key {
+        swarm_cfg.gateway.tls_key = Some(tk);
+    }
+    if let Some(ap) = auth_passkey_override {
+        swarm_cfg.gateway.auth_passkey_enabled = ap;
+    }
+    for rp in auth_rp_ids_extra {
+        if !swarm_cfg.gateway.auth_rp_ids.contains(&rp) {
+            swarm_cfg.gateway.auth_rp_ids.push(rp);
+        }
     }
     if let Some(ref m_id) = model_override {
         if let Some(reg) = swarm_cfg.find_local_model(m_id) {

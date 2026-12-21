@@ -1,3 +1,4 @@
+use crate::auth::{PasskeyAuthStore, is_request_https};
 use crate::config::{ColabCircuitBreaker, LocalModelConfig, SwarmConfig};
 use crate::conversations::{ConversationRecord, LocalConversationStore};
 use crate::dsv41_chat::{
@@ -20,6 +21,8 @@ use crate::qwen_chat::{
     format_qwen38_prompt, format_qwen38_tail_messages, is_rich_openai_request,
     render_message_text, tool_call_to_openai_json,
 };
+use crate::tls::{RouterStream, TlsRuntimeInfo, prepare_tls};
+use crate::tools::{CustomToolDef, ToolRegistry};
 use crate::web_ui::{infer_mime_type, resolve_web_asset};
 use airig_gguf::{ChatMessage, MmprojHyperParams, resolve_cache_home, resolve_data_home};
 use airig_grammar::{CompiledGrammar, SchemaDfa};
@@ -31,11 +34,12 @@ use airig_models::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, broadcast, mpsc as tokio_mpsc, oneshot};
 
@@ -342,9 +346,13 @@ fn is_request_cancelled(
     cancel.load(Ordering::Acquire) || event_tx.is_closed()
 }
 
-/// Resolves as soon as the remote TCP client closes (`FIN` -> `Ok(0)`) or resets (`Err(_)`)
+/// Resolves as soon as the remote TCP/TLS client closes (`FIN` -> `Ok(0)`) or resets (`Err(_)`)
 /// the connection. Exposed `pub` for deterministic router integration tests.
 pub async fn wait_client_disconnect(rd: &mut tokio::net::tcp::ReadHalf<'_>) {
+    wait_client_disconnect_io(rd).await;
+}
+
+async fn wait_client_disconnect_io<R: AsyncRead + Unpin>(rd: &mut R) {
     let mut scratch = [0u8; 64];
     loop {
         match rd.read(&mut scratch).await {
@@ -428,6 +436,10 @@ pub struct RouterState {
     pub session_counter: AtomicU64,
     pub file_store: Arc<LocalFileStore>,
     pub conversation_store: Arc<LocalConversationStore>,
+    pub auth_store: Arc<PasskeyAuthStore>,
+    pub tool_registry: Arc<ToolRegistry>,
+    pub tls_info: TlsRuntimeInfo,
+    pub tls_ca_pem: Option<String>,
     pub media_ingest_sem: Arc<Semaphore>,
     cmd_tx: mpsc::Sender<EngineCmd>,
     pub telemetry: Arc<RwLock<TelemetrySnapshot>>,
@@ -3188,6 +3200,50 @@ pub async fn serve_with_base_config(
 ) -> std::io::Result<()> {
     let engine = engine.into();
     let listener = TcpListener::bind(&config.gateway.listen).await?;
+    let prepared_tls = if let Some(ref tls_addr) = config.gateway.tls_listen {
+        match prepare_tls(
+            tls_addr,
+            config.gateway.tls_cert.as_deref(),
+            config.gateway.tls_key.as_deref(),
+            config.gateway.tls_auto_self_signed,
+            &config.gateway.auth_rp_ids,
+        ) {
+            Ok(p) => {
+                eprintln!(
+                    "[airig-tls] Native HTTPS enabled on {} (mode={}, cert={})",
+                    tls_addr,
+                    p.info.mode,
+                    p.info.cert_path.as_deref().unwrap_or("-")
+                );
+                Some((tls_addr.clone(), p))
+            }
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("TLS setup failed: {e}"),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let tls_info = prepared_tls
+        .as_ref()
+        .map(|(_, p)| p.info.clone())
+        .unwrap_or_default();
+    let tls_ca_pem = prepared_tls
+        .as_ref()
+        .and_then(|(_, p)| p.ca_cert_pem.clone());
+
+    let auth_store = Arc::new(PasskeyAuthStore::new(
+        config.gateway.auth_passkey_enabled,
+        config.gateway.auth_allow_loopback,
+        config.gateway.auth_rp_ids.clone(),
+        None,
+    ));
+    let tool_registry = Arc::new(ToolRegistry::from_env());
+
     let colab = ColabCircuitBreaker::from_config(&config);
     let (init_model_id, init_engine_cfg) = resolve_initial_model_id(&config, &base_engine_cfg);
     let trace_store = Arc::new(airig_trace::TrajectoryStore::default());
@@ -3209,6 +3265,10 @@ pub async fn serve_with_base_config(
         session_counter: AtomicU64::new(1),
         file_store: Arc::new(LocalFileStore::from_env()),
         conversation_store: Arc::new(LocalConversationStore::from_env()),
+        auth_store,
+        tool_registry,
+        tls_info,
+        tls_ca_pem,
         media_ingest_sem: Arc::new(Semaphore::new(MEDIA_INGEST_CONCURRENCY)),
         cmd_tx,
         telemetry,
@@ -3216,12 +3276,41 @@ pub async fn serve_with_base_config(
         sse_tx,
     });
 
+    if let Some((tls_addr, prep)) = prepared_tls {
+        let tls_listener = TcpListener::bind(&tls_addr).await?;
+        let acceptor = prep.acceptor;
+        let st_tls = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                match tls_listener.accept().await {
+                    Ok((tcp_stream, peer_addr)) => {
+                        let _ = tcp_stream.set_nodelay(true);
+                        let acc = acceptor.clone();
+                        let st = Arc::clone(&st_tls);
+                        tokio::spawn(async move {
+                            if let Ok(tls_stream) = acc.accept(tcp_stream).await {
+                                let _ = handle_conn(
+                                    RouterStream::Tls(Box::new(tls_stream)),
+                                    peer_addr,
+                                    true,
+                                    st,
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer_addr) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
         let st = Arc::clone(&state);
         tokio::spawn(async move {
-            let _ = handle_conn(stream, st).await;
+            let _ = handle_conn(RouterStream::Plain(stream), peer_addr, false, st).await;
         });
     }
 }
@@ -3246,6 +3335,13 @@ pub async fn start_background(
         Arc::clone(&trace_store),
         sse_tx.clone(),
     );
+    let auth_store = Arc::new(PasskeyAuthStore::new(
+        config.gateway.auth_passkey_enabled,
+        config.gateway.auth_allow_loopback,
+        config.gateway.auth_rp_ids.clone(),
+        None,
+    ));
+    let tool_registry = Arc::new(ToolRegistry::from_env());
     let state = Arc::new(RouterState {
         config,
         base_engine_cfg,
@@ -3255,6 +3351,10 @@ pub async fn start_background(
         session_counter: AtomicU64::new(1),
         file_store: Arc::new(LocalFileStore::from_env()),
         conversation_store: Arc::new(LocalConversationStore::from_env()),
+        auth_store,
+        tool_registry,
+        tls_info: TlsRuntimeInfo::default(),
+        tls_ca_pem: None,
         media_ingest_sem: Arc::new(Semaphore::new(MEDIA_INGEST_CONCURRENCY)),
         cmd_tx,
         telemetry,
@@ -3265,11 +3365,12 @@ pub async fn start_background(
     let join = tokio::spawn(async move {
         loop {
             match listener.accept().await {
-                Ok((stream, _)) => {
+                Ok((stream, peer_addr)) => {
                     let _ = stream.set_nodelay(true);
                     let st = Arc::clone(&st_loop);
                     tokio::spawn(async move {
-                        let _ = handle_conn(stream, st).await;
+                        let _ =
+                            handle_conn(RouterStream::Plain(stream), peer_addr, false, st).await;
                     });
                 }
                 Err(_) => break,
@@ -3322,7 +3423,7 @@ fn max_http_body_bytes() -> usize {
         .saturating_mul(1024 * 1024)
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<HttpReadResult> {
+async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<HttpReadResult> {
     let max_body = max_http_body_bytes();
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = vec![0u8; 64 * 1024];
@@ -3488,7 +3589,54 @@ fn parse_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io::Result<()> {
+fn is_unauthenticated_route(method: &str, route_path: &str) -> bool {
+    if method == "OPTIONS" {
+        return true;
+    }
+    if method == "GET"
+        && (resolve_web_asset(route_path).is_some()
+            || route_path == "/health"
+            || route_path == "/v1/auth/status"
+            || route_path == "/v1/tls/ca.crt")
+    {
+        return true;
+    }
+    matches!(
+        (method, route_path),
+        ("POST", "/v1/auth/login/options")
+            | ("POST", "/v1/auth/login/verify")
+            | ("POST", "/v1/auth/register/options")
+            | ("POST", "/v1/auth/register/verify")
+            | ("POST", "/v1/auth/logout")
+    )
+}
+
+fn infer_request_origin(headers: &HashMap<String, String>, is_native_tls: bool) -> String {
+    if let Some(o) = headers.get("origin") {
+        let trimmed = o.trim();
+        if !trimmed.is_empty() && trimmed != "null" {
+            return trimmed.to_owned();
+        }
+    }
+    let scheme = if is_request_https(is_native_tls, headers) {
+        "https"
+    } else {
+        "http"
+    };
+    let host = headers
+        .get("host")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("localhost");
+    format!("{scheme}://{host}")
+}
+
+async fn handle_conn(
+    mut stream: RouterStream,
+    peer_addr: SocketAddr,
+    is_native_tls: bool,
+    state: Arc<RouterState>,
+) -> std::io::Result<()> {
     let (method, path, headers, body) = match read_http_request(&mut stream).await? {
         HttpReadResult::Request(r) => r,
         HttpReadResult::BadRequest(reason) => {
@@ -3521,8 +3669,459 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
         return write_http_response(&mut stream, "204 No Content", "text/plain", b"").await;
     }
     let (route_path, query_str) = path.split_once('?').unwrap_or((path.as_str(), ""));
+    let auth_check = state.auth_store.check_request(peer_addr, &headers);
+    let is_https = is_request_https(is_native_tls, &headers);
+
+    if !auth_check.authenticated && !is_unauthenticated_route(method.as_str(), route_path) {
+        let msg = json!({
+            "error": "Passkey authentication required",
+            "auth_required": true,
+            "mode": "passkey_only",
+        });
+        return write_http_response(
+            &mut stream,
+            "401 Unauthorized",
+            "application/json",
+            msg.to_string().as_bytes(),
+        )
+        .await;
+    }
+
+    if method == "GET" && route_path == "/health" && !auth_check.authenticated {
+        let msg = json!({
+            "status": "ok",
+            "auth_required": true,
+            "mode": "passkey_only",
+        });
+        return write_http_response(
+            &mut stream,
+            "200 OK",
+            "application/json",
+            msg.to_string().as_bytes(),
+        )
+        .await;
+    }
 
     match (method.as_str(), route_path) {
+        ("GET", "/v1/tls/ca.crt") => {
+            if let Some(ref pem) = state.tls_ca_pem {
+                write_http_response_with_headers(
+                    &mut stream,
+                    "200 OK",
+                    "application/x-x509-ca-cert",
+                    "Content-Disposition: attachment; filename=\"airig-local-ca.crt\"\r\nCache-Control: no-store\r\n",
+                    pem.as_bytes(),
+                )
+                .await?;
+            } else {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"error":"local_ca_not_configured"}"#,
+                )
+                .await?;
+            }
+        }
+        ("GET", "/v1/auth/status") => {
+            let payload = state
+                .auth_store
+                .status_json(&auth_check, &headers, is_native_tls, &state.tls_info);
+            write_http_response_with_headers(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                "Cache-Control: no-store\r\n",
+                payload.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("POST", "/v1/auth/register/options") => {
+            let req: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let origin = infer_request_origin(&headers, is_native_tls);
+            let label = req.get("label").and_then(Value::as_str);
+            let invite_token = req.get("invite_token").and_then(Value::as_str);
+            match state.auth_store.begin_registration(
+                &origin,
+                label,
+                invite_token,
+                auth_check.authenticated,
+            ) {
+                Ok(opts) => {
+                    write_http_response_with_headers(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "Cache-Control: no-store\r\n",
+                        opts.to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_http_response(
+                        &mut stream,
+                        "403 Forbidden",
+                        "application/json",
+                        json!({"error": e}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/v1/auth/register/verify") => {
+            let req: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": format!("Invalid JSON: {e}")}).to_string().as_bytes(),
+                    )
+                    .await;
+                }
+            };
+            let origin = infer_request_origin(&headers, is_native_tls);
+            match state.auth_store.finish_registration(&origin, &req) {
+                Ok((passkey, cookie_val)) => {
+                    let set_cookie = state.auth_store.format_set_cookie(&cookie_val, is_https);
+                    let extra = format!("Cache-Control: no-store\r\n{set_cookie}");
+                    let resp = json!({ "ok": true, "passkey": passkey });
+                    write_http_response_with_headers(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        &extra,
+                        resp.to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": e}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/v1/auth/login/options") => {
+            let origin = infer_request_origin(&headers, is_native_tls);
+            match state.auth_store.begin_login(&origin) {
+                Ok(opts) => {
+                    write_http_response_with_headers(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "Cache-Control: no-store\r\n",
+                        opts.to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": e}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/v1/auth/login/verify") => {
+            let req: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": format!("Invalid JSON: {e}")}).to_string().as_bytes(),
+                    )
+                    .await;
+                }
+            };
+            let origin = infer_request_origin(&headers, is_native_tls);
+            match state.auth_store.finish_login(&origin, &req) {
+                Ok((passkey, cookie_val)) => {
+                    let set_cookie = state.auth_store.format_set_cookie(&cookie_val, is_https);
+                    let extra = format!("Cache-Control: no-store\r\n{set_cookie}");
+                    let resp = json!({ "ok": true, "passkey": passkey });
+                    write_http_response_with_headers(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        &extra,
+                        resp.to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_http_response(
+                        &mut stream,
+                        "401 Unauthorized",
+                        "application/json",
+                        json!({"error": e}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/v1/auth/logout") => {
+            state.auth_store.logout_session(&headers);
+            let clear = state.auth_store.format_clear_cookie(is_https);
+            let extra = format!("Cache-Control: no-store\r\n{clear}");
+            write_http_response_with_headers(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &extra,
+                br#"{"ok":true}"#,
+            )
+            .await?;
+        }
+        ("GET", "/v1/auth/passkeys") => {
+            let list = state.auth_store.list_passkeys();
+            let resp = json!({ "data": list });
+            write_http_response_with_headers(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                "Cache-Control: no-store\r\n",
+                resp.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("DELETE", p) if p.starts_with("/v1/auth/passkeys/") => {
+            let pid = p["/v1/auth/passkeys/".len()..].trim();
+            let force = parse_query_param(query_str, "force")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            match state.auth_store.revoke_passkey(pid, force) {
+                Ok(revoked_sessions) => {
+                    let resp = json!({
+                        "deleted": true,
+                        "id": pid,
+                        "revoked_sessions": revoked_sessions,
+                    });
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        resp.to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": e}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/v1/auth/invite") => {
+            let req: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let label = req.get("label").and_then(Value::as_str);
+            let inv = state.auth_store.create_invite(label);
+            write_http_response_with_headers(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                "Cache-Control: no-store\r\n",
+                inv.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", "/v1/tools") => {
+            let resp = json!({
+                "object": "list",
+                "data": state.tool_registry.list_tools(),
+                "settings": state.tool_registry.settings_public_json(),
+            });
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                resp.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("POST", "/v1/tools") => {
+            let def: CustomToolDef = match serde_json::from_slice(&body) {
+                Ok(d) => d,
+                Err(e) => {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": format!("Invalid tool JSON: {e}")}).to_string().as_bytes(),
+                    )
+                    .await;
+                }
+            };
+            match state.tool_registry.upsert_custom_tool(def) {
+                Ok(desc) => {
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        serde_json::to_string(&desc).unwrap_or_default().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": e}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("GET", "/v1/tools/settings") => {
+            let resp = state.tool_registry.settings_public_json();
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                resp.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("PUT", "/v1/tools/settings") => {
+            let patch: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": format!("Invalid JSON: {e}")}).to_string().as_bytes(),
+                    )
+                    .await;
+                }
+            };
+            match state.tool_registry.update_settings(&patch) {
+                Ok(updated) => {
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        updated.to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": e}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/v1/tools/execute") => {
+            let req: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": format!("Invalid JSON: {e}")}).to_string().as_bytes(),
+                    )
+                    .await;
+                }
+            };
+            let name = req
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if name.is_empty() {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"Missing tool name"}"#,
+                )
+                .await;
+            }
+            let args = req
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let res = state.tool_registry.execute_tool(name, &args).await;
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                serde_json::to_string(&res).unwrap_or_default().as_bytes(),
+            )
+            .await?;
+        }
+        ("POST", p) if p.starts_with("/v1/tools/") && p.ends_with("/test") => {
+            let name = p
+                .trim_start_matches("/v1/tools/")
+                .trim_end_matches("/test")
+                .trim_end_matches('/');
+            let req: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let args = req
+                .get("arguments")
+                .cloned()
+                .unwrap_or(req);
+            let res = state.tool_registry.execute_tool(name, &args).await;
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                serde_json::to_string(&res).unwrap_or_default().as_bytes(),
+            )
+            .await?;
+        }
+        ("DELETE", p) if p.starts_with("/v1/tools/") => {
+            let name = p["/v1/tools/".len()..].trim();
+            match state.tool_registry.delete_custom_tool(name) {
+                Ok(true) => {
+                    let resp = json!({ "deleted": true, "name": name });
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        resp.to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Ok(false) => {
+                    write_http_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json",
+                        br#"{"error":"tool_not_found"}"#,
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": e}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
         ("GET", "/v1/status") | ("GET", "/health") => {
             let snap = state.telemetry.read().unwrap().clone();
             let est = &snap.estats;
@@ -3949,7 +4548,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
         }
         ("GET", "/v1/telemetry/stream") => {
             let mut rx = state.sse_tx.subscribe();
-            let (mut rd, mut wr) = stream.split();
+            let (mut rd, mut wr) = tokio::io::split(stream);
             let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\n\r\n";
             wr.write_all(hdr.as_bytes()).await?;
             if let Some(hw) = state.trace_store.latest_hw_sample()
@@ -3958,7 +4557,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<RouterState>) -> std::io:
                 wr.write_all(format!("event: hw_sample\ndata: {v}\n\n").as_bytes()).await?;
             }
             wr.flush().await?;
-            let disconnect = wait_client_disconnect(&mut rd);
+            let disconnect = wait_client_disconnect_io(&mut rd);
             tokio::pin!(disconnect);
             loop {
                 tokio::select! {
@@ -4574,7 +5173,7 @@ async fn ingest_and_encode_request_media(
 }
 
 async fn handle_chat_completions(
-    stream: &mut TcpStream,
+    stream: &mut RouterStream,
     state: Arc<RouterState>,
     headers: &HashMap<String, String>,
     body: &[u8],
@@ -4922,8 +5521,8 @@ async fn handle_chat_completions(
 
     let now = unix_ts();
     let cmpl_id = format!("chatcmpl-{now}-{req_seq}");
-    let (mut rd, mut wr) = stream.split();
-    let disconnect = wait_client_disconnect(&mut rd);
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let disconnect = wait_client_disconnect_io(&mut rd);
     tokio::pin!(disconnect);
 
     if is_stream {
@@ -5239,7 +5838,7 @@ async fn handle_chat_completions(
 }
 
 async fn handle_anthropic_messages(
-    stream: &mut TcpStream,
+    stream: &mut RouterStream,
     state: Arc<RouterState>,
     body: &[u8],
 ) -> std::io::Result<()> {
@@ -5360,8 +5959,8 @@ async fn handle_anthropic_messages(
         .await;
     }
 
-    let (mut rd, mut wr) = stream.split();
-    let disconnect = wait_client_disconnect(&mut rd);
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let disconnect = wait_client_disconnect_io(&mut rd);
     tokio::pin!(disconnect);
 
     loop {

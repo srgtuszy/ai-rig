@@ -89,6 +89,10 @@ const SYSTEM_TEMPLATES = {
 const state = {
   online: false,
   status: null,
+  auth: null,
+  passkeys: [],
+  tools: [],
+  toolsSettings: null,
   models: [],
   files: [],
   summaries: [],
@@ -439,8 +443,13 @@ function startNewChat() {
 // ============================================================
 
 async function pollStatus() {
+  if (state.auth && state.auth.enabled && !state.auth.authenticated) return;
   try {
     const res = await fetch('/v1/status', { cache: 'no-store' });
+    if (res.status === 401) {
+      await refreshAuthStatus();
+      return;
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     state.online = true;
@@ -994,6 +1003,16 @@ function updateComposerPills() {
     toolsPill.classList.add('hidden');
   }
 
+  const enabledRegistryTools = (state.tools || []).filter((t) => t.enabled).length;
+  const compToolsLbl = $('composer-tools-label');
+  if (compToolsLbl) {
+    compToolsLbl.textContent = enabledRegistryTools > 0 ? `Tools · ${enabledRegistryTools}` : 'Tools';
+  }
+  const compToolsBtn = $('btn-composer-tools');
+  if (compToolsBtn) {
+    compToolsBtn.classList.toggle('active', enabledRegistryTools > 0);
+  }
+
   $('composer-session-badge').textContent = s.stateful_kv
     ? `KV: ${(state.activeConv?.session_id || 'chat').slice(-8)}`
     : 'KV: Ephemeral';
@@ -1020,7 +1039,62 @@ function renderMessageAttachmentsHtml(attachments) {
     .join('')}</div>`;
 }
 
-function renderToolCallsHtml(toolCalls) {
+function renderToolStepsHtml(toolSteps) {
+  if (!toolSteps || !toolSteps.length) return '';
+  return `<div class="tool-steps-list">${toolSteps
+    .map((step) => {
+      let prettyArgs = step.arguments_raw || '';
+      if (step.arguments && typeof step.arguments === 'object') {
+        prettyArgs = JSON.stringify(step.arguments, null, 2);
+      } else if (typeof prettyArgs === 'string' && prettyArgs.trim()) {
+        try {
+          prettyArgs = JSON.stringify(JSON.parse(prettyArgs), null, 2);
+        } catch {
+          // keep raw
+        }
+      }
+      let argPreview = '';
+      if (step.arguments && typeof step.arguments === 'object') {
+        const firstVal = Object.values(step.arguments)[0];
+        if (firstVal != null) argPreview = String(firstVal);
+      } else if (typeof step.arguments_raw === 'string') {
+        argPreview = step.arguments_raw;
+      }
+      const st = step.status || 'ok';
+      const badgeText =
+        st === 'running'
+          ? 'Running…'
+          : st === 'error'
+            ? `Error${step.duration_ms ? ` · ${step.duration_ms}ms` : ''}`
+            : `Done${step.duration_ms ? ` · ${step.duration_ms}ms` : ''}`;
+      const outputText = step.output || (st === 'running' ? 'Executing tool…' : '(empty output)');
+      return `
+        <details class="tool-step-card" ${st === 'running' ? 'open' : ''}>
+          <summary>
+            <span class="tool-step-left">
+              <span class="tool-step-name">${escapeHtml(step.name || 'tool')}</span>
+              ${argPreview ? `<span class="tool-step-arg-preview">${escapeHtml(argPreview)}</span>` : ''}
+            </span>
+            <span class="tool-step-status ${escapeHtml(st)}">${escapeHtml(badgeText)}</span>
+          </summary>
+          <div class="tool-step-body">
+            <div>
+              <div class="sub-lbl">Arguments</div>
+              <pre class="tool-step-pre">${escapeHtml(prettyArgs || '{}')}</pre>
+            </div>
+            <div>
+              <div class="sub-lbl">Result${step.truncated ? ' (truncated)' : ''}</div>
+              <pre class="tool-step-pre">${escapeHtml(outputText)}</pre>
+            </div>
+          </div>
+        </details>
+      `;
+    })
+    .join('')}</div>`;
+}
+
+function renderToolCallsHtml(toolCalls, toolSteps) {
+  if (toolSteps && toolSteps.length) return renderToolStepsHtml(toolSteps);
   if (!toolCalls || !toolCalls.length) return '';
   return `<div class="tool-calls-list">${toolCalls
     .map((tc) => {
@@ -1130,11 +1204,11 @@ function buildMessageElement(msg, index, isStreamingThis = false) {
 
   const contentHtml = msg.content
     ? renderMarkdown(msg.content) + (isStreamingThis ? '<span class="stream-cursor"></span>' : '')
-    : isStreamingThis && !hasThink
+    : isStreamingThis && !hasThink && !(msg.tool_steps && msg.tool_steps.length)
       ? '<span class="muted">Prefilling prompt…</span><span class="stream-cursor"></span>'
       : '';
 
-  const toolsHtml = renderToolCallsHtml(msg.tool_calls);
+  const toolsHtml = renderToolCallsHtml(msg.tool_calls, msg.tool_steps);
   const statsHtml = renderStatsHtml(msg);
 
   row.innerHTML = `
@@ -1144,8 +1218,8 @@ function buildMessageElement(msg, index, isStreamingThis = false) {
         <span class="asst-model-lbl">${escapeHtml(msg.model || state.status?.model || 'AI-Rig')}</span>
       </div>
       ${thinkHtml}
-      ${contentHtml ? `<div class="md-body">${contentHtml}</div>` : ''}
       ${toolsHtml}
+      ${contentHtml ? `<div class="md-body">${contentHtml}</div>` : ''}
       <div class="msg-footer">
         <div class="msg-actions">
           <button type="button" class="msg-act-btn" data-msg-copy="${index}">Copy</button>
@@ -1230,13 +1304,69 @@ function buildApiMessages(conv) {
         out.push({ role: 'user', content: m.content || '' });
       }
     } else if (m.role === 'assistant') {
+      if (Array.isArray(m.tool_rounds) && m.tool_rounds.length) {
+        for (const round of m.tool_rounds) {
+          out.push({
+            role: 'assistant',
+            content: round.content || '',
+            tool_calls: round.tool_calls || [],
+          });
+          for (const tr of round.results || []) {
+            out.push({
+              role: 'tool',
+              tool_call_id: tr.tool_call_id,
+              name: tr.name,
+              content: tr.content,
+            });
+          }
+        }
+      }
       const obj = { role: 'assistant', content: m.content || '' };
       if (m.reasoning) obj.reasoning_content = m.reasoning;
-      if (m.tool_calls && m.tool_calls.length) obj.tool_calls = m.tool_calls;
+      if (m.tool_calls && m.tool_calls.length && !(m.tool_rounds && m.tool_rounds.length)) {
+        obj.tool_calls = m.tool_calls;
+      }
       out.push(obj);
     }
   }
   return out;
+}
+
+function activeOpenAiTools(settings) {
+  const merged = [];
+  const seen = new Set();
+  for (const t of state.tools || []) {
+    if (!t.enabled) continue;
+    seen.add(t.name);
+    merged.push({
+      type: 'function',
+      function: {
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters || { type: 'object', properties: {} },
+      },
+    });
+  }
+  const rawTools = (settings.tools_json || '').trim();
+  if (rawTools) {
+    let parsedTools;
+    try {
+      parsedTools = JSON.parse(rawTools);
+    } catch (e) {
+      throw new Error(`Invalid Custom Tools JSON: ${e.message}`);
+    }
+    if (!Array.isArray(parsedTools)) {
+      throw new Error('Custom Tools JSON must be an array of OpenAI tool definitions.');
+    }
+    for (const item of parsedTools) {
+      const fnName = item?.function?.name || item?.name;
+      if (fnName && !seen.has(fnName)) {
+        seen.add(fnName);
+        merged.push(item);
+      }
+    }
+  }
+  return merged;
 }
 
 function buildChatPayload(conv) {
@@ -1300,19 +1430,10 @@ function buildChatPayload(conv) {
     };
   }
 
-  // Optional tools JSON
-  const rawTools = (s.tools_json || '').trim();
-  if (rawTools) {
-    let parsedTools;
-    try {
-      parsedTools = JSON.parse(rawTools);
-    } catch (e) {
-      throw new Error(`Invalid Custom Tools JSON: ${e.message}`);
-    }
-    if (!Array.isArray(parsedTools)) {
-      throw new Error('Custom Tools JSON must be an array of OpenAI tool definitions.');
-    }
-    if (parsedTools.length) payload.tools = parsedTools;
+  // Enabled built-in + custom registry tools + optional ad-hoc tools JSON
+  const toolsList = activeOpenAiTools(s);
+  if (toolsList.length) {
+    payload.tools = toolsList;
   }
 
   return payload;
@@ -1390,9 +1511,9 @@ async function sendCurrentMessage() {
 }
 
 async function runAssistantTurn(conv) {
-  let payload;
+  let basePayload;
   try {
-    payload = buildChatPayload(conv);
+    basePayload = buildChatPayload(conv);
   } catch (err) {
     toast(err.message, 'error', 4500);
     return;
@@ -1405,6 +1526,8 @@ async function runAssistantTurn(conv) {
     content: '',
     reasoning: '',
     tool_calls: [],
+    tool_steps: [],
+    tool_rounds: [],
     stats: null,
     usage: null,
     think_ms: 0,
@@ -1431,7 +1554,6 @@ async function runAssistantTurn(conv) {
       const existing = container.children[asstIndex];
       const fresh = buildMessageElement(asstMsg, asstIndex, state.streaming);
       if (existing) {
-        // Preserve user's manual open/close toggle on think box once content starts
         const prevDetails = existing.querySelector('.think-box');
         const nextDetails = fresh.querySelector('.think-box');
         if (prevDetails && nextDetails && asstMsg.content) {
@@ -1445,99 +1567,220 @@ async function runAssistantTurn(conv) {
     });
   };
 
+  const maxRounds = Math.max(1, Math.min(16, Number(state.toolsSettings?.max_tool_rounds) || 6));
+  const liveMessages = [...basePayload.messages];
+  const registeredToolNames = new Set((state.tools || []).map((t) => t.name));
+
   try {
-    const res = await fetch('/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: ac.signal,
-    });
-
-    if (!res.ok) {
-      let errMsg = `HTTP ${res.status}`;
-      try {
-        const errJson = await res.json();
-        errMsg = errJson.error?.message || errJson.error || errMsg;
-      } catch {
-        // ignore
+    for (let round = 0; round < maxRounds; round += 1) {
+      const payload = {
+        ...basePayload,
+        messages: liveMessages,
+      };
+      if (round > 0) {
+        delete payload.reset_session;
       }
-      throw new Error(errMsg);
-    }
 
-    state.resetKvNextTurn = false;
+      const res = await fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: ac.signal,
+      });
 
-    if (!payload.stream) {
-      const data = await res.json();
-      const choice = data.choices?.[0]?.message || {};
-      asstMsg.content = choice.content || '';
-      asstMsg.reasoning = choice.reasoning_content || '';
-      if (choice.tool_calls) asstMsg.tool_calls = choice.tool_calls;
-      asstMsg.usage = data.usage || null;
-      asstMsg.stats = data.airig_stats || null;
-      if (data.model) asstMsg.model = data.model;
-    } else {
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      const toolCallMap = new Map();
+      if (res.status === 401) {
+        await refreshAuthStatus();
+        throw new Error('Passkey session expired — please sign in again.');
+      }
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() || '';
+      if (!res.ok) {
+        let errMsg = `HTTP ${res.status}`;
+        try {
+          const errJson = await res.json();
+          errMsg = errJson.error?.message || errJson.error || errMsg;
+        } catch {
+          // ignore
+        }
+        throw new Error(errMsg);
+      }
 
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const payloadStr = line.slice(5).trim();
-          if (!payloadStr || payloadStr === '[DONE]') continue;
-          let chunk;
-          try {
-            chunk = JSON.parse(payloadStr);
-          } catch {
-            continue;
-          }
-          if (chunk.model) asstMsg.model = chunk.model;
-          const delta = chunk.choices?.[0]?.delta;
-          if (delta) {
-            if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
-              if (thinkStart.t == null) thinkStart.t = performance.now();
-              asstMsg.reasoning += delta.reasoning_content;
-              asstMsg.think_ms = performance.now() - thinkStart.t;
+      state.resetKvNextTurn = false;
+      let roundContent = '';
+      let roundToolCalls = [];
+
+      if (!payload.stream) {
+        const data = await res.json();
+        const choice = data.choices?.[0]?.message || {};
+        roundContent = choice.content || '';
+        if (choice.reasoning_content) {
+          asstMsg.reasoning += (asstMsg.reasoning ? '\n\n' : '') + choice.reasoning_content;
+        }
+        if (Array.isArray(choice.tool_calls)) roundToolCalls = choice.tool_calls;
+        asstMsg.content = roundContent;
+        asstMsg.usage = data.usage || null;
+        asstMsg.stats = data.airig_stats || null;
+        if (data.model) asstMsg.model = data.model;
+        scheduleUpdate();
+      } else {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        const toolCallMap = new Map();
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() || '';
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            const payloadStr = line.slice(5).trim();
+            if (!payloadStr || payloadStr === '[DONE]') continue;
+            let chunk;
+            try {
+              chunk = JSON.parse(payloadStr);
+            } catch {
+              continue;
             }
-            if (typeof delta.content === 'string' && delta.content) {
-              if (thinkStart.t != null && asstMsg.think_ms === 0) {
+            if (chunk.model) asstMsg.model = chunk.model;
+            const delta = chunk.choices?.[0]?.delta;
+            if (delta) {
+              if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+                if (thinkStart.t == null) thinkStart.t = performance.now();
+                asstMsg.reasoning += delta.reasoning_content;
                 asstMsg.think_ms = performance.now() - thinkStart.t;
               }
-              asstMsg.content += delta.content;
-            }
-            if (Array.isArray(delta.tool_calls)) {
-              for (const tc of delta.tool_calls) {
-                const key = tc.index ?? toolCallMap.size;
-                const prev = toolCallMap.get(key) || {
-                  id: tc.id || '',
-                  type: tc.type || 'function',
-                  function: { name: '', arguments: '' },
-                };
-                if (tc.id) prev.id = tc.id;
-                if (tc.function?.name) prev.function.name += tc.function.name;
-                if (tc.function?.arguments) prev.function.arguments += tc.function.arguments;
-                toolCallMap.set(key, prev);
+              if (typeof delta.content === 'string' && delta.content) {
+                if (thinkStart.t != null && asstMsg.think_ms === 0) {
+                  asstMsg.think_ms = performance.now() - thinkStart.t;
+                }
+                roundContent += delta.content;
+                asstMsg.content = roundContent;
               }
-              asstMsg.tool_calls = Array.from(toolCallMap.values());
+              if (Array.isArray(delta.tool_calls)) {
+                for (const tc of delta.tool_calls) {
+                  const key = tc.index ?? toolCallMap.size;
+                  const prev = toolCallMap.get(key) || {
+                    id: tc.id || uid('call'),
+                    type: tc.type || 'function',
+                    function: { name: '', arguments: '' },
+                  };
+                  if (tc.id) prev.id = tc.id;
+                  if (tc.function?.name) prev.function.name += tc.function.name;
+                  if (tc.function?.arguments) prev.function.arguments += tc.function.arguments;
+                  toolCallMap.set(key, prev);
+                }
+                roundToolCalls = Array.from(toolCallMap.values());
+                asstMsg.tool_calls = roundToolCalls;
+              }
             }
+            if (chunk.usage) asstMsg.usage = chunk.usage;
+            if (chunk.airig_stats) asstMsg.stats = chunk.airig_stats;
+            scheduleUpdate();
           }
-          if (chunk.usage) asstMsg.usage = chunk.usage;
-          if (chunk.airig_stats) asstMsg.stats = chunk.airig_stats;
-          scheduleUpdate();
         }
       }
+
+      // Check whether any returned tool calls are executable by our server registry
+      const executable = roundToolCalls.filter((tc) =>
+        registeredToolNames.has(tc.function?.name || '')
+      );
+      if (!executable.length || round + 1 >= maxRounds) {
+        break;
+      }
+
+      // Execute each tool call via /v1/tools/execute and feed results back to the model
+      const roundResults = [];
+      const normalizedCalls = roundToolCalls.map((tc) => ({
+        id: tc.id || uid('call'),
+        type: 'function',
+        function: {
+          name: tc.function?.name || '',
+          arguments:
+            typeof tc.function?.arguments === 'string'
+              ? tc.function.arguments
+              : JSON.stringify(tc.function?.arguments || {}),
+        },
+      }));
+
+      for (const tc of normalizedCalls) {
+        let parsedArgs = {};
+        try {
+          parsedArgs = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
+        } catch {
+          parsedArgs = { raw: tc.function.arguments };
+        }
+        const step = {
+          id: tc.id,
+          name: tc.function.name,
+          arguments_raw: tc.function.arguments,
+          arguments: parsedArgs,
+          status: 'running',
+          output: '',
+          duration_ms: 0,
+          truncated: false,
+        };
+        asstMsg.tool_steps.push(step);
+        scheduleUpdate();
+
+        let execOut = '';
+        if (registeredToolNames.has(tc.function.name)) {
+          const tRes = await fetch('/v1/tools/execute', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: tc.function.name, arguments: parsedArgs }),
+            signal: ac.signal,
+          });
+          const tData = await tRes.json().catch(() => ({
+            ok: false,
+            output: `HTTP ${tRes.status} executing ${tc.function.name}`,
+          }));
+          step.status = tData.ok ? 'ok' : 'error';
+          step.output = tData.output || '';
+          step.duration_ms = tData.duration_ms || 0;
+          step.truncated = Boolean(tData.truncated);
+          execOut = step.output;
+        } else {
+          step.status = 'error';
+          step.output = `Tool '${tc.function.name}' is not registered on the server.`;
+          execOut = step.output;
+        }
+        scheduleUpdate();
+        roundResults.push({
+          tool_call_id: tc.id,
+          name: tc.function.name,
+          content: execOut,
+        });
+      }
+
+      asstMsg.tool_rounds.push({
+        content: roundContent,
+        tool_calls: normalizedCalls,
+        results: roundResults,
+      });
+      liveMessages.push({
+        role: 'assistant',
+        content: roundContent || '',
+        tool_calls: normalizedCalls,
+      });
+      for (const r of roundResults) {
+        liveMessages.push({
+          role: 'tool',
+          tool_call_id: r.tool_call_id,
+          name: r.name,
+          content: r.content,
+        });
+      }
+      // Clear intermediate content so the final answer renders cleanly beneath tool cards
+      asstMsg.content = '';
+      scheduleUpdate();
     }
   } catch (err) {
     if (err.name === 'AbortError') {
-      if (!asstMsg.content && !asstMsg.reasoning) {
+      if (!asstMsg.content && !asstMsg.reasoning && !asstMsg.tool_steps.length) {
         asstMsg.content = '*Generation stopped.*';
       }
       toast('Generation stopped', 'info', 2000);
@@ -2224,6 +2467,49 @@ function setupEvents() {
     if (e.target === $('lightbox-modal')) closeLightbox();
   });
 
+  // Passkey Auth Gate & Manager Modal
+  $('btn-passkey-login').addEventListener('click', loginWithPasskey);
+  $('btn-passkey-enroll').addEventListener('click', () => {
+    enrollPasskey($('enroll-label').value.trim(), $('enroll-token').value.trim());
+  });
+  $('btn-show-enroll-pane').addEventListener('click', () => setAuthGateMode('enroll'));
+  $('btn-show-login-pane').addEventListener('click', () => setAuthGateMode('login'));
+  $('btn-auth-modal').addEventListener('click', openAuthModal);
+  $('btn-close-auth-modal').addEventListener('click', () => $('auth-modal').classList.add('hidden'));
+  $('auth-modal').addEventListener('click', (e) => {
+    if (e.target === $('auth-modal')) $('auth-modal').classList.add('hidden');
+  });
+  $('btn-add-device-passkey').addEventListener('click', async () => {
+    const label = prompt('Label for this device passkey:', defaultDeviceLabel());
+    if (label !== null) await enrollPasskey(label.trim(), '');
+  });
+  $('btn-create-invite').addEventListener('click', createDeviceInvite);
+  $('btn-auth-logout').addEventListener('click', signOutPasskey);
+  $('passkeys-list').addEventListener('click', async (e) => {
+    const rev = e.target.closest('[data-revoke-pk]');
+    if (rev) await revokePasskey(rev.dataset.revokePk);
+  });
+
+  // Tools Studio Modal
+  $('btn-tools-modal').addEventListener('click', openToolsModal);
+  $('btn-composer-tools').addEventListener('click', openToolsModal);
+  $('btn-close-tools-modal').addEventListener('click', () => $('tools-modal').classList.add('hidden'));
+  $('tools-modal').addEventListener('click', (e) => {
+    if (e.target === $('tools-modal')) $('tools-modal').classList.add('hidden');
+  });
+  document.querySelectorAll('[data-tools-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => switchToolsTab(btn.dataset.toolsTab));
+  });
+  $('ct-kind').addEventListener('change', syncCustomToolKindFields);
+  $('btn-tpl-http').addEventListener('click', () => applyCustomToolTemplate('http'));
+  $('btn-tpl-cmd').addEventListener('click', () => applyCustomToolTemplate('command'));
+  $('btn-ct-clear').addEventListener('click', resetCustomToolForm);
+  $('btn-ct-save').addEventListener('click', saveCustomToolFromForm);
+  $('ts-provider').addEventListener('change', syncToolSettingsProviderFields);
+  $('btn-save-tool-settings').addEventListener('click', saveToolSettingsFromForm);
+  $('tools-registry-list').addEventListener('click', handleToolsListClick);
+  $('tools-registry-list').addEventListener('change', handleToolsListChange);
+
   // Global keyboard shortcuts
   window.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -2231,6 +2517,8 @@ function setupEvents() {
       startNewChat();
     } else if (e.key === 'Escape') {
       if (!$('lightbox-modal').classList.contains('hidden')) closeLightbox();
+      else if (!$('tools-modal').classList.contains('hidden')) $('tools-modal').classList.add('hidden');
+      else if (!$('auth-modal').classList.contains('hidden')) $('auth-modal').classList.add('hidden');
       else closeAllOverlays();
     }
   });
@@ -2257,6 +2545,751 @@ function setupEvents() {
   });
 }
 
+// ============================================================
+// Passkey-Only Auth (WebAuthn / FIDO2) & SSL Status
+// ============================================================
+
+function b64urlToBuf(b64) {
+  const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+  const std = (b64 + pad).replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(std);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+
+function bufToB64url(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function defaultDeviceLabel() {
+  const ua = navigator.userAgent || '';
+  if (/iPhone/i.test(ua)) return 'iPhone Passkey';
+  if (/iPad/i.test(ua)) return 'iPad Passkey';
+  if (/Mac/i.test(ua)) return 'MacBook Touch ID';
+  if (/Android/i.test(ua)) return 'Android Passkey';
+  if (/Windows/i.test(ua)) return 'Windows Hello';
+  return 'Browser Passkey';
+}
+
+function setAuthGateError(msg) {
+  const el = $('auth-gate-err');
+  if (!msg) {
+    el.classList.add('hidden');
+    el.textContent = '';
+  } else {
+    el.textContent = msg;
+    el.classList.remove('hidden');
+  }
+}
+
+function setAuthGateMode(mode) {
+  setAuthGateError('');
+  const enroll = mode === 'enroll';
+  $('auth-login-pane').classList.toggle('hidden', enroll);
+  $('auth-enroll-pane').classList.toggle('hidden', !enroll);
+  $('btn-show-login-pane').classList.toggle('hidden', !(state.auth?.has_passkeys));
+  if (enroll && !$('enroll-label').value) {
+    $('enroll-label').value = defaultDeviceLabel();
+  }
+}
+
+async function refreshAuthStatus() {
+  try {
+    const res = await fetch('/v1/auth/status', { cache: 'no-store' });
+    if (!res.ok) return null;
+    state.auth = await res.json();
+    renderAuthUi();
+    return state.auth;
+  } catch {
+    return null;
+  }
+}
+
+function renderAuthUi() {
+  const a = state.auth;
+  const pill = $('auth-status-pill');
+  const note = $('welcome-note');
+  if (!a) return;
+
+  if (a.enabled) {
+    pill.textContent = a.via_loopback ? 'Passkey · Loopback' : 'Passkey Auth';
+    pill.classList.add('auth-on');
+    pill.title = 'Protected by WebAuthn Passkey-only authentication (direct localhost bypass enabled for local CLI/Pi).';
+    if (note) {
+      note.innerHTML = 'Protected by <strong>Passkey-only (WebAuthn)</strong> authentication. Manage devices via the shield icon above.';
+    }
+  } else {
+    pill.textContent = 'Local · No Auth';
+    pill.classList.remove('auth-on');
+    pill.title = 'Passkey authentication is disabled — run on localhost or a trusted private network only.';
+    if (note) {
+      note.innerHTML = 'Authentication is currently disabled — run on <code>127.0.0.1</code> or enable <code>auth_passkey_enabled = true</code> in <code>config/nodes.toml</code>.';
+    }
+  }
+
+  const gate = $('auth-gate');
+  if (a.enabled && !a.authenticated) {
+    gate.classList.remove('hidden');
+    const urlInvite = new URLSearchParams(location.search).get('invite') || '';
+    if (urlInvite) {
+      $('enroll-token').value = urlInvite;
+      setAuthGateMode('enroll');
+    } else if (a.needs_setup) {
+      $('auth-gate-title').textContent = 'Set Up Your First Passkey';
+      $('auth-gate-sub').textContent = 'Enroll a hardware or platform passkey (Touch ID / Face ID / YubiKey).';
+      setAuthGateMode('enroll');
+    } else {
+      $('auth-gate-title').textContent = 'Unlock AI-Rig Studio';
+      $('auth-gate-sub').textContent = 'Passkey-only authentication (WebAuthn / FIDO2). No passwords.';
+      setAuthGateMode('login');
+    }
+
+    const warn = $('auth-origin-warn');
+    if (!window.PublicKeyCredential || !a.webauthn_capable_origin) {
+      const tlsPort = a.tls?.listen ? a.tls.listen.split(':').pop() : '8443';
+      const tsDns = (a.tls?.dns_names || a.allowed_rp_ids || []).find((d) => d.endsWith('.ts.net'));
+      const httpsHint = tsDns
+        ? `https://${tsDns}`
+        : `https://${a.request_host || 'localhost'}:${tlsPort}`;
+      warn.innerHTML =
+        `<strong>HTTPS + Domain Required for Passkeys:</strong> Browsers block WebAuthn on plain HTTP or raw IP addresses. ` +
+        `Open via <a href="${escapeHtml(httpsHint)}">${escapeHtml(httpsHint)}</a> (or <code>https://&lt;host&gt;.ts.net</code> via <code>tailscale serve</code> / <code>http://localhost:8091</code>).` +
+        (a.tls?.ca_downloadable
+          ? ` <a href="/v1/tls/ca.crt" download>Download Local CA Cert</a>`
+          : '');
+      warn.classList.remove('hidden');
+    } else {
+      warn.classList.add('hidden');
+    }
+  } else {
+    gate.classList.add('hidden');
+  }
+}
+
+async function loginWithPasskey() {
+  setAuthGateError('');
+  if (!window.PublicKeyCredential) {
+    setAuthGateError('WebAuthn Passkeys require HTTPS with a domain name (or http://localhost).');
+    return;
+  }
+  const btn = $('btn-passkey-login');
+  btn.disabled = true;
+  try {
+    const optRes = await fetch('/v1/auth/login/options', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const optData = await optRes.json();
+    if (!optRes.ok) throw new Error(optData.error || `HTTP ${optRes.status}`);
+
+    const pk = optData.publicKey;
+    pk.challenge = b64urlToBuf(pk.challenge);
+    if (Array.isArray(pk.allowCredentials)) {
+      pk.allowCredentials = pk.allowCredentials.map((c) => ({ ...c, id: b64urlToBuf(c.id) }));
+    }
+
+    const cred = await navigator.credentials.get({ publicKey: pk });
+    if (!cred) throw new Error('Passkey sign-in cancelled.');
+
+    const verifyRes = await fetch('/v1/auth/login/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: cred.id,
+        rawId: bufToB64url(cred.rawId),
+        type: cred.type,
+        response: {
+          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+          authenticatorData: bufToB64url(cred.response.authenticatorData),
+          signature: bufToB64url(cred.response.signature),
+          userHandle: cred.response.userHandle ? bufToB64url(cred.response.userHandle) : null,
+        },
+      }),
+    });
+    const verifyData = await verifyRes.json();
+    if (!verifyRes.ok) throw new Error(verifyData.error || `HTTP ${verifyRes.status}`);
+
+    toast(`Signed in with ${verifyData.passkey?.label || 'Passkey'}`, 'ok');
+    await refreshAuthStatus();
+    await loadAuthenticatedAppData();
+  } catch (err) {
+    setAuthGateError(err.message || String(err));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function enrollPasskey(label, inviteToken) {
+  setAuthGateError('');
+  if (!window.PublicKeyCredential) {
+    const msg = 'WebAuthn Passkeys require HTTPS with a domain name (or http://localhost).';
+    setAuthGateError(msg);
+    toast(msg, 'error', 5000);
+    return;
+  }
+  const btn = $('btn-passkey-enroll');
+  if (btn) btn.disabled = true;
+  try {
+    const optRes = await fetch('/v1/auth/register/options', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        label: label || defaultDeviceLabel(),
+        invite_token: inviteToken || undefined,
+      }),
+    });
+    const optData = await optRes.json();
+    if (!optRes.ok) throw new Error(optData.error || `HTTP ${optRes.status}`);
+
+    const pk = optData.publicKey;
+    pk.challenge = b64urlToBuf(pk.challenge);
+    pk.user.id = b64urlToBuf(pk.user.id);
+    if (Array.isArray(pk.excludeCredentials)) {
+      pk.excludeCredentials = pk.excludeCredentials.map((c) => ({ ...c, id: b64urlToBuf(c.id) }));
+    }
+
+    const cred = await navigator.credentials.create({ publicKey: pk });
+    if (!cred) throw new Error('Passkey creation cancelled.');
+
+    const transports =
+      typeof cred.response.getTransports === 'function' ? cred.response.getTransports() : [];
+
+    const verifyRes = await fetch('/v1/auth/register/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: cred.id,
+        rawId: bufToB64url(cred.rawId),
+        type: cred.type,
+        label: label || defaultDeviceLabel(),
+        response: {
+          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+          attestationObject: bufToB64url(cred.response.attestationObject),
+          transports,
+        },
+      }),
+    });
+    const verifyData = await verifyRes.json();
+    if (!verifyRes.ok) throw new Error(verifyData.error || `HTTP ${verifyRes.status}`);
+
+    // Strip ?invite=... from URL cleanly
+    if (location.search.includes('invite=')) {
+      history.replaceState({}, '', '/');
+    }
+    toast(`Passkey "${verifyData.passkey?.label || 'Passkey'}" registered`, 'ok');
+    await refreshAuthStatus();
+    await loadAuthenticatedAppData();
+    if (!$('auth-modal').classList.contains('hidden')) {
+      await loadPasskeysList();
+    }
+  } catch (err) {
+    setAuthGateError(err.message || String(err));
+    toast(`Passkey registration failed: ${err.message}`, 'error', 5000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function openAuthModal() {
+  await refreshAuthStatus();
+  const a = state.auth || {};
+  $('auth-modal-summary').textContent = a.enabled
+    ? a.via_loopback
+      ? 'Passkey auth active · Connected via trusted local loopback'
+      : `Passkey auth active · Signed in (${a.session_label || 'Passkey'})`
+    : 'Passkey auth disabled (enable auth_passkey_enabled = true in config/nodes.toml)';
+
+  const tls = a.tls || {};
+  const tlsLine = tls.enabled
+    ? `Native SSL/TLS active on <code>${escapeHtml(tls.listen || '')}</code> (${escapeHtml(tls.mode || '')})`
+    : a.is_https
+      ? 'HTTPS terminated by reverse proxy (e.g. Tailscale Serve)'
+      : 'Plain HTTP (enable <code>tls_listen</code> or <code>tailscale serve</code> for HTTPS + Passkeys)';
+  $('auth-tls-strip').innerHTML =
+    `<strong>Transport:</strong> ${tlsLine}<br/>` +
+    `<strong>Allowed WebAuthn RP IDs:</strong> <code>${escapeHtml((a.allowed_rp_ids || []).join(', ') || 'localhost')}</code>`;
+
+  $('btn-download-ca').classList.toggle('hidden', !tls.ca_downloadable);
+  $('btn-auth-logout').classList.toggle('hidden', !(a.enabled && a.authenticated && !a.via_loopback));
+  $('invite-result-box').classList.add('hidden');
+  $('auth-modal').classList.remove('hidden');
+  await loadPasskeysList();
+}
+
+async function loadPasskeysList() {
+  const container = $('passkeys-list');
+  container.innerHTML = '<div class="muted">Loading passkeys…</div>';
+  try {
+    const res = await fetch('/v1/auth/passkeys', { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    state.passkeys = data.data || [];
+    if (!state.passkeys.length) {
+      container.innerHTML = '<div class="info-strip">No passkeys registered yet. Click <strong>+ Register This Device</strong> or generate an invite link.</div>';
+      return;
+    }
+    const algName = (alg) => (alg === -7 ? 'ES256' : alg === -257 ? 'RS256' : alg === -8 ? 'Ed25519' : String(alg));
+    container.innerHTML = state.passkeys
+      .map(
+        (pk) => `
+      <div class="studio-item">
+        <div class="studio-item-top">
+          <div class="studio-item-title">
+            <span>${escapeHtml(pk.label)}</span>
+            <span class="kind-badge">${escapeHtml(algName(pk.algorithm))}</span>
+            <span class="mono muted">${escapeHtml(pk.rp_id)}</span>
+          </div>
+          <button type="button" class="btn-danger btn-xs" data-revoke-pk="${escapeHtml(pk.id)}">Revoke</button>
+        </div>
+        <div class="studio-item-desc">
+          ID: <code>${escapeHtml(pk.id)}</code> · Last used ${escapeHtml(formatRelTime(pk.last_used_at))}
+        </div>
+      </div>`
+      )
+      .join('');
+  } catch (err) {
+    container.innerHTML = `<div class="auth-err">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function createDeviceInvite() {
+  const label = $('invite-device-label').value.trim() || 'New Device Passkey';
+  try {
+    const res = await fetch('/v1/auth/invite', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    const inviteUrl = `${location.origin}/?invite=${encodeURIComponent(data.invite_token)}`;
+    const box = $('invite-result-box');
+    box.innerHTML =
+      `<strong>Single-use 10-minute invite ready for "${escapeHtml(data.label)}":</strong><br/>` +
+      `Code: <code>${escapeHtml(data.invite_token)}</code><br/>` +
+      `Link: <a href="${escapeHtml(inviteUrl)}">${escapeHtml(inviteUrl)}</a>`;
+    box.classList.remove('hidden');
+    await navigator.clipboard.writeText(inviteUrl).catch(() => {});
+    toast('Invite link copied to clipboard (valid 10m)', 'ok');
+  } catch (err) {
+    toast(`Invite failed: ${err.message}`, 'error');
+  }
+}
+
+async function revokePasskey(id) {
+  if (!confirm(`Revoke passkey ${id} and sign out its sessions?`)) return;
+  try {
+    const res = await fetch(`/v1/auth/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    toast(`Revoked passkey (${data.revoked_sessions} session(s) invalidated)`, 'ok');
+    await loadPasskeysList();
+    await refreshAuthStatus();
+  } catch (err) {
+    toast(err.message, 'error', 4500);
+  }
+}
+
+async function signOutPasskey() {
+  await fetch('/v1/auth/logout', { method: 'POST' }).catch(() => {});
+  $('auth-modal').classList.add('hidden');
+  await refreshAuthStatus();
+  toast('Signed out', 'info');
+}
+
+// ============================================================
+// Tools Studio (Web Search, Web Fetch, Web Browse + Custom Tools)
+// ============================================================
+
+async function fetchTools() {
+  try {
+    const res = await fetch('/v1/tools', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    state.tools = Array.isArray(data.data) ? data.data : [];
+    state.toolsSettings = data.settings || null;
+    updateComposerPills();
+    if (!$('tools-modal').classList.contains('hidden')) {
+      renderToolsList();
+      syncToolSettingsUi();
+    }
+  } catch {
+    // ignore offline
+  }
+}
+
+function switchToolsTab(tab) {
+  document.querySelectorAll('[data-tools-tab]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.toolsTab === tab);
+  });
+  ['list', 'builder', 'settings'].forEach((t) => {
+    $(`tools-panel-${t}`).classList.toggle('active', t === tab);
+  });
+}
+
+async function openToolsModal() {
+  await fetchTools();
+  renderToolsList();
+  syncToolSettingsUi();
+  switchToolsTab('list');
+  $('tools-modal').classList.remove('hidden');
+}
+
+function defaultTestArgsForTool(tool) {
+  if (tool.name === 'web_search') return JSON.stringify({ query: 'Rust tokio release notes', max_results: 4 }, null, 2);
+  if (tool.name === 'web_fetch') return JSON.stringify({ url: 'https://example.com', max_chars: 4000 }, null, 2);
+  if (tool.name === 'web_browse') return JSON.stringify({ url: 'https://example.com', wait_ms: 1500 }, null, 2);
+  const props = tool.parameters?.properties || {};
+  const sample = {};
+  for (const [k, v] of Object.entries(props)) {
+    sample[k] = v?.type === 'integer' || v?.type === 'number' ? 1 : v?.type === 'boolean' ? true : '';
+  }
+  return JSON.stringify(sample, null, 2);
+}
+
+function renderToolsList() {
+  const list = $('tools-registry-list');
+  if (!state.tools.length) {
+    list.innerHTML = '<div class="muted">No tools available.</div>';
+    return;
+  }
+  list.innerHTML = state.tools
+    .map((t) => {
+      const kindCls = t.kind === 'http' ? 'http' : t.kind === 'command' ? 'command' : '';
+      const kindLbl = t.kind === 'builtin' ? 'Built-in' : t.kind === 'http' ? 'HTTP' : 'CLI';
+      const customBtns =
+        t.source === 'custom'
+          ? `<button type="button" class="btn-subtle btn-xs" data-tool-edit="${escapeHtml(t.name)}">Edit</button>
+             <button type="button" class="btn-danger btn-xs" data-tool-delete="${escapeHtml(t.name)}">Delete</button>`
+          : '';
+      return `
+        <div class="studio-item" data-tool-card="${escapeHtml(t.name)}">
+          <div class="studio-item-top">
+            <div class="studio-item-title">
+              <span class="mono">${escapeHtml(t.name)}</span>
+              <span class="kind-badge ${kindCls}">${kindLbl}</span>
+            </div>
+            <div class="studio-item-actions">
+              <button type="button" class="btn-subtle btn-xs" data-tool-toggle-test="${escapeHtml(t.name)}">Test</button>
+              ${customBtns}
+              <label class="toggle-row" style="gap:6px;margin:0">
+                <input type="checkbox" data-tool-enable="${escapeHtml(t.name)}" ${t.enabled ? 'checked' : ''} />
+              </label>
+            </div>
+          </div>
+          <div class="studio-item-desc">${escapeHtml(t.description)}</div>
+          <div class="tool-test-drawer hidden" id="tool-test-${escapeHtml(t.name)}">
+            <textarea class="mono-input" rows="3" id="tool-test-args-${escapeHtml(t.name)}">${escapeHtml(defaultTestArgsForTool(t))}</textarea>
+            <div class="studio-item-actions">
+              <button type="button" class="btn-primary btn-xs" data-tool-run-test="${escapeHtml(t.name)}">Run Tool Test</button>
+              <span class="mono muted" id="tool-test-meta-${escapeHtml(t.name)}"></span>
+            </div>
+            <div class="tool-test-output hidden" id="tool-test-out-${escapeHtml(t.name)}"></div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const dir = state.toolsSettings?.tools_dir || '~/.config/ai-rig/tools.d';
+  $('tools-dir-hint').innerHTML =
+    `Drop custom <code>*.json</code> tool manifests directly into <code>${escapeHtml(dir)}</code> or create them in the <strong>+ Roll Your Own</strong> tab.`;
+}
+
+async function handleToolsListChange(e) {
+  const chk = e.target.closest('[data-tool-enable]');
+  if (!chk) return;
+  const name = chk.dataset.toolEnable;
+  const enabled = chk.checked;
+  const tool = state.tools.find((t) => t.name === name);
+  if (!tool) return;
+  try {
+    if (tool.source === 'builtin') {
+      const builtin_enabled = { ...(state.toolsSettings?.builtin_enabled || {}), [name]: enabled };
+      const res = await fetch('/v1/tools/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ builtin_enabled }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } else {
+      const updated = {
+        name: tool.name,
+        description: tool.description,
+        enabled,
+        kind: tool.kind,
+        parameters: tool.parameters,
+        http: tool.http,
+        command: tool.command,
+      };
+      const res = await fetch('/v1/tools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updated),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    }
+    await fetchTools();
+    toast(`${name} ${enabled ? 'enabled' : 'disabled'}`, 'ok', 1600);
+  } catch (err) {
+    chk.checked = !enabled;
+    toast(`Failed to update ${name}: ${err.message}`, 'error');
+  }
+}
+
+async function handleToolsListClick(e) {
+  const toggleBtn = e.target.closest('[data-tool-toggle-test]');
+  if (toggleBtn) {
+    const name = toggleBtn.dataset.toolToggleTest;
+    const drawer = $(`tool-test-${name}`);
+    if (drawer) drawer.classList.toggle('hidden');
+    return;
+  }
+
+  const runBtn = e.target.closest('[data-tool-run-test]');
+  if (runBtn) {
+    const name = runBtn.dataset.toolRunTest;
+    const argsEl = $(`tool-test-args-${name}`);
+    const outEl = $(`tool-test-out-${name}`);
+    const metaEl = $(`tool-test-meta-${name}`);
+    let parsed;
+    try {
+      parsed = JSON.parse(argsEl.value || '{}');
+    } catch (err) {
+      toast(`Invalid JSON args: ${err.message}`, 'error');
+      return;
+    }
+    runBtn.disabled = true;
+    metaEl.textContent = 'Running…';
+    try {
+      const res = await fetch(`/v1/tools/${encodeURIComponent(name)}/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ arguments: parsed }),
+      });
+      const data = await res.json();
+      metaEl.textContent = `${data.ok ? 'OK' : 'ERROR'} · ${data.duration_ms || 0}ms`;
+      outEl.textContent = data.output || '(empty)';
+      outEl.classList.remove('hidden');
+    } catch (err) {
+      metaEl.textContent = 'FAILED';
+      outEl.textContent = err.message;
+      outEl.classList.remove('hidden');
+    } finally {
+      runBtn.disabled = false;
+    }
+    return;
+  }
+
+  const editBtn = e.target.closest('[data-tool-edit]');
+  if (editBtn) {
+    const tool = state.tools.find((t) => t.name === editBtn.dataset.toolEdit);
+    if (tool) populateCustomToolForm(tool);
+    return;
+  }
+
+  const delBtn = e.target.closest('[data-tool-delete]');
+  if (delBtn) {
+    const name = delBtn.dataset.toolDelete;
+    if (!confirm(`Delete custom tool "${name}"?`)) return;
+    const res = await fetch(`/v1/tools/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    if (res.ok) {
+      toast(`Deleted tool "${name}"`, 'info');
+      await fetchTools();
+    } else {
+      const d = await res.json().catch(() => ({}));
+      toast(d.error || 'Delete failed', 'error');
+    }
+  }
+}
+
+function syncCustomToolKindFields() {
+  const kind = $('ct-kind').value;
+  $('ct-http-fields').classList.toggle('hidden', kind !== 'http');
+  $('ct-cmd-fields').classList.toggle('hidden', kind !== 'command');
+}
+
+function applyCustomToolTemplate(kind) {
+  $('ct-kind').value = kind;
+  syncCustomToolKindFields();
+  if (kind === 'http') {
+    $('ct-name').value = 'get_weather';
+    $('ct-desc').value = 'Get current weather summary for a city via wttr.in.';
+    $('ct-http-method').value = 'GET';
+    $('ct-http-url').value = 'https://wttr.in/{{city}}?format=3';
+    $('ct-http-headers').value = '{}';
+    $('ct-http-body').value = '';
+    $('ct-http-private').checked = false;
+    $('ct-schema').value = JSON.stringify(
+      {
+        type: 'object',
+        properties: { city: { type: 'string', description: 'City name' } },
+        required: ['city'],
+      },
+      null,
+      2
+    );
+  } else {
+    $('ct-name').value = 'system_uptime';
+    $('ct-desc').value = 'Run a local script or command on the host machine and return stdout.';
+    $('ct-cmd-program').value = '/usr/bin/uptime';
+    $('ct-cmd-args').value = '["-p"]';
+    $('ct-cmd-cwd').value = '';
+    $('ct-schema').value = JSON.stringify({ type: 'object', properties: {}, required: [] }, null, 2);
+  }
+}
+
+function populateCustomToolForm(tool) {
+  $('ct-name').value = tool.name || '';
+  $('ct-desc').value = tool.description || '';
+  $('ct-kind').value = tool.kind === 'command' ? 'command' : 'http';
+  syncCustomToolKindFields();
+  if (tool.http) {
+    $('ct-http-method').value = tool.http.method || 'GET';
+    $('ct-http-url').value = tool.http.url || '';
+    $('ct-http-headers').value = JSON.stringify(tool.http.headers || {}, null, 2);
+    $('ct-http-body').value = tool.http.body_template || '';
+    $('ct-http-private').checked = Boolean(tool.http.allow_private_net);
+  }
+  if (tool.command) {
+    $('ct-cmd-program').value = tool.command.program || '';
+    $('ct-cmd-args').value = JSON.stringify(tool.command.args || []);
+    $('ct-cmd-cwd').value = tool.command.working_dir || '';
+  }
+  $('ct-schema').value = JSON.stringify(tool.parameters || { type: 'object', properties: {} }, null, 2);
+  $('ct-error').classList.add('hidden');
+  switchToolsTab('builder');
+}
+
+function resetCustomToolForm() {
+  $('ct-name').value = '';
+  $('ct-desc').value = '';
+  $('ct-kind').value = 'http';
+  $('ct-http-method').value = 'GET';
+  $('ct-http-url').value = '';
+  $('ct-http-headers').value = '{}';
+  $('ct-http-body').value = '';
+  $('ct-http-private').checked = false;
+  $('ct-cmd-program').value = '';
+  $('ct-cmd-args').value = '[]';
+  $('ct-cmd-cwd').value = '';
+  $('ct-schema').value = '{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}';
+  $('ct-error').classList.add('hidden');
+  syncCustomToolKindFields();
+}
+
+async function saveCustomToolFromForm() {
+  const errEl = $('ct-error');
+  errEl.classList.add('hidden');
+  try {
+    const kind = $('ct-kind').value;
+    const parameters = JSON.parse($('ct-schema').value || '{"type":"object","properties":{}}');
+    const def = {
+      name: $('ct-name').value.trim(),
+      description: $('ct-desc').value.trim(),
+      enabled: true,
+      kind,
+      parameters,
+    };
+    if (kind === 'http') {
+      const headersRaw = $('ct-http-headers').value.trim();
+      const headers = headersRaw ? JSON.parse(headersRaw) : {};
+      const bodyTpl = $('ct-http-body').value.trim();
+      def.http = {
+        method: $('ct-http-method').value,
+        url: $('ct-http-url').value.trim(),
+        headers,
+        body_template: bodyTpl || null,
+        timeout_ms: 15000,
+        allow_private_net: $('ct-http-private').checked,
+      };
+    } else {
+      const argsRaw = $('ct-cmd-args').value.trim();
+      const args = argsRaw ? JSON.parse(argsRaw) : [];
+      if (!Array.isArray(args)) throw new Error('Fixed arguments must be a JSON string array.');
+      def.command = {
+        program: $('ct-cmd-program').value.trim(),
+        args,
+        working_dir: $('ct-cmd-cwd').value.trim() || null,
+        timeout_ms: 15000,
+      };
+    }
+    const res = await fetch('/v1/tools', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(def),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    toast(`Saved custom tool "${data.name}"`, 'ok');
+    await fetchTools();
+    switchToolsTab('list');
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+  }
+}
+
+function syncToolSettingsProviderFields() {
+  const p = $('ts-provider').value;
+  $('ts-url-wrap').classList.toggle('hidden', p !== 'searxng');
+  $('ts-key-wrap').classList.toggle('hidden', p !== 'brave' && p !== 'tavily');
+}
+
+function syncToolSettingsUi() {
+  const s = state.toolsSettings;
+  if (!s) return;
+  $('ts-provider').value = s.search_provider || 'duckduckgo';
+  $('ts-url').value = s.search_url || '';
+  $('ts-key').value = '';
+  $('ts-key').placeholder = s.has_search_api_key
+    ? '•••••••• (API key saved — leave blank to keep)'
+    : 'API key for Brave or Tavily';
+  $('ts-max-rounds').value = String(s.max_tool_rounds || 6);
+  $('ts-persist-profile').checked = Boolean(s.browser_persist_profile);
+  $('ts-browser-status').innerHTML =
+    `<strong>Chromium Renderer:</strong> ${s.chromium_available ? 'Detected (ready for <code>web_browse</code>)' : 'Not found (falls back to fast HTTP <code>web_fetch</code>)'}<br/>` +
+    `<strong>Custom Tools Directory:</strong> <code>${escapeHtml(s.tools_dir || '')}</code>`;
+  syncToolSettingsProviderFields();
+}
+
+async function saveToolSettingsFromForm() {
+  const patch = {
+    search_provider: $('ts-provider').value,
+    search_url: $('ts-url').value.trim(),
+    max_tool_rounds: Math.max(1, Math.min(16, parseInt($('ts-max-rounds').value, 10) || 6)),
+    browser_persist_profile: $('ts-persist-profile').checked,
+  };
+  const keyVal = $('ts-key').value.trim();
+  if (keyVal) patch.search_api_key = keyVal;
+  try {
+    const res = await fetch('/v1/tools/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    state.toolsSettings = data;
+    syncToolSettingsUi();
+    toast('Tools settings saved', 'ok');
+  } catch (err) {
+    toast(`Save failed: ${err.message}`, 'error');
+  }
+}
+
+async function loadAuthenticatedAppData() {
+  await Promise.all([pollStatus(), fetchConversationList(), refreshFileLibrary(), fetchTools()]);
+  if (state.status?.model && state.activeConv && state.activeConv.messages.length === 0) {
+    state.activeConv.model = state.status.model;
+  }
+}
+
 function registerServiceWorker() {
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
@@ -2274,16 +3307,16 @@ async function boot() {
   syncParamsUiFromConv();
   renderChatView();
 
-  await Promise.all([pollStatus(), fetchConversationList(), refreshFileLibrary()]);
+  const auth = await refreshAuthStatus();
+  if (!auth || !auth.enabled || auth.authenticated) {
+    await loadAuthenticatedAppData();
+  }
 
   // Handle PWA shortcut `/?new=1`
   const params = new URLSearchParams(location.search);
   if (params.get('new') === '1') {
     history.replaceState({}, '', '/');
     startNewChat();
-  } else if (state.summaries.length && state.activeConv.messages.length === 0) {
-    // Keep welcome screen ready for instant chatting while showing recent history in sidebar
-    if (state.status?.model) state.activeConv.model = state.status.model;
   }
 
   setInterval(() => {

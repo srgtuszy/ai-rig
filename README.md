@@ -47,8 +47,8 @@ General-purpose local engines still hit a wall on a **32 GB GPU + 64 GB RAM** de
 
 On top sits `airig-serve`, a drop-in local HTTP/SSE server (`127.0.0.1:8091`) compatible with OpenAI and Anthropic clients — complete with a **built-in responsive Chat Web UI (installable PWA)**, streaming tool calls, adjustable reasoning effort, strict JSON-schema outputs, and live model hot-swapping.
 
-> [!WARNING]
-> **Local-Only Deployment (No Authentication):** `airig-serve` and its built-in Chat PWA intentionally do **not** implement authentication, user accounts, or rate limiting. **Do NOT expose `airig-serve` directly to the public internet.** Keep it bound to `127.0.0.1` or restrict access strictly to your private, trusted local network (e.g., home LAN or private Tailscale tailnet).
+> [!NOTE]
+> **Security & Passkey Auth:** `airig-serve` supports **Passkey-only (WebAuthn / FIDO2)** authentication (`auth_passkey_enabled = true`) and **native SSL/TLS** (`tls_listen = "0.0.0.0:8443"` or HTTPS via `tailscale serve`), while keeping direct local loopback (`127.0.0.1` with no proxy headers) frictionless for `pi` and `airig-ctl`. If you run with authentication disabled, keep `airig-serve` bound to `127.0.0.1` or an isolated private LAN/VPN only.
 
 | At a Glance *(1× 32 GB AMD GPU + 8-Core Ryzen CPU + 64 GB RAM)* | Measured Result |
 | :--- | :--- |
@@ -253,18 +253,18 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 
 ---
 
-## Built-in Chat UI (PWA)
+## Built-in Chat UI (PWA), Tools & Passkey Auth
 
-Opening **`http://127.0.0.1:8091/`** (or `/chat`) launches the zero-dependency **AI-Rig Local Inference Chat** web app embedded directly in `airig-serve` — no separate frontend server or Node process required.
+Opening **`https://<host>:8443/`**, **`https://<host>.ts.net/`** (via `tailscale serve`), or **`http://localhost:8091/`** launches the zero-dependency **AI-Rig Local Inference Chat** web app embedded directly in `airig-serve` — no separate frontend server or Node process required.
 
 - **Installable Progressive Web App (PWA) & Responsive Layout**: Adapts cleanly across desktops, tablets, and phones (collapsible sidebar & parameter drawer, touch-friendly controls, safe-area support, Dark & Light themes, offline shell caching via `/sw.js`, and 1-click **Install** via `/manifest.webmanifest`).
+- **Built-in Web Tools & Roll-Your-Own Custom Tools Studio**: Includes zero-config **`web_search`** (DuckDuckGo default + optional SearXNG / Brave / Tavily), fast Pure-Rust **`web_fetch`** (HTML-to-Markdown with SSRF guard & bot-challenge detection), and real-session **`web_browse`** (local Chromium `--headless=new` with persistent browser profile). Add your own **HTTP webhook / REST** or **local CLI / script** tools directly from the **Tools Studio** modal or by dropping JSON manifests into `~/.config/ai-rig/tools.d/*.json`, with inline agentic multi-turn execution cards and a built-in live **Test** runner.
+- **Passkey-Only Authentication (WebAuthn / FIDO2) & Native SSL/TLS**: Enable `auth_passkey_enabled = true` and `tls_listen = "0.0.0.0:8443"` in `config/nodes.toml` (or `--auth-passkey --tls-listen 0.0.0.0:8443`). Supports ES256/RS256/Ed25519 passkeys (Touch ID, Face ID, YubiKey, Windows Hello), `HttpOnly; SameSite=Lax; Secure` HMAC sessions, single-use bootstrap & 10-minute device invite codes (`airig-ctl auth invite`), auto-generated persistent Local Root CA (`/v1/tls/ca.crt`) or `tailscale cert` / `tailscale serve` HTTPS, and safe direct-loopback exemption for `pi` and `airig-ctl` (strictly rejecting proxy headers like `X-Forwarded-For` / `Tailscale-User-Login`).
 - **Multimodal Files & Drag-and-Drop**: Attach, drag-and-drop, or `Ctrl+V` paste images (`PNG`, `JPEG`, `WebP`, `GIF`, `SVG`), PDFs (with per-file `hybrid` / `vision` / `text` mode & page-range selector), Office documents (`.docx`, `.pptx`, `.xlsx`, `.odt`, `.epub`), spreadsheets, and code files — plus a sidebar **Files Library** backed by `/v1/files`.
-- **Live Model Hot-Swap & Hardware Telemetry**: Switch between any model registered in `config/nodes.toml` directly from the header while monitoring live GPU VRAM allocation, KV cache usage, MoE hit rate, and vision `mmproj` readiness.
-- **Full Parameter Tuning & Structured Outputs**: Tune `temperature`, `max_tokens`, `top_p`, `top_k`, `min_p`, token penalties, `enable_thinking`, `reasoning_effort`, `thinking_budget_tokens`, `spec_k`, stateful KV session reuse/reset, `SchemaDfa` JSON/schema constraints, custom OpenAI tool definitions, and per-conversation system prompts.
-- **Persistent Recent Conversation History**: Conversations are saved locally on the server (`/v1/conversations` under `~/.cache/ai-rig/conversations/`) and cached in the browser for offline viewing, with search, pin, rename, export (Markdown/JSON), import, regenerate, edit & resend, and sub-millisecond CoW conversation branching (`/v1/swarm/fork`).
+- **Live Model Hot-Swap, Parameter Tuning & Persistent History**: Switch models live, tune all sampling/thinking/grammar/`spec_k` parameters, and persist recent conversations locally under `/v1/conversations` with search, pin, rename, export/import, and sub-millisecond CoW branching (`/v1/swarm/fork`).
 
-> [!CAUTION]
-> **Not for Public Internet Deployment:** There is **no authentication** on the Chat UI, `/v1/conversations`, `/v1/files`, or `/v1/chat/completions`. Deploy **locally only** (`127.0.0.1` or an isolated private LAN/VPN).
+> [!IMPORTANT]
+> **WebAuthn Requires HTTPS + Domain Name (or `localhost`):** Browsers disallow Passkeys on plain `http://<IP>` origins. Use `sudo tailscale serve --bg http://127.0.0.1:8091` for a trusted Let's Encrypt cert at `https://<host>.ts.net`, or enable native `tls_listen = "0.0.0.0:8443"` and install `/v1/tls/ca.crt` on your client devices.
 
 ---
 

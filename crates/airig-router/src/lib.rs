@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod config;
 pub mod conversations;
 pub mod dsv41_chat;
@@ -5,8 +6,13 @@ pub mod glm_chat;
 pub mod media_router;
 pub mod qwen_chat;
 pub mod server;
+pub mod tls;
+pub mod tools;
 pub mod web_ui;
 
+pub use auth::{PasskeyAuthStore, PasskeyPublicInfo};
 pub use config::{ColabCircuitBreaker, GatewayConfig, LocalModelConfig, NodeConfig, SwarmConfig};
 pub use conversations::{ConversationRecord, ConversationSummary, LocalConversationStore};
 pub use server::{RouterHandle, build_engine_config_for_model, serve, serve_with_base_config};
+pub use tls::TlsRuntimeInfo;
+pub use tools::{CustomToolDef, ToolDescriptor, ToolExecutionResult, ToolKind, ToolRegistry, ToolsSettings};
