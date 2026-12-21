@@ -15,7 +15,7 @@ const DEFAULT_HTTP_TIMEOUT_MS: u64 = 15_000;
 const MAX_TOOL_TIMEOUT_MS: u64 = 60_000;
 const MAX_FETCH_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CUSTOM_OUTPUT_BYTES: usize = 128 * 1024;
-const BROWSER_CONCURRENCY: usize = 2;
+const BROWSER_CONCURRENCY: usize = 1;
 
 const DESKTOP_CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
@@ -197,6 +197,25 @@ pub fn default_tools_dir() -> PathBuf {
     resolve_data_home().join("tools.d")
 }
 
+pub fn default_browser_profile_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("AIRIG_BROWSER_PROFILE_DIR")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit.trim());
+    }
+    // Snap-confined Chromium on Ubuntu requires profile dirs inside ~/snap/chromium/common
+    // (dot-directories like ~/.local/share are denied by snap.chromium AppArmor policy).
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        let snap_common = PathBuf::from(home).join("snap").join("chromium").join("common");
+        if snap_common.is_dir() {
+            return snap_common.join("airig-browser-profile");
+        }
+    }
+    resolve_data_home().join("browser-profile")
+}
+
 impl ToolRegistry {
     pub fn from_env() -> Self {
         let tools_dir = default_tools_dir();
@@ -204,7 +223,7 @@ impl ToolRegistry {
             .parent()
             .unwrap_or(Path::new("."))
             .join("tools_settings.json");
-        let browser_profile_dir = resolve_data_home().join("browser-profile");
+        let browser_profile_dir = default_browser_profile_dir();
         Self::with_paths(tools_dir, settings_path, browser_profile_dir)
     }
 
@@ -861,31 +880,47 @@ impl ToolRegistry {
             None
         };
 
-        let mut cmd = Command::new(&chrome_bin);
-        cmd.kill_on_drop(true)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .arg("--headless=new")
-            .arg("--dump-dom")
-            .arg("--window-size=1440,900")
-            .arg("--lang=en-US")
-            .arg(format!("--user-agent={DESKTOP_CHROME_UA}"))
-            .arg(format!("--virtual-time-budget={wait_ms}"))
-            .arg("--disable-gpu")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-background-networking")
-            .arg("--disable-sync")
-            .arg("--metrics-recording-only");
-        if let Some(ref pdir) = profile_dir {
-            cmd.arg(format!("--user-data-dir={}", pdir.display()));
-        }
-        cmd.arg(url_str);
+        let run_chromium = |pdir: Option<&Path>| {
+            let mut cmd = Command::new(&chrome_bin);
+            cmd.kill_on_drop(true)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .arg("--headless=new")
+                .arg("--dump-dom")
+                .arg("--window-size=1440,900")
+                .arg("--lang=en-US")
+                .arg(format!("--user-agent={DESKTOP_CHROME_UA}"))
+                .arg(format!("--virtual-time-budget={wait_ms}"))
+                .arg("--disable-gpu")
+                .arg("--no-first-run")
+                .arg("--no-default-browser-check")
+                .arg("--disable-background-networking")
+                .arg("--disable-sync")
+                .arg("--metrics-recording-only");
+            if let Some(d) = pdir {
+                cmd.arg(format!("--user-data-dir={}", d.display()));
+            }
+            cmd.arg(url_str);
+            cmd
+        };
 
-        let output = tokio::time::timeout(Duration::from_secs(25), cmd.output())
-            .await
-            .map_err(|_| "web_browse timed out after 25s waiting for Chromium")?
-            .map_err(|e| format!("failed to launch Chromium ({}): {e}", chrome_bin.display()))?;
+        let mut output = tokio::time::timeout(
+            Duration::from_secs(25),
+            run_chromium(profile_dir.as_deref()).output(),
+        )
+        .await
+        .map_err(|_| "web_browse timed out after 25s waiting for Chromium")?
+        .map_err(|e| format!("failed to launch Chromium ({}): {e}", chrome_bin.display()))?;
+
+        // Fallback if profile dir is rejected by sandbox/AppArmor
+        if output.stdout.is_empty() && profile_dir.is_some() {
+            if let Ok(Ok(retry)) =
+                tokio::time::timeout(Duration::from_secs(25), run_chromium(None).output()).await
+                && !retry.stdout.is_empty()
+            {
+                output = retry;
+            }
+        }
 
         let html = String::from_utf8_lossy(&output.stdout);
         if html.trim().is_empty() {
