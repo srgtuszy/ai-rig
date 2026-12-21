@@ -3,6 +3,9 @@ import { escapeHtml, renderMarkdown } from './markdown.js';
 const LS_CONVS_KEY = 'airig_chat_convs_v1';
 const LS_PREFS_KEY = 'airig_chat_prefs_v1';
 
+const DEFAULT_SYSTEM_PROMPT =
+  'You are a helpful, accurate, and concise AI assistant running locally on AI-Rig. Always respond in the same language as the user\'s message (default: English).';
+
 const DEFAULT_SETTINGS = {
   temperature: 0.6,
   max_tokens: 2048,
@@ -13,7 +16,7 @@ const DEFAULT_SETTINGS = {
   frequency_penalty: 0.0,
   repetition_penalty: 1.0,
   enable_thinking: true,
-  reasoning_effort: 'high',
+  reasoning_effort: 'medium',
   thinking_budget_tokens: 0,
   spec_k: '',
   stateful_kv: true,
@@ -80,10 +83,10 @@ const PRESETS = {
 };
 
 const SYSTEM_TEMPLATES = {
-  default: 'You are a helpful, accurate, and clear AI assistant running locally on AI-Rig.',
-  rust: 'You are a senior Rust and GPU systems engineer. Give precise, idiomatic, warning-free solutions grounded in hardware mechanics and memory safety.',
-  analyst: 'You are a meticulous document and visual analyst. Extract facts accurately, summarize structured tables clearly, and call out any ambiguities.',
-  concise: 'Be direct, concise, and technical. Avoid filler and focus on actionable answers.',
+  default: DEFAULT_SYSTEM_PROMPT,
+  rust: 'You are a senior Rust and GPU systems engineer. Give precise, idiomatic, warning-free solutions grounded in hardware mechanics and memory safety. Always respond in the same language as the user\'s message.',
+  analyst: 'You are a meticulous document and visual analyst. Extract facts accurately, summarize structured tables clearly, and call out any ambiguities. Always respond in the same language as the user\'s message.',
+  concise: 'Be direct, concise, and technical. Avoid filler and focus on actionable answers. Always respond in the same language as the user\'s message.',
 };
 
 const state = {
@@ -107,6 +110,8 @@ const state = {
     theme: 'dark',
     sidebarCollapsed: false,
     paramsCollapsed: true,
+    defaultSystemPrompt: DEFAULT_SYSTEM_PROMPT,
+    defaultSettings: { ...DEFAULT_SETTINGS },
   },
 };
 
@@ -180,7 +185,17 @@ function toast(message, kind = 'info', durationMs = 3400) {
 function loadPrefs() {
   try {
     const raw = localStorage.getItem(LS_PREFS_KEY);
-    if (raw) Object.assign(state.prefs, JSON.parse(raw));
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      Object.assign(state.prefs, parsed);
+      if (typeof state.prefs.defaultSystemPrompt !== 'string') {
+        state.prefs.defaultSystemPrompt = DEFAULT_SYSTEM_PROMPT;
+      }
+      state.prefs.defaultSettings = {
+        ...DEFAULT_SETTINGS,
+        ...(parsed.defaultSettings || {}),
+      };
+    }
   } catch {
     // ignore storage errors
   }
@@ -300,8 +315,11 @@ function makeFreshConversation(modelId = null) {
     pinned: false,
     created_at: now,
     updated_at: now,
-    system_prompt: '',
-    settings: { ...DEFAULT_SETTINGS },
+    system_prompt:
+      typeof state.prefs.defaultSystemPrompt === 'string'
+        ? state.prefs.defaultSystemPrompt
+        : DEFAULT_SYSTEM_PROMPT,
+    settings: { ...DEFAULT_SETTINGS, ...(state.prefs.defaultSettings || {}) },
     messages: [],
   };
 }
@@ -2330,11 +2348,24 @@ function setupEvents() {
     });
   });
 
+  $('btn-save-defaults').addEventListener('click', () => {
+    if (!state.activeConv) return;
+    state.prefs.defaultSystemPrompt = state.activeConv.system_prompt || '';
+    state.prefs.defaultSettings = { ...DEFAULT_SETTINGS, ...(state.activeConv.settings || {}) };
+    savePrefs();
+    toast('Saved system prompt & parameters as default for new chats', 'ok', 2600);
+  });
+
   $('btn-reset-params').addEventListener('click', () => {
     if (!state.activeConv) return;
+    state.activeConv.system_prompt = DEFAULT_SYSTEM_PROMPT;
     state.activeConv.settings = { ...DEFAULT_SETTINGS };
+    state.prefs.defaultSystemPrompt = DEFAULT_SYSTEM_PROMPT;
+    state.prefs.defaultSettings = { ...DEFAULT_SETTINGS };
+    savePrefs();
+    state.resetKvNextTurn = true;
     syncParamsUiFromConv();
-    toast('Parameters reset to defaults', 'info', 1800);
+    toast('Parameters & default system prompt reset', 'info', 2000);
   });
 
   $('system-template').addEventListener('change', (e) => {
