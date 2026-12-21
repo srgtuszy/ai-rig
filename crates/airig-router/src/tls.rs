@@ -226,6 +226,8 @@ pub fn ensure_local_ca_and_leaf(
     }
 
     let desired_sans = serde_json::json!({
+        "v": 2,
+        "leaf_max_days": 391,
         "dns": dns_names,
         "ips": ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
     });
@@ -286,7 +288,8 @@ pub fn ensure_local_ca_and_leaf(
         (cert, kp, pem)
     };
 
-    // Build CA-signed server leaf certificate.
+    // Build CA-signed server leaf certificate with Apple/Chrome-compliant <= 398-day validity
+    // (macOS/iOS reject TLS leaf certificates longer than 825 days even for trusted custom CAs).
     let leaf_key = KeyPair::generate().map_err(|e| format!("generate leaf key: {e}"))?;
     let mut leaf_params = CertificateParams::default();
     leaf_params.is_ca = IsCa::NoCa;
@@ -295,8 +298,12 @@ pub fn ensure_local_ca_and_leaf(
         KeyUsagePurpose::KeyEncipherment,
     ];
     leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    leaf_params.not_before = date_time_ymd(2025, 1, 1);
-    leaf_params.not_after = date_time_ymd(2030, 12, 31);
+    leaf_params.use_authority_key_identifier_extension = true;
+    let now = std::time::SystemTime::now();
+    let one_day = std::time::Duration::from_secs(24 * 3600);
+    let valid_days = std::time::Duration::from_secs(390 * 24 * 3600);
+    leaf_params.not_before = now.checked_sub(one_day).unwrap_or(now).into();
+    leaf_params.not_after = now.checked_add(valid_days).unwrap_or(now).into();
     let cn = dns_names
         .iter()
         .find(|d| d.contains('.'))
