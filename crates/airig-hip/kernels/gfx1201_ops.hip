@@ -11055,6 +11055,438 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_topk_sqrtsoftplus_bucke
     }
 }
 
+// Fused 1-block 8-warp DeepSeek-V4.1 Deterministic Tiered Prefetch-Steered Router (`PSR`, arXiv:2610.34721)
+// (`nt <= 16, n_experts <= 512, top_k <= 16`). Launch: grid = (1, 1, 1), block = (256, 1, 1).
+// Logical residency tiers (`sh_tier[e]`):
+//   3 = VRAM resident (`combined_e2s[e] >= 0`: Bank A / Bank B / KV-Lent)
+//   2 = Pre-gate `P2b` logical PCIe in-flight (`probe` confident DDR5/GTT miss, top `psr_pci_budget`)
+//   1 = Host DDR5/GTT resident (`host_res_bits`) or Pre-gate `P2a` logical NVMe in-flight (top `psr_nvme_budget`)
+//   0 = Un-prefetched Cold NVMe sidecar
+extern "C" __global__ __launch_bounds__(256, 4) void moe_topk_sqrtsoftplus_psr_buckets_pack_f32(
+    const float* __restrict__ logits,           // [nt, n_experts]
+    const float* __restrict__ bias,             // nullable [n_experts]
+    const int32_t* __restrict__ exp_to_slot,    // [n_experts] (Bank B slots)
+    const int32_t* __restrict__ combined_e2s,   // [n_experts] (>= 0 iff VRAM Bank A/B/Lent)
+    const uint64_t* __restrict__ host_res_bits, // [8] (DDR5 warm | GTT tail_cache bitmask)
+    const int32_t* __restrict__ probe_top_idx,  // nullable [nt * top_k]
+    const float* __restrict__ probe_top_wts,    // nullable [nt * top_k]
+    int32_t* __restrict__ top_idx,              // [nt * top_k]
+    float* __restrict__ top_wts,                // [nt * top_k]
+    int32_t* __restrict__ active_slots,         // [n_experts]
+    int32_t* __restrict__ bucket_offsets,       // [n_experts + 1]
+    int32_t* __restrict__ bucket_assigns,       // [nt * top_k]
+    int32_t* __restrict__ d_n_active,           // [1]
+    int32_t* __restrict__ d_miss_count,         // [1]
+    uint32_t* __restrict__ out_u32,             // [1 + 2*nt*top_k] or nullptr
+    int n_experts,
+    int top_k,
+    int norm_weights,
+    float routed_scale,
+    int nt,
+    float psr_lambda_host,
+    float psr_lambda_vram,
+    float psr_draft_slope,
+    float psr_cold_min_p_ratio,
+    float psr_cold_skip_w,
+    int psr_nvme_budget,
+    int psr_pci_budget,
+    int psr_protect_top_j,
+    int psr_protect_rows
+) {
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    // Static LDS = 10,820 B (<= 16,384 B 4-WG/WGP RDNA4 occupancy ceiling).
+    // `sh_offsets` is reused as deterministic Q24 fixed-point `sh_sumw_q24` during optional pre-gate probe reduction.
+    __shared__ int32_t sh_counts[512];
+    __shared__ int32_t sh_offsets[512];
+    __shared__ int32_t sh_slot[512];
+    __shared__ uint32_t sh_probe_hits[512];
+    __shared__ uint32_t sh_probe_rank[512];
+    __shared__ uint32_t sh_probe_maxw_u32[512];
+    __shared__ uint8_t sh_tier[512];
+    __shared__ int32_t sh_w_act[8];
+    __shared__ int32_t sh_w_off[8];
+    __shared__ int32_t sh_miss;
+
+    bool use_probe = (probe_top_idx != nullptr)
+        && (probe_top_wts != nullptr)
+        && (psr_nvme_budget > 0 || psr_pci_budget > 0);
+    uint32_t* sh_sumw_q24 = reinterpret_cast<uint32_t*>(sh_offsets);
+
+    for (int e = tid; e < 512; e += 256) {
+        sh_counts[e] = 0;
+        if (e < n_experts) {
+            sh_slot[e] = exp_to_slot[e];
+            uint8_t tr = 0u;
+            if (combined_e2s[e] >= 0) {
+                tr = 3u;
+            } else if (host_res_bits != nullptr
+                       && (((host_res_bits[e >> 6] >> (e & 63)) & 1ull) != 0ull)) {
+                tr = 1u;
+            }
+            sh_tier[e] = tr;
+        } else {
+            sh_slot[e] = -1;
+            sh_tier[e] = 0u;
+        }
+        if (use_probe) {
+            sh_probe_hits[e] = 0u;
+            sh_probe_rank[e] = 255u;
+            sh_probe_maxw_u32[e] = 0u;
+            sh_sumw_q24[e] = 0u;
+        }
+    }
+    if (tid == 0) sh_miss = 0;
+    __syncthreads();
+
+    if (use_probe) {
+        for (int r = wid; r < nt; r += 8) {
+            int col = lane;
+            int ex = (col < top_k) ? probe_top_idx[r * top_k + col] : -1;
+            float w = (col < top_k) ? fmaxf(probe_top_wts[r * top_k + col], 0.0f) : 0.0f;
+            float row_sum = w;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                row_sum += __shfl_xor(row_sum, off, 32);
+            }
+            float rel_w = (row_sum > 1e-9f) ? (w / row_sum) : 0.0f;
+            if (col < top_k && ex >= 0 && ex < n_experts && sh_tier[ex] < 3u) {
+                atomicAdd(&sh_probe_hits[ex], 1u);
+                atomicMin(&sh_probe_rank[ex], (uint32_t)col);
+                atomicMax(&sh_probe_maxw_u32[ex], __float_as_uint(rel_w));
+                uint32_t w_q24 = (uint32_t)fminf(rel_w * 16777216.0f, 33554432.0f);
+                atomicAdd(&sh_sumw_q24[ex], w_q24);
+            }
+        }
+        __syncthreads();
+
+        // Disjoint deterministic pre-gate logical cache insertions:
+        // Warp 0 promotes up to `eff_nvme_bgt` confident Tier-0 cold misses -> Tier 1.
+        // Warp 1 promotes up to `eff_pci_bgt` confident Tier-1 host misses -> Tier 2.
+        if (wid == 0 && psr_nvme_budget > 0) {
+            int max_nvme = (nt >= 2) ? 2 : 1;
+            int eff_nvme_bgt = (psr_nvme_budget < max_nvme) ? psr_nvme_budget : max_nvme;
+            uint32_t picked_local = 0u;
+            for (int k = 0; k < eff_nvme_bgt; ++k) {
+                uint32_t best_hi = 0u;
+                uint32_t best_lo = 0u;
+                int best_slot = -1;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    int e = lane + (i << 5);
+                    if (e < n_experts && ((picked_local >> i) & 1u) == 0u && sh_tier[e] == 0u) {
+                        uint32_t hits = sh_probe_hits[e];
+                        if (hits > 0u) {
+                            float mw = __uint_as_float(sh_probe_maxw_u32[e]);
+                            uint32_t rank = sh_probe_rank[e];
+                            bool conf_cold = (mw >= psr_cold_skip_w)
+                                && ((rank == 0u && mw >= 0.185f)
+                                    || (rank == 1u && mw >= 0.215f)
+                                    || (hits >= 2u && mw >= 0.165f)
+                                    || (mw >= 0.23f));
+                            bool strong_second = (hits >= 2u && mw >= 0.175f)
+                                || (rank <= 1u && mw >= 0.20f)
+                                || (mw >= 0.24f);
+                            if (conf_cold && (k == 0 || strong_second)) {
+                                uint32_t h_cap = (hits < 2u) ? hits : 2u;
+                                uint32_t hi = (h_cap << 30) | (sh_sumw_q24[e] & 0x3FFFFFFFu);
+                                uint32_t lo = 0xFFFFu - (uint32_t)e;
+                                if (hi > best_hi || (hi == best_hi && lo > best_lo)) {
+                                    best_hi = hi;
+                                    best_lo = lo;
+                                    best_slot = i;
+                                }
+                            }
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    uint32_t o_hi = __shfl_xor(best_hi, off, 32);
+                    uint32_t o_lo = __shfl_xor(best_lo, off, 32);
+                    if (o_hi > best_hi || (o_hi == best_hi && o_lo > best_lo)) {
+                        best_hi = o_hi;
+                        best_lo = o_lo;
+                    }
+                }
+                if (best_hi == 0u) break;
+                int win_e = (int)(0xFFFFu - best_lo);
+                if ((win_e & 31) == lane && best_slot >= 0) {
+                    picked_local |= (1u << best_slot);
+                }
+                if (lane == 0 && win_e >= 0 && win_e < n_experts) {
+                    sh_tier[win_e] = 1u;
+                }
+            }
+        } else if (wid == 1 && psr_pci_budget > 0) {
+            int eff_pci_bgt = (psr_pci_budget < 2) ? psr_pci_budget : 2;
+            uint32_t picked_local = 0u;
+            for (int k = 0; k < eff_pci_bgt; ++k) {
+                uint32_t best_hi = 0u;
+                uint32_t best_lo = 0u;
+                int best_slot = -1;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    int e = lane + (i << 5);
+                    if (e < n_experts && ((picked_local >> i) & 1u) == 0u && sh_tier[e] == 1u) {
+                        uint32_t hits = sh_probe_hits[e];
+                        if (hits > 0u) {
+                            float mw = __uint_as_float(sh_probe_maxw_u32[e]);
+                            uint32_t rank = sh_probe_rank[e];
+                            bool conf_pci = (hits >= 2u)
+                                || (mw >= 0.19f)
+                                || (nt == 1 && rank <= 1u && mw >= 0.175f);
+                            if (conf_pci) {
+                                uint32_t h_cap = (hits < 15u) ? hits : 15u;
+                                uint32_t hi = (h_cap << 28) | ((sh_sumw_q24[e] >> 1) & 0x0FFFFFFFu);
+                                uint32_t lo = 0xFFFFu - (uint32_t)e;
+                                if (hi > best_hi || (hi == best_hi && lo > best_lo)) {
+                                    best_hi = hi;
+                                    best_lo = lo;
+                                    best_slot = i;
+                                }
+                            }
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    uint32_t o_hi = __shfl_xor(best_hi, off, 32);
+                    uint32_t o_lo = __shfl_xor(best_lo, off, 32);
+                    if (o_hi > best_hi || (o_hi == best_hi && o_lo > best_lo)) {
+                        best_hi = o_hi;
+                        best_lo = o_lo;
+                    }
+                }
+                if (best_hi == 0u) break;
+                int win_e = (int)(0xFFFFu - best_lo);
+                if ((win_e & 31) == lane && best_slot >= 0) {
+                    picked_local |= (1u << best_slot);
+                }
+                if (lane == 0 && win_e >= 0 && win_e < n_experts) {
+                    sh_tier[win_e] = 2u;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int t = wid; t < nt; t += 8) {
+        const float* lr = logits + (size_t)t * (size_t)n_experts;
+        float p_arr[16];
+        float sc_arr[16];
+        uint32_t tier_pack = 0u;
+        float local_p_max = 0.0f;
+        float local_p_sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            int e = lane + (i << 5);
+            if (e < n_experts) {
+                float sp = softplusf_fast(lr[e]);
+                float p = sqrtf(fmaxf(sp, 0.0f));
+                p_arr[i] = p;
+                float b = (bias != nullptr) ? bias[e] : 0.0f;
+                sc_arr[i] = p + b;
+                local_p_max = fmaxf(local_p_max, p);
+                local_p_sum += p;
+                tier_pack |= ((uint32_t)(sh_tier[e] & 3u)) << (i * 2);
+            } else {
+                p_arr[i] = 0.0f;
+                sc_arr[i] = -1e35f;
+            }
+        }
+
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            local_p_max = fmaxf(local_p_max, __shfl_xor(local_p_max, off, 32));
+            local_p_sum += __shfl_xor(local_p_sum, off, 32);
+        }
+        float p_mean = local_p_sum / (float)n_experts;
+        float delta = fmaxf(local_p_max - p_mean, 1e-6f);
+        float pos_scale = 1.0f + psr_draft_slope * (float)t;
+        float b_host = psr_lambda_host * pos_scale * delta;
+        float b_vram = psr_lambda_vram * pos_scale * delta;
+        float b_pci =
+            (psr_lambda_host + 0.85f * fmaxf(psr_lambda_vram - psr_lambda_host, 0.0f))
+            * pos_scale
+            * delta;
+        float p_cold_floor = psr_cold_min_p_ratio * local_p_max;
+        int j_eff = (t < psr_protect_rows) ? psr_protect_top_j : 0;
+        if (j_eff < 0) j_eff = 0;
+
+        int my_idx = 0;
+        float my_p = 0.0f;
+        float p_sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            if (k == j_eff) {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    if (sc_arr[i] > -1e20f) {
+                        uint32_t tr = (tier_pack >> (i * 2)) & 3u;
+                        if (tr == 0u) {
+                            if (p_arr[i] < p_cold_floor) {
+                                sc_arr[i] = -1e25f;
+                            }
+                        } else if (tr == 1u) {
+                            sc_arr[i] += b_host;
+                        } else if (tr == 2u) {
+                            sc_arr[i] += b_pci;
+                        } else {
+                            sc_arr[i] += b_vram;
+                        }
+                    }
+                }
+            }
+
+            float best_sc = -1e30f;
+            float best_p = 0.0f;
+            int best_e = n_experts;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                int e = lane + (i << 5);
+                float sc = sc_arr[i];
+                if (e < n_experts && sc > -1e30f && (sc > best_sc || (sc == best_sc && e < best_e))) {
+                    best_sc = sc;
+                    best_p = p_arr[i];
+                    best_e = e;
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float o_sc = __shfl_xor(best_sc, off, 32);
+                float o_p  = __shfl_xor(best_p,  off, 32);
+                int   o_e  = __shfl_xor(best_e,  off, 32);
+                if (o_sc > best_sc || (o_sc == best_sc && o_e < best_e)) {
+                    best_sc = o_sc;
+                    best_p = o_p;
+                    best_e = o_e;
+                }
+            }
+            p_sum += best_p;
+            if (lane == k) {
+                my_idx = best_e;
+                my_p = best_p;
+            }
+            if ((best_e & 31) == lane) {
+                int wj = best_e >> 5;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    if (i == wj) sc_arr[i] = -1e35f;
+                }
+            }
+        }
+
+        if (lane < top_k) {
+            float scale = norm_weights ? (routed_scale / fmaxf(p_sum, 1e-20f)) : routed_scale;
+            float w_out = my_p * scale;
+            int g_idx = t * top_k + lane;
+            top_idx[g_idx] = my_idx;
+            top_wts[g_idx] = w_out;
+            if (out_u32 != nullptr) {
+                int topk_len = nt * top_k;
+                out_u32[1 + g_idx] = (uint32_t)my_idx;
+                out_u32[1 + topk_len + g_idx] = __float_as_uint(w_out);
+            }
+            if (my_idx >= 0 && my_idx < n_experts && sh_slot[my_idx] >= 0) {
+                atomicAdd(&sh_counts[my_idx], 1);
+            } else {
+                atomicAdd(&sh_miss, 1);
+            }
+        }
+    }
+    __syncthreads();
+
+    int e0 = wid * 64 + lane;
+    int c0 = (e0 < n_experts) ? sh_counts[e0] : 0;
+    bool act0 = (c0 > 0);
+    uint64_t m0 = __ballot(act0);
+    int rank0 = __popcll(m0 & ((1ull << lane) - 1ull));
+    int pfx0 = c0;
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        int n = __shfl_up(pfx0, d, 32);
+        if (lane >= d) pfx0 += n;
+    }
+    int off0 = pfx0 - c0;
+    int w_act0 = __popcll(m0);
+    int w_off0 = __shfl(pfx0, 31, 32);
+
+    int e1 = e0 + 32;
+    int c1 = (e1 < n_experts) ? sh_counts[e1] : 0;
+    bool act1 = (c1 > 0);
+    uint64_t m1 = __ballot(act1);
+    int rank1 = w_act0 + __popcll(m1 & ((1ull << lane) - 1ull));
+    int pfx1 = c1;
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        int n = __shfl_up(pfx1, d, 32);
+        if (lane >= d) pfx1 += n;
+    }
+    int off1 = w_off0 + pfx1 - c1;
+    int w_act = w_act0 + __popcll(m1);
+    int w_off = w_off0 + __shfl(pfx1, 31, 32);
+
+    if (lane == 0) {
+        sh_w_act[wid] = w_act;
+        sh_w_off[wid] = w_off;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        int orig_a = (lane < 8) ? sh_w_act[lane] : 0;
+        int orig_o = (lane < 8) ? sh_w_off[lane] : 0;
+        int a = orig_a;
+        int o = orig_o;
+        #pragma unroll
+        for (int d = 1; d < 8; d <<= 1) {
+            int na = __shfl_up(a, d, 32);
+            int no = __shfl_up(o, d, 32);
+            if (lane >= d) {
+                a += na;
+                o += no;
+            }
+        }
+        if (lane < 8) {
+            sh_w_act[lane] = a - orig_a;
+            sh_w_off[lane] = o - orig_o;
+        }
+        if (lane == 7) {
+            bucket_offsets[a] = o;
+            *d_n_active = a;
+            *d_miss_count = sh_miss;
+            if (out_u32 != nullptr) {
+                out_u32[0] = (uint32_t)sh_miss;
+            }
+        }
+    }
+    __syncthreads();
+
+    int base_act = sh_w_act[wid];
+    int base_off = sh_w_off[wid];
+    if (act0) {
+        active_slots[base_act + rank0] = sh_slot[e0];
+        bucket_offsets[base_act + rank0] = base_off + off0;
+        sh_offsets[e0] = base_off + off0;
+    }
+    if (act1) {
+        active_slots[base_act + rank1] = sh_slot[e1];
+        bucket_offsets[base_act + rank1] = base_off + off1;
+        sh_offsets[e1] = base_off + off1;
+    }
+    __syncthreads();
+
+    int n_assigns = nt * top_k;
+    for (int i = tid; i < n_assigns; i += 256) {
+        int e = top_idx[i];
+        if (e >= 0 && e < n_experts && sh_slot[e] >= 0) {
+            int pos = atomicAdd(&sh_offsets[e], 1);
+            bucket_assigns[pos] = i;
+        }
+    }
+}
+
 // DeepSeek-V4.1 Sinkhorn-20 mHC coefficient generator (`grid = (ceil(nt / 32), 1, 1)`, `block = (32, 1, 1)`).
 // Note: `pre_out[t, s]` includes `+ hc_eps` after sigmoid, and `comb_out` starts with softmax_dst + hc_eps -> col_norm -> (n_iters-1)x(row, col).
 extern "C" __global__ void dsv41_hc_sinkhorn_f32(

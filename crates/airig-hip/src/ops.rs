@@ -236,6 +236,7 @@ pub struct HipKernels {
     pub apply_token_penalties_f32: HipFunction,
     pub moe_topk_sqrtsoftplus_bias_f32: HipFunction,
     pub moe_topk_sqrtsoftplus_buckets_pack_f32: HipFunction,
+    pub moe_topk_sqrtsoftplus_psr_buckets_pack_f32: HipFunction,
     pub dsv41_hc_sinkhorn_f32: HipFunction,
     pub dsv41_hc_apply_pre_f32: HipFunction,
     pub dsv41_engram_inject_f32: HipFunction,
@@ -497,6 +498,8 @@ impl HipKernels {
             moe_topk_sqrtsoftplus_bias_f32: ctx.function("moe_topk_sqrtsoftplus_bias_f32")?,
             moe_topk_sqrtsoftplus_buckets_pack_f32: ctx
                 .function("moe_topk_sqrtsoftplus_buckets_pack_f32")?,
+            moe_topk_sqrtsoftplus_psr_buckets_pack_f32: ctx
+                .function("moe_topk_sqrtsoftplus_psr_buckets_pack_f32")?,
             dsv41_hc_sinkhorn_f32: ctx.function("dsv41_hc_sinkhorn_f32")?,
             dsv41_hc_apply_pre_f32: ctx.function("dsv41_hc_apply_pre_f32")?,
             dsv41_engram_inject_f32: ctx.function("dsv41_engram_inject_f32")?,
@@ -4829,6 +4832,86 @@ impl HipKernels {
         unsafe {
             self.moe_topk_sqrtsoftplus_buckets_pack_f32
                 .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_sqrtsoftplus_psr_buckets_pack(
+        &self,
+        stream: &HipStream,
+        logits: *const f32,
+        bias: *const f32,
+        exp_to_slot: *const i32,
+        combined_e2s: *const i32,
+        host_res_bits: *const u64,
+        probe_top_idx: *const i32,
+        probe_top_wts: *const f32,
+        top_idx: *mut i32,
+        top_wts: *mut f32,
+        active_slots: *mut i32,
+        bucket_offsets: *mut i32,
+        bucket_assigns: *mut i32,
+        d_n_active: *mut i32,
+        d_miss_count: *mut i32,
+        out_u32: *mut u32,
+        n_experts: i32,
+        top_k: i32,
+        norm_weights: bool,
+        routed_scale: f32,
+        nt: i32,
+        psr_lambda_host: f32,
+        psr_lambda_vram: f32,
+        psr_draft_slope: f32,
+        psr_cold_min_p_ratio: f32,
+        psr_cold_skip_w: f32,
+        psr_nvme_budget: i32,
+        psr_pci_budget: i32,
+        psr_protect_top_j: i32,
+        psr_protect_rows: i32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 || n_experts <= 0 || top_k <= 0 {
+            return Ok(());
+        }
+        let norm_i = i32::from(norm_weights);
+        let mut args: [*mut c_void; 29] = [
+            &logits as *const _ as *mut c_void,
+            &bias as *const _ as *mut c_void,
+            &exp_to_slot as *const _ as *mut c_void,
+            &combined_e2s as *const _ as *mut c_void,
+            &host_res_bits as *const _ as *mut c_void,
+            &probe_top_idx as *const _ as *mut c_void,
+            &probe_top_wts as *const _ as *mut c_void,
+            &top_idx as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &active_slots as *const _ as *mut c_void,
+            &bucket_offsets as *const _ as *mut c_void,
+            &bucket_assigns as *const _ as *mut c_void,
+            &d_n_active as *const _ as *mut c_void,
+            &d_miss_count as *const _ as *mut c_void,
+            &out_u32 as *const _ as *mut c_void,
+            &n_experts as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+            &norm_i as *const _ as *mut c_void,
+            &routed_scale as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+            &psr_lambda_host as *const _ as *mut c_void,
+            &psr_lambda_vram as *const _ as *mut c_void,
+            &psr_draft_slope as *const _ as *mut c_void,
+            &psr_cold_min_p_ratio as *const _ as *mut c_void,
+            &psr_cold_skip_w as *const _ as *mut c_void,
+            &psr_nvme_budget as *const _ as *mut c_void,
+            &psr_pci_budget as *const _ as *mut c_void,
+            &psr_protect_top_j as *const _ as *mut c_void,
+            &psr_protect_rows as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_topk_sqrtsoftplus_psr_buckets_pack_f32.launch(
+                (1, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
         }
     }
 

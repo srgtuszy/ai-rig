@@ -48,7 +48,7 @@ On top sits `airig-serve`, a drop-in local HTTP/SSE server (`127.0.0.1:8091`) co
 | At a Glance *(1× 32 GB AMD GPU + 8-Core Ryzen CPU + 64 GB RAM)* | Measured Result |
 | :--- | :--- |
 | **Fastest daily coding (`35B` MoE, 100% in GPU)** | **`140.6 tokens/s`** solo &bull; **`220.6 tokens/s`** across 4 parallel agents |
-| **Largest frontier model (`748B` MoE, zero pruned experts)** | **`18.1 – 34.0 tokens/s`** generation &bull; **`485 tokens/s`** cold `20.7K` prompt reading |
+| **Largest frontier model (`748B` MoE, zero pruned experts)** | **`18.1 – 34.0 tokens/s`** exact (**`30.6 – 47.1 tokens/s`** opt-in `PSR`) &bull; **`485 tokens/s`** cold `20.7K` prompt reading |
 | **Maximum context window** | **`256,000` tokens** in GPU memory *(up to **`1,000,000` tokens** spilling to RAM)* |
 | **Cloning a live session for a sub-agent** | **`0.26 – 0.65 ms`** *(shared Copy-on-Write memory)* |
 | **Built-in image & document support** | **PNG, JPEG, WebP, SVG, PDF, DOCX, PPTX, XLSX, EPUB** |
@@ -68,7 +68,7 @@ Every number below was measured on **a single desktop workstation**:
 | :--- | :--- | :--- | :--- | :--- |
 | **Qwen4-35B-A3B** | `35B` (`3B` active) | **`2,496 tok/s`** | **`140.6 tok/s`** solo (`220.6 tok/s` 4-agent swarm) | Instant daily coding & parallel agent swarms |
 | **Qwen3.8-Flash-Next** | `~80B+` sparse MoE | **`1,475 tok/s`** | **`72.6 tok/s`** solo (`114.0 tok/s` swarm) | Mid-size MoE exceeding 32 GB VRAM |
-| **DeepSeek-V4.1-Flash** *(hardware-tuned)* | **`748B`** (`552B` MoE + `196B` memory) | **`485 tok/s`** cold `20.7K` (`10,642 eff tok/s` cached) | **`18.1 tok/s`** 18-task avg (up to **`34.0 tok/s`**) | Frontier reasoning, tool use, vision & 256K–1M context |
+| **DeepSeek-V4.1-Flash** *(hardware-tuned)* | **`748B`** (`552B` MoE + `196B` memory) | **`485 tok/s`** cold `20.7K` (`10,642 eff tok/s` cached) | **`18.1 tok/s`** exact / **`27.0 – 32.7 tok/s`** `PSR` 18-task avg (up to **`47.1 tok/s`**) | Frontier reasoning, tool use, vision & 256K–1M context |
 
 <details>
 <summary><b>Detailed benchmark breakdown (memory splits, quality parity & configurations)</b></summary>
@@ -92,9 +92,9 @@ Comparing three local configurations of the same 748B model:
 | Metric | Hardware-Tuned `H-AREX V1` (`190 GiB`) | Baseline `H-AREX` | Uniform 4-Bit (`277.5 GiB`) |
 | :--- | :--- | :--- | :--- |
 | **Experts kept in 32 GB GPU (`256K` ctx)** | **`1,790 / 15,360`** (`380` 4-bit + `1,381` dynamic cache + **`+29` KV-lent `<=64K`**) | `1,638 / 15,360` | `1,070 / 15,360` |
-| **18-task 6-pillar & live `:8091` speed** | **`18.09+ tok/s`** 6-pillar avg (**`+28.3%`**) &bull; **`18.39 tok/s`** live `bench` (`78.9%` accept; `16.5 tok/s` `<think>` Rust) | `14.10 tok/s` | `~6.2 – 7.6 tok/s` |
-| **Peak / coding speculative decode** | **`34.01 tok/s`** Oracle (`86.2%` accept) &bull; **`29.80 tok/s`** Rust | `27.1 – 29.0 tok/s` | `6.15 – 7.57 tok/s` |
-| **18-task 6-pillar quality score** | **`12 / 18` (`67%`)** *(exact pillar parity, `100%` Top-5 logit match)* | `12 / 18` (`67%`) | Reference teacher |
+| **18-task 6-pillar & live `:8091` speed** | **`18.09+ tok/s`** exact (`18.39` `bench`) &bull; **`27.00 tok/s`** `PSR=balanced` (`30.6–37.7` `bench`, `25.9–29.9` `<think>`) &bull; **`32.73 tok/s`** `PSR=turbo` (`41.5–47.1` `bench`, `31.4–33.6` `<think>`) | `14.10 tok/s` | `~6.2 – 7.6 tok/s` |
+| **Peak / coding speculative decode** | **`34.01 tok/s`** exact Oracle (`86.2%` accept) &bull; **`47.05 tok/s`** `PSR=turbo` live `bench` (`76.0%` accept) | `27.1 – 29.0 tok/s` | `6.15 – 7.57 tok/s` |
+| **18-task 6-pillar quality score** | **`12 / 18` (`67%`)** *(both exact & `PSR=balanced` match full 6-pillar parity; `PSR=turbo` scores `11 / 18`)* | `12 / 18` (`67%`) | Reference teacher |
 | **Held-out perplexity *(lower is better)*** | **`2.537`** (`37/48` Top-1) | `3.512 – 3.865` (`34/48`) | `3.129` (`38/48`) |
 | **Cold prompt prefill (`20.7K` / `27K` tok)** | **`485.3 tok/s`** (`20.7K` light-cone + 8-core pack) / **`309.3 – 332.1 tok/s`** | `332.1 tok/s` | — |
 | **SSD-cached prompt resume (`16.5K` tok)** | **`1.55 s`** across restarts (**`10,642 effective tok/s`**) | `1.55 s` | — |

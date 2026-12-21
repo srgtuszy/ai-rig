@@ -6222,4 +6222,137 @@ fn test_dsv41_fused_sqrtsoftplus_buckets_and_dual_hc_pre_parity() {
     let na = h_nact_ref[0] as usize;
     assert_eq!(&h_act_ref[..na], &h_act_fus[..na]);
     assert_eq!(&h_off_ref[..=na], &h_off_fus[..=na]);
+
+    // 3. Verify `moe_topk_sqrtsoftplus_psr_buckets_pack`:
+    //    (a) 0-ULP bit-identical parity when all PSR lambdas/floors are 0.0.
+    //    (b) Top-J exact protection on leading rows, cold-NVMe steering + pre-gate `P2a` promotion,
+    //        and exact `routed_scale` renormalization over unmodified `sqrt(softplus(logit))`.
+    let mut host_bits = [0u64; 8];
+    for e in 0..n_exp {
+        if e % 3 == 0 && e2s[e] < 0 {
+            host_bits[e >> 6] |= 1u64 << (e & 63);
+        }
+    }
+    let d_host_bits = DeviceBuffer::from_slice(&host_bits, &stream).unwrap();
+    let mut idx_psr = DeviceBuffer::<i32>::alloc(topk_len).unwrap();
+    let mut wts_psr = DeviceBuffer::<f32>::alloc(topk_len).unwrap();
+    let mut act_psr = DeviceBuffer::<i32>::alloc(n_exp + 1).unwrap();
+    let mut off_psr = DeviceBuffer::<i32>::alloc(n_exp + 1).unwrap();
+    let mut asg_psr = DeviceBuffer::<i32>::alloc(topk_len).unwrap();
+    let mut nact_psr = DeviceBuffer::<i32>::alloc(1).unwrap();
+    let mut miss_psr = DeviceBuffer::<i32>::alloc(1).unwrap();
+    let mut xfer_psr = PinnedHostBuffer::<u32>::alloc(1 + 2 * topk_len).unwrap();
+
+    k.moe_topk_sqrtsoftplus_psr_buckets_pack(
+        &stream,
+        d_logits.as_ptr(),
+        d_bias.as_ptr(),
+        d_e2s.as_ptr(),
+        d_e2s.as_ptr(),
+        d_host_bits.as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+        idx_psr.as_mut_ptr(),
+        wts_psr.as_mut_ptr(),
+        act_psr.as_mut_ptr(),
+        off_psr.as_mut_ptr(),
+        asg_psr.as_mut_ptr(),
+        nact_psr.as_mut_ptr(),
+        miss_psr.as_mut_ptr(),
+        xfer_psr.as_mut_ptr(),
+        n_exp as i32,
+        top_k as i32,
+        true,
+        2.5,
+        nt as i32,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0,
+        0,
+        0,
+        0,
+    )
+    .unwrap();
+
+    let mut h_idx_psr = vec![0i32; topk_len];
+    let mut h_wts_psr = vec![0.0f32; topk_len];
+    idx_psr.copy_to_host(&mut h_idx_psr, &stream).unwrap();
+    wts_psr.copy_to_host(&mut h_wts_psr, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(h_idx_ref, h_idx_psr);
+    assert_eq!(h_wts_ref, h_wts_psr);
+    assert_eq!(xfer_ref.as_slice(), xfer_psr.as_slice());
+
+    let count_cold = |idxs: &[i32]| -> usize {
+        idxs.iter()
+            .filter(|&&e| {
+                let eu = e as usize;
+                e2s[eu] < 0 && ((host_bits[eu >> 6] >> (eu & 63)) & 1) == 0
+            })
+            .count()
+    };
+    let ref_cold = count_cold(&h_idx_ref);
+
+    k.moe_topk_sqrtsoftplus_psr_buckets_pack(
+        &stream,
+        d_logits.as_ptr(),
+        d_bias.as_ptr(),
+        d_e2s.as_ptr(),
+        d_e2s.as_ptr(),
+        d_host_bits.as_ptr(),
+        idx_ref.as_ptr(),
+        wts_ref.as_ptr(),
+        idx_psr.as_mut_ptr(),
+        wts_psr.as_mut_ptr(),
+        act_psr.as_mut_ptr(),
+        off_psr.as_mut_ptr(),
+        asg_psr.as_mut_ptr(),
+        nact_psr.as_mut_ptr(),
+        miss_psr.as_mut_ptr(),
+        xfer_psr.as_mut_ptr(),
+        n_exp as i32,
+        top_k as i32,
+        true,
+        2.5,
+        nt as i32,
+        0.30,
+        0.40,
+        0.20,
+        0.35,
+        0.0,
+        1,
+        2,
+        1,
+        2,
+    )
+    .unwrap();
+    idx_psr.copy_to_host(&mut h_idx_psr, &stream).unwrap();
+    wts_psr.copy_to_host(&mut h_wts_psr, &stream).unwrap();
+    stream.synchronize().unwrap();
+
+    // Protected leading rows 0..2 must preserve exact top-1 expert.
+    for r in 0..nt.min(2) {
+        assert_eq!(h_idx_psr[r * top_k], h_idx_ref[r * top_k]);
+    }
+    // Every row must pick `top_k` distinct valid experts and sum cleanly to `routed_scale = 2.5`.
+    for r in 0..nt {
+        let row_idx = &h_idx_psr[r * top_k..(r + 1) * top_k];
+        let row_wts = &h_wts_psr[r * top_k..(r + 1) * top_k];
+        for (a, &ea) in row_idx.iter().enumerate() {
+            assert!(ea >= 0 && (ea as usize) < n_exp);
+            for &eb in &row_idx[a + 1..] {
+                assert_ne!(ea, eb);
+            }
+        }
+        let wsum: f32 = row_wts.iter().sum();
+        assert!((wsum - 2.5).abs() < 1e-4, "row {r} weight sum={wsum}");
+    }
+    let psr_cold = count_cold(&h_idx_psr);
+    assert!(
+        psr_cold < ref_cold,
+        "expected PSR to reduce cold NVMe picks: psr_cold={psr_cold} vs ref_cold={ref_cold}"
+    );
 }
