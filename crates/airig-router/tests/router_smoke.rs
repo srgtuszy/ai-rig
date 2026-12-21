@@ -1163,3 +1163,21 @@ fn test_pwa_web_ui_assets_and_manifest() {
     assert_eq!(infer_mime_type(None, "paper.pdf"), "application/pdf");
     assert_eq!(infer_mime_type(Some("image/webp"), "blob"), "image/webp");
 }
+
+#[test]
+fn test_classify_http_request_prefix_rejects_tls_client_hello() {
+    use airig_router::server::classify_http_request_prefix;
+
+    // TLS 1.3 ClientHello record header (0x16 0x03 0x01 ...) must fast-reject instead of hanging.
+    let tls_hello = [0x16u8, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00, 0x01, 0xfc];
+    let reason = classify_http_request_prefix(&tls_hello).expect("TLS must be rejected");
+    assert!(reason.contains("HTTPS/TLS"), "unexpected reason: {reason}");
+
+    // Arbitrary non-HTTP binary prefix must also fast-reject.
+    assert!(classify_http_request_prefix(&[0x00, 0x01, 0x02]).is_some());
+
+    // Valid partial and complete HTTP/1.1 prefixes must pass.
+    assert!(classify_http_request_prefix(b"GET / HTTP/1.1\r\nHost: 100.114.132.106:8091").is_none());
+    assert!(classify_http_request_prefix(b"POST /v1/files HTTP/1.1\r\nX-File-Name: zdj\xc4\x99cie.png").is_none());
+    assert!(classify_http_request_prefix(b"OPTIONS").is_none());
+}
