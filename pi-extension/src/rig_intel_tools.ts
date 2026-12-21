@@ -1,11 +1,19 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { resolveAiRigOrigin } from "./telemetry.ts";
 
-function findAiRigRepoRoot(startCwd: string): string | null {
+export const AIRIG_INTEL_TOOL_NAMES = new Set([
+	"inspect_trajectories",
+	"search_rig_knowledge",
+	"inspect_hsaco",
+	"code_intel",
+]);
+
+export function findAiRigRepoRoot(startCwd: string): string | null {
 	let cur = path.resolve(startCwd);
 	while (true) {
 		if (
@@ -18,6 +26,41 @@ function findAiRigRepoRoot(startCwd: string): string | null {
 		if (parent === cur) return null;
 		cur = parent;
 	}
+}
+
+/**
+ * Checks whether `startCwd` or an ancestor up to the git root has a local `.codegraph/codegraph.db`
+ * index (ignoring global `~/.codegraph` daemon state).
+ */
+export function hasLocalCodeGraphIndex(startCwd: string): boolean {
+	const homeDir = path.resolve(os.homedir());
+	let cur = path.resolve(startCwd);
+	while (true) {
+		if (cur !== homeDir && fs.existsSync(path.join(cur, ".codegraph", "codegraph.db"))) {
+			return true;
+		}
+		if (fs.existsSync(path.join(cur, ".git"))) {
+			return false;
+		}
+		const parent = path.dirname(cur);
+		if (parent === cur || cur === homeDir) return false;
+		cur = parent;
+	}
+}
+
+/**
+ * Filters out irrelevant tool schemas statically at Turn 0 to cut prompt bloat and prevent
+ * wasted tool calls (e.g. `codegraph_*` in unindexed repos or AI-Rig silicon tools outside ai-rig).
+ */
+export function filterIrrelevantTools(
+	selectedTools: readonly string[],
+	opts: { inAiRigRepo: boolean; hasCodeGraph: boolean },
+): string[] {
+	return selectedTools.filter((name) => {
+		if (!opts.hasCodeGraph && name.startsWith("codegraph_")) return false;
+		if (!opts.inAiRigRepo && AIRIG_INTEL_TOOL_NAMES.has(name)) return false;
+		return true;
+	});
 }
 
 function runAiRigCliTool(repoRoot: string, args: string[]): string {

@@ -31,7 +31,12 @@ import {
 import { ToolLoopGuard, applyAntiLoopSamplingBoost } from "../src/loop_guard.ts";
 import { processLargeObservation, shouldInspectToolForOffload } from "../src/offload.ts";
 import { readWorkingState, registerWorkingStateTool } from "../src/state_ledger.ts";
-import { registerAiRigIntelTools } from "../src/rig_intel_tools.ts";
+import {
+	filterIrrelevantTools,
+	findAiRigRepoRoot,
+	hasLocalCodeGraphIndex,
+	registerAiRigIntelTools,
+} from "../src/rig_intel_tools.ts";
 import { registerAiRigSubagentTool, type SubagentDetails } from "../src/subagent.ts";
 import {
 	completeOneShotSummary,
@@ -157,14 +162,26 @@ export default function (pi: ExtensionAPI) {
 		});
 	}
 
-	// 1. Reset per-run loop guard and attach static, prefix-invariant skill & ASD-STE100 guidelines
-	pi.on("before_agent_start", (event) => {
+	// 1. Reset per-run loop guard, prune dead repo-irrelevant tools statically at Turn 0,
+	//    and attach static, prefix-invariant skill & ASD-STE100 guidelines
+	pi.on("before_agent_start", (event, ctx) => {
 		loopGuard.onNewAgentRun();
-		const guidelines = event.systemPromptOptions?.promptGuidelines;
-		if (Array.isArray(guidelines)) {
-			for (const line of STATIC_PROMPT_GUIDELINES) {
-				if (!guidelines.includes(line)) {
-					guidelines.push(line);
+		const opts = event.systemPromptOptions;
+		if (opts) {
+			if (Array.isArray(opts.selectedTools)) {
+				const filtered = filterIrrelevantTools(opts.selectedTools, {
+					inAiRigRepo: findAiRigRepoRoot(ctx.cwd) !== null,
+					hasCodeGraph: hasLocalCodeGraphIndex(ctx.cwd),
+				});
+				if (filtered.length !== opts.selectedTools.length) {
+					opts.selectedTools.splice(0, opts.selectedTools.length, ...filtered);
+				}
+			}
+			if (Array.isArray(opts.promptGuidelines)) {
+				for (const line of STATIC_PROMPT_GUIDELINES) {
+					if (!opts.promptGuidelines.includes(line)) {
+						opts.promptGuidelines.push(line);
+					}
 				}
 			}
 		}

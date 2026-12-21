@@ -659,6 +659,42 @@ fn test_online_thinking_and_content_loop_detectors() {
         detect_content_loop_with_exempt(&parallel_tools, &[DSML_TOK]),
         None
     );
+
+    // 8. Quoted `</think>` / "</think>" inside reasoning must NOT prematurely close `<think>`,
+    //    while inline code immediately before a real `</think>` (`server.rs`</think>\n) MUST close.
+    let quoted_raw = "Inspect `</think>` and \"</think>\" in `server.rs`</think>\nFinal answer.";
+    for chunk_size in [1usize, 3, 7, quoted_raw.len()] {
+        let mut dp = Dsv41StreamParser::new(true, &[], 1);
+        let mut r = String::new();
+        let mut c = String::new();
+        for ch in quoted_raw.as_bytes().chunks(chunk_size) {
+            for d in dp.push(std::str::from_utf8(ch).unwrap()) {
+                match d {
+                    ParsedDelta::Reasoning(s) => r.push_str(&s),
+                    ParsedDelta::Content(s) => c.push_str(&s),
+                    ParsedDelta::ToolCall(_) => {}
+                }
+            }
+        }
+        for d in dp.finish() {
+            match d {
+                ParsedDelta::Reasoning(s) => r.push_str(&s),
+                ParsedDelta::Content(s) => c.push_str(&s),
+                ParsedDelta::ToolCall(_) => {}
+            }
+        }
+        assert_eq!(
+            r, "Inspect `</think>` and \"</think>\" in `server.rs`",
+            "dsv41 chunk_size={chunk_size}"
+        );
+        assert_eq!(c, "Final answer.", "dsv41 chunk_size={chunk_size}");
+    }
+    let qp = QwenStreamParser::parse_full(quoted_raw, true, &[], 1);
+    assert_eq!(qp.reasoning, "Inspect `</think>` and \"</think>\" in `server.rs`");
+    assert_eq!(qp.content, "Final answer.");
+    let gp = GlmStreamParser::parse_full(quoted_raw, true, &[], 1);
+    assert_eq!(gp.reasoning, "Inspect `</think>` and \"</think>\" in `server.rs`");
+    assert_eq!(gp.content, "Final answer.");
 }
 
 #[test]

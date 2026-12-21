@@ -50,7 +50,7 @@ Local HTTP/SSE chat completions endpoint supporting text and multimodal inputs (
 | `max_tokens` | `integer` | role-based | Max completion tokens (`0` = prefill-only leader priming) |
 | `temperature`, `top_k`, `top_p`, `min_p` | `number` | model defaults | Sampling parameters (`temperature = 0.0` = greedy) |
 | `presence_penalty`, `frequency_penalty`, `repetition_penalty` | `number` | `0.0 / 0.0 / 1.0` | On-GPU token penalties (`256`-token rolling window, per-token count capped at `6`, special/control tokens exempt) |
-| `reasoning_effort` / `thinking_budget_tokens` | `string` / `integer` | model default | Effort-aware `<think>` ceiling (`deepseek41`: `minimal: 128`, `low: 256`, `medium: 640`, `high: 1536` [env `AIRIG_DSV41_HIGH_THINK_CAP`, `0` = uncapped], `max`/`xhigh`: `3072`; `0` disables thinking) |
+| `reasoning_effort` / `thinking_budget_tokens` | `string` / `integer` | model default | Effort-aware `<think>` ceiling (`deepseek41`: `minimal: 128`, `low: 384`, `medium: 640`, `high: 1536` [env `AIRIG_DSV41_HIGH_THINK_CAP`, `0` = uncapped], `max`/`xhigh`: `3072`; `0` disables thinking) |
 | `stream` | `boolean` | `false` | Live incremental UTF-8 SSE (`chat.completion.chunk` + `data: [DONE]`) |
 | `session_id` / `prompt_cache_key` | `string` | auto (`req-N`) | Stateful KV/recurrent session affinity |
 | `parent_session_id`, `reset_session`, `ephemeral` | mixed | — | Sub-ms CoW fork, reset, or auto-release on completion |

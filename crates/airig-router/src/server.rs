@@ -19,7 +19,7 @@ use crate::qwen_chat::{
     detect_content_loop_with_exempt, detect_thinking_loop, extract_qwen_options_for_model,
     format_qwen4_fork_delta, format_qwen4_prompt, format_qwen4_tail_messages,
     format_qwen38_prompt, format_qwen38_tail_messages, is_rich_openai_request,
-    render_message_text, tool_call_to_openai_json,
+    is_think_quote_byte, render_message_text, tool_call_to_openai_json,
 };
 use crate::tls::{RouterStream, TlsRuntimeInfo, prepare_tls};
 use crate::tools::{CustomToolDef, ToolRegistry};
@@ -613,7 +613,7 @@ fn resolve_dsv41_thinking_budget(
     let eff_norm = raw_effort.map(|s| s.trim().to_ascii_lowercase());
     let dsv_cap = match eff_norm.as_deref() {
         Some("minimal") => Some(128usize),
-        Some("low") => Some(256usize),
+        Some("low") => Some(384usize),
         Some("medium") => Some(640usize),
         Some("max") | Some("xhigh") => Some(3072usize),
         _ => high_cap,
@@ -702,6 +702,8 @@ struct ActiveDecodeSlot {
     is_stream: bool,
     keep_special_tokens: bool,
     closed_think: bool,
+    last_think_byte: Option<u8>,
+    pending_think_close: Option<(usize, u8)>,
     post_think_start: usize,
     thinking_budget: usize,
     spec_k_override: Option<usize>,
@@ -2314,12 +2316,19 @@ fn admit_chat_batch(
         };
 
         let _ = prep.trace_tag;
+        let init_last_think_byte = if !init_closed_think {
+            eng.tokenizer().decode_token_bytes(first_tok).last().copied()
+        } else {
+            None
+        };
         let mut slot = ActiveDecodeSlot {
             session_id: prep.session_id,
             ephemeral: prep.ephemeral,
             is_stream: prep.is_stream,
             keep_special_tokens: prep.keep_special_tokens,
             closed_think: init_closed_think,
+            last_think_byte: init_last_think_byte,
+            pending_think_close: None,
             post_think_start: init_post_think_start,
             thinking_budget: prep.thinking_budget,
             spec_k_override: prep.spec_k_override,
@@ -3083,13 +3092,42 @@ fn engine_worker_loop(
                         }
                         slot.generated.push(tok);
                         slot.penalty_tracker.push(tok);
-                        if !slot.closed_think && end_think_tok == Some(tok) {
-                            slot.closed_think = true;
-                            slot.post_think_start = slot.generated.len();
+                        if !slot.closed_think {
+                            let tok_bytes = eng.tokenizer().decode_token_bytes(tok);
+                            if let Some((close_pos, q)) = slot.pending_think_close.take() {
+                                if tok_bytes.first() == Some(&q) {
+                                    // Quoted `</think>`, "</think>", or '</think>': stay in <think>.
+                                    if let Some(&last_b) = tok_bytes.last() {
+                                        slot.last_think_byte = Some(last_b);
+                                    }
+                                } else {
+                                    slot.closed_think = true;
+                                    slot.post_think_start = close_pos;
+                                }
+                            }
+                            if !slot.closed_think {
+                                if end_think_tok == Some(tok) {
+                                    if let Some(q) = slot
+                                        .last_think_byte
+                                        .filter(|&b| is_think_quote_byte(b))
+                                    {
+                                        slot.pending_think_close = Some((slot.generated.len(), q));
+                                    } else {
+                                        slot.closed_think = true;
+                                        slot.post_think_start = slot.generated.len();
+                                    }
+                                } else if let Some(&last_b) = tok_bytes.last() {
+                                    slot.last_think_byte = Some(last_b);
+                                }
+                            }
                         }
                     }
                     slot.anchor_tok = out.next_anchor_tok;
                     let mut done = out.finished || slot.generated.len() >= slot.sampling.max_tokens;
+                    if done && !slot.closed_think && let Some((close_pos, _)) = slot.pending_think_close.take() {
+                        slot.closed_think = true;
+                        slot.post_think_start = close_pos;
+                    }
                     let mut stopped_by_eos =
                         out.finished && eng.tokenizer().is_eos(out.next_anchor_tok);
 
@@ -3134,6 +3172,7 @@ fn engine_worker_loop(
                             Some(&slot.cancel),
                         ) {
                             slot.generated.extend_from_slice(&close_think_ids);
+                            slot.pending_think_close = None;
                             slot.closed_think = true;
                             slot.post_think_start = slot.generated.len();
                             slot.anchor_tok = after_think_tok;
@@ -6283,7 +6322,7 @@ mod tests {
     #[test]
     fn dsv41_thinking_budget_caps_all_effort_tiers() {
         assert_eq!(resolve_dsv41_thinking_budget(Some(2048), Some("minimal"), true, None), 128);
-        assert_eq!(resolve_dsv41_thinking_budget(Some(2048), Some("low"), true, None), 256);
+        assert_eq!(resolve_dsv41_thinking_budget(Some(2048), Some("low"), true, None), 384);
         assert_eq!(resolve_dsv41_thinking_budget(Some(4096), Some("medium"), true, None), 640);
         assert_eq!(resolve_dsv41_thinking_budget(Some(8192), Some("high"), true, None), 1536);
         assert_eq!(resolve_dsv41_thinking_budget(None, Some("high"), true, None), 1536);

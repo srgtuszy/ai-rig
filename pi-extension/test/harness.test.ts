@@ -31,6 +31,7 @@ import {
 	processLargeObservation,
 	shouldInspectToolForOffload,
 } from "../src/offload.ts";
+import { filterIrrelevantTools, hasLocalCodeGraphIndex } from "../src/rig_intel_tools.ts";
 import { MAX_WORKING_STATE_BYTES, readWorkingState, writeWorkingState } from "../src/state_ledger.ts";
 import {
 	buildSubagentTaskPrompt,
@@ -414,6 +415,42 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 			}
 		}
 		assert.equal(warnedAt, 18);
+
+		// Static Turn-0 tool pruning removes dead codegraph_* tools and out-of-repo AI-Rig intel tools
+		const allTools = [
+			"read",
+			"bash",
+			"edit",
+			"write",
+			"codegraph_search",
+			"codegraph_explore",
+			"inspect_hsaco",
+			"code_intel",
+			"subagent",
+		];
+		assert.deepEqual(
+			filterIrrelevantTools(allTools, { inAiRigRepo: true, hasCodeGraph: false }),
+			["read", "bash", "edit", "write", "inspect_hsaco", "code_intel", "subagent"],
+		);
+		assert.deepEqual(
+			filterIrrelevantTools(allTools, { inAiRigRepo: false, hasCodeGraph: false }),
+			["read", "bash", "edit", "write", "subagent"],
+		);
+		assert.deepEqual(
+			filterIrrelevantTools(allTools, { inAiRigRepo: false, hasCodeGraph: true }),
+			["read", "bash", "edit", "write", "codegraph_search", "codegraph_explore", "subagent"],
+		);
+
+		const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "pi-airig-cg-"));
+		try {
+			fs.mkdirSync(path.join(tmpRepo, ".git"));
+			assert.equal(hasLocalCodeGraphIndex(tmpRepo), false);
+			fs.mkdirSync(path.join(tmpRepo, ".codegraph"));
+			fs.writeFileSync(path.join(tmpRepo, ".codegraph", "codegraph.db"), "");
+			assert.equal(hasLocalCodeGraphIndex(tmpRepo), true);
+		} finally {
+			fs.rmSync(tmpRepo, { recursive: true, force: true });
+		}
 	});
 
 	it("broadens offload coverage, summary header, and per-tool thresholds", async () => {

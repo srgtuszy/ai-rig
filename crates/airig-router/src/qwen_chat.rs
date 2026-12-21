@@ -966,6 +966,7 @@ pub struct QwenStreamParser {
     id_seed: u64,
     tool_call_count: usize,
     buf: String,
+    last_think_byte: Option<u8>,
     emitted_content_any: bool,
 }
 
@@ -992,6 +993,32 @@ fn strip_single_bookend_newlines(s: &str) -> &str {
     s.strip_suffix('\n').unwrap_or(s)
 }
 
+#[inline]
+pub(crate) fn is_think_quote_byte(b: u8) -> bool {
+    matches!(b, b'`' | b'"' | b'\'')
+}
+
+/// Finds the first `</think>` not immediately wrapped in matching quotes
+/// (`` `</think>` ``, `"</think>"`, or `'</think>'`).
+pub(crate) fn find_unquoted_end_think(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    const TAG: &str = "</think>";
+    let mut off = 0usize;
+    while let Some(rel) = s[off..].find(TAG) {
+        let idx = off + rel;
+        let after = idx + TAG.len();
+        let quoted = idx > 0
+            && after < bytes.len()
+            && is_think_quote_byte(bytes[idx - 1])
+            && bytes[after] == bytes[idx - 1];
+        if !quoted {
+            return Some(idx);
+        }
+        off = after + 1;
+    }
+    None
+}
+
 impl QwenStreamParser {
     pub fn new(prompt_opens_think: bool, tools: &[Value], id_seed: u64) -> Self {
         Self {
@@ -1005,6 +1032,7 @@ impl QwenStreamParser {
             id_seed,
             tool_call_count: 0,
             buf: String::new(),
+            last_think_byte: None,
             emitted_content_any: false,
         }
     }
@@ -1019,13 +1047,13 @@ impl QwenStreamParser {
         }
         self.buf.push_str(chunk);
         let mut out = Vec::new();
-        self.drain_ready(&mut out);
+        self.drain_ready(false, &mut out);
         out
     }
 
     pub fn finish(&mut self) -> Vec<ParsedDelta> {
         let mut out = Vec::new();
-        self.drain_ready(&mut out);
+        self.drain_ready(true, &mut out);
         if self.buf.is_empty() {
             return out;
         }
@@ -1077,11 +1105,28 @@ impl QwenStreamParser {
         res
     }
 
-    fn drain_ready(&mut self, out: &mut Vec<ParsedDelta>) {
+    fn drain_ready(&mut self, eof: bool, out: &mut Vec<ParsedDelta>) {
         loop {
             match self.state {
                 ParserState::InThink => {
                     if let Some(pos) = self.buf.find("</think>") {
+                        let after = pos + "</think>".len();
+                        let prev_b = if pos > 0 {
+                            Some(self.buf.as_bytes()[pos - 1])
+                        } else {
+                            self.last_think_byte
+                        };
+                        if let Some(q) = prev_b.filter(|&b| is_think_quote_byte(b)) {
+                            if after == self.buf.len() && !eof {
+                                break;
+                            }
+                            if after < self.buf.len() && self.buf.as_bytes()[after] == q {
+                                let r: String = self.buf.drain(..after + 1).collect();
+                                self.last_think_byte = Some(q);
+                                out.push(ParsedDelta::Reasoning(r));
+                                continue;
+                            }
+                        }
                         let mut reasoning_part = &self.buf[..pos];
                         if let Some(stripped) = reasoning_part.strip_suffix('\n') {
                             reasoning_part = stripped;
@@ -1089,15 +1134,22 @@ impl QwenStreamParser {
                         if !reasoning_part.is_empty() {
                             out.push(ParsedDelta::Reasoning(reasoning_part.to_owned()));
                         }
-                        self.buf.drain(..pos + "</think>".len());
+                        self.buf.drain(..after);
                         self.state = ParserState::AfterThinkSkipNl(2);
                         continue;
                     }
-                    let keep = holdback_prefix_len(&self.buf, &["\n</think>", "</think>"]);
+                    let keep = if eof {
+                        0
+                    } else {
+                        holdback_prefix_len(&self.buf, &["\n</think>", "</think>"])
+                    };
                     let emit_len = self.buf.len() - keep;
                     if emit_len > 0 && self.buf.is_char_boundary(emit_len) {
                         let s: String = self.buf.drain(..emit_len).collect();
                         if !s.is_empty() {
+                            if let Some(&b) = s.as_bytes().last() {
+                                self.last_think_byte = Some(b);
+                            }
                             out.push(ParsedDelta::Reasoning(s));
                         }
                     }

@@ -1,6 +1,7 @@
 use crate::qwen_chat::{
-    ParsedDelta, ParsedFullOutput, ParsedToolCall, ToolSchemaIndex,
-    parse_ordered_json_object_str, render_message_text, serialize_ordered_json_object,
+    ParsedDelta, ParsedFullOutput, ParsedToolCall, ToolSchemaIndex, find_unquoted_end_think,
+    is_think_quote_byte, parse_ordered_json_object_str, render_message_text,
+    serialize_ordered_json_object,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -478,7 +479,7 @@ fn normalize_messages(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_owned());
             if reasoning.is_none()
-                && let Some(end_idx) = content.find("</think>")
+                && let Some(end_idx) = find_unquoted_end_think(&content)
             {
                 let before = &content[..end_idx];
                 let r = before.rsplit("<think>").next().unwrap_or(before).to_owned();
@@ -1061,6 +1062,7 @@ fn parse_xml_attr(attrs: &str, key: &str) -> Option<String> {
 pub struct Dsv41StreamParser {
     state: Dsv41ParserState,
     buf: String,
+    last_think_byte: Option<u8>,
     pending_ws: String,
     saw_content: bool,
     schema: ToolSchemaIndex,
@@ -1104,6 +1106,7 @@ impl Dsv41StreamParser {
                 Dsv41ParserState::InContent
             },
             buf: String::new(),
+            last_think_byte: None,
             pending_ws: String::new(),
             saw_content: false,
             schema: ToolSchemaIndex::from_tools(tools),
@@ -1193,11 +1196,29 @@ impl Dsv41StreamParser {
             match self.state {
                 Dsv41ParserState::InThink => {
                     if let Some(idx) = self.buf.find("</think>") {
+                        let after = idx + "</think>".len();
+                        let prev_b = if idx > 0 {
+                            Some(self.buf.as_bytes()[idx - 1])
+                        } else {
+                            self.last_think_byte
+                        };
+                        if let Some(q) = prev_b.filter(|&b| is_think_quote_byte(b)) {
+                            if after == self.buf.len() && !eof {
+                                break;
+                            }
+                            if after < self.buf.len() && self.buf.as_bytes()[after] == q {
+                                let r = self.buf[..after + 1].to_owned();
+                                self.buf.drain(..after + 1);
+                                self.last_think_byte = Some(q);
+                                out.push(ParsedDelta::Reasoning(r));
+                                continue;
+                            }
+                        }
                         if idx > 0 {
                             let r = self.buf[..idx].to_owned();
                             out.push(ParsedDelta::Reasoning(r));
                         }
-                        self.buf.drain(..idx + "</think>".len());
+                        self.buf.drain(..after);
                         self.state = Dsv41ParserState::InContent;
                         continue;
                     }
@@ -1210,6 +1231,9 @@ impl Dsv41StreamParser {
                     if safe_len > 0 && self.buf.is_char_boundary(safe_len) {
                         let r = self.buf[..safe_len].to_owned();
                         self.buf.drain(..safe_len);
+                        if let Some(&b) = r.as_bytes().last() {
+                            self.last_think_byte = Some(b);
+                        }
                         out.push(ParsedDelta::Reasoning(r));
                     }
                     break;
