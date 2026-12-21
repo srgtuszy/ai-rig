@@ -28,7 +28,7 @@ import {
 	resolveAutoCompactThreshold,
 	resolveLiveContextTrashPolicy,
 } from "../src/context_trash.ts";
-import { ToolLoopGuard } from "../src/loop_guard.ts";
+import { ToolLoopGuard, applyAntiLoopSamplingBoost } from "../src/loop_guard.ts";
 import { processLargeObservation, shouldInspectToolForOffload } from "../src/offload.ts";
 import { readWorkingState, registerWorkingStateTool } from "../src/state_ledger.ts";
 import { registerAiRigIntelTools } from "../src/rig_intel_tools.ts";
@@ -46,6 +46,12 @@ import {
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BUILTIN_AGENTS_DIR = path.join(PACKAGE_ROOT, "agents");
 const SWARM_TOOL_NAMES = new Set(["subagent", "delegate_research", "delegate_recon", "run_isolated"]);
+
+const STATIC_PROMPT_GUIDELINES: readonly string[] = [
+	"Check <available_skills> before starting work. If a skill matches the repository, tools, or user request, read its SKILL.md on your first turn and follow it.",
+	"Write all user-facing prose in ASD-STE100 Simplified Technical English: use active voice, simple tense, short sentences (<=20-25 words), one meaning per word, explicit subjects and verbs, and lists for 3+ items.",
+	"Keep <think> terse and focused. Stop probing once a blocker is clear, and either edit code directly or report verified findings concisely.",
+];
 
 const HANDOFF_SYSTEM_PROMPT = [
 	"You are a precision context-transfer assistant for an autonomous software engineering agent.",
@@ -146,9 +152,17 @@ export default function (pi: ExtensionAPI) {
 		});
 	}
 
-	// 1. Reset per-run loop guard on each new user turn
-	pi.on("before_agent_start", () => {
+	// 1. Reset per-run loop guard and attach static, prefix-invariant skill & ASD-STE100 guidelines
+	pi.on("before_agent_start", (event) => {
 		loopGuard.onNewAgentRun();
+		const guidelines = event.systemPromptOptions?.promptGuidelines;
+		if (Array.isArray(guidelines)) {
+			for (const line of STATIC_PROMPT_GUIDELINES) {
+				if (!guidelines.includes(line)) {
+					guidelines.push(line);
+				}
+			}
+		}
 		return undefined;
 	});
 
@@ -401,23 +415,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (boost > 0) {
-				p.temperature = Math.max(
-					typeof p.temperature === "number" ? p.temperature : 0.6,
-					boost >= 2 ? 0.85 : 0.75,
-				);
-				p.min_p = Math.max(typeof p.min_p === "number" ? p.min_p : 0.05, 0.06);
-				p.presence_penalty = Math.max(
-					typeof p.presence_penalty === "number" ? p.presence_penalty : 0.6,
-					boost >= 2 ? 1.1 : 0.9,
-				);
-				p.frequency_penalty = Math.max(
-					typeof p.frequency_penalty === "number" ? p.frequency_penalty : 0.0,
-					0.45,
-				);
-				p.repetition_penalty = Math.max(
-					typeof p.repetition_penalty === "number" ? p.repetition_penalty : 1.05,
-					1.08,
-				);
+				applyAntiLoopSamplingBoost(p, boost);
 			}
 		}
 

@@ -39,6 +39,29 @@ const MUTATING_RESET_TOOLS = new Set(["edit", "write"]);
 const SWARM_RESET_TOOLS = new Set(["subagent", "delegate_research", "delegate_recon", "run_isolated"]);
 const SHAPE_WINDOW_SIZE = 12;
 const OUTPUT_RING_SIZE = 6;
+const PROBE_STREAK_WARN_THRESHOLD = 18;
+export const DEFAULT_MAX_BURST_TURNS = 30;
+export const DEFAULT_CHECKPOINT_TURNS = 20;
+
+/**
+ * Applies bounded anti-loop sampling nudges when ToolLoopGuard detects active repetition.
+ * Keeps `frequency_penalty` strictly <= 0.08 so common English words and punctuation are
+ * never starved over the rolling penalty window.
+ */
+export function applyAntiLoopSamplingBoost(payload: Record<string, unknown>, boost: number): void {
+	if (boost <= 0) return;
+	const curTemp = typeof payload.temperature === "number" ? payload.temperature : 0.4;
+	const curMinP = typeof payload.min_p === "number" ? payload.min_p : 0.05;
+	const curPres = typeof payload.presence_penalty === "number" ? payload.presence_penalty : 0.2;
+	const curFreq = typeof payload.frequency_penalty === "number" ? payload.frequency_penalty : 0.0;
+	const curRep = typeof payload.repetition_penalty === "number" ? payload.repetition_penalty : 1.0;
+
+	payload.temperature = Math.max(curTemp, boost >= 2 ? 0.65 : 0.55);
+	payload.min_p = Math.max(curMinP, boost >= 2 ? 0.06 : 0.05);
+	payload.presence_penalty = Math.max(curPres, boost >= 2 ? 0.55 : 0.4);
+	payload.frequency_penalty = Math.max(curFreq, boost >= 2 ? 0.08 : 0.04);
+	payload.repetition_penalty = Math.max(curRep, boost >= 2 ? 1.05 : 1.03);
+}
 
 function parseEnvPositiveInt(name: string, fallback: number): number {
 	const raw = process.env[name];
@@ -92,12 +115,36 @@ export function normalizeBashCoreCommand(command: string): string {
 }
 
 /**
- * Collapses volatile literals (timestamps, UUIDs, /tmp paths, hex offsets, numeric args)
+ * Collapses inline heredoc bodies targeting ephemeral `/tmp` or `/var/tmp` scripts so iterative
+ * throwaway-script rewrites and one-line inline patches share one structural shape key while
+ * leaving heredocs that operate on real workspace files distinct.
+ */
+function collapseTmpHeredocs(command: string): string {
+	return command.replace(
+		/<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1([^\r\n]*)\r?\n([\s\S]*?)(?:\r?\n[ \t]*\2(?=\r?\n|$)|$)/g,
+		(full, _q, _delim, rest, body, offset, src) => {
+			const lineStart = src.lastIndexOf("\n", offset) + 1;
+			const headerLine = src.slice(lineStart, offset) + rest;
+			if (
+				headerLine.includes("/tmp/") ||
+				headerLine.includes("/var/tmp/") ||
+				body.includes("/tmp/") ||
+				body.includes("/var/tmp/")
+			) {
+				return `<<TMP_HEREDOC${rest}`;
+			}
+			return full;
+		},
+	);
+}
+
+/**
+ * Collapses volatile literals (timestamps, UUIDs, /tmp paths & heredocs, hex offsets, numeric args)
  * from bash/powershell commands so parameterized retries share a common shape key.
  * Intentionally NOT applied to structured `read` offsets/limits so sequential paging never false-positives.
  */
 export function normalizeBashShapeCommand(command: string): string {
-	let s = normalizeBashCoreCommand(command);
+	let s = normalizeBashCoreCommand(collapseTmpHeredocs(command));
 	let prev = "";
 	while (s !== prev) {
 		prev = s;
@@ -119,14 +166,17 @@ export function normalizeBashShapeCommand(command: string): string {
 		.trim();
 }
 
-/** Normalizes timestamps, PIDs, volatile hex pointers, durations, and whitespace before hashing outputs. */
+/** Normalizes timestamps, PIDs, URL query tokens, volatile hex/frame IDs, durations, and whitespace before hashing outputs. */
 export function normalizeToolOutputForHash(rawText: string): string {
 	return rawText
 		.replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?Z?\b/g, "<TS>")
 		.replace(/\b\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\b/g, "<TS>")
 		.replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<UUID>")
+		.replace(/([?&][A-Za-z0-9_.-]+=)[^&\s"'<>]+/g, "$1<VAL>")
+		.replace(/\bframe=[0-9a-fA-F]{4,}\b/g, "frame=<HEX>")
 		.replace(/\bpid(\s*[:=]\s*|\s+)\d+\b/gi, "pid$1<PID>")
 		.replace(/\b0x[0-9a-fA-F]{4,}\b/g, "<HEX>")
+		.replace(/\b[0-9a-fA-F]{12,}\b/g, "<HEX>")
 		.replace(/\b\d+(?:\.\d+)?\s*(?:ms|us|ns)\b/g, "<DUR>")
 		.replace(/\s+/g, " ")
 		.trim();
@@ -178,6 +228,7 @@ export class ToolLoopGuard {
 	private circuitBreaksTotal = 0;
 	private burstTurns = 0;
 	private mainProbeStreak = 0;
+	private probeStagnationWarned = false;
 
 	reset(): void {
 		this.onNewAgentRun();
@@ -202,6 +253,7 @@ export class ToolLoopGuard {
 		this.boostLevel = 0;
 		this.burstTurns = 0;
 		this.mainProbeStreak = 0;
+		this.probeStagnationWarned = false;
 	}
 
 	getBoostLevel(): number {
@@ -218,8 +270,10 @@ export class ToolLoopGuard {
 
 	recordTurnEnd(checkpointOverride?: number, maxBurstOverride?: number): TurnBurstStatus {
 		this.burstTurns++;
-		const checkpointTurns = checkpointOverride ?? parseEnvPositiveInt("PI_AIRIG_CHECKPOINT_TURNS", 25);
-		const maxBurstTurns = maxBurstOverride ?? parseEnvPositiveInt("PI_AIRIG_MAX_BURST_TURNS", 60);
+		const checkpointTurns =
+			checkpointOverride ?? parseEnvPositiveInt("PI_AIRIG_CHECKPOINT_TURNS", DEFAULT_CHECKPOINT_TURNS);
+		const maxBurstTurns =
+			maxBurstOverride ?? parseEnvPositiveInt("PI_AIRIG_MAX_BURST_TURNS", DEFAULT_MAX_BURST_TURNS);
 		const shouldHalt = this.burstTurns >= maxBurstTurns;
 		const shouldCheckpoint = !shouldHalt && this.burstTurns > 0 && this.burstTurns % checkpointTurns === 0;
 		return {
@@ -236,10 +290,13 @@ export class ToolLoopGuard {
 		return null;
 	}
 
-	/** Arms deterministic termination if the model tries another tool call after hitting maxBurstTurns. */
+	/**
+	 * Arms deterministic termination if the model tries another tool call after hitting maxBurstTurns.
+	 * Resets sampling boost to 0 so the final summary turn uses clean, coherent default sampling.
+	 */
 	armBurstHalt(): void {
 		this.forceTerminateNextProbe = true;
-		this.boostLevel = 2;
+		this.boostLevel = 0;
 	}
 
 	/** Clears duplicate tracking for reads that were trashed from context so re-reading stays permitted. */
@@ -268,6 +325,7 @@ export class ToolLoopGuard {
 		this.identicalOutputStreak = 0;
 		this.alternatingStreak = 0;
 		this.forceTerminateNextProbe = false;
+		this.probeStagnationWarned = false;
 	}
 
 	getStats(): {
@@ -313,6 +371,7 @@ export class ToolLoopGuard {
 		this.forceTerminateNextProbe = false;
 		this.boostLevel = Math.max(0, this.boostLevel - 1);
 		this.mainProbeStreak = 0;
+		this.probeStagnationWarned = false;
 
 		if (editsForFile >= 3) {
 			// Prevent tight edit-test-edit thrashing on the same file from wiping loop memory completely.
@@ -544,6 +603,17 @@ export class ToolLoopGuard {
 				appendWarning:
 					`\n\n[AI-RIG SHAPE WARNING] ${pending.shapeHits} same-shape ${params.toolName} probes in the last ${SHAPE_WINDOW_SIZE} calls. ` +
 					"Avoid repetitive manual variations (6th will be blocked) — consolidate into a single bounded command/script or act on what you already have.",
+			};
+		}
+
+		// One-shot stagnation notice after many read/probe calls with zero workspace edits.
+		if (this.mainProbeStreak >= PROBE_STREAK_WARN_THRESHOLD && !this.probeStagnationWarned) {
+			this.probeStagnationWarned = true;
+			return {
+				identicalResultStreak: this.identicalOutputStreak,
+				appendWarning:
+					`\n\n[AI-RIG PROBE STREAK WARNING] ${this.mainProbeStreak} consecutive probe calls with zero workspace edits. ` +
+					"Stop iterative probing; synthesize confirmed findings and either apply a concrete edit or report the exact blocker concisely.",
 			};
 		}
 

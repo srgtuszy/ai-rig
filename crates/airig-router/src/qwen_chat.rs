@@ -1484,8 +1484,12 @@ pub fn detect_thinking_loop(think_tokens: &[u32]) -> bool {
 }
 
 /// Online post-`</think>` visible content loop detector:
-/// Returns `Some(duplicate_tail_tokens)` on 4x consecutive block repeat (`L in 6..20`) or
-/// 3x consecutive block repeat (`L in 20..=160`) with `>= 4` distinct token IDs.
+/// Returns `Some(duplicate_tail_tokens)` on:
+/// - 4x consecutive block repeat (`L in 6..20`, `>= 4` distinct tokens),
+/// - 3x consecutive block repeat (`L in 20..=160`, `>= 4` distinct tokens), or
+/// - 4x non-overlapping occurrence of a 20-token trailing shingle (`>= 8` distinct tokens) within
+///   the last 2,048 post-think tokens (catches section-level rambling/re-summarization loops without
+///   false-positiving on short repeated code lines or Markdown table dividers).
 pub fn detect_content_loop(post_think_tokens: &[u32]) -> Option<usize> {
     let n = post_think_tokens.len();
     if n < 24 {
@@ -1510,6 +1514,27 @@ pub fn detect_content_loop(post_think_tokens: &[u32]) -> Option<usize> {
             && has_min_distinct_tokens(tail, 4)
         {
             return Some(2 * l);
+        }
+    }
+    if n >= 100 {
+        const SHINGLE: usize = 20;
+        let shingle = &post_think_tokens[n - SHINGLE..n];
+        if has_min_distinct_tokens(shingle, 8) {
+            let scan_start = n.saturating_sub(2048);
+            let end_limit = n - 2 * SHINGLE;
+            let mut hits = 0usize;
+            let mut pos = scan_start;
+            while pos <= end_limit {
+                if &post_think_tokens[pos..pos + SHINGLE] == shingle {
+                    hits += 1;
+                    if hits >= 3 {
+                        return Some(SHINGLE);
+                    }
+                    pos += SHINGLE;
+                } else {
+                    pos += 1;
+                }
+            }
         }
     }
     None

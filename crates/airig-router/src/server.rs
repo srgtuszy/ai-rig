@@ -509,9 +509,10 @@ fn spawn_engine_worker(
     (tx, telemetry)
 }
 
-const PENALTY_WINDOW_TOKENS: usize = 1024;
-const PENALTY_ASSISTANT_HISTORY_TOKENS: usize = 768;
-const PENALTY_PROMPT_TAIL_TOKENS: usize = 128;
+const PENALTY_WINDOW_TOKENS: usize = 256;
+const PENALTY_ASSISTANT_HISTORY_TOKENS: usize = 192;
+const PENALTY_PROMPT_TAIL_TOKENS: usize = 64;
+const PENALTY_MAX_TOKEN_COUNT: u32 = 6;
 
 #[inline]
 fn fnv1a_tokens(tokens: &[u32]) -> u64 {
@@ -550,14 +551,93 @@ struct TranscriptTurnMeta {
     input_msg_digests: Vec<u64>,
 }
 
+fn collect_penalty_exempt_tokens(tok: &airig_gguf::BpeTokenizer) -> Vec<u32> {
+    let mut exempt = tok.special_token_ids();
+    exempt.extend_from_slice(&tok.eos_token_ids);
+    for literal in [
+        "</think>",
+        "<think>",
+        "<｜end▁of▁sentence｜>",
+        "<｜begin▁of▁sentence｜>",
+        "｜DSML｜",
+        "<|im_end|>",
+        "<|im_start|>",
+    ] {
+        if let Some(id) = tok.token_id(literal) {
+            exempt.push(id);
+        }
+    }
+    exempt.sort_unstable();
+    exempt.dedup();
+    exempt
+}
+
+fn apply_repeat_streak_escalation(sampling: &mut SamplingParams, streak: u32) {
+    if streak == 0 {
+        return;
+    }
+    sampling.temperature = sampling
+        .temperature
+        .max(if streak >= 2 { 0.75 } else { 0.65 });
+    sampling.min_p = sampling.min_p.max(if streak >= 2 { 0.06 } else { 0.05 });
+    sampling.presence_penalty = sampling
+        .presence_penalty
+        .max(if streak >= 2 { 0.65 } else { 0.50 });
+    sampling.frequency_penalty = sampling
+        .frequency_penalty
+        .max(if streak >= 2 { 0.10 } else { 0.05 });
+    sampling.repetition_penalty = sampling
+        .repetition_penalty
+        .max(if streak >= 2 { 1.06 } else { 1.04 });
+}
+
+fn resolve_dsv41_thinking_budget(
+    raw_thinking_budget: Option<i64>,
+    raw_effort: Option<&str>,
+    prompt_opens_think: bool,
+    high_cap_env: Option<&str>,
+) -> usize {
+    let mut thinking_budget = match raw_thinking_budget {
+        Some(0) if prompt_opens_think => 1,
+        Some(n) if n > 0 => n as usize,
+        _ => 0,
+    };
+    if !prompt_opens_think {
+        return thinking_budget;
+    }
+    let high_cap = match high_cap_env.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => Some(1536usize),
+    };
+    let eff_norm = raw_effort.map(|s| s.trim().to_ascii_lowercase());
+    let dsv_cap = match eff_norm.as_deref() {
+        Some("minimal") => Some(128usize),
+        Some("low") => Some(256usize),
+        Some("medium") => Some(640usize),
+        Some("max") | Some("xhigh") => Some(3072usize),
+        _ => high_cap,
+    };
+    if let Some(cap) = dsv_cap {
+        thinking_budget = if thinking_budget == 0 {
+            cap
+        } else {
+            thinking_budget.min(cap)
+        };
+    }
+    thinking_budget
+}
+
 struct PenaltyTracker {
     active: bool,
+    exempt: Vec<u32>,
     ring: VecDeque<u32>,
+    raw_counts: Vec<(u32, u32)>,
     counts: Vec<(u32, u32)>,
 }
 
 impl PenaltyTracker {
-    fn new(params: &SamplingParams, seed_tokens: &[u32]) -> Self {
+    fn new(params: &SamplingParams, seed_tokens: &[u32], mut exempt: Vec<u32>) -> Self {
         let active = (params.repetition_penalty > 0.0
             && (params.repetition_penalty - 1.0).abs() > 1e-6)
             || params.presence_penalty.abs() > 1e-6
@@ -565,15 +645,22 @@ impl PenaltyTracker {
         if !active {
             return Self {
                 active: false,
+                exempt: Vec::new(),
                 ring: VecDeque::new(),
+                raw_counts: Vec::new(),
                 counts: Vec::new(),
             };
         }
+        exempt.sort_unstable();
+        exempt.dedup();
         let tail = &seed_tokens[seed_tokens.len().saturating_sub(PENALTY_WINDOW_TOKENS)..];
+        let cap = tail.len().min(PENALTY_WINDOW_TOKENS);
         let mut tracker = Self {
             active: true,
+            exempt,
             ring: VecDeque::with_capacity(PENALTY_WINDOW_TOKENS),
-            counts: Vec::with_capacity(tail.len().min(256)),
+            raw_counts: Vec::with_capacity(cap),
+            counts: Vec::with_capacity(cap),
         };
         for &tok in tail {
             tracker.push(tok);
@@ -583,23 +670,27 @@ impl PenaltyTracker {
 
     #[inline]
     fn push(&mut self, tok: u32) {
-        if !self.active {
+        if !self.active || self.exempt.binary_search(&tok).is_ok() {
             return;
         }
         if self.ring.len() >= PENALTY_WINDOW_TOKENS
             && let Some(old) = self.ring.pop_front()
-            && let Some(pos) = self.counts.iter().position(|x| x.0 == old)
+            && let Some(pos) = self.raw_counts.iter().position(|x| x.0 == old)
         {
-            if self.counts[pos].1 <= 1 {
+            if self.raw_counts[pos].1 <= 1 {
+                self.raw_counts.swap_remove(pos);
                 self.counts.swap_remove(pos);
             } else {
-                self.counts[pos].1 -= 1;
+                self.raw_counts[pos].1 -= 1;
+                self.counts[pos].1 = self.raw_counts[pos].1.min(PENALTY_MAX_TOKEN_COUNT);
             }
         }
         self.ring.push_back(tok);
-        if let Some(entry) = self.counts.iter_mut().find(|x| x.0 == tok) {
-            entry.1 = entry.1.saturating_add(1);
+        if let Some(pos) = self.raw_counts.iter().position(|x| x.0 == tok) {
+            self.raw_counts[pos].1 = self.raw_counts[pos].1.saturating_add(1);
+            self.counts[pos].1 = self.raw_counts[pos].1.min(PENALTY_MAX_TOKEN_COUNT);
         } else {
+            self.raw_counts.push((tok, 1));
             self.counts.push((tok, 1));
         }
     }
@@ -1922,28 +2013,12 @@ fn admit_chat_batch(
             .flatten();
 
         // Cross-turn fixed-point breaker: if prior assistant turns on this session repeated their
-        // `<think>` / `<tool_call>` token signature, automatically escalate sampling temperature
-        // and penalties to shatter induction-head lock-in.
+        // `<think>` / `<tool_call>` token signature, apply bounded sampling nudges to break
+        // induction-head lock-in without starving common words or punctuation.
         if c.grammar.is_none()
             && let Some(streak) = prev_tracked.map(|r| r.repeat_streak).filter(|&s| s > 0)
         {
-            c.sampling.temperature = c
-                .sampling
-                .temperature
-                .max(if streak >= 2 { 0.90 } else { 0.75 });
-            c.sampling.min_p = c.sampling.min_p.max(0.06);
-            c.sampling.presence_penalty = c
-                .sampling
-                .presence_penalty
-                .max(if streak >= 2 { 1.20 } else { 0.90 });
-            c.sampling.frequency_penalty = c
-                .sampling
-                .frequency_penalty
-                .max(if streak >= 2 { 0.65 } else { 0.40 });
-            c.sampling.repetition_penalty = c
-                .sampling
-                .repetition_penalty
-                .max(if streak >= 2 { 1.12 } else { 1.08 });
+            apply_repeat_streak_escalation(&mut c.sampling, streak);
         }
 
         let penalty_tracker = {
@@ -1966,7 +2041,11 @@ fn admit_chat_batch(
             seed.extend_from_slice(
                 &prompt_ids[prompt_ids.len().saturating_sub(PENALTY_PROMPT_TAIL_TOKENS)..],
             );
-            PenaltyTracker::new(&c.sampling, &seed)
+            PenaltyTracker::new(
+                &c.sampling,
+                &seed,
+                collect_penalty_exempt_tokens(eng.tokenizer()),
+            )
         };
         if penalty_tracker.active {
             c.sampling.penalty_tokens = penalty_tracker.counts.clone();
@@ -5433,34 +5512,28 @@ async fn handle_chat_completions(
         .or_else(|| req.pointer("/extra_body/thinking_budget_tokens"))
         .or_else(|| req.pointer("/extra_body/thinking_budget"))
         .and_then(|v| v.as_i64());
-    let mut thinking_budget = match raw_thinking_budget {
-        Some(0) if prompt_opens_think => 1,
-        Some(n) if n > 0 => n as usize,
-        _ => 0,
-    };
-    if is_deepseek41 && prompt_opens_think {
+    let thinking_budget = if is_deepseek41 {
         let raw_eff = req
             .get("reasoning_effort")
             .or_else(|| req.pointer("/reasoning/effort"))
             .or_else(|| req.pointer("/extra_body/reasoning_effort"))
             .or_else(|| req.pointer("/chat_template_kwargs/reasoning_effort"))
             .or_else(|| req.pointer("/extra_body/chat_template_kwargs/reasoning_effort"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase());
-        let dsv_cap = match raw_eff.as_deref() {
-            Some("minimal") => Some(128usize),
-            Some("low") => Some(256usize),
-            Some("medium") => Some(640usize),
-            _ => None,
-        };
-        if let Some(cap) = dsv_cap {
-            thinking_budget = if thinking_budget == 0 {
-                cap
-            } else {
-                thinking_budget.min(cap)
-            };
+            .and_then(|v| v.as_str());
+        let high_cap_env = std::env::var("AIRIG_DSV41_HIGH_THINK_CAP").ok();
+        resolve_dsv41_thinking_budget(
+            raw_thinking_budget,
+            raw_eff,
+            prompt_opens_think,
+            high_cap_env.as_deref(),
+        )
+    } else {
+        match raw_thinking_budget {
+            Some(0) if prompt_opens_think => 1,
+            Some(n) if n > 0 => n as usize,
+            _ => 0,
         }
-    }
+    };
 
     let spec_k_override = req
         .get("spec_k")
@@ -6123,4 +6196,84 @@ fn unix_ts() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn penalty_tracker_exempts_special_tokens_clamps_counts_and_rolls_window() {
+        let sp = SamplingParams {
+            presence_penalty: 0.3,
+            frequency_penalty: 0.05,
+            repetition_penalty: 1.02,
+            ..SamplingParams::default()
+        };
+        let exempt = vec![999, 1000];
+        let mut tracker = PenaltyTracker::new(&sp, &[999, 42, 42, 1000], exempt);
+        assert!(tracker.active);
+        assert!(!tracker.counts.iter().any(|&(id, _)| id == 999 || id == 1000));
+        assert_eq!(tracker.counts.iter().find(|&&(id, _)| id == 42).map(|x| x.1), Some(2));
+
+        // Push 20 occurrences of token 42: raw tracks 22, GPU count clamps at PENALTY_MAX_TOKEN_COUNT (6).
+        for _ in 0..20 {
+            tracker.push(42);
+        }
+        assert_eq!(
+            tracker.counts.iter().find(|&&(id, _)| id == 42).map(|x| x.1),
+            Some(PENALTY_MAX_TOKEN_COUNT)
+        );
+        // Exempt token pushes never enter counts.
+        tracker.push(999);
+        assert!(!tracker.counts.iter().any(|&(id, _)| id == 999));
+
+        // Evict all 22 copies of token 42 by pushing PENALTY_WINDOW_TOKENS distinct tokens.
+        for tok in 2000..(2000 + PENALTY_WINDOW_TOKENS as u32) {
+            tracker.push(tok);
+        }
+        assert!(!tracker.counts.iter().any(|&(id, _)| id == 42));
+        assert_eq!(tracker.ring.len(), PENALTY_WINDOW_TOKENS);
+    }
+
+    #[test]
+    fn repeat_streak_escalation_stays_bounded() {
+        let mut sp1 = SamplingParams {
+            temperature: 0.4,
+            min_p: 0.05,
+            presence_penalty: 0.2,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            ..SamplingParams::default()
+        };
+        apply_repeat_streak_escalation(&mut sp1, 1);
+        assert!((sp1.temperature - 0.65).abs() < 1e-6);
+        assert!((sp1.presence_penalty - 0.50).abs() < 1e-6);
+        assert!((sp1.frequency_penalty - 0.05).abs() < 1e-6);
+        assert!((sp1.repetition_penalty - 1.04).abs() < 1e-6);
+
+        let mut sp2 = sp1.clone();
+        apply_repeat_streak_escalation(&mut sp2, 2);
+        assert!((sp2.temperature - 0.75).abs() < 1e-6);
+        assert!((sp2.presence_penalty - 0.65).abs() < 1e-6);
+        assert!((sp2.frequency_penalty - 0.10).abs() < 1e-6);
+        assert!((sp2.repetition_penalty - 1.06).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dsv41_thinking_budget_caps_all_effort_tiers() {
+        assert_eq!(resolve_dsv41_thinking_budget(Some(2048), Some("minimal"), true, None), 128);
+        assert_eq!(resolve_dsv41_thinking_budget(Some(2048), Some("low"), true, None), 256);
+        assert_eq!(resolve_dsv41_thinking_budget(Some(4096), Some("medium"), true, None), 640);
+        assert_eq!(resolve_dsv41_thinking_budget(Some(8192), Some("high"), true, None), 1536);
+        assert_eq!(resolve_dsv41_thinking_budget(None, Some("high"), true, None), 1536);
+        assert_eq!(resolve_dsv41_thinking_budget(Some(512), Some("high"), true, None), 512);
+        assert_eq!(resolve_dsv41_thinking_budget(Some(16384), Some("xhigh"), true, None), 3072);
+        assert_eq!(resolve_dsv41_thinking_budget(Some(16384), Some("max"), true, None), 3072);
+        // Explicit AIRIG_DSV41_HIGH_THINK_CAP override & 0 (uncapped) opt-out:
+        assert_eq!(resolve_dsv41_thinking_budget(Some(8192), Some("high"), true, Some("2048")), 2048);
+        assert_eq!(resolve_dsv41_thinking_budget(Some(8192), Some("high"), true, Some("0")), 8192);
+        assert_eq!(resolve_dsv41_thinking_budget(Some(0), Some("high"), true, None), 1);
+        assert_eq!(resolve_dsv41_thinking_budget(Some(8192), Some("high"), false, None), 8192);
+    }
 }
