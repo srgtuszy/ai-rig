@@ -48,12 +48,12 @@ extern "C" __global__ void vision_patch_linear_f32(
             ? patches[(size_t)xr * (size_t)patch_dim + (size_t)xc]
             : 0.0f;
 
-        __syncthreads();
+        barrier_lds();
         #pragma unroll
         for (int k = 0; k < 16; ++k) {
             acc += sh_x[ty][k] * sh_w[tx][k];
         }
-        __syncthreads();
+        barrier_lds();
     }
 
     if (tok < n_patches && row < out_dim) {
@@ -291,7 +291,7 @@ extern "C" __global__ void vision_full_attn_wmma_gfx12(
             sh_k[kv_r][d] = kb;
             sh_vt[d][kv_r] = vb;
         }
-        __syncthreads();
+        barrier_lds();
 
         // 1. S = K_tile * Q_tile^T: s_acc[0..7] holds scores for query `mn` against keys `k_lane_off + 0..7`.
         f32x8 s_acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -319,14 +319,14 @@ extern "C" __global__ void vision_full_attn_wmma_gfx12(
         float m_other = __shfl_xor(m_half, 16, 32);
         float m_tile = fmaxf(m_half, m_other);
         float m_new = fmaxf(m_run, m_tile);
-        float alpha = expf(m_run - m_new);
+        float alpha = expf_hw(m_run - m_new);
 
         bf16x8 p_frag;
         float l_half = 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             int kv_g = kv_base + k_lane_off + i;
-            float p = (kv_g < n_patches) ? expf(s_acc[i] - m_new) : 0.0f;
+            float p = (kv_g < n_patches) ? expf_hw(s_acc[i] - m_new) : 0.0f;
             l_half += p;
             p_frag[i] = f32_to_bf16_rtne(p);
         }
@@ -351,7 +351,7 @@ extern "C" __global__ void vision_full_attn_wmma_gfx12(
                 o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(v_frag, p_frag, o_acc[dt]);
             }
         }
-        __syncthreads();
+        barrier_lds();
     }
 
     if (q_idx < n_patches) {
@@ -511,15 +511,15 @@ extern "C" __global__ void qkv_prep_mrope3d_kv_fp8_f32(
 
     float ss = warp_reduce_sum(val * val);
     if (lane == 0) sh_warp[wid] = ss;
-    __syncthreads();
+    barrier_lds();
     if (wid == 0) {
         float tot = (lane < 8) ? sh_warp[lane] : 0.0f;
         tot = warp_reduce_sum(tot);
         if (lane == 0) sh_warp[0] = rsqrtf(tot / (float)hd + eps);
     }
-    __syncthreads();
+    barrier_lds();
     sh_vec[d] = val * sh_warp[0] * w_ptr[d];
-    __syncthreads();
+    barrier_lds();
 
     float rot = sh_vec[d];
     if (d < rope_dim) {
@@ -557,7 +557,7 @@ extern "C" __global__ void qkv_prep_mrope3d_kv_fp8_f32(
             sh_warp[wid] = kmax;
             sh_vmax[wid] = vmax;
         }
-        __syncthreads();
+        barrier_lds();
         if (wid == 0) {
             float km = (lane < 8) ? sh_warp[lane] : 0.0f;
             float vm = (lane < 8) ? sh_vmax[lane] : 0.0f;
@@ -568,7 +568,7 @@ extern "C" __global__ void qkv_prep_mrope3d_kv_fp8_f32(
                 sh_vmax[0] = fmaxf(vm / 448.0f, 1e-12f);
             }
         }
-        __syncthreads();
+        barrier_lds();
 
         float ksc = sh_warp[0];
         float vsc = sh_vmax[0];

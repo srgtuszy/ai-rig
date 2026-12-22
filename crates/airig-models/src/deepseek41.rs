@@ -5,7 +5,9 @@ use crate::qwen4exp::{
     SwarmStepOutput, next_u01, sample_from_logits, sample_or_verify_topk,
     verify_or_sample_from_logits,
 };
-use crate::spec_verify::{COUPLED_TOPK_MAX, TopKDist, verify_chain_traversal};
+use crate::spec_verify::{
+    COUPLED_TOPK_MAX, NgramCopyDrafter, OnlineTrustTracker, TopKDist, verify_chain_traversal,
+};
 use crate::vision::{
     EncodedImageEmbeddings, PromptMediaSpan, StreamedVisionEncoder, VisionScratchPools,
     overwrite_chunk_media_spans,
@@ -3366,6 +3368,7 @@ struct DSparkDraftEngine {
     h_draft_conf: PinnedHostBuffer<f32>,
     oasd_enabled: bool,
     oasd_min_p: f32,
+    trust: OnlineTrustTracker,
     d_inj_pos: DeviceBuffer<i32>,
     h_inj_pos: PinnedHostBuffer<i32>,
     d_inj_acc: DeviceBuffer<f32>,
@@ -4262,6 +4265,7 @@ struct Dsv41SessionState {
     tokens: Vec<u32>,
     dspark_inj_len: usize,
     media_spans: Vec<MediaSpanMeta>,
+    ngram: NgramCopyDrafter,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -4367,6 +4371,7 @@ impl Dsv41SessionPool {
             s.tokens.clear();
             s.dspark_inj_len = 0;
             s.media_spans.clear();
+            s.ngram.clear();
             s.recr_slot
         } else {
             let idx = self.alloc_free_slot()?;
@@ -4378,6 +4383,7 @@ impl Dsv41SessionPool {
                     tokens: Vec::new(),
                     dspark_inj_len: 0,
                     media_spans: Vec::new(),
+                    ngram: NgramCopyDrafter::new(),
                 },
             );
             idx
@@ -4427,6 +4433,7 @@ impl Dsv41SessionPool {
             c.tokens = p_tokens.clone();
             c.dspark_inj_len = p_inj;
             c.media_spans = p_spans;
+            c.ngram.clear();
             c.recr_slot
         } else {
             let idx = self.alloc_free_slot()?;
@@ -4438,6 +4445,7 @@ impl Dsv41SessionPool {
                     tokens: p_tokens.clone(),
                     dspark_inj_len: p_inj,
                     media_spans: p_spans,
+                    ngram: NgramCopyDrafter::new(),
                 },
             );
             idx
@@ -4541,6 +4549,7 @@ impl Dsv41SessionPool {
             s.tokens = ckpt.tokens.clone();
             s.dspark_inj_len = ckpt.dspark_inj_len;
             s.media_spans = restored_spans;
+            s.ngram.clear();
             s.recr_slot
         } else {
             let idx = self.alloc_free_slot()?;
@@ -4552,6 +4561,7 @@ impl Dsv41SessionPool {
                     tokens: ckpt.tokens.clone(),
                     dspark_inj_len: ckpt.dspark_inj_len,
                     media_spans: restored_spans,
+                    ngram: NgramCopyDrafter::new(),
                 },
             );
             idx
@@ -4939,6 +4949,9 @@ struct Dsv41Scratch {
     h_sparse_toks: [PinnedHostBuffer<i32>; 2],
     h_sparse_out: [PinnedHostBuffer<f32>; 2],
     h_moe_xfer: PinnedHostBuffer<u32>,
+    h_moe_seq: PinnedHostBuffer<u32>,
+    moe_seq_counter: u32,
+    use_coherent_mailbox: bool,
     h_top_idx: PinnedHostBuffer<i32>,
     h_top_wts: PinnedHostBuffer<f32>,
     h_probe_xfer: PinnedHostBuffer<u32>,
@@ -5090,6 +5103,44 @@ impl Dsv41Scratch {
             + d_pen_ids.byte_len()
             + d_pen_cnts.byte_len();
 
+        let force_event_sync = std::env::var("AIRIG_DSV41_EVENT_SYNC")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let mut use_coherent_mailbox = !force_event_sync;
+        let h_cur = match if use_coherent_mailbox {
+            PinnedHostBuffer::alloc_coherent(max_t * N_EMBD)
+        } else {
+            PinnedHostBuffer::alloc(max_t * N_EMBD)
+        } {
+            Ok(b) => b,
+            Err(_) => {
+                use_coherent_mailbox = false;
+                PinnedHostBuffer::alloc(max_t * N_EMBD)?
+            }
+        };
+        let h_moe_xfer = match if use_coherent_mailbox {
+            PinnedHostBuffer::alloc_coherent(1 + 2 * topk_cap)
+        } else {
+            PinnedHostBuffer::alloc(1 + 2 * topk_cap)
+        } {
+            Ok(b) => b,
+            Err(_) => {
+                use_coherent_mailbox = false;
+                PinnedHostBuffer::alloc(1 + 2 * topk_cap)?
+            }
+        };
+        let mut h_moe_seq = match if use_coherent_mailbox {
+            PinnedHostBuffer::alloc_coherent(4)
+        } else {
+            PinnedHostBuffer::alloc(4)
+        } {
+            Ok(b) => b,
+            Err(_) => {
+                use_coherent_mailbox = false;
+                PinnedHostBuffer::alloc(4)?
+            }
+        };
+        h_moe_seq.as_mut_slice().fill(0);
         Ok(Self {
             max_t,
             max_out_logits,
@@ -5148,7 +5199,7 @@ impl Dsv41Scratch {
             d_topk_vals,
             d_pen_ids,
             d_pen_cnts,
-            h_cur: PinnedHostBuffer::alloc(max_t * N_EMBD)?,
+            h_cur,
             h_cpu_moe: [
                 PinnedHostBuffer::alloc(CPU_MOE_MAX_T * N_EMBD)?,
                 PinnedHostBuffer::alloc(CPU_MOE_MAX_T * N_EMBD)?,
@@ -5161,7 +5212,10 @@ impl Dsv41Scratch {
                 PinnedHostBuffer::alloc(max_t * N_EMBD)?,
                 PinnedHostBuffer::alloc(max_t * N_EMBD)?,
             ],
-            h_moe_xfer: PinnedHostBuffer::alloc(1 + 2 * topk_cap)?,
+            h_moe_xfer,
+            h_moe_seq,
+            moe_seq_counter: 0,
+            use_coherent_mailbox,
             h_top_idx: PinnedHostBuffer::alloc(topk_cap)?,
             h_top_wts: PinnedHostBuffer::alloc(topk_cap)?,
             h_probe_xfer: PinnedHostBuffer::alloc(1 + 2 * probe_topk_cap)?,
@@ -5180,6 +5234,38 @@ impl Dsv41Scratch {
             ],
             vram_bytes,
         })
+    }
+
+    /// Wait for GPU router/metadata coherent PCIe write (`h_moe_seq == expected_seq`) in user space
+    /// without ROCclr event-sync ioctl/mutex overhead, falling back to `d2h_ev.synchronize()` after 2 ms.
+    #[inline]
+    fn wait_moe_xfer_ready(
+        &self,
+        expected_seq: u32,
+        d2h_ev: &HipEvent,
+    ) -> Result<(), airig_hip::HipError> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let seq_atomic = unsafe { &*(self.h_moe_seq.as_ptr() as *const AtomicU32) };
+        if seq_atomic.load(Ordering::Acquire) == expected_seq {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let mut spins = 0u32;
+        loop {
+            if seq_atomic.load(Ordering::Acquire) == expected_seq {
+                return Ok(());
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 0x3FF) == 0 {
+                if t0.elapsed() >= std::time::Duration::from_millis(2) {
+                    break;
+                }
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        d2h_ev.synchronize()
     }
 }
 
@@ -5776,6 +5862,7 @@ impl DSparkDraftEngine {
             h_draft_conf,
             oasd_enabled,
             oasd_min_p,
+            trust: OnlineTrustTracker::from_env(0.12),
             d_inj_pos,
             h_inj_pos,
             d_inj_acc,
@@ -5927,11 +6014,11 @@ impl DSparkDraftEngine {
         k: &HipKernels,
         d2h_ev: &HipEvent,
         stream: &HipStream,
-    ) -> Result<(Vec<u32>, Option<Vec<TopKDist>>), ModelError> {
+    ) -> Result<(Vec<u32>, Option<Vec<TopKDist>>, Vec<f32>), ModelError> {
         let bsz = self.dhp.block_size.max(5);
         let k_req = k_budget.min(bsz);
         if k_req == 0 {
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), None, Vec::new()));
         }
         let recr_slot = pool
             .get_session(session_id)
@@ -5986,14 +6073,16 @@ impl DSparkDraftEngine {
             } else {
                 (scratch.x_hc_b.as_ptr(), scratch.x_hc_a.as_mut_ptr())
             };
-            k.rmsnorm_noweight(
-                stream,
-                cur_hc,
-                scratch.x_hc_norm.as_mut_ptr(),
-                nt_i,
-                HC_FLAT_DIM as i32,
-                self.dhp.rms_norm_eps,
-            )?;
+            if dl == 0 {
+                k.rmsnorm_noweight(
+                    stream,
+                    cur_hc,
+                    scratch.x_hc_norm.as_mut_ptr(),
+                    nt_i,
+                    HC_FLAT_DIM as i32,
+                    self.dhp.rms_norm_eps,
+                )?;
+            }
             gemm_f32_exact(
                 k,
                 stream,
@@ -6184,32 +6273,26 @@ impl DSparkDraftEngine {
                 layer.output_b.qt,
                 nt_u,
             )?;
-            k.mhc_post_combine(
+            k.mhc_post_combine_rmsnorm_noweight(
                 stream,
                 scratch.sub_out.as_ptr(),
                 cur_hc,
                 scratch.hc_post.as_ptr(),
                 scratch.hc_comb.as_ptr(),
                 next_hc,
+                scratch.x_hc_norm.as_mut_ptr(),
                 n_embd_i,
+                self.dhp.rms_norm_eps,
                 nt_i,
             )?;
             use_a = !use_a;
 
-            // FFN
+            // FFN (`x_hc_norm` was fused into `mhc_post_combine_rmsnorm_noweight` above)
             let (cur_hc, next_hc) = if use_a {
                 (scratch.x_hc_a.as_ptr(), scratch.x_hc_b.as_mut_ptr())
             } else {
                 (scratch.x_hc_b.as_ptr(), scratch.x_hc_a.as_mut_ptr())
             };
-            k.rmsnorm_noweight(
-                stream,
-                cur_hc,
-                scratch.x_hc_norm.as_mut_ptr(),
-                nt_i,
-                HC_FLAT_DIM as i32,
-                self.dhp.rms_norm_eps,
-            )?;
             gemm_f32_exact(
                 k,
                 stream,
@@ -6450,16 +6533,31 @@ impl DSparkDraftEngine {
                     }
                 }
             }
-            k.mhc_post_combine(
-                stream,
-                scratch.sub_out.as_ptr(),
-                cur_hc,
-                scratch.hc_post.as_ptr(),
-                scratch.hc_comb.as_ptr(),
-                next_hc,
-                n_embd_i,
-                nt_i,
-            )?;
+            if dl + 1 < self.layers.len() {
+                k.mhc_post_combine_rmsnorm_noweight(
+                    stream,
+                    scratch.sub_out.as_ptr(),
+                    cur_hc,
+                    scratch.hc_post.as_ptr(),
+                    scratch.hc_comb.as_ptr(),
+                    next_hc,
+                    scratch.x_hc_norm.as_mut_ptr(),
+                    n_embd_i,
+                    self.dhp.rms_norm_eps,
+                    nt_i,
+                )?;
+            } else {
+                k.mhc_post_combine(
+                    stream,
+                    scratch.sub_out.as_ptr(),
+                    cur_hc,
+                    scratch.hc_post.as_ptr(),
+                    scratch.hc_comb.as_ptr(),
+                    next_hc,
+                    n_embd_i,
+                    nt_i,
+                )?;
+            }
             use_a = !use_a;
             has_prev = true;
         }
@@ -6475,7 +6573,7 @@ impl DSparkDraftEngine {
         let pre_slice = unsafe { scratch.hc_pre_ffn.as_ptr().add(slot_off * HC_COUNT) };
         let draft_out_cnt = k_req.min(bsz.saturating_sub(slot_off));
         if draft_out_cnt == 0 {
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), None, Vec::new()));
         }
         k.dsv41_hc_apply_pre(
             stream,
@@ -6511,8 +6609,10 @@ impl DSparkDraftEngine {
             let oasd_active = offload_trunk && self.oasd_enabled && self.oasd_min_p > 0.0;
             let mut drafts = Vec::with_capacity(draft_out_cnt);
             let mut dists = Vec::with_capacity(draft_out_cnt);
+            let mut draft_probs = Vec::with_capacity(draft_out_cnt);
             let mut prev_tok = anchor_tok;
             let mut cum_prob = 1.0f32;
+            let mut cum_surv = 1.0f32;
 
             for s in 0..draft_out_cnt {
                 let logits_s = unsafe { scratch.logits.as_mut_ptr().add(s * vocab_size) };
@@ -6587,13 +6687,15 @@ impl DSparkDraftEngine {
                 );
                 let p_top1 = q_dist.top1_prob();
                 cum_prob *= p_top1;
+                let (trust_ok, next_surv) = self.trust.check_step(s, p_top1, cum_surv);
+                cum_surv = next_surv;
                 if oasd_active && s >= 1 {
                     let (step_thr, cum_thr) = if s >= 4 {
                         (0.48f32.max(self.oasd_min_p), 0.28f32.max(self.oasd_min_p * 0.65))
                     } else {
                         (self.oasd_min_p, self.oasd_min_p * 0.65)
                     };
-                    if p_top1 < step_thr || cum_prob < cum_thr {
+                    if p_top1 < step_thr || cum_prob < cum_thr || !trust_ok {
                         let pruned = (k_req.saturating_sub(s)) as u64;
                         airig_trace::with_active_collector(|c| {
                             c.speculative.drafts_pruned_oasd =
@@ -6608,6 +6710,7 @@ impl DSparkDraftEngine {
                 }
                 drafts.push(d_tok);
                 dists.push(q_dist);
+                draft_probs.push(p_top1);
                 prev_tok = d_tok;
             }
             if drafts.len() >= 5 {
@@ -6615,7 +6718,7 @@ impl DSparkDraftEngine {
                     c.speculative.d5_unlocked = c.speculative.d5_unlocked.saturating_add(1);
                 });
             }
-            return Ok((drafts, Some(dists)));
+            return Ok((drafts, Some(dists), draft_probs));
         }
 
         let mut used_id_prob = false;
@@ -6767,19 +6870,23 @@ impl DSparkDraftEngine {
         stream.synchronize()?;
 
         let mut drafts = Vec::with_capacity(draft_out_cnt);
+        let mut draft_probs = Vec::with_capacity(draft_out_cnt);
         let argmax_sl = &self.h_draft_argmax.as_slice()[..draft_out_cnt];
         let id_prob_sl = &self.h_draft_id_prob.as_slice()[..2 * draft_out_cnt];
         let conf_sl = &self.h_draft_conf.as_slice()[..draft_out_cnt];
         let oasd_active =
             used_id_prob && !use_conf && offload_trunk && self.oasd_enabled && self.oasd_min_p > 0.0;
         let mut cum_prob = 1.0f32;
+        let mut cum_surv = 1.0f32;
         for s in 0..draft_out_cnt {
             if use_conf && conf_sl[s] < spec_min_p {
                 break;
             }
-            let tok = if used_id_prob {
+            let (tok, p_top1) = if used_id_prob {
                 let p_top1 = f32::from_bits(id_prob_sl[2 * s + 1]);
                 cum_prob *= p_top1;
+                let (trust_ok, next_surv) = self.trust.check_step(s, p_top1, cum_surv);
+                cum_surv = next_surv;
                 if oasd_active && s >= 1 {
                     let (step_thr, cum_thr) = if s >= 4 {
                         // 5th block-diffusion slot (`d_5`, already computed for free by `DSpark` `block_size=5`):
@@ -6788,7 +6895,7 @@ impl DSparkDraftEngine {
                     } else {
                         (self.oasd_min_p, self.oasd_min_p * 0.65)
                     };
-                    if p_top1 < step_thr || cum_prob < cum_thr {
+                    if p_top1 < step_thr || cum_prob < cum_thr || !trust_ok {
                         let pruned = (k_req.saturating_sub(s)) as u64;
                         airig_trace::with_active_collector(|c| {
                             c.speculative.drafts_pruned_oasd =
@@ -6797,21 +6904,22 @@ impl DSparkDraftEngine {
                         break;
                     }
                 }
-                id_prob_sl[2 * s]
+                (id_prob_sl[2 * s], p_top1)
             } else {
-                argmax_sl[s].max(0) as u32
+                (argmax_sl[s].max(0) as u32, 0.5)
             };
             if tokenizer.is_eos(tok) {
                 break;
             }
             drafts.push(tok);
+            draft_probs.push(p_top1);
         }
         if drafts.len() >= 5 {
             airig_trace::with_active_collector(|c| {
                 c.speculative.d5_unlocked = c.speculative.d5_unlocked.saturating_add(1);
             });
         }
-        Ok((drafts, None))
+        Ok((drafts, None, draft_probs))
     }
 }
 
@@ -8581,6 +8689,7 @@ impl DeepSeekV41Engine {
             self.trace_ring.arm(stream)?;
         }
 
+        let mut x_hc_norm_ready = false;
         for il in 0..self.hp.n_layer {
             airig_trace::set_current_step_and_layer(None, Some(il as u16));
             if gpu_layer_trace && self.trace_ring.armed {
@@ -8634,6 +8743,7 @@ impl DeepSeekV41Engine {
                     self.hp.rms_norm_eps,
                     nt_i,
                 )?;
+                x_hc_norm_ready = false;
             }
 
             // DSpark target hidden-state taps on layers [37, 38, 39]
@@ -8681,14 +8791,16 @@ impl DeepSeekV41Engine {
                     (self.scratch.x_hc_b.as_ptr(), self.scratch.x_hc_a.as_mut_ptr())
                 };
                 let layer = &self.layers[il];
-                k.rmsnorm_noweight(
-                    stream,
-                    cur_hc,
-                    self.scratch.x_hc_norm.as_mut_ptr(),
-                    nt_i,
-                    HC_FLAT_DIM as i32,
-                    self.hp.rms_norm_eps,
-                )?;
+                if !x_hc_norm_ready {
+                    k.rmsnorm_noweight(
+                        stream,
+                        cur_hc,
+                        self.scratch.x_hc_norm.as_mut_ptr(),
+                        nt_i,
+                        HC_FLAT_DIM as i32,
+                        self.hp.rms_norm_eps,
+                    )?;
+                }
                 gemm_f32_exact(
                     k,
                     stream,
@@ -9422,20 +9534,22 @@ impl DeepSeekV41Engine {
                         nt_i,
                     )?;
                 }
-                k.mhc_post_combine(
+                k.mhc_post_combine_rmsnorm_noweight(
                     stream,
                     self.scratch.sub_out.as_ptr(),
                     cur_hc,
                     self.scratch.hc_post.as_ptr(),
                     self.scratch.hc_comb.as_ptr(),
                     next_hc,
+                    self.scratch.x_hc_norm.as_mut_ptr(),
                     n_embd_i,
+                    self.hp.rms_norm_eps,
                     nt_i,
                 )?;
             }
             use_a = !use_a;
 
-            // Lagged mHC Pre-FFN + Clamped Hybrid MoE (`384`, `top_k = 6`) + Clamped Shared Expert
+            // Lagged mHC Pre-FFN (`x_hc_norm` fused above) + Clamped Hybrid MoE (`384`, `top_k = 6`) + Clamped Shared Expert
             {
                 let (cur_hc, next_hc) = if use_a {
                     (self.scratch.x_hc_a.as_ptr(), self.scratch.x_hc_b.as_mut_ptr())
@@ -9452,14 +9566,6 @@ impl DeepSeekV41Engine {
                 }
                 {
                     let layer = &self.layers[il];
-                    k.rmsnorm_noweight(
-                        stream,
-                        cur_hc,
-                        self.scratch.x_hc_norm.as_mut_ptr(),
-                        nt_i,
-                        HC_FLAT_DIM as i32,
-                        self.hp.rms_norm_eps,
-                    )?;
                     gemm_f32_exact(
                         k,
                         stream,
@@ -9548,16 +9654,35 @@ impl DeepSeekV41Engine {
                     self.trace_ring.ev_moe_gpu_end[il].record(stream)?;
                 }
 
-                k.mhc_post_combine(
-                    stream,
-                    self.scratch.sub_out.as_ptr(),
-                    cur_hc,
-                    self.scratch.hc_post.as_ptr(),
-                    self.scratch.hc_comb.as_ptr(),
-                    next_hc,
-                    n_embd_i,
-                    nt_i,
-                )?;
+                let next_needs_norm = il + 1 < self.hp.n_layer
+                    && !(self.layers[il + 1].engram.is_some() && self.ple_gatherer.is_some());
+                if next_needs_norm {
+                    k.mhc_post_combine_rmsnorm_noweight(
+                        stream,
+                        self.scratch.sub_out.as_ptr(),
+                        cur_hc,
+                        self.scratch.hc_post.as_ptr(),
+                        self.scratch.hc_comb.as_ptr(),
+                        next_hc,
+                        self.scratch.x_hc_norm.as_mut_ptr(),
+                        n_embd_i,
+                        self.hp.rms_norm_eps,
+                        nt_i,
+                    )?;
+                    x_hc_norm_ready = true;
+                } else {
+                    k.mhc_post_combine(
+                        stream,
+                        self.scratch.sub_out.as_ptr(),
+                        cur_hc,
+                        self.scratch.hc_post.as_ptr(),
+                        self.scratch.hc_comb.as_ptr(),
+                        next_hc,
+                        n_embd_i,
+                        nt_i,
+                    )?;
+                    x_hc_norm_ready = false;
+                }
             }
             use_a = !use_a;
             has_prev = true;
@@ -9696,11 +9821,20 @@ impl DeepSeekV41Engine {
             if small_cpu_path {
                 cold_moe.drain_lookahead()?;
                 let use_psr = psr_cfg.enabled && is_decode && !all_gpu && calib.is_none();
+                let mut expected_moe_seq: Option<u32> = None;
                 if can_fuse_regime_b {
                     let out_u32 = if all_gpu {
                         std::ptr::null_mut()
                     } else {
                         scratch.h_moe_xfer.as_mut_ptr()
+                    };
+                    let (host_seq_ptr, host_seq_val) = if !all_gpu && scratch.use_coherent_mailbox {
+                        scratch.moe_seq_counter = scratch.moe_seq_counter.wrapping_add(1).max(1);
+                        let sv = scratch.moe_seq_counter;
+                        expected_moe_seq = Some(sv);
+                        (scratch.h_moe_seq.as_mut_ptr(), sv)
+                    } else {
+                        (std::ptr::null_mut(), 0u32)
                     };
                     if use_psr && gm.host_res_bits_dev.len() >= 8 {
                         let mut host_bits = cpu_moe.ddr_warm_bits;
@@ -9724,7 +9858,7 @@ impl DeepSeekV41Engine {
                         } else {
                             (std::ptr::null(), std::ptr::null())
                         };
-                        k.moe_topk_sqrtsoftplus_psr_buckets_pack(
+                        k.moe_topk_sqrtsoftplus_psr_buckets_pack_seq(
                             stream,
                             scratch.router_logits.as_ptr(),
                             layer.exp_probs_b.as_f32_ptr(),
@@ -9741,6 +9875,8 @@ impl DeepSeekV41Engine {
                             scratch.d_n_act.as_mut_ptr(),
                             scratch.d_miss.as_mut_ptr(),
                             out_u32,
+                            host_seq_ptr,
+                            host_seq_val,
                             n_exp,
                             top_k,
                             hp.expert_weights_norm,
@@ -9757,7 +9893,7 @@ impl DeepSeekV41Engine {
                             psr_cfg.protect_rows as i32,
                         )?;
                     } else {
-                        k.moe_topk_sqrtsoftplus_buckets_pack(
+                        k.moe_topk_sqrtsoftplus_buckets_pack_seq(
                             stream,
                             scratch.router_logits.as_ptr(),
                             layer.exp_probs_b.as_f32_ptr(),
@@ -9770,6 +9906,8 @@ impl DeepSeekV41Engine {
                             scratch.d_n_act.as_mut_ptr(),
                             scratch.d_miss.as_mut_ptr(),
                             out_u32,
+                            host_seq_ptr,
+                            host_seq_val,
                             n_exp,
                             top_k,
                             hp.expert_weights_norm,
@@ -10026,7 +10164,11 @@ impl DeepSeekV41Engine {
                             "d2h_sync_stall",
                             Some(il as u16),
                         );
-                        d2h_ev.synchronize()
+                        if let Some(exp_seq) = expected_moe_seq {
+                            scratch.wait_moe_xfer_ready(exp_seq, d2h_ev)
+                        } else {
+                            d2h_ev.synchronize()
+                        }
                     };
                     if let Err(e) = sync_res {
                         if let Some(pio) = prestaged_io.take()
@@ -12614,26 +12756,20 @@ impl DeepSeekV41Engine {
                             nt_ci,
                         )?;
                     }
-                    k.mhc_post_combine(
+                    k.mhc_post_combine_rmsnorm_noweight(
                         stream,
                         self.scratch.sub_out.as_ptr(),
                         self.scratch.x_hc_a.as_ptr(),
                         self.scratch.hc_post.as_ptr(),
                         self.scratch.hc_comb.as_ptr(),
                         self.scratch.x_hc_b.as_mut_ptr(),
+                        self.scratch.x_hc_norm.as_mut_ptr(),
                         n_embd_i,
+                        self.hp.rms_norm_eps,
                         nt_ci,
                     )?;
 
-                    // Lagged mHC Pre-FFN + Router
-                    k.rmsnorm_noweight(
-                        stream,
-                        self.scratch.x_hc_b.as_ptr(),
-                        self.scratch.x_hc_norm.as_mut_ptr(),
-                        nt_ci,
-                        HC_FLAT_DIM as i32,
-                        self.hp.rms_norm_eps,
-                    )?;
+                    // Lagged mHC Pre-FFN (`x_hc_norm` fused above) + Router
                     gemm_f32_exact(
                         k,
                         stream,
@@ -14354,26 +14490,65 @@ impl DeepSeekV41Engine {
             self.trace_ring.arm(&self.stream)?;
         }
 
+        let step_t0 = Instant::now();
+        let lazy_grammar = self.screened_head.is_some()
+            && !std::env::var("AIRIG_DISABLE_LAZY_GRAMMAR")
+                .ok()
+                .is_some_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                });
         let per_slot_cap = (max_total / b_cnt).max(1);
         let mut drafts_per_item: Vec<Vec<u32>> = Vec::with_capacity(b_cnt);
         let mut draft_dists_per_item: Vec<Option<Vec<TopKDist>>> = Vec::with_capacity(b_cnt);
+        let mut draft_probs_per_item: Vec<Vec<f32>> = Vec::with_capacity(b_cnt);
+        let mut copy_cands_per_item: Vec<Vec<u32>> = Vec::with_capacity(b_cnt);
         let mut tokens_per_item: Vec<Vec<u32>> = Vec::with_capacity(b_cnt);
         let mut pos0s: Vec<usize> = Vec::with_capacity(b_cnt);
         let mut head_mode = HeadOutMode::Greedy;
         let mut any_drafts = false;
 
         for item in items.iter_mut() {
+            let force_full_for_grammar = item.grammar.is_some() && !lazy_grammar;
             head_mode = head_mode.merge(HeadOutMode::for_single(
                 self.vocab_size,
                 item.temperature,
                 item.top_k,
-                item.grammar.is_some(),
+                force_full_for_grammar,
             ));
-            let sess = self
-                .state_pool
-                .get_session(&item.session_id)
-                .ok_or_else(|| ModelError::Format(format!("Session not found: {}", item.session_id)))?;
-            let pos0 = sess.tokens.len();
+            let (pos0, dspark_inj_len, copy_cand, copy_gram_len, prefer_copy) = {
+                let sess = self
+                    .state_pool
+                    .sessions
+                    .get_mut(&item.session_id)
+                    .ok_or_else(|| {
+                        ModelError::Format(format!("Session not found: {}", item.session_id))
+                    })?;
+                let pos0 = sess.tokens.len();
+                let dspark_inj_len = sess.dspark_inj_len;
+                let max_drafts_by_rem = item.max_new_tokens.saturating_sub(1);
+                let copy_cap = item
+                    .spec_k
+                    .max(4)
+                    .min(MAX_SPEC_K)
+                    .min(max_drafts_by_rem)
+                    .min(per_slot_cap.saturating_sub(1));
+                let (cc, glen, pref) = if item.spec_k > 0 && copy_cap > 0 {
+                    sess.ngram.sync_history(&sess.tokens);
+                    let (cc, glen) = sess.ngram.propose(
+                        &sess.tokens,
+                        item.anchor_tok,
+                        copy_cap,
+                        |t| self.tokenizer.is_eos(t),
+                    );
+                    let has_neural = self.dspark.is_some() && dspark_inj_len == pos0;
+                    let pref = sess.ngram.should_prefer_copy(cc.len(), glen, has_neural);
+                    (cc, glen, pref)
+                } else {
+                    (Vec::new(), 0, false)
+                };
+                (pos0, dspark_inj_len, cc, glen, pref)
+            };
+            let _ = copy_gram_len;
             pos0s.push(pos0);
 
             let max_drafts_by_rem = item.max_new_tokens.saturating_sub(1);
@@ -14393,10 +14568,23 @@ impl DeepSeekV41Engine {
                 .min(max_drafts_by_rem)
                 .min(per_slot_cap.saturating_sub(1));
 
-            let (drafts, draft_dists) = if k_budget > 0
-                && item.grammar.is_none()
+            let allow_spec = k_budget > 0 && (item.grammar.is_none() || lazy_grammar);
+            let dspark_resting = self
+                .dspark
+                .as_ref()
+                .is_some_and(|d| d.trust.is_resting());
+            let (drafts, draft_dists, draft_probs) = if allow_spec && prefer_copy {
+                let dvec = copy_cand[..copy_cand.len().min(k_budget)].to_vec();
+                let ddists = if item.temperature > 0.0 {
+                    Some(dvec.iter().map(|&t| TopKDist::point_mass(t)).collect())
+                } else {
+                    None
+                };
+                (dvec, ddists, Vec::new())
+            } else if allow_spec
+                && !dspark_resting
                 && self.dspark.is_some()
-                && sess.dspark_inj_len == pos0
+                && dspark_inj_len == pos0
             {
                 let item_sp = SamplingParams {
                     max_tokens: item.max_new_tokens,
@@ -14439,7 +14627,7 @@ impl DeepSeekV41Engine {
                 }
                 drafted
             } else {
-                (Vec::new(), None)
+                (Vec::new(), None, Vec::new())
             };
             if !drafts.is_empty() {
                 any_drafts = true;
@@ -14449,6 +14637,8 @@ impl DeepSeekV41Engine {
             vtoks.extend_from_slice(&drafts);
             drafts_per_item.push(drafts);
             draft_dists_per_item.push(draft_dists);
+            draft_probs_per_item.push(draft_probs);
+            copy_cands_per_item.push(copy_cand);
             tokens_per_item.push(vtoks);
         }
 
@@ -14507,23 +14697,49 @@ impl DeepSeekV41Engine {
             let mut finished = false;
             let mut next_anchor = 0u32;
 
+            let item_sp = SamplingParams {
+                max_tokens: item.max_new_tokens,
+                temperature: item.temperature,
+                top_k: item.top_k,
+                top_p: item.top_p,
+                min_p: item.min_p,
+                presence_penalty: item.presence_penalty,
+                frequency_penalty: item.frequency_penalty,
+                repetition_penalty: item.repetition_penalty,
+                penalty_tokens: Vec::new(),
+            };
+            let use_lazy_gram = item.grammar.is_some()
+                && lazy_grammar
+                && !matches!(head_mode, HeadOutMode::FullLogits);
+
+            // Helper closure for exact single-row masked redraw on the rare token that violates the DFA.
+            let redraw_grammar_row = |eng: &mut Self,
+                                      abs_row: usize,
+                                      g: &mut CompiledGrammar|
+             -> Result<u32, ModelError> {
+                let row_pen: Vec<(usize, usize, usize, f32, f32, f32)> = pen_specs
+                    .iter()
+                    .copied()
+                    .filter(|p| p.0 == abs_row)
+                    .map(|(_, off, len, rep, freq, pres)| (0, off, len, rep, freq, pres))
+                    .collect();
+                let x_row = unsafe { eng.scratch.work0.as_ptr().add(abs_row * N_EMBD) };
+                eng.eval_output_head(x_row, 1, HeadOutMode::FullLogits, &row_pen)?;
+                let tok = sample_from_logits(
+                    &mut eng.scratch.h_logits.as_mut_slice()[..eng.vocab_size],
+                    &item_sp,
+                    Some(g),
+                    &eng.vocab_bytes,
+                );
+                Ok(tok)
+            };
+
             if item.temperature > 0.0
-                && item.grammar.is_none()
+                && (item.grammar.is_none() || use_lazy_gram)
                 && k_len > 0
                 && let Some(ref q_dists) = draft_dists_per_item[bi]
                 && q_dists.len() == k_len
             {
-                let sp = SamplingParams {
-                    max_tokens: item.max_new_tokens,
-                    temperature: item.temperature,
-                    top_k: item.top_k,
-                    top_p: item.top_p,
-                    min_p: item.min_p,
-                    presence_penalty: item.presence_penalty,
-                    frequency_penalty: item.frequency_penalty,
-                    repetition_penalty: item.repetition_penalty,
-                    penalty_tokens: Vec::new(),
-                };
                 let mut target_dists = Vec::with_capacity(w_len);
                 for idx in 0..w_len {
                     let td = match head_mode {
@@ -14537,7 +14753,7 @@ impl DeepSeekV41Engine {
                             TopKDist::from_topk_logits(
                                 &self.scratch.h_topk_ids.as_slice()[base..base + k_item],
                                 &self.scratch.h_topk_vals.as_slice()[base..base + k_item],
-                                &sp,
+                                &item_sp,
                                 self.tokenizer.eos_token_id,
                             )
                         }
@@ -14545,7 +14761,7 @@ impl DeepSeekV41Engine {
                             let start = (row_off + idx) * self.vocab_size;
                             TopKDist::from_full_logits(
                                 &self.scratch.h_logits.as_slice()[start..start + self.vocab_size],
-                                &sp,
+                                &item_sp,
                                 self.tokenizer.eos_token_id,
                             )
                         }
@@ -14558,35 +14774,51 @@ impl DeepSeekV41Engine {
                     &target_dists,
                     &mut next_u01,
                 );
-                for &dtok in &drafts_per_item[bi][..a_raw] {
-                    if self.tokenizer.is_eos(dtok) {
-                        finished = true;
-                        next_anchor = dtok;
-                        break;
-                    }
-                    emitted.push(dtok);
-                    a += 1;
-                    if emitted.len() >= item.max_new_tokens {
-                        finished = true;
-                        next_anchor = dtok;
-                        break;
-                    }
-                }
-                if !finished {
-                    if self.tokenizer.is_eos(next_tok) {
-                        finished = true;
-                        next_anchor = next_tok;
+                let mut cand_seq = Vec::with_capacity(a_raw + 1);
+                cand_seq.extend_from_slice(&drafts_per_item[bi][..a_raw]);
+                cand_seq.push(next_tok);
+
+                for (idx, &raw_tok) in cand_seq.iter().enumerate() {
+                    let (tok, redrew) = if let Some(g) = item.grammar.as_deref_mut() {
+                        if g.advance_token(&self.vocab_bytes, raw_tok) {
+                            (raw_tok, false)
+                        } else {
+                            let rt = redraw_grammar_row(self, row_off + idx, g)?;
+                            let ok = g.advance_token(&self.vocab_bytes, rt);
+                            if !ok {
+                                finished = true;
+                            }
+                            (rt, true)
+                        }
                     } else {
-                        emitted.push(next_tok);
-                        next_anchor = next_tok;
-                        if emitted.len() >= item.max_new_tokens {
+                        (raw_tok, false)
+                    };
+
+                    if self.tokenizer.is_eos(tok) {
+                        finished = true;
+                        next_anchor = tok;
+                        break;
+                    }
+                    emitted.push(tok);
+                    let gram_done = item.grammar.as_deref().is_some_and(|g| g.is_finished());
+                    if redrew || gram_done || finished || emitted.len() >= item.max_new_tokens {
+                        next_anchor = tok;
+                        if gram_done || emitted.len() >= item.max_new_tokens {
                             finished = true;
                         }
+                        break;
+                    }
+                    if idx < a_raw {
+                        a += 1;
+                    } else {
+                        next_anchor = tok;
                     }
                 }
             } else {
                 for idx in 0..w_len {
-                    let sampled = if item.grammar.is_some() || item.temperature > 0.0 {
+                    let raw_tok = if (item.grammar.is_some() && !use_lazy_gram)
+                        || item.temperature > 0.0
+                    {
                         match head_mode {
                             HeadOutMode::TopK(k_stride) => {
                                 let k_item = if item.top_k == 0 {
@@ -14600,17 +14832,7 @@ impl DeepSeekV41Engine {
                                     &self.scratch.h_topk_ids.as_slice()[base..base + k_item],
                                     &self.scratch.h_topk_vals.as_slice()[base..base + k_item],
                                     target,
-                                    &SamplingParams {
-                                        max_tokens: item.max_new_tokens,
-                                        temperature: item.temperature,
-                                        top_k: item.top_k,
-                                        top_p: item.top_p,
-                                        min_p: item.min_p,
-                                        presence_penalty: item.presence_penalty,
-                                        frequency_penalty: item.frequency_penalty,
-                                        repetition_penalty: item.repetition_penalty,
-                                        penalty_tokens: Vec::new(),
-                                    },
+                                    &item_sp,
                                     &self.vocab_bytes,
                                 )
                             }
@@ -14621,17 +14843,7 @@ impl DeepSeekV41Engine {
                                     &mut self.scratch.h_logits.as_mut_slice()
                                         [start..start + self.vocab_size],
                                     target,
-                                    &SamplingParams {
-                                        max_tokens: item.max_new_tokens,
-                                        temperature: item.temperature,
-                                        top_k: item.top_k,
-                                        top_p: item.top_p,
-                                        min_p: item.min_p,
-                                        presence_penalty: item.presence_penalty,
-                                        frequency_penalty: item.frequency_penalty,
-                                        repetition_penalty: item.repetition_penalty,
-                                        penalty_tokens: Vec::new(),
-                                    },
+                                    &item_sp,
                                     item.grammar.as_deref_mut(),
                                     &self.vocab_bytes,
                                 )
@@ -14641,21 +14853,47 @@ impl DeepSeekV41Engine {
                         greedy[row_off + idx]
                     };
 
+                    let (sampled, redrew) = if use_lazy_gram
+                        && let Some(g) = item.grammar.as_deref_mut()
+                    {
+                        if g.advance_token(&self.vocab_bytes, raw_tok) {
+                            (raw_tok, false)
+                        } else {
+                            let rt = redraw_grammar_row(self, row_off + idx, g)?;
+                            let ok = g.advance_token(&self.vocab_bytes, rt);
+                            if !ok {
+                                finished = true;
+                            }
+                            (rt, true)
+                        }
+                    } else if let Some(g) = item.grammar.as_deref_mut() {
+                        if self.tokenizer.is_eos(raw_tok) {
+                            finished = true;
+                            next_anchor = raw_tok;
+                            break;
+                        }
+                        let ok = g.advance_token(&self.vocab_bytes, raw_tok);
+                        if !ok {
+                            finished = true;
+                        }
+                        (raw_tok, false)
+                    } else {
+                        (raw_tok, false)
+                    };
+
                     if self.tokenizer.is_eos(sampled) {
                         finished = true;
                         next_anchor = sampled;
                         break;
                     }
                     emitted.push(sampled);
-                    if let Some(g) = item.grammar.as_deref_mut() {
-                        let ok = g.advance_token(&self.vocab_bytes, sampled);
-                        if !ok || g.is_finished() {
-                            finished = true;
-                            next_anchor = sampled;
-                            break;
-                        }
+                    let gram_done = item.grammar.as_deref().is_some_and(|g| g.is_finished());
+                    if gram_done || finished || emitted.len() >= item.max_new_tokens {
+                        finished = true;
+                        next_anchor = sampled;
+                        break;
                     }
-                    if idx < k_len && sampled == vtoks[idx + 1] {
+                    if !redrew && idx < k_len && sampled == vtoks[idx + 1] {
                         a += 1;
                     } else {
                         next_anchor = sampled;
@@ -14708,9 +14946,14 @@ impl DeepSeekV41Engine {
                     &self.scratch.dspark_tap,
                     &mut self.state_pool,
                 )?;
+                let step_ms = step_t0.elapsed().as_secs_f32() * 1000.0;
+                dspark
+                    .trust
+                    .observe_step(&draft_probs_per_item[bi], a, step_ms);
             }
 
             let st = self.state_pool.sessions.get_mut(&item.session_id).unwrap();
+            st.ngram.observe(&copy_cands_per_item[bi], &emitted);
             st.tokens.extend_from_slice(&vtoks[..accepted_n]);
             st.dspark_inj_len = st.tokens.len();
 

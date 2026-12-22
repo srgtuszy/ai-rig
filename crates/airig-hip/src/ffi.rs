@@ -26,6 +26,8 @@ pub const HIP_STREAM_NON_BLOCKING: c_uint = 0x1;
 pub const HIP_HOST_MALLOC_DEFAULT: c_uint = 0x0;
 pub const HIP_HOST_MALLOC_PORTABLE: c_uint = 0x1;
 pub const HIP_HOST_MALLOC_MAPPED: c_uint = 0x2;
+pub const HIP_HOST_MALLOC_COHERENT: c_uint = 0x4000_0000;
+pub const HIP_HOST_MALLOC_NON_COHERENT: c_uint = 0x8000_0000;
 
 pub const HIP_HOST_REGISTER_DEFAULT: c_uint = 0x0;
 pub const HIP_HOST_REGISTER_PORTABLE: c_uint = 0x1;

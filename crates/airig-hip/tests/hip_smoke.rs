@@ -6356,3 +6356,463 @@ fn test_dsv41_fused_sqrtsoftplus_buckets_and_dual_hc_pre_parity() {
         "expected PSR to reduce cold NVMe picks: psr_cold={psr_cold} vs ref_cold={ref_cold}"
     );
 }
+
+#[test]
+fn test_mhc_post_combine_rmsnorm_noweight_and_coherent_mailbox() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let ctx = HipContext::init(0).expect("HIP init failed");
+    let stream = HipStream::new_non_blocking().expect("stream");
+    let k = HipKernels::load(ctx).expect("load kernels");
+
+    // 1. Parity of fused `mhc_post_combine_rmsnorm_noweight` vs separate `mhc_post_combine` + `rmsnorm_noweight`
+    let n_embd = 3072usize;
+    let nt = 5usize;
+    let eps = 1e-6f32;
+    let cur: Vec<f32> = (0..nt * n_embd).map(|i| ((i % 97) as f32 - 48.0) * 0.03).collect();
+    let res: Vec<f32> = (0..nt * 4 * n_embd)
+        .map(|i| ((i % 131) as f32 - 65.0) * 0.02)
+        .collect();
+    let post: Vec<f32> = (0..nt * 4).map(|i| 0.5 + 0.1 * (i % 4) as f32).collect();
+    let comb: Vec<f32> = (0..nt * 16)
+        .map(|i| 0.2 + 0.03 * (i % 16) as f32)
+        .collect();
+
+    let d_cur = DeviceBuffer::from_slice(&cur, &stream).unwrap();
+    let d_res = DeviceBuffer::from_slice(&res, &stream).unwrap();
+    let d_post = DeviceBuffer::from_slice(&post, &stream).unwrap();
+    let d_comb = DeviceBuffer::from_slice(&comb, &stream).unwrap();
+    let mut d_hc_ref = DeviceBuffer::<f32>::alloc(nt * 4 * n_embd).unwrap();
+    let mut d_norm_ref = DeviceBuffer::<f32>::alloc(nt * 4 * n_embd).unwrap();
+    let mut d_hc_fus = DeviceBuffer::<f32>::alloc(nt * 4 * n_embd).unwrap();
+    let mut d_norm_fus = DeviceBuffer::<f32>::alloc(nt * 4 * n_embd).unwrap();
+
+    k.mhc_post_combine(
+        &stream,
+        d_cur.as_ptr(),
+        d_res.as_ptr(),
+        d_post.as_ptr(),
+        d_comb.as_ptr(),
+        d_hc_ref.as_mut_ptr(),
+        n_embd as i32,
+        nt as i32,
+    )
+    .unwrap();
+    k.rmsnorm_noweight(
+        &stream,
+        d_hc_ref.as_ptr(),
+        d_norm_ref.as_mut_ptr(),
+        nt as i32,
+        (4 * n_embd) as i32,
+        eps,
+    )
+    .unwrap();
+    k.mhc_post_combine_rmsnorm_noweight(
+        &stream,
+        d_cur.as_ptr(),
+        d_res.as_ptr(),
+        d_post.as_ptr(),
+        d_comb.as_ptr(),
+        d_hc_fus.as_mut_ptr(),
+        d_norm_fus.as_mut_ptr(),
+        n_embd as i32,
+        eps,
+        nt as i32,
+    )
+    .unwrap();
+
+    let mut h_hc_ref = vec![0.0f32; nt * 4 * n_embd];
+    let mut h_hc_fus = vec![0.0f32; nt * 4 * n_embd];
+    let mut h_norm_ref = vec![0.0f32; nt * 4 * n_embd];
+    let mut h_norm_fus = vec![0.0f32; nt * 4 * n_embd];
+    d_hc_ref.copy_to_host(&mut h_hc_ref, &stream).unwrap();
+    d_hc_fus.copy_to_host(&mut h_hc_fus, &stream).unwrap();
+    d_norm_ref.copy_to_host(&mut h_norm_ref, &stream).unwrap();
+    d_norm_fus.copy_to_host(&mut h_norm_fus, &stream).unwrap();
+    stream.synchronize().unwrap();
+
+    let err_hc = rel_l2(&h_hc_ref, &h_hc_fus);
+    let err_norm = rel_l2(&h_norm_ref, &h_norm_fus);
+    assert!(err_hc < 1e-6, "mhc_post_combine rel_l2={err_hc}");
+    assert!(err_norm < 1e-6, "mhc_post_combine_rmsnorm_noweight rel_l2={err_norm}");
+
+    // 2. Coherent host-pinned GPU->CPU->GPU mailbox round-trip via `s_sleep(1)`.
+    let mut h_mail = PinnedHostBuffer::<u32>::alloc_coherent(4).expect("alloc_coherent");
+    h_mail.as_mut_slice().fill(0);
+    let mut d_iters = DeviceBuffer::<u32>::alloc(1).unwrap();
+    let req_val = 0x1234_5678u32;
+    let ack_val = 0xCAFE_BABEu32;
+    let max_iters = 5_000_000u32;
+    k.mailbox_ping_pong(
+        &stream,
+        h_mail.as_mut_ptr(),
+        req_val,
+        ack_val,
+        max_iters,
+        d_iters.as_mut_ptr(),
+    )
+    .unwrap();
+
+    let req_atomic = unsafe { &*(h_mail.as_ptr() as *const AtomicU32) };
+    let ack_atomic = unsafe { &*(h_mail.as_ptr().add(1) as *const AtomicU32) };
+    let t0 = std::time::Instant::now();
+    while req_atomic.load(Ordering::Acquire) != req_val {
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "timed out waiting for coherent GPU->CPU mailbox signal"
+        );
+        std::hint::spin_loop();
+    }
+    ack_atomic.store(ack_val, Ordering::Release);
+    let mut h_iters = [0u32; 1];
+    d_iters.copy_to_host(&mut h_iters, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert!(
+        h_iters[0] < max_iters,
+        "GPU coherent mailbox timed out waiting for CPU ack (iters={})",
+        h_iters[0]
+    );
+    println!(
+        "  mhc_post_combine_rmsnorm_noweight err_hc={err_hc:.2e} err_norm={err_norm:.2e}; coherent mailbox acked in {} GPU s_sleep iters",
+        h_iters[0]
+    );
+}
+
+#[test]
+fn test_phase4_gdn_wy_wmma_and_sparse_qsa_wmma_parity() {
+    let ctx = HipContext::init(0).expect("HIP init failed");
+    let stream = HipStream::new_non_blocking().expect("stream");
+    let k = HipKernels::load(ctx).expect("load kernels");
+
+    // 1. GDN WY-WMMA prefill vs exact token-by-token `gdn_step_f32` over non-multiple-of-16 length (nt = 53)
+    let h_k = 16usize;
+    let h_v = 32usize;
+    let nt = 53usize;
+    let eps = 1e-6f32;
+    let conv_stride = 2 * h_k * 128 + h_v * 128;
+    let conv_out: Vec<f32> = (0..nt * conv_stride)
+        .map(|i| (((i * 37 + 13) % 101) as f32 - 50.0) * 0.04)
+        .collect();
+    let alpha: Vec<f32> = (0..nt * h_v)
+        .map(|i| -1.5 + ((i * 19) % 23) as f32 * 0.08)
+        .collect();
+    let beta: Vec<f32> = (0..nt * h_v)
+        .map(|i| -0.8 + ((i * 29) % 17) as f32 * 0.1)
+        .collect();
+    let dt_bias: Vec<f32> = (0..h_v).map(|i| 0.2 + 0.02 * i as f32).collect();
+    let ssm_a: Vec<f32> = (0..h_v).map(|i| -0.4 - 0.01 * i as f32).collect();
+    let init_state: Vec<f32> = (0..h_v * 128 * 128)
+        .map(|i| (((i * 41) % 89) as f32 - 44.0) * 0.01)
+        .collect();
+
+    let d_conv = DeviceBuffer::from_slice(&conv_out, &stream).unwrap();
+    let d_alpha = DeviceBuffer::from_slice(&alpha, &stream).unwrap();
+    let d_beta = DeviceBuffer::from_slice(&beta, &stream).unwrap();
+    let d_dt = DeviceBuffer::from_slice(&dt_bias, &stream).unwrap();
+    let d_a = DeviceBuffer::from_slice(&ssm_a, &stream).unwrap();
+
+    let mut d_state_ref = DeviceBuffer::from_slice(&init_state, &stream).unwrap();
+    let mut d_state_wy = DeviceBuffer::from_slice(&init_state, &stream).unwrap();
+    let mut d_out_ref = DeviceBuffer::<f32>::alloc(nt * h_v * 128).unwrap();
+    let mut d_out_wy = DeviceBuffer::<f32>::alloc(nt * h_v * 128).unwrap();
+
+    // Reference: launch `gdn_step_f32` directly (via `gdn_step_with_snap_strided` with non-null dummy? No, launch kernel directly via dummy or helper).
+    // Here we launch `gdn_step_f32` directly to compare against `gdn_prefill_wy_wmma`.
+    let s_v_i = 128i32;
+    let hk_i = h_k as i32;
+    let hv_i = h_v as i32;
+    let nt_i = nt as i32;
+    let ab_i = h_v as i32;
+    let null_snap: *mut f32 = std::ptr::null_mut();
+    let z_sz: usize = 0;
+    let conv_p = d_conv.as_ptr();
+    let alpha_p = d_alpha.as_ptr();
+    let dt_p = d_dt.as_ptr();
+    let a_p = d_a.as_ptr();
+    let beta_p = d_beta.as_ptr();
+    let st_ref_p = d_state_ref.as_mut_ptr();
+    let out_ref_p = d_out_ref.as_mut_ptr();
+    let mut ref_args: [*mut libc::c_void; 16] = [
+        &conv_p as *const _ as *mut libc::c_void,
+        &alpha_p as *const _ as *mut libc::c_void,
+        &dt_p as *const _ as *mut libc::c_void,
+        &a_p as *const _ as *mut libc::c_void,
+        &beta_p as *const _ as *mut libc::c_void,
+        &st_ref_p as *const _ as *mut libc::c_void,
+        &out_ref_p as *const _ as *mut libc::c_void,
+        &s_v_i as *const _ as *mut libc::c_void,
+        &hk_i as *const _ as *mut libc::c_void,
+        &hv_i as *const _ as *mut libc::c_void,
+        &nt_i as *const _ as *mut libc::c_void,
+        &eps as *const _ as *mut libc::c_void,
+        &null_snap as *const _ as *mut libc::c_void,
+        &z_sz as *const _ as *mut libc::c_void,
+        &z_sz as *const _ as *mut libc::c_void,
+        &ab_i as *const _ as *mut libc::c_void,
+    ];
+    unsafe {
+        k.gdn_step_f32
+            .launch((h_v as u32, 4, 1), (128, 1, 1), 0, &stream, &mut ref_args)
+            .unwrap();
+    }
+    k.gdn_prefill_wy_wmma(
+        &stream,
+        d_conv.as_ptr(),
+        d_alpha.as_ptr(),
+        d_dt.as_ptr(),
+        d_a.as_ptr(),
+        d_beta.as_ptr(),
+        d_state_wy.as_mut_ptr(),
+        d_out_wy.as_mut_ptr(),
+        hk_i,
+        hv_i,
+        nt_i,
+        eps,
+        ab_i,
+    )
+    .unwrap();
+
+    let mut h_out_ref = vec![0.0f32; nt * h_v * 128];
+    let mut h_out_wy = vec![0.0f32; nt * h_v * 128];
+    let mut h_st_ref = vec![0.0f32; h_v * 128 * 128];
+    let mut h_st_wy = vec![0.0f32; h_v * 128 * 128];
+    d_out_ref.copy_to_host(&mut h_out_ref, &stream).unwrap();
+    d_out_wy.copy_to_host(&mut h_out_wy, &stream).unwrap();
+    d_state_ref.copy_to_host(&mut h_st_ref, &stream).unwrap();
+    d_state_wy.copy_to_host(&mut h_st_wy, &stream).unwrap();
+    stream.synchronize().unwrap();
+
+    let err_out = rel_l2(&h_out_ref, &h_out_wy);
+    let err_st = rel_l2(&h_st_ref, &h_st_wy);
+    assert!(err_out < 5e-3, "gdn_prefill_wy_wmma out rel_l2={err_out}");
+    assert!(err_st < 5e-3, "gdn_prefill_wy_wmma state rel_l2={err_st}");
+
+    // 2. Sparse QSA WMMA (`attn_gqa_sparse_wmma_split_fp8_gfx12`) vs SIMT (`attn_gqa_sparse_split_fp8_gfx12`)
+    let n_head = 16usize;
+    let n_head_kv = 2usize;
+    let gqa = n_head / n_head_kv;
+    let num_pages = 8usize;
+    let seq_len = num_pages * 16;
+    let nt_q = 32usize;
+    let max_sel = 64usize;
+    let kq_scale = 1.0f32 / 16.0f32;
+
+    let q_h: Vec<f32> = (0..nt_q * n_head * 256)
+        .map(|i| (((i * 23) % 61) as f32 - 30.0) * 0.05)
+        .collect();
+    // Valid FP8 E4M3 bytes (avoid NaN 0x7f/0xff)
+    let k_pg: Vec<u8> = (0..num_pages * 16 * n_head_kv * 256)
+        .map(|i| ((i * 17 + 5) % 0x68) as u8)
+        .collect();
+    let v_pg: Vec<u8> = (0..num_pages * 16 * n_head_kv * 256)
+        .map(|i| ((i * 31 + 11) % 0x68) as u8)
+        .collect();
+    let k_sc: Vec<f32> = vec![0.125f32; num_pages * 16 * n_head_kv];
+    let v_sc: Vec<f32> = vec![0.25f32; num_pages * 16 * n_head_kv];
+    let tbl: Vec<i32> = (0..num_pages as i32).collect();
+    let mut sel_idx = vec![0i32; nt_q * max_sel];
+    let mut sel_cnt = vec![0i32; nt_q];
+    for t in 0..nt_q {
+        let cnt = 37 + (t % 25);
+        sel_cnt[t] = cnt as i32;
+        for s in 0..cnt {
+            sel_idx[t * max_sel + s] = ((s * 3 + t) % seq_len) as i32;
+        }
+    }
+
+    let d_q = DeviceBuffer::from_slice(&q_h, &stream).unwrap();
+    let d_kp = DeviceBuffer::from_slice(&k_pg, &stream).unwrap();
+    let d_vp = DeviceBuffer::from_slice(&v_pg, &stream).unwrap();
+    let d_ks = DeviceBuffer::from_slice(&k_sc, &stream).unwrap();
+    let d_vs = DeviceBuffer::from_slice(&v_sc, &stream).unwrap();
+    let d_tbl = DeviceBuffer::from_slice(&tbl, &stream).unwrap();
+    let d_sidx = DeviceBuffer::from_slice(&sel_idx, &stream).unwrap();
+    let d_scnt = DeviceBuffer::from_slice(&sel_cnt, &stream).unwrap();
+    let mut d_o_simt = DeviceBuffer::<f32>::alloc(nt_q * n_head * 256).unwrap();
+    let mut d_o_wmma = DeviceBuffer::<f32>::alloc(nt_q * n_head * 256).unwrap();
+
+    // Launch SIMT directly (num_splits = 1)
+    let q_p = d_q.as_ptr();
+    let kp_p = d_kp.as_ptr();
+    let vp_p = d_vp.as_ptr();
+    let ks_p = d_ks.as_ptr();
+    let vs_p = d_vs.as_ptr();
+    let tbl_p = d_tbl.as_ptr();
+    let sidx_p = d_sidx.as_ptr();
+    let scnt_p = d_scnt.as_ptr();
+    let ms_i = max_sel as i32;
+    let sl_i = seq_len as i32;
+    let nh_i = n_head as i32;
+    let nhkv_i = n_head_kv as i32;
+    let ntq_i = nt_q as i32;
+    let ips_i = max_sel as i32;
+    let ns_i = 1i32;
+    let np_i = num_pages as i32;
+    let null_p: *mut f32 = std::ptr::null_mut();
+    let os_p = d_o_simt.as_mut_ptr();
+    let mut simt_args: [*mut libc::c_void; 20] = [
+        &q_p as *const _ as *mut libc::c_void,
+        &kp_p as *const _ as *mut libc::c_void,
+        &vp_p as *const _ as *mut libc::c_void,
+        &ks_p as *const _ as *mut libc::c_void,
+        &vs_p as *const _ as *mut libc::c_void,
+        &tbl_p as *const _ as *mut libc::c_void,
+        &sidx_p as *const _ as *mut libc::c_void,
+        &scnt_p as *const _ as *mut libc::c_void,
+        &ms_i as *const _ as *mut libc::c_void,
+        &sl_i as *const _ as *mut libc::c_void,
+        &nh_i as *const _ as *mut libc::c_void,
+        &nhkv_i as *const _ as *mut libc::c_void,
+        &kq_scale as *const _ as *mut libc::c_void,
+        &ntq_i as *const _ as *mut libc::c_void,
+        &ips_i as *const _ as *mut libc::c_void,
+        &ns_i as *const _ as *mut libc::c_void,
+        &np_i as *const _ as *mut libc::c_void,
+        &null_p as *const _ as *mut libc::c_void,
+        &null_p as *const _ as *mut libc::c_void,
+        &os_p as *const _ as *mut libc::c_void,
+    ];
+    unsafe {
+        k.attn_gqa_sparse_split_fp8_gfx12
+            .launch(
+                (1, (n_head_kv * nt_q) as u32, 1),
+                ((gqa * 32) as u32, 1, 1),
+                0,
+                &stream,
+                &mut simt_args,
+            )
+            .unwrap();
+    }
+    k.attn_gqa_sparse_fp8(
+        &stream,
+        d_q.as_ptr(),
+        d_kp.as_ptr(),
+        d_vp.as_ptr(),
+        d_ks.as_ptr(),
+        d_vs.as_ptr(),
+        d_tbl.as_ptr(),
+        d_sidx.as_ptr(),
+        d_scnt.as_ptr(),
+        ms_i,
+        sl_i,
+        nh_i,
+        nhkv_i,
+        kq_scale,
+        nt_q as u32,
+        np_i,
+        d_o_wmma.as_mut_ptr(),
+    )
+    .unwrap();
+
+    let mut h_os = vec![0.0f32; nt_q * n_head * 256];
+    let mut h_ow = vec![0.0f32; nt_q * n_head * 256];
+    d_o_simt.copy_to_host(&mut h_os, &stream).unwrap();
+    d_o_wmma.copy_to_host(&mut h_ow, &stream).unwrap();
+    stream.synchronize().unwrap();
+
+    let err_attn = rel_l2(&h_os, &h_ow);
+    assert!(err_attn < 5e-3, "attn_gqa_sparse_wmma rel_l2={err_attn}");
+    println!(
+        "  Phase 4 parity: gdn_wy out={err_out:.2e} state={err_st:.2e}, sparse_qsa_wmma={err_attn:.2e}"
+    );
+}
+
+#[test]
+fn test_phase5_gemm_wmma_128x128_parity() {
+    let ctx = HipContext::init(0).expect("HIP init failed");
+    let stream = HipStream::new_non_blocking().expect("stream");
+    let k = HipKernels::load(ctx).expect("load kernels");
+
+    let n_rows = 2048usize;
+    let n_cols = 256usize;
+    let nt = 1024usize;
+    let x_h: Vec<f32> = (0..nt * n_cols)
+        .map(|i| (((i * 29 + 7) % 83) as f32 - 41.0) * 0.03)
+        .collect();
+    let d_x = DeviceBuffer::from_slice(&x_h, &stream).unwrap();
+
+    for qt in [
+        QuantType::Q4_K,
+        QuantType::Q5_K,
+        QuantType::Q6_K,
+        QuantType::Q8_0,
+        QuantType::MXFP4,
+        QuantType::BF16,
+    ] {
+        let rb = qt.row_bytes(n_cols);
+        let w_bytes: Vec<u8> = match qt {
+            QuantType::Q6_K => synth_q6_k_matrix(n_rows, n_cols),
+            QuantType::BF16 => (0..n_rows * n_cols)
+                .flat_map(|i| {
+                    let v = (((i * 13) % 53) as f32 - 26.0) * 0.02;
+                    half::bf16::from_f32(v).to_le_bytes()
+                })
+                .collect(),
+            _ => {
+                // Valid finite quant blocks (avoid NaN f16 headers by writing 0x3800 = 0.5f16 into headers)
+                let mut buf = vec![0u8; n_rows * rb];
+                let bs = qt.block_size();
+                let nb = n_cols / bs;
+                let bb = rb / nb;
+                for r in 0..n_rows {
+                    for b in 0..nb {
+                        let off = r * rb + b * bb;
+                        if qt == QuantType::MXFP4 {
+                            buf[off] = 124; // UE8M0 2^-3 = 0.125
+                            for j in 1..bb {
+                                buf[off + j] = ((r * 31 + b * 17 + j * 13) & 0xff) as u8;
+                            }
+                        } else {
+                            // f16 scale = 0.0625 (0x2c00)
+                            buf[off] = 0x00;
+                            buf[off + 1] = 0x2c;
+                            let start_j = if qt == QuantType::Q4_K || qt == QuantType::Q5_K {
+                                buf[off + 2] = 0x00;
+                                buf[off + 3] = 0x28;
+                                4
+                            } else {
+                                2
+                            };
+                            for j in start_j..bb {
+                                buf[off + j] = ((r * 31 + b * 17 + j * 13) & 0xff) as u8;
+                            }
+                        }
+                    }
+                }
+                buf
+            }
+        };
+        let d_w = DeviceBuffer::from_slice(&w_bytes, &stream).unwrap();
+        let mut d_y_ref = DeviceBuffer::<f32>::alloc(nt * n_rows).unwrap();
+        let mut d_y_128 = DeviceBuffer::<f32>::alloc(nt * n_rows).unwrap();
+        k.gemm_quant_simt(
+            &stream,
+            d_w.as_ptr(),
+            d_x.as_ptr(),
+            d_y_ref.as_mut_ptr(),
+            n_rows as i32,
+            n_cols as i32,
+            qt,
+            nt as u32,
+        )
+        .unwrap();
+        k.gemm_quant_wmma(
+            &stream,
+            d_w.as_ptr(),
+            d_x.as_ptr(),
+            d_y_128.as_mut_ptr(),
+            n_rows as i32,
+            n_cols as i32,
+            qt,
+            nt as u32,
+        )
+        .unwrap();
+        let mut h_ref = vec![0.0f32; nt * n_rows];
+        let mut h_128 = vec![0.0f32; nt * n_rows];
+        d_y_ref.copy_to_host(&mut h_ref, &stream).unwrap();
+        d_y_128.copy_to_host(&mut h_128, &stream).unwrap();
+        stream.synchronize().unwrap();
+        let err = rel_l2(&h_ref, &h_128);
+        assert!(err < 5e-3, "gemm_wmma_128x128 {qt:?} rel_l2={err}");
+        println!("  Phase 5 gemm_wmma_128x128 {qt:?}: rel_l2={err:.2e}");
+    }
+}

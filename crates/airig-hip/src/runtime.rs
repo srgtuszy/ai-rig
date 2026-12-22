@@ -589,6 +589,25 @@ impl<T: Copy> PinnedHostBuffer<T> {
         })
     }
 
+    /// Allocate fine-grained host-pinned memory visible immediately across PCIe via
+    /// `hipHostMallocMapped | hipHostMallocCoherent` (for zero-ioctl atomic host/GPU mailboxes).
+    pub fn alloc_coherent(len: usize) -> Result<Self, HipError> {
+        let bytes = len.saturating_mul(std::mem::size_of::<T>()).max(16);
+        let mut raw = ptr::null_mut();
+        check(unsafe {
+            ffi::hipHostMalloc(
+                &mut raw,
+                bytes,
+                ffi::HIP_HOST_MALLOC_MAPPED | ffi::HIP_HOST_MALLOC_COHERENT,
+            )
+        })?;
+        Ok(Self {
+            ptr: raw as *mut T,
+            len,
+            _marker: PhantomData,
+        })
+    }
+
     pub fn as_slice(&self) -> &[T] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }

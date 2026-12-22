@@ -6,6 +6,7 @@
 //! greedy parity.
 
 use crate::qwen4exp::SamplingParams;
+use std::collections::HashMap;
 
 /// Maximum top-K support tracked for coupled draft/target distributions.
 pub const COUPLED_TOPK_MAX: usize = airig_hip::ops::TOPK_LOGITS_MAX_K;
@@ -329,6 +330,428 @@ pub fn should_continue_adaptive_draft(
     step_prob >= step_min_p && cum_conf >= cum_stop
 }
 
+#[inline]
+fn hash_ngram3(a: u32, b: u32, c: u32) -> u64 {
+    let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= (c as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
+}
+
+#[inline]
+fn hash_ngram4(a: u32, b: u32, c: u32, d: u32) -> u64 {
+    let mut h = hash_ngram3(a, b, c).rotate_left(17);
+    h ^= (d as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    h ^ (h >> 29)
+}
+
+/// Full-session O(1) incremental prompt-copy N-gram drafter (4-gram primary, 3-gram fallback)
+/// with an online EMA hit-rate tracker.
+///
+/// Tracks the entire conversation history (not just a 2K tail) so repeated code edits, file
+/// refactorings, and structured JSON templates can skip the neural drafter (`DSpark`/`MTP`)
+/// while staying 100% lossless at both `temperature == 0` (exact greedy verification) and
+/// `temperature > 0` (via `TopKDist::point_mass` in `verify_chain_traversal`).
+#[derive(Clone, Debug)]
+pub struct NgramCopyDrafter {
+    /// Maps hashed 4-gram -> end index (exclusive) in `history` of its most recent occurrence.
+    map4: HashMap<u64, u32>,
+    /// Maps hashed 3-gram -> end index (exclusive) in `history` of its most recent occurrence.
+    map3: HashMap<u64, u32>,
+    /// Number of tokens from `history` already indexed.
+    indexed_len: usize,
+    /// Online EMA of accepted copy tokens per proposed step (0.0 ..= 5.0).
+    ema_accepted: f32,
+    /// Online EMA of whether a non-empty copy proposal matched at least 1 token (0.0 ..= 1.0).
+    ema_hit_rate: f32,
+    /// Number of observed copy proposals.
+    observations: u32,
+    /// Disable flag (e.g. `AIRIG_DISABLE_COPY_DRAFT=1`).
+    enabled: bool,
+}
+
+impl Default for NgramCopyDrafter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NgramCopyDrafter {
+    pub fn new() -> Self {
+        let disabled = std::env::var("AIRIG_DISABLE_COPY_DRAFT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        Self {
+            map4: HashMap::new(),
+            map3: HashMap::new(),
+            indexed_len: 0,
+            ema_accepted: 0.5,
+            ema_hit_rate: 0.30,
+            observations: 0,
+            enabled: !disabled,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.map4.clear();
+        self.map3.clear();
+        self.indexed_len = 0;
+        self.ema_accepted = 0.5;
+        self.ema_hit_rate = 0.30;
+        self.observations = 0;
+    }
+
+    /// Incrementally index any newly appended tokens in `history`.
+    /// Rebuilds cleanly if `history` was truncated (e.g., rollback or session reset).
+    pub fn sync_history(&mut self, history: &[u32]) {
+        if !self.enabled {
+            return;
+        }
+        if history.len() < self.indexed_len {
+            self.map4.clear();
+            self.map3.clear();
+            self.indexed_len = 0;
+        }
+        let n = history.len();
+        if n <= self.indexed_len {
+            return;
+        }
+        let start = self.indexed_len;
+        for end in start.max(3)..=n {
+            let k3 = hash_ngram3(history[end - 3], history[end - 2], history[end - 1]);
+            self.map3.insert(k3, end as u32);
+            if end >= 4 {
+                let k4 = hash_ngram4(
+                    history[end - 4],
+                    history[end - 3],
+                    history[end - 2],
+                    history[end - 1],
+                );
+                self.map4.insert(k4, end as u32);
+            }
+        }
+        self.indexed_len = n;
+    }
+
+    /// Look up up to `max_k` continuation tokens matching the suffix `(history..., anchor)`.
+    /// Returns `(proposed_tokens, matched_ngram_len)` where `matched_ngram_len` is `4`, `3`, or `0`.
+    pub fn propose(
+        &self,
+        history: &[u32],
+        anchor: u32,
+        max_k: usize,
+        is_eos: impl Fn(u32) -> bool,
+    ) -> (Vec<u32>, usize) {
+        if !self.enabled || max_k == 0 || history.len() < 3 {
+            return (Vec::new(), 0);
+        }
+        let n = history.len();
+        // Try 4-gram `(history[n-3], history[n-2], history[n-1], anchor)` first.
+        let mut match_pos: Option<(usize, usize)> = None;
+        let k4 = hash_ngram4(history[n - 3], history[n - 2], history[n - 1], anchor);
+        if let Some(&end_u32) = self.map4.get(&k4) {
+            let end = end_u32 as usize;
+            if end >= 4
+                && end < n
+                && history[end - 4] == history[n - 3]
+                && history[end - 3] == history[n - 2]
+                && history[end - 2] == history[n - 1]
+                && history[end - 1] == anchor
+            {
+                match_pos = Some((end, 4));
+            }
+        }
+        // Fallback to 3-gram `(history[n-2], history[n-1], anchor)`.
+        if match_pos.is_none() {
+            let k3 = hash_ngram3(history[n - 2], history[n - 1], anchor);
+            if let Some(&end_u32) = self.map3.get(&k3) {
+                let end = end_u32 as usize;
+                if end >= 3
+                    && end < n
+                    && history[end - 3] == history[n - 2]
+                    && history[end - 2] == history[n - 1]
+                    && history[end - 1] == anchor
+                {
+                    match_pos = Some((end, 3));
+                }
+            }
+        }
+
+        let Some((pos, gram_len)) = match_pos else {
+            return (Vec::new(), 0);
+        };
+        let mut out = Vec::with_capacity(max_k);
+        let mut cur = pos;
+        while out.len() < max_k && cur < n {
+            let tok = history[cur];
+            if is_eos(tok) {
+                break;
+            }
+            out.push(tok);
+            cur += 1;
+        }
+        (out, gram_len)
+    }
+
+    /// Extend a partial draft sequence (`tail = [anchor, d_0, ...]`, non-empty) using the full-history
+    /// O(1) 4-gram/3-gram index, returning up to `max_k` continuation tokens.
+    pub fn propose_after_tail(
+        &self,
+        history: &[u32],
+        tail: &[u32],
+        max_k: usize,
+        is_eos: impl Fn(u32) -> bool,
+    ) -> (Vec<u32>, usize) {
+        if !self.enabled || max_k == 0 || tail.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let n = history.len();
+        let total = n + tail.len();
+        if total < 4 || n < 4 {
+            return (Vec::new(), 0);
+        }
+        let get_tok = |idx: usize| -> u32 {
+            if idx < n {
+                history[idx]
+            } else {
+                tail[idx - n]
+            }
+        };
+        let t0 = get_tok(total - 4);
+        let t1 = get_tok(total - 3);
+        let t2 = get_tok(total - 2);
+        let t3 = get_tok(total - 1);
+        let mut match_pos: Option<(usize, usize)> = None;
+        let k4 = hash_ngram4(t0, t1, t2, t3);
+        if let Some(&end_u32) = self.map4.get(&k4) {
+            let end = end_u32 as usize;
+            if end >= 4
+                && end < n
+                && history[end - 4] == t0
+                && history[end - 3] == t1
+                && history[end - 2] == t2
+                && history[end - 1] == t3
+            {
+                match_pos = Some((end, 4));
+            }
+        }
+        if match_pos.is_none() {
+            let k3 = hash_ngram3(t1, t2, t3);
+            if let Some(&end_u32) = self.map3.get(&k3) {
+                let end = end_u32 as usize;
+                if end >= 3
+                    && end < n
+                    && history[end - 3] == t1
+                    && history[end - 2] == t2
+                    && history[end - 1] == t3
+                {
+                    match_pos = Some((end, 3));
+                }
+            }
+        }
+        let Some((pos, gram_len)) = match_pos else {
+            return (Vec::new(), 0);
+        };
+        let mut out = Vec::with_capacity(max_k);
+        let mut cur = pos;
+        while out.len() < max_k && cur < n {
+            let tok = history[cur];
+            if is_eos(tok) {
+                break;
+            }
+            out.push(tok);
+            cur += 1;
+        }
+        (out, gram_len)
+    }
+
+    /// Decide whether to prefer zero-cost prompt-copy drafts over running the neural drafter.
+    ///
+    /// When a neural drafter (`DSpark`/`MTP`) is available, prefer copy drafts when:
+    /// - we have a strong 4-gram match of length >= 2 and online hit rate is healthy, OR
+    /// - online copy hit rate is already high (`>= 0.70`) on repeated code/file-edit spans.
+    #[inline]
+    pub fn should_prefer_copy(
+        &self,
+        proposed_len: usize,
+        gram_len: usize,
+        has_neural_drafter: bool,
+    ) -> bool {
+        if !self.enabled || proposed_len == 0 {
+            return false;
+        }
+        if !has_neural_drafter {
+            return self.ema_hit_rate >= 0.25;
+        }
+        if self.observations < 4 {
+            return false;
+        }
+        if gram_len >= 4 && proposed_len >= 3 && self.ema_hit_rate >= 0.50 {
+            return true;
+        }
+        proposed_len >= 2 && self.ema_hit_rate >= 0.68 && self.ema_accepted >= 1.5
+    }
+
+    /// Update online hit-rate EMAs by comparing `proposed` against the actual `emitted` tokens
+    /// (called even when the neural drafter ran, so copy-mode warms up immediately when
+    /// file-edit / code repetition begins).
+    pub fn observe(&mut self, proposed: &[u32], emitted: &[u32]) {
+        if !self.enabled || proposed.is_empty() || emitted.is_empty() {
+            return;
+        }
+        let mut matched = 0usize;
+        for (&p, &a) in proposed.iter().zip(emitted.iter()) {
+            if p == a {
+                matched += 1;
+            } else {
+                break;
+            }
+        }
+        let hit = if matched > 0 { 1.0f32 } else { 0.0f32 };
+        let alpha = if self.observations < 8 { 0.25 } else { 0.10 };
+        self.ema_hit_rate += alpha * (hit - self.ema_hit_rate);
+        self.ema_accepted += alpha * (matched as f32 - self.ema_accepted);
+        self.observations = self.observations.saturating_add(1);
+    }
+
+    #[inline]
+    pub fn hit_rate(&self) -> f32 {
+        self.ema_hit_rate
+    }
+}
+
+/// Online empirical acceptance-rate matrix `trust[draft_pos][conf_bin]` + self-pace ms/tok
+/// governor for neural speculative drafters (`DSpark` / `MTP`).
+///
+/// Tracks real acceptance probability across 10 confidence deciles per draft position (`0..8`)
+/// and halts speculative drafting when cumulative expected survival drops below `trust_bar`
+/// or when drafting becomes empirically slower than single-token decode.
+#[derive(Clone, Debug)]
+pub struct OnlineTrustTracker {
+    /// Empirical EMA acceptance rate by `[draft_pos][prob_bin 0..9]`.
+    trust: [[f32; 10]; 8],
+    /// Minimum cumulative expected survival to keep drafting past position 0 (`0.0` = disabled).
+    trust_bar: f32,
+    /// EMA ms per single-token (non-drafted) step.
+    pace_solo_ms: f32,
+    /// Number of real solo (non-drafted) steps observed (never pace-pause before measuring solo!).
+    solo_steps_seen: u32,
+    /// EMA tokens accepted per drafted step (`1 + a`).
+    pace_draft_toks: f32,
+    /// EMA ms per drafted step.
+    pace_draft_ms: f32,
+    /// Drafted steps observed since last pace reset.
+    draft_steps_seen: u32,
+    /// Total drafted verification steps observed (gate trust pruning until warmed up).
+    total_obs: u32,
+    /// Remaining solo rest steps if drafting underperformed solo decode.
+    rest_steps: usize,
+}
+
+impl OnlineTrustTracker {
+    pub fn from_env(default_bar: f32) -> Self {
+        let trust_bar = std::env::var("AIRIG_DSPARK_TRUST_BAR")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(default_bar)
+            .clamp(0.0, 0.95);
+        Self::new(trust_bar)
+    }
+
+    pub fn new(trust_bar: f32) -> Self {
+        // Warm prior calibrated to real DSpark/MTP acceptance curves across probability deciles
+        // so cold-start steps match OASD-5 with zero cold-start regression.
+        let trust = std::array::from_fn(|pos| {
+            let pos_decay = 1.0 - 0.04 * (pos.min(5) as f32);
+            std::array::from_fn(|b| ((0.12 + 0.09 * b as f32) * pos_decay).clamp(0.05, 0.96))
+        });
+        Self {
+            trust,
+            trust_bar,
+            pace_solo_ms: 0.0,
+            solo_steps_seen: 0,
+            pace_draft_toks: 2.8,
+            pace_draft_ms: 80.0,
+            draft_steps_seen: 0,
+            total_obs: 0,
+            rest_steps: 0,
+        }
+    }
+
+    #[inline]
+    pub fn bin_of(prob: f32) -> usize {
+        ((prob.clamp(0.0, 0.9999) * 10.0) as usize).min(9)
+    }
+
+    /// True if the self-pace governor temporarily paused neural drafting.
+    #[inline]
+    pub fn is_resting(&self) -> bool {
+        self.rest_steps > 0
+    }
+
+    /// Evaluate whether draft position `pos` with top-1 probability `p_top1` should be kept
+    /// given prior cumulative expected survival `cum_surv`. Returns `(keep, new_cum_surv)`.
+    #[inline]
+    pub fn check_step(&self, pos: usize, p_top1: f32, cum_surv: f32) -> (bool, f32) {
+        let p_idx = pos.min(7);
+        let rate = self.trust[p_idx][Self::bin_of(p_top1)];
+        let next_surv = cum_surv * rate;
+        if self.trust_bar <= 0.0 || pos == 0 || self.total_obs < 16 {
+            return (true, next_surv);
+        }
+        let bar = if pos >= 4 {
+            (self.trust_bar * 1.6).max(0.22)
+        } else {
+            self.trust_bar
+        };
+        (next_surv >= bar, next_surv)
+    }
+
+    /// Update trust EMAs and ms/tok pace after a verify step completes.
+    ///
+    /// Only updates positions `0..draft_probs.len().min(accepted + 1)` because positions beyond
+    /// the first mismatch were conditioned on a rejected prefix.
+    pub fn observe_step(&mut self, draft_probs: &[f32], accepted: usize, step_ms: f32) {
+        let clamped_ms = step_ms.clamp(1.0, 2000.0);
+        if draft_probs.is_empty() {
+            if self.solo_steps_seen == 0 {
+                self.pace_solo_ms = clamped_ms;
+            } else {
+                self.pace_solo_ms += 0.10 * (clamped_ms - self.pace_solo_ms);
+            }
+            self.solo_steps_seen = self.solo_steps_seen.saturating_add(1);
+            self.rest_steps = self.rest_steps.saturating_sub(1);
+            return;
+        }
+        let verified_n = draft_probs.len().min(accepted + 1);
+        for (i, &prob) in draft_probs[..verified_n].iter().enumerate() {
+            let hit = if i < accepted { 1.0f32 } else { 0.0f32 };
+            let cell = &mut self.trust[i.min(7)][Self::bin_of(prob)];
+            *cell += 0.04 * (hit - *cell);
+        }
+        let toks = (1 + accepted) as f32;
+        self.pace_draft_toks += 0.05 * (toks - self.pace_draft_toks);
+        self.pace_draft_ms += 0.05 * (clamped_ms - self.pace_draft_ms);
+        self.draft_steps_seen = self.draft_steps_seen.saturating_add(1);
+        self.total_obs = self.total_obs.saturating_add(1);
+        // Only pause drafting if empirically slower than measured solo steps (never against an unmeasured prior!).
+        if self.solo_steps_seen >= 4
+            && self.draft_steps_seen >= 24
+            && self.pace_solo_ms > 0.0
+            && self.pace_draft_ms / self.pace_draft_toks.max(1.0) > self.pace_solo_ms * 1.10
+        {
+            self.rest_steps = 16;
+            self.draft_steps_seen = 0;
+            self.pace_draft_toks = 2.0;
+        }
+    }
+
+    #[inline]
+    pub fn trust_value(&self, pos: usize, prob: f32) -> f32 {
+        self.trust[pos.min(7)][Self::bin_of(prob)]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,5 +961,117 @@ mod tests {
         assert!(should_continue_adaptive_draft(3, 7, 0.80, 0.40, 0.30, 0.35));
         assert!(!should_continue_adaptive_draft(3, 7, 0.80, 0.30, 0.30, 0.35));
         assert!(!should_continue_adaptive_draft(6, 7, 0.99, 0.95, 0.30, 0.35));
+    }
+
+    /// Prove that `verify_chain_traversal` with degenerate `TopKDist::point_mass` (used by
+    /// `NgramCopyDrafter` at `temperature > 0`) preserves the exact target distribution `P_0`.
+    #[test]
+    fn point_mass_copy_draft_traversal_preserves_exact_target_distribution() {
+        let p0 = make_dist(&[(10, 0.55), (20, 0.25), (30, 0.15), (40, 0.05)]);
+        let p1 = make_dist(&[(10, 0.10), (20, 0.70), (30, 0.10), (40, 0.10)]);
+        let p2 = make_dist(&[(10, 0.25), (20, 0.25), (30, 0.25), (40, 0.25)]);
+        let copy_drafts = [10u32, 20u32];
+        let q_dists = [TopKDist::point_mass(10), TopKDist::point_mass(20)];
+        let target_dists = [p0, p1, p2];
+
+        let mut seed: u64 = 0xCAFE_BABE_1234_5678;
+        let mut next_u01 = || -> f32 {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z & 0x00ff_ffff) as f32) / (0x0100_0000 as f32)
+        };
+
+        let n_trials = 200_000usize;
+        let mut counts0 = [0usize; 4];
+        let mut total_acc = 0usize;
+        for _ in 0..n_trials {
+            let (acc, next_tok) =
+                verify_chain_traversal(&copy_drafts, &q_dists, &target_dists, &mut next_u01);
+            total_acc += acc;
+            let tok0 = if acc > 0 { copy_drafts[0] } else { next_tok };
+            let idx = match tok0 {
+                10 => 0,
+                20 => 1,
+                30 => 2,
+                40 => 3,
+                _ => panic!("unexpected token {tok0}"),
+            };
+            counts0[idx] += 1;
+        }
+        let expected = [0.55, 0.25, 0.15, 0.05];
+        for i in 0..4 {
+            let obs = counts0[i] as f64 / n_trials as f64;
+            assert!(
+                (obs - expected[i]).abs() < 0.005,
+                "point_mass pos0[{i}] empirical {obs:.4} vs expected {:.4}",
+                expected[i]
+            );
+        }
+        // Expected accepted drafts = P0(10) + P0(10)*P1(20) = 0.55 + 0.385 = 0.935
+        let avg_acc = total_acc as f64 / n_trials as f64;
+        assert!(
+            (avg_acc - 0.935).abs() < 0.015,
+            "expected avg_acc ~0.935, got {avg_acc:.4}"
+        );
+    }
+
+    #[test]
+    fn ngram_copy_drafter_matches_across_long_history_and_adapts_rate() {
+        let mut ng = NgramCopyDrafter::new();
+        // Build a 25,000-token history with a unique 4-gram at position 100
+        let mut hist: Vec<u32> = (0..25_000u32).map(|i| 1000 + (i % 997)).collect();
+        hist[100] = 42;
+        hist[101] = 43;
+        hist[102] = 44;
+        hist[103] = 45;
+        hist[104] = 9001;
+        hist[105] = 9002;
+        hist[106] = 9003;
+        hist[107] = 2; // EOS
+        // End of history repeats the first 3 tokens, and anchor is 45
+        hist.extend_from_slice(&[42, 43, 44]);
+        ng.sync_history(&hist);
+
+        let (prop, glen) = ng.propose(&hist, 45, 5, |t| t == 2);
+        assert_eq!(glen, 4);
+        assert_eq!(prop, vec![9001, 9002, 9003]); // stops before EOS=2
+        // Cold start must not preempt a neural drafter before observing real hits.
+        assert!(!ng.should_prefer_copy(prop.len(), glen, true));
+
+        // Observing repeated matches warms up copy preference
+        for _ in 0..10 {
+            ng.observe(&[9001, 9002, 9003], &[9001, 9002, 9003]);
+        }
+        assert!(ng.should_prefer_copy(prop.len(), glen, true));
+
+        // Observing repeated mismatches drops hit rate below preference threshold
+        for _ in 0..25 {
+            ng.observe(&[9001, 9002, 9003], &[7777]);
+        }
+        assert!(!ng.should_prefer_copy(prop.len(), glen, true));
+
+        // Observing repeated matches restores preference
+        for _ in 0..25 {
+            ng.observe(&[9001, 9002, 9003], &[9001, 9002, 9003]);
+        }
+        assert!(ng.should_prefer_copy(prop.len(), glen, true));
+    }
+
+    #[test]
+    fn online_trust_tracker_converges_and_paces() {
+        let mut tr = OnlineTrustTracker::new(0.20);
+        // Simulate repeated rejection at pos=1 for prob=0.45 (bin 4)
+        for _ in 0..40 {
+            tr.observe_step(&[0.95, 0.45], 1, 80.0);
+        }
+        assert!(tr.trust_value(1, 0.45) < 0.20);
+        let (keep, _) = tr.check_step(1, 0.45, 0.90);
+        assert!(!keep);
+        // Position 0 is always allowed
+        let (keep0, _) = tr.check_step(0, 0.45, 1.0);
+        assert!(keep0);
     }
 }

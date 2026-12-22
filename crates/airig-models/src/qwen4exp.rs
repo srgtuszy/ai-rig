@@ -4,7 +4,7 @@ use crate::common::{
 };
 use crate::lora::GpuLoraRegistry;
 use crate::mtp::{MtpDraftEngine, MtpKvWorkBufs, assert_valid_kv_meta, reserve_meta_offset};
-use crate::spec_verify::{TopKDist, verify_chain_traversal};
+use crate::spec_verify::{NgramCopyDrafter, TopKDist, verify_chain_traversal};
 use crate::vision::{
     EncodedImageEmbeddings, PromptMediaSpan, StreamedVisionEncoder, VisionScratchPools,
     overwrite_chunk_media_spans,
@@ -843,6 +843,7 @@ pub struct Qwen4ExpEngine {
     host_pinned: bool,
     scratch_prewarmed: bool,
     session_gen_toks: std::collections::HashMap<String, usize>,
+    session_ngrams: std::collections::HashMap<String, NgramCopyDrafter>,
     allow_decode_promo: bool,
     stats: EngineStats,
 }
@@ -1549,6 +1550,7 @@ impl Qwen4ExpEngine {
             host_pinned: false,
             scratch_prewarmed: false,
             session_gen_toks: std::collections::HashMap::new(),
+            session_ngrams: std::collections::HashMap::new(),
             allow_decode_promo: false,
             stats,
         })
@@ -2010,24 +2012,18 @@ impl Qwen4ExpEngine {
                         ssm_norm,
                         ssm_out,
                     } => {
-                        k.gemm_quant(
+                        k.gemm_quant_dual(
                             stream,
                             qkv.as_u8_ptr(),
-                            self.scratch.cur.as_ptr(),
                             self.scratch.qkv_or_qfull.as_mut_ptr(),
                             qkv.ne1 as i32,
-                            qkv.ne0 as i32,
                             qkv.qt,
-                            nt_u,
-                        )?;
-                        k.gemm_quant(
-                            stream,
                             gate.as_u8_ptr(),
-                            self.scratch.cur.as_ptr(),
                             self.scratch.hc_gate.as_mut_ptr(),
                             gate.ne1 as i32,
-                            gate.ne0 as i32,
                             gate.qt,
+                            self.scratch.cur.as_ptr(),
+                            qkv.ne0 as i32,
                             nt_u,
                         )?;
                         let hv = self.hp.ssm_dt_rank;
@@ -2151,33 +2147,37 @@ impl Qwen4ExpEngine {
                         let hd = self.hp.key_length as i32;
                         let nh = self.hp.n_head as i32;
                         let nh_kv = self.hp.n_head_kv as i32;
-                        k.gemm_quant(
-                            stream,
-                            q.as_u8_ptr(),
-                            self.scratch.cur.as_ptr(),
-                            self.scratch.qkv_or_qfull.as_mut_ptr(),
-                            q.ne1 as i32,
-                            q.ne0 as i32,
-                            q.qt,
-                            nt_u,
-                        )?;
                         let kv_s = self.hp.n_head_kv * self.hp.key_length;
                         let (k_ptr, v_ptr, kv_stride) = match kv {
                             KvProjWeights::Concat(kv_w) => {
-                                k.gemm_quant(
+                                k.gemm_quant_dual(
                                     stream,
+                                    q.as_u8_ptr(),
+                                    self.scratch.qkv_or_qfull.as_mut_ptr(),
+                                    q.ne1 as i32,
+                                    q.qt,
                                     kv_w.as_u8_ptr(),
-                                    self.scratch.cur.as_ptr(),
                                     self.scratch.moe_out.as_mut_ptr(),
                                     kv_w.ne1 as i32,
-                                    kv_w.ne0 as i32,
                                     kv_w.qt,
+                                    self.scratch.cur.as_ptr(),
+                                    q.ne0 as i32,
                                     nt_u,
                                 )?;
                                 let kp = self.scratch.moe_out.as_ptr();
                                 (kp, unsafe { kp.add(kv_s) }, (2 * kv_s) as i32)
                             }
                             KvProjWeights::Separate { k: k_w, v: v_w } => {
+                                k.gemm_quant(
+                                    stream,
+                                    q.as_u8_ptr(),
+                                    self.scratch.cur.as_ptr(),
+                                    self.scratch.qkv_or_qfull.as_mut_ptr(),
+                                    q.ne1 as i32,
+                                    q.ne0 as i32,
+                                    q.qt,
+                                    nt_u,
+                                )?;
                                 let kp = self.scratch.moe_out.as_mut_ptr();
                                 let vp = unsafe { kp.add(nt * kv_s) };
                                 k.gemm_quant(
@@ -4656,6 +4656,90 @@ impl Qwen4ExpEngine {
         }
     }
 
+    /// Lazy Grammar Redraw slow-path: evaluate full vocab logits for a single hidden row `row_idx`
+    /// in `self.scratch.cur` into `self.scratch.h_logits[0..vocab_size]` when an unconstrained
+    /// screened candidate violates a `CompiledGrammar` DFA transition.
+    fn eval_single_row_full_logits(
+        &mut self,
+        row_idx: usize,
+        item: &SwarmStepItem<'_>,
+        drafts: &[u32],
+        local_idx: usize,
+    ) -> Result<(), ModelError> {
+        let vocab_sz = self.hp.vocab_size;
+        let x_row = unsafe { self.scratch.cur.as_ptr().add(row_idx * self.hp.n_embd) };
+        self.kernels.gemm_quant(
+            &self.stream,
+            self.output.as_u8_ptr(),
+            x_row,
+            self.scratch.logits.as_mut_ptr(),
+            self.output.ne1 as i32,
+            self.output.ne0 as i32,
+            self.output.qt,
+            1,
+        )?;
+        if let Some(lp) = self.lora.active().and_then(|a| a.output_head.as_ref()) {
+            lp.apply(
+                &self.kernels,
+                &self.stream,
+                x_row,
+                self.scratch.logits.as_mut_ptr(),
+                1,
+            )?;
+        }
+        let has_pen = (item.repetition_penalty > 0.0
+            && (item.repetition_penalty - 1.0).abs() > 1e-6)
+            || item.presence_penalty.abs() > 1e-6
+            || item.frequency_penalty.abs() > 1e-6;
+        if has_pen {
+            let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+            for &(tid, cnt) in item.penalty_tokens {
+                if (tid as usize) < vocab_sz && cnt > 0 {
+                    *counts.entry(tid).or_insert(0) += cnt;
+                }
+            }
+            for &t in &drafts[..local_idx.min(drafts.len())] {
+                if (t as usize) < vocab_sz {
+                    *counts.entry(t).or_insert(0) += 1;
+                }
+            }
+            let n_pen = counts.len().min(1024);
+            if n_pen > 0 {
+                let ids_h = self.scratch.h_pen_ids.as_mut_slice();
+                let cnts_h = self.scratch.h_pen_cnts.as_mut_slice();
+                for (i, (&tid, &cnt)) in counts.iter().take(n_pen).enumerate() {
+                    ids_h[i] = tid;
+                    cnts_h[i] = cnt;
+                }
+                self.scratch
+                    .d_pen_ids
+                    .copy_chunk_from_host(0, &ids_h[..n_pen], &self.stream)?;
+                self.scratch
+                    .d_pen_cnts
+                    .copy_chunk_from_host(0, &cnts_h[..n_pen], &self.stream)?;
+                self.kernels.apply_token_penalties(
+                    &self.stream,
+                    self.scratch.logits.as_mut_ptr(),
+                    self.scratch.d_pen_ids.as_ptr(),
+                    self.scratch.d_pen_cnts.as_ptr(),
+                    n_pen as i32,
+                    vocab_sz as i32,
+                    1,
+                    item.repetition_penalty,
+                    item.presence_penalty,
+                    item.frequency_penalty,
+                )?;
+            }
+        }
+        self.scratch.logits.copy_slice_to_host(
+            0,
+            &mut self.scratch.h_logits.as_mut_slice()[..vocab_sz],
+            &self.stream,
+        )?;
+        self.stream.synchronize()?;
+        Ok(())
+    }
+
     fn extract_head_outputs(
         &mut self,
         n_out: usize,
@@ -4956,6 +5040,10 @@ impl Qwen4ExpEngine {
             self.session_gen_toks
                 .retain(|sid, _| self.state_pool.get_session(sid).is_some());
         }
+        if self.session_ngrams.len() > 256 {
+            self.session_ngrams
+                .retain(|sid, _| self.state_pool.get_session(sid).is_some());
+        }
         self.allow_decode_promo = false;
 
         let last_mode = HeadOutMode::for_single(
@@ -5162,6 +5250,10 @@ impl Qwen4ExpEngine {
         }
         if self.session_gen_toks.len() > 256 {
             self.session_gen_toks
+                .retain(|sid, _| self.state_pool.get_session(sid).is_some());
+        }
+        if self.session_ngrams.len() > 256 {
+            self.session_ngrams
                 .retain(|sid, _| self.state_pool.get_session(sid).is_some());
         }
         self.allow_decode_promo = false;
@@ -5608,24 +5700,18 @@ impl Qwen4ExpEngine {
                         ssm_norm,
                         ssm_out,
                     } => {
-                        k.gemm_quant(
+                        k.gemm_quant_dual(
                             stream,
                             qkv.as_u8_ptr(),
-                            self.scratch.cur.as_ptr(),
                             self.scratch.qkv_or_qfull.as_mut_ptr(),
                             qkv.ne1 as i32,
-                            qkv.ne0 as i32,
                             qkv.qt,
-                            nt_u,
-                        )?;
-                        k.gemm_quant(
-                            stream,
                             gate.as_u8_ptr(),
-                            self.scratch.cur.as_ptr(),
                             self.scratch.hc_gate.as_mut_ptr(),
                             gate.ne1 as i32,
-                            gate.ne0 as i32,
                             gate.qt,
+                            self.scratch.cur.as_ptr(),
+                            qkv.ne0 as i32,
                             nt_u,
                         )?;
                         let hv_s = self.hp.ssm_dt_rank;
@@ -6189,15 +6275,23 @@ impl Qwen4ExpEngine {
         let mut snap_cursor = 0usize;
         let mut head_mode = HeadOutMode::Greedy;
 
+        let lazy_grammar = self.screened_head.is_some()
+            && !std::env::var("AIRIG_DISABLE_LAZY_GRAMMAR")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
         let mut k_budgets = Vec::with_capacity(b_cnt);
         let mut pos0s = Vec::with_capacity(b_cnt);
         let mut batch_step0_idxs = Vec::new();
+        let mut copy_bypass_per_item: Vec<Option<Vec<u32>>> = vec![None; b_cnt];
+        let mut copy_props_per_item: Vec<Vec<u32>> = vec![Vec::new(); b_cnt];
+        let has_mtp = self.mtp.is_some();
         for (bi, item) in items.iter().enumerate() {
             head_mode = head_mode.merge(HeadOutMode::for_single(
                 self.hp.vocab_size,
                 item.temperature,
                 item.top_k,
-                item.grammar.is_some(),
+                item.grammar.is_some() && !lazy_grammar,
             ));
             let max_drafts_by_rem = item.max_new_tokens.saturating_sub(1);
             let k_budget = item
@@ -6205,15 +6299,33 @@ impl Qwen4ExpEngine {
                 .min(max_drafts_by_rem)
                 .min(per_slot_cap.saturating_sub(1))
                 .min(snap_per_slot);
-            let pos0 = self
+            let sess_toks = &self
                 .state_pool
                 .get_session(&item.session_id)
                 .ok_or_else(|| {
                     airig_scheduler::RadixKvError::SessionNotFound(item.session_id.clone())
                 })?
-                .tokens
-                .len();
-            if k_budget == 1 && item.grammar.is_none() && item.temperature <= 0.0 {
+                .tokens;
+            let pos0 = sess_toks.len();
+            if k_budget > 0 && item.grammar.is_none() {
+                let ng = self
+                    .session_ngrams
+                    .entry(item.session_id.clone())
+                    .or_default();
+                ng.sync_history(sess_toks);
+                let (cvec, gram_len) = ng.propose(sess_toks, item.anchor_tok, k_budget, |t| t == eos);
+                if !cvec.is_empty() {
+                    copy_props_per_item[bi] = cvec.clone();
+                    if ng.should_prefer_copy(cvec.len(), gram_len, has_mtp) {
+                        copy_bypass_per_item[bi] = Some(cvec);
+                    }
+                }
+            }
+            if copy_bypass_per_item[bi].is_none()
+                && k_budget == 1
+                && item.grammar.is_none()
+                && item.temperature <= 0.0
+            {
                 batch_step0_idxs.push(bi);
             }
             k_budgets.push(k_budget);
@@ -6248,9 +6360,14 @@ impl Qwen4ExpEngine {
             let k_budget = k_budgets[bi];
             let pos0 = pos0s[bi];
 
-            let (mut dvec, mut d_dists, ran_step0) = if let Some(pre) = step0_map[bi].take() {
-                (pre, None, true)
-            } else if k_budget > 0 && self.mtp.is_some() {
+            let (mut dvec, mut d_dists, ran_step0) =
+                if let Some(cvec) = copy_bypass_per_item[bi].take() {
+                    let cdists = (item.temperature > 0.0)
+                        .then(|| cvec.iter().map(|&t| TopKDist::point_mass(t)).collect());
+                    (cvec, cdists, false)
+                } else if let Some(pre) = step0_map[bi].take() {
+                    (pre, None, true)
+                } else if k_budget > 0 && self.mtp.is_some() {
                 let item_sp = SamplingParams {
                     max_tokens: item.max_new_tokens,
                     temperature: item.temperature,
@@ -6288,38 +6405,26 @@ impl Qwen4ExpEngine {
             };
             step0_drafted.push(ran_step0);
 
-            if d_dists.is_none()
-                && dvec.len() < k_budget
-                && item.grammar.is_none()
-                && (item.temperature <= 0.0 || (dvec.is_empty() && item.temperature <= 0.25))
-            {
-                let sess_toks = &self.state_pool.get_session(&item.session_id).unwrap().tokens;
-                let cur_len = sess_toks.len() + 1 + dvec.len();
-                if cur_len >= 4 && sess_toks.len() >= 5 {
-                    let mut pat = [0u32; 4];
-                    for (pi, idx) in ((cur_len - 4)..cur_len).enumerate() {
-                        pat[pi] = if idx < sess_toks.len() {
-                            sess_toks[idx]
-                        } else if idx == sess_toks.len() {
-                            item.anchor_tok
-                        } else {
-                            dvec[idx - sess_toks.len() - 1]
-                        };
+            if dvec.len() < k_budget && item.grammar.is_none() {
+                if dvec.is_empty() && !copy_props_per_item[bi].is_empty() {
+                    let ext = &copy_props_per_item[bi];
+                    if item.temperature > 0.0 && d_dists.is_none() {
+                        d_dists = Some(ext.iter().map(|&t| TopKDist::point_mass(t)).collect());
                     }
-                    let search_start = sess_toks.len().saturating_sub(2048);
-                    for pos in (search_start..sess_toks.len() - 4).rev() {
-                        if sess_toks[pos..pos + 4] == pat {
-                            let mut next_idx = pos + 4;
-                            while dvec.len() < k_budget && next_idx < sess_toks.len() {
-                                let cand = sess_toks[next_idx];
-                                if cand == eos {
-                                    break;
-                                }
-                                dvec.push(cand);
-                                next_idx += 1;
-                            }
-                            break;
-                        }
+                    dvec.extend_from_slice(ext);
+                } else if !dvec.is_empty() && d_dists.is_none() && item.temperature <= 0.0 {
+                    let sess_toks = &self.state_pool.get_session(&item.session_id).unwrap().tokens;
+                    if let Some(ng) = self.session_ngrams.get(&item.session_id) {
+                        let mut tail = Vec::with_capacity(1 + dvec.len());
+                        tail.push(item.anchor_tok);
+                        tail.extend_from_slice(&dvec);
+                        let (ext, _) = ng.propose_after_tail(
+                            sess_toks,
+                            &tail,
+                            k_budget - dvec.len(),
+                            |t| t == eos,
+                        );
+                        dvec.extend_from_slice(&ext);
                     }
                 }
             }
@@ -6427,7 +6532,9 @@ impl Qwen4ExpEngine {
                 repetition_penalty: item.repetition_penalty,
                 penalty_tokens: Vec::new(),
             };
-            let item_needs_logits = item.grammar.is_some() || item.temperature > 0.0;
+            let item_needs_logits = (item.grammar.is_some() && !lazy_grammar)
+                || item.temperature > 0.0
+                || matches!(head_mode, HeadOutMode::FullLogits);
 
             let mut a = 0usize;
             let mut emitted = Vec::with_capacity(k_len + 1);
@@ -6534,27 +6641,63 @@ impl Qwen4ExpEngine {
                         greedy_all[row_off + idx]
                     };
 
-                    if pred == eos {
+                    if pred == eos && item.grammar.is_none() {
                         next_anchor = eos;
                         finished = true;
                         break;
                     }
-                    emitted.push(pred);
-                    if let Some(g) = item.grammar.as_deref_mut() {
-                        let ok = g.advance_token(&self.vocab_bytes, pred);
-                        if !ok || g.is_finished() {
-                            next_anchor = pred;
+                    let mut final_pred = pred;
+                    if item.grammar.is_some() {
+                        let accepted_screened = {
+                            let g = item.grammar.as_deref_mut().unwrap();
+                            final_pred != eos && g.advance_token(&self.vocab_bytes, final_pred)
+                        };
+                        if !accepted_screened && !matches!(head_mode, HeadOutMode::FullLogits) {
+                            // Lazy Grammar Redraw: recompute full logits ONLY for this single row.
+                            self.eval_single_row_full_logits(row_off + idx, item, dvec, idx)?;
+                            final_pred = verify_or_sample_from_logits(
+                                &mut self.scratch.h_logits.as_mut_slice()[..vocab_sz],
+                                draft_cand,
+                                &sp,
+                                item.grammar.as_deref_mut(),
+                                &self.vocab_bytes,
+                            );
+                            if final_pred == eos {
+                                next_anchor = eos;
+                                finished = true;
+                                break;
+                            }
+                            emitted.push(final_pred);
+                            let g = item.grammar.as_deref_mut().unwrap();
+                            let ok = g.advance_token(&self.vocab_bytes, final_pred);
+                            next_anchor = final_pred;
+                            if !ok || g.is_finished() || emitted.len() >= item.max_new_tokens {
+                                finished = true;
+                            }
+                            break;
+                        }
+                        if final_pred == eos {
+                            next_anchor = eos;
                             finished = true;
-                            if idx < k_len && pred == dvec[idx] {
+                            break;
+                        }
+                        emitted.push(final_pred);
+                        let g = item.grammar.as_deref().unwrap();
+                        if !accepted_screened || g.is_finished() {
+                            next_anchor = final_pred;
+                            finished = true;
+                            if idx < k_len && final_pred == dvec[idx] {
                                 a += 1;
                             }
                             break;
                         }
+                    } else {
+                        emitted.push(final_pred);
                     }
-                    if idx < k_len && pred == dvec[idx] {
+                    if idx < k_len && final_pred == dvec[idx] {
                         a += 1;
                     } else {
-                        next_anchor = pred;
+                        next_anchor = final_pred;
                         if emitted.len() >= item.max_new_tokens {
                             finished = true;
                         }
@@ -6627,6 +6770,12 @@ impl Qwen4ExpEngine {
                     None,
                     &[],
                 )?;
+            }
+
+            if !copy_props_per_item[bi].is_empty()
+                && let Some(ng) = self.session_ngrams.get_mut(&item.session_id)
+            {
+                ng.observe(&copy_props_per_item[bi], &emitted);
             }
 
             self.stats.drafts_proposed += k_len as u64;

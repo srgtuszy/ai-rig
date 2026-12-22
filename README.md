@@ -52,7 +52,7 @@ On top sits `airig-serve`, a drop-in local HTTP/SSE server (`127.0.0.1:8091`) co
 
 | At a Glance *(1× 32 GB AMD GPU + 8-Core Ryzen CPU + 64 GB RAM)* | Measured Result |
 | :--- | :--- |
-| **Fastest daily coding (`35B` MoE, 100% in GPU)** | **`140.6 tokens/s`** solo &bull; **`220.6 tokens/s`** across 4 parallel agents |
+| **Fastest daily coding (`35B` MoE, 100% in GPU)** | **`171.2 – 172.7 tokens/s`** solo &bull; **`225.5 tokens/s`** across 4 parallel agents &bull; **`3,300 – 5,685 tokens/s`** prefill |
 | **Largest frontier model (`748B` MoE, zero pruned experts)** | **`37.7 tokens/s`** (`12/18` lossless parity) &bull; **`47.1 tokens/s`** (`turbo`, `33.6` `<think>`) &bull; **`485 tokens/s`** cold `20.7K` prefill |
 | **Maximum context window** | **`256,000` tokens** in GPU memory *(up to **`1,000,000` tokens** spilling to RAM)* |
 | **Cloning a live session for a sub-agent** | **`0.26 – 0.65 ms`** *(shared Copy-on-Write memory)* |
@@ -71,7 +71,7 @@ Every number below was measured on **a single desktop workstation**:
 
 | Model | Total Parameters | Prompt Reading Speed | Generation Speed | Best Use Case |
 | :--- | :--- | :--- | :--- | :--- |
-| **Qwen4-35B-A3B** | `35B` (`3B` active) | **`2,496 tok/s`** | **`140.6 tok/s`** solo (`220.6 tok/s` 4-agent swarm) | Instant daily coding & parallel agent swarms |
+| **Qwen4-35B-A3B** | `35B` (`3B` active) | **`3,300 – 5,685 tok/s`** | **`171.2 – 172.7 tok/s`** solo (`225.5 tok/s` 4-agent swarm) | Instant daily coding & parallel agent swarms |
 | **Qwen3.8-Flash-Next** | `~80B+` sparse MoE | **`1,475 tok/s`** | **`72.6 tok/s`** solo (`114.0 tok/s` swarm) | Mid-size MoE exceeding 32 GB VRAM |
 | **DeepSeek-V4.1-Flash** *(hardware-tuned + PSR)* | **`748B`** (`552B` MoE + `196B` memory) | **`485 tok/s`** cold `20.7K` (`10,642 eff tok/s` cached) | **`37.7 tok/s`** solo (`12/18` parity) &bull; **`47.1 tok/s`** `turbo` (**`29.9 – 33.6 tok/s`** `<think>` Rust) | Frontier reasoning, tool use, vision & 256K–1M context |
 
@@ -93,10 +93,10 @@ Measured via `./target/release/airig-ctl bench`:
 
 | Workload | Result | Notes |
 | :--- | :--- | :--- |
-| **GPU memory layout** | `40/40` layers, **`10,240 / 10,240` experts in VRAM** | `810 MiB` free VRAM headroom + built-in draft head |
-| **Prompt prefill (`1.9K` / `5.3K` tokens)** | **`2,496.0 tok/s`** / **`2,140.6 tok/s`** | Custom RDNA 4 Wave32 matrix kernels |
-| **Single-stream generation (`256` tokens)** | **`140.63 tok/s`** | `68.3%` speculative draft acceptance |
-| **4-agent parallel swarm** | **`220.59 aggregate tok/s`** (`258.5 µs` avg session fork) | Automatic 5 ms request batching |
+| **GPU memory layout** | `40/40` layers, **`10,240 / 10,240` experts in VRAM** | `1,082 MiB` free VRAM headroom + built-in draft head |
+| **Prompt prefill (`1.2K` / `2.8K` / `6.2K` tokens)** | **`5,684.5 tok/s`** / **`3,300.0–3,355.4 tok/s`** / **`2,528.8–2,568.8 tok/s`** | Chunked 16-token FP16 WY-WMMA GDN + FP16 WMMA Sparse QSA + LDS-only barriers |
+| **Single-stream generation (`256` tokens)** | **`171.18–172.66 tok/s`** | `65.9–67.6%` speculative draft acceptance + dual-output decode GEMMs + `barrier_lds` |
+| **4-agent parallel swarm** | **`220.11–225.49 aggregate tok/s`** (`322–364 µs` avg session fork) | Automatic 5 ms request batching with CoW KV + GDN/PLE |
 
 ### 2. DeepSeek-V4.1-Flash-1214 (`748B` Total — All `15,360` Routed Experts Intact)
 Comparing three local configurations of the same 748B model:
@@ -114,7 +114,7 @@ Comparing three local configurations of the same 748B model:
 | **Cold prompt prefill (`20.7K` / `27K` tok)** | **`485.3 tok/s`** (`20.7K` light-cone + 8-core pack) / **`309.3 – 332.1 tok/s`** | `332.1 tok/s` | — |
 | **SSD-cached prompt resume (`16.5K` tok)** | **`1.55 s`** across restarts (**`10,642 effective tok/s`**) | `1.55 s` | — |
 
-*(A lighter `142.4 GiB` `AREX-IQ2_TIERED` profile with 4-bit attention is also supported for `27.9–30.3 tok/s` smoke decode when disk space is tight.)*
+*(A lighter `142.4 GiB` `AREX-IQ2_TIERED` profile with 4-bit attention is also supported for `28.95–32.13 tok/s` smoke decode when disk space is tight.)*
 
 </details>
 

@@ -112,3 +112,7 @@ Remove `/tmp/prof_run` and `.rocprofv3/` artifacts after profiling.
   - `AIRIG_DISABLE_PROMPT_SKIP=1`: Disables the default `0`-ULP Layer-20 backward light-cone Mega-Slab prompt skip (useful only for benchmarking full-slab MoE stress).
   - `AIRIG_DSV41_HIGH_THINK_CAP=<N>` (default `2560`; `0` = uncapped): Overrides the DeepSeek-V4.1 `high` reasoning-effort `<think>` token ceiling (`minimal: 128`, `low: 384`, `medium: 640`, `xhigh: 3072`, `max: 4096`).
   - `AIRIG_NVME_TAIL_SKIP_W=<0.0..0.25>` (default `0.0` = strictly `0`-ULP lossless): Optional fast-gear threshold that skips cold NVMe-only tail misses whose router weight is `< skip_w * max_w` while leaving VRAM, GTT, and DDR5 experts 100% intact.
+- **RDNA4 Kernel, Speculative Drafter & Mailbox Overrides**:
+  - `AIRIG_DSV41_EVENT_SYNC=1`: Fall back from the default zero-ioctl coherent PCIe router mailbox (`PinnedHostBuffer::alloc_coherent` + 8-wave `__threadfence_system()` + `host_seq_out` acquire spin) to `hipEventSynchronize`.
+  - `AIRIG_DISABLE_COPY_DRAFT=1` / `AIRIG_DSPARK_TRUST_BAR=<0.0..0.95>` (default `0.12`) / `AIRIG_DISABLE_LAZY_GRAMMAR=1`: Disable full-history `NgramCopyDrafter`, tune `OnlineTrustTracker` survival threshold (`0.0` disables), or disable Lazy Grammar Redraw (`ScreenedLmHead` fast path on grammar-constrained requests).
+  - `AIRIG_DISABLE_GDN_WY=1` / `AIRIG_DISABLE_SPARSE_WMMA=1` / `AIRIG_ENABLE_WMMA_128=1`: Toggle chunked 16-token FP16 WY-WMMA GDN prefill, FP16 WMMA sparse QSA prefill (`nt_q >= 32`), or opt-in `128×128×32` dense WMMA GEMM.
