@@ -632,18 +632,19 @@ pub(crate) fn run_hc_mix_opt_host_cur(
             eps,
         )?;
     }
+    let down_qt_ok = (w_down.qt == QuantType::BF16 && (w_down.ne0 % 8 == 0))
+        || (w_down.qt == QuantType::Q8_0 && (w_down.ne0 % 32 == 0));
     let fused_down = nt <= 8
-        && w_down.qt == QuantType::BF16
-        && (w_down.ne0 % 8 == 0)
+        && down_qt_ok
         && w_inject.map_or(true, |wi| {
-            wi.qt == QuantType::BF16 && wi.ne0 == w_down.ne0 && wi.ne1 as i32 == hc
+            wi.qt == w_down.qt && wi.ne0 == w_down.ne0 && wi.ne1 as i32 == hc
         });
     if fused_down {
         let (w_inj_ptr, inj_ptr) = match (w_inject, inject.as_deref_mut()) {
             (Some(wi), Some(inj)) => (wi.as_u8_ptr(), inj.as_mut_ptr()),
             _ => (std::ptr::null(), std::ptr::null_mut()),
         };
-        k.hc_down_silu_inject_bf16(
+        k.hc_down_silu_inject(
             stream,
             w_down.as_u8_ptr(),
             w_inj_ptr,
@@ -653,6 +654,7 @@ pub(crate) fn run_hc_mix_opt_host_cur(
             hc_lr,
             hc,
             w_down.ne0 as i32,
+            w_down.qt,
             1.0 / (hc as f32),
             nt,
         )?;
@@ -670,7 +672,12 @@ pub(crate) fn run_hc_mix_opt_host_cur(
         k.silu_scale_inplace(stream, lo.as_mut_ptr(), 1.0 / (hc as f32), nt * hc_lr)?;
     }
 
-    if hc == 4 && nt <= 16 && w_up.qt == QuantType::BF16 && (hc_lr % 8 == 0) {
+    let up_mt_ok = (w_up.qt == QuantType::BF16 && (hc_lr % 8 == 0))
+        || (w_up.qt == QuantType::Q8_0 && (hc_lr % 32 == 0));
+    let up_wmma_ok = matches!(w_up.qt, QuantType::BF16 | QuantType::Q8_0)
+        && w_up.ne1 as i32 == hc * n_embd
+        && (hc_lr % 32 == 0);
+    if hc == 4 && nt <= 16 && up_mt_ok {
         let host_cur_ptr = host_cur.map_or(std::ptr::null_mut(), |s| s.as_mut_ptr());
         k.hc_up_pregated_mt_with_host_cur(
             stream,
@@ -685,8 +692,8 @@ pub(crate) fn run_hc_mix_opt_host_cur(
             w_up.qt,
             nt,
         )?;
-    } else if hc == 4 && nt > 16 && w_up.qt == QuantType::BF16 && w_up.ne1 as i32 == hc * n_embd && (hc_lr % 32 == 0) {
-        k.hc_up_pregated_wmma_bf16(
+    } else if hc == 4 && nt > 16 && up_wmma_ok {
+        k.hc_up_pregated_wmma(
             stream,
             w_up.as_u8_ptr(),
             lo.as_ptr(),
@@ -694,6 +701,7 @@ pub(crate) fn run_hc_mix_opt_host_cur(
             cur.as_mut_ptr(),
             n_embd,
             hc_lr,
+            w_up.qt,
             nt,
         )?;
         if let Some(hc_slice) = host_cur {

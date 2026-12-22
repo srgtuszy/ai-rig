@@ -76,8 +76,15 @@ pub struct HipKernels {
     pub hc_up_pregated_mt1_f32: HipFunction,
     pub hc_up_pregated_mt2_f32: HipFunction,
     pub hc_up_pregated_mt4_f32: HipFunction,
+    pub hc_up_pregated_mt8_f32: HipFunction,
     pub hc_up_pregated_mt16_f32: HipFunction,
+    pub hc_up_pregated_q8_0_mt1_f32: HipFunction,
+    pub hc_up_pregated_q8_0_mt2_f32: HipFunction,
+    pub hc_up_pregated_q8_0_mt4_f32: HipFunction,
+    pub hc_up_pregated_q8_0_mt8_f32: HipFunction,
+    pub hc_up_pregated_q8_0_mt16_f32: HipFunction,
     pub hc_up_pregated_wmma_bf16: HipFunction,
+    pub hc_up_pregated_wmma_q8_0: HipFunction,
     pub shexp_gate_up_glu_mt1_f32: HipFunction,
     pub shexp_gate_up_glu_mt2_f32: HipFunction,
     pub shexp_gate_up_glu_mt4_f32: HipFunction,
@@ -95,6 +102,10 @@ pub struct HipKernels {
     pub hc_down_silu_inject_bf16_mt2: HipFunction,
     pub hc_down_silu_inject_bf16_mt4: HipFunction,
     pub hc_down_silu_inject_bf16_mt8: HipFunction,
+    pub hc_down_silu_inject_q8_0_mt1: HipFunction,
+    pub hc_down_silu_inject_q8_0_mt2: HipFunction,
+    pub hc_down_silu_inject_q8_0_mt4: HipFunction,
+    pub hc_down_silu_inject_q8_0_mt8: HipFunction,
     pub ssm_conv1d_silu_f32: HipFunction,
     pub head_l2_norm_f32: HipFunction,
     pub gdn_step_decode_f32: HipFunction,
@@ -177,6 +188,7 @@ pub struct HipKernels {
     pub gemm_splitk_q6k_mt4: HipFunction,
     pub gemm_splitk_q6k_mt8: HipFunction,
     pub gemm_quant_wmma_32x32: HipFunction,
+    pub gemm_wmma_32x32_q8_0: HipFunction,
     pub gemm_quant_wmma_64x64: HipFunction,
     pub gemm_wmma_64x64_q4k: HipFunction,
     pub gemm_wmma_64x64_q5k: HipFunction,
@@ -205,6 +217,9 @@ pub struct HipKernels {
     pub moe_gate_up_bkt_iq4xs: HipFunction,
     pub moe_gate_up_bkt_iq2xs: HipFunction,
     pub moe_gate_up_bkt_mxfp4: HipFunction,
+    pub moe_gate_up_bkt_q4k: HipFunction,
+    pub moe_gate_up_bkt_q5k: HipFunction,
+    pub moe_gate_up_bkt_q6k: HipFunction,
     pub moe_wmma_gate_up_bucketed_gfx12: HipFunction,
     pub moe_wmma_gu_iq3xxs: HipFunction,
     pub moe_wmma_gu_iq2s: HipFunction,
@@ -214,6 +229,9 @@ pub struct HipKernels {
     pub moe_wmma_gu_iq4xs: HipFunction,
     pub moe_wmma_gu_iq2xs: HipFunction,
     pub moe_wmma_gu_mxfp4: HipFunction,
+    pub moe_wmma_gu_q4k: HipFunction,
+    pub moe_wmma_gu_q5k: HipFunction,
+    pub moe_wmma_gu_q6k: HipFunction,
     pub moe_down_bucketed_write_f32: HipFunction,
     pub moe_down_bkt_w_iq3s: HipFunction,
     pub moe_down_bkt_w_iq4nl: HipFunction,
@@ -224,7 +242,15 @@ pub struct HipKernels {
     pub moe_down_bkt_w_iq2xxs: HipFunction,
     pub moe_down_bkt_w_iq2xs: HipFunction,
     pub moe_down_bkt_w_mxfp4: HipFunction,
+    pub moe_down_bkt_w_q4k: HipFunction,
+    pub moe_down_bkt_w_q5k: HipFunction,
+    pub moe_down_bkt_w_q6k: HipFunction,
+    pub moe_down_bkt_bf16_mxfp4: HipFunction,
+    pub moe_down_bkt_bf16_q4k: HipFunction,
+    pub moe_down_bkt_bf16_q5k: HipFunction,
+    pub moe_down_bkt_bf16_q6k: HipFunction,
     pub moe_reduce_topk_f32: HipFunction,
+    pub moe_reduce_topk_bf16_add_f32: HipFunction,
     pub moe_down_bucketed_atomic_f32: HipFunction,
     pub moe_down_bkt_a_iq3s: HipFunction,
     pub moe_down_bkt_a_iq4nl: HipFunction,
@@ -235,6 +261,9 @@ pub struct HipKernels {
     pub moe_down_bkt_a_iq2xxs: HipFunction,
     pub moe_down_bkt_a_iq2xs: HipFunction,
     pub moe_down_bkt_a_mxfp4: HipFunction,
+    pub moe_down_bkt_a_q4k: HipFunction,
+    pub moe_down_bkt_a_q5k: HipFunction,
+    pub moe_down_bkt_a_q6k: HipFunction,
     pub moe_wmma_down_bucketed_atomic_gfx12: HipFunction,
     pub moe_wmma_dn_iq4nl: HipFunction,
     pub moe_wmma_dn_iq4xs: HipFunction,
@@ -244,6 +273,13 @@ pub struct HipKernels {
     pub moe_wmma_dn_iq2xxs: HipFunction,
     pub moe_wmma_dn_iq2xs: HipFunction,
     pub moe_wmma_dn_mxfp4: HipFunction,
+    pub moe_wmma_dn_q4k: HipFunction,
+    pub moe_wmma_dn_q5k: HipFunction,
+    pub moe_wmma_dn_q6k: HipFunction,
+    pub moe_wmma_dn_bf16_mxfp4: HipFunction,
+    pub moe_wmma_dn_bf16_q4k: HipFunction,
+    pub moe_wmma_dn_bf16_q5k: HipFunction,
+    pub moe_wmma_dn_bf16_q6k: HipFunction,
     pub argmax_f32: HipFunction,
     pub argmax_batch_f32: HipFunction,
     pub argmax_mapped_prob_f32: HipFunction,
@@ -351,8 +387,15 @@ impl HipKernels {
             hc_up_pregated_mt1_f32: ctx.function("hc_up_pregated_mt1_f32")?,
             hc_up_pregated_mt2_f32: ctx.function("hc_up_pregated_mt2_f32")?,
             hc_up_pregated_mt4_f32: ctx.function("hc_up_pregated_mt4_f32")?,
+            hc_up_pregated_mt8_f32: ctx.function("hc_up_pregated_mt8_f32")?,
             hc_up_pregated_mt16_f32: ctx.function("hc_up_pregated_mt16_f32")?,
+            hc_up_pregated_q8_0_mt1_f32: ctx.function("hc_up_pregated_q8_0_mt1_f32")?,
+            hc_up_pregated_q8_0_mt2_f32: ctx.function("hc_up_pregated_q8_0_mt2_f32")?,
+            hc_up_pregated_q8_0_mt4_f32: ctx.function("hc_up_pregated_q8_0_mt4_f32")?,
+            hc_up_pregated_q8_0_mt8_f32: ctx.function("hc_up_pregated_q8_0_mt8_f32")?,
+            hc_up_pregated_q8_0_mt16_f32: ctx.function("hc_up_pregated_q8_0_mt16_f32")?,
             hc_up_pregated_wmma_bf16: ctx.function("hc_up_pregated_wmma_bf16")?,
+            hc_up_pregated_wmma_q8_0: ctx.function("hc_up_pregated_wmma_q8_0")?,
             shexp_gate_up_glu_mt1_f32: ctx.function("shexp_gate_up_glu_mt1_f32")?,
             shexp_gate_up_glu_mt2_f32: ctx.function("shexp_gate_up_glu_mt2_f32")?,
             shexp_gate_up_glu_mt4_f32: ctx.function("shexp_gate_up_glu_mt4_f32")?,
@@ -370,6 +413,10 @@ impl HipKernels {
             hc_down_silu_inject_bf16_mt2: ctx.function("hc_down_silu_inject_bf16_mt2")?,
             hc_down_silu_inject_bf16_mt4: ctx.function("hc_down_silu_inject_bf16_mt4")?,
             hc_down_silu_inject_bf16_mt8: ctx.function("hc_down_silu_inject_bf16_mt8")?,
+            hc_down_silu_inject_q8_0_mt1: ctx.function("hc_down_silu_inject_q8_0_mt1")?,
+            hc_down_silu_inject_q8_0_mt2: ctx.function("hc_down_silu_inject_q8_0_mt2")?,
+            hc_down_silu_inject_q8_0_mt4: ctx.function("hc_down_silu_inject_q8_0_mt4")?,
+            hc_down_silu_inject_q8_0_mt8: ctx.function("hc_down_silu_inject_q8_0_mt8")?,
             ssm_conv1d_silu_f32: ctx.function("ssm_conv1d_silu_f32")?,
             head_l2_norm_f32: ctx.function("head_l2_norm_f32")?,
             gdn_step_decode_f32: ctx.function("gdn_step_decode_f32")?,
@@ -460,6 +507,7 @@ impl HipKernels {
             gemm_splitk_q6k_mt4: ctx.function("gemm_splitk_q6k_mt4")?,
             gemm_splitk_q6k_mt8: ctx.function("gemm_splitk_q6k_mt8")?,
             gemm_quant_wmma_32x32: ctx.function("gemm_quant_wmma_32x32")?,
+            gemm_wmma_32x32_q8_0: ctx.function("gemm_wmma_32x32_q8_0")?,
             gemm_quant_wmma_64x64: ctx.function("gemm_quant_wmma_64x64")?,
             gemm_wmma_64x64_q4k: ctx.function("gemm_wmma_64x64_q4k")?,
             gemm_wmma_64x64_q5k: ctx.function("gemm_wmma_64x64_q5k")?,
@@ -488,6 +536,9 @@ impl HipKernels {
             moe_gate_up_bkt_iq4xs: ctx.function("moe_gate_up_bkt_iq4xs")?,
             moe_gate_up_bkt_iq2xs: ctx.function("moe_gate_up_bkt_iq2xs")?,
             moe_gate_up_bkt_mxfp4: ctx.function("moe_gate_up_bkt_mxfp4")?,
+            moe_gate_up_bkt_q4k: ctx.function("moe_gate_up_bkt_q4k")?,
+            moe_gate_up_bkt_q5k: ctx.function("moe_gate_up_bkt_q5k")?,
+            moe_gate_up_bkt_q6k: ctx.function("moe_gate_up_bkt_q6k")?,
             moe_wmma_gate_up_bucketed_gfx12: ctx.function("moe_wmma_gate_up_bucketed_gfx12")?,
             moe_wmma_gu_iq3xxs: ctx.function("moe_wmma_gu_iq3xxs")?,
             moe_wmma_gu_iq2s: ctx.function("moe_wmma_gu_iq2s")?,
@@ -497,6 +548,9 @@ impl HipKernels {
             moe_wmma_gu_iq4xs: ctx.function("moe_wmma_gu_iq4xs")?,
             moe_wmma_gu_iq2xs: ctx.function("moe_wmma_gu_iq2xs")?,
             moe_wmma_gu_mxfp4: ctx.function("moe_wmma_gu_mxfp4")?,
+            moe_wmma_gu_q4k: ctx.function("moe_wmma_gu_q4k")?,
+            moe_wmma_gu_q5k: ctx.function("moe_wmma_gu_q5k")?,
+            moe_wmma_gu_q6k: ctx.function("moe_wmma_gu_q6k")?,
             moe_down_bucketed_write_f32: ctx.function("moe_down_bucketed_write_f32")?,
             moe_down_bkt_w_iq3s: ctx.function("moe_down_bkt_w_iq3s")?,
             moe_down_bkt_w_iq4nl: ctx.function("moe_down_bkt_w_iq4nl")?,
@@ -507,7 +561,15 @@ impl HipKernels {
             moe_down_bkt_w_iq2xxs: ctx.function("moe_down_bkt_w_iq2xxs")?,
             moe_down_bkt_w_iq2xs: ctx.function("moe_down_bkt_w_iq2xs")?,
             moe_down_bkt_w_mxfp4: ctx.function("moe_down_bkt_w_mxfp4")?,
+            moe_down_bkt_w_q4k: ctx.function("moe_down_bkt_w_q4k")?,
+            moe_down_bkt_w_q5k: ctx.function("moe_down_bkt_w_q5k")?,
+            moe_down_bkt_w_q6k: ctx.function("moe_down_bkt_w_q6k")?,
+            moe_down_bkt_bf16_mxfp4: ctx.function("moe_down_bkt_bf16_mxfp4")?,
+            moe_down_bkt_bf16_q4k: ctx.function("moe_down_bkt_bf16_q4k")?,
+            moe_down_bkt_bf16_q5k: ctx.function("moe_down_bkt_bf16_q5k")?,
+            moe_down_bkt_bf16_q6k: ctx.function("moe_down_bkt_bf16_q6k")?,
             moe_reduce_topk_f32: ctx.function("moe_reduce_topk_f32")?,
+            moe_reduce_topk_bf16_add_f32: ctx.function("moe_reduce_topk_bf16_add_f32")?,
             moe_down_bucketed_atomic_f32: ctx.function("moe_down_bucketed_atomic_f32")?,
             moe_down_bkt_a_iq3s: ctx.function("moe_down_bkt_a_iq3s")?,
             moe_down_bkt_a_iq4nl: ctx.function("moe_down_bkt_a_iq4nl")?,
@@ -518,6 +580,9 @@ impl HipKernels {
             moe_down_bkt_a_iq2xxs: ctx.function("moe_down_bkt_a_iq2xxs")?,
             moe_down_bkt_a_iq2xs: ctx.function("moe_down_bkt_a_iq2xs")?,
             moe_down_bkt_a_mxfp4: ctx.function("moe_down_bkt_a_mxfp4")?,
+            moe_down_bkt_a_q4k: ctx.function("moe_down_bkt_a_q4k")?,
+            moe_down_bkt_a_q5k: ctx.function("moe_down_bkt_a_q5k")?,
+            moe_down_bkt_a_q6k: ctx.function("moe_down_bkt_a_q6k")?,
             moe_wmma_down_bucketed_atomic_gfx12: ctx.function("moe_wmma_down_bucketed_atomic_gfx12")?,
             moe_wmma_dn_iq4nl: ctx.function("moe_wmma_dn_iq4nl")?,
             moe_wmma_dn_iq4xs: ctx.function("moe_wmma_dn_iq4xs")?,
@@ -527,6 +592,13 @@ impl HipKernels {
             moe_wmma_dn_iq2xxs: ctx.function("moe_wmma_dn_iq2xxs")?,
             moe_wmma_dn_iq2xs: ctx.function("moe_wmma_dn_iq2xs")?,
             moe_wmma_dn_mxfp4: ctx.function("moe_wmma_dn_mxfp4")?,
+            moe_wmma_dn_q4k: ctx.function("moe_wmma_dn_q4k")?,
+            moe_wmma_dn_q5k: ctx.function("moe_wmma_dn_q5k")?,
+            moe_wmma_dn_q6k: ctx.function("moe_wmma_dn_q6k")?,
+            moe_wmma_dn_bf16_mxfp4: ctx.function("moe_wmma_dn_bf16_mxfp4")?,
+            moe_wmma_dn_bf16_q4k: ctx.function("moe_wmma_dn_bf16_q4k")?,
+            moe_wmma_dn_bf16_q5k: ctx.function("moe_wmma_dn_bf16_q5k")?,
+            moe_wmma_dn_bf16_q6k: ctx.function("moe_wmma_dn_bf16_q6k")?,
             argmax_f32: ctx.function("argmax_f32")?,
             argmax_batch_f32: ctx.function("argmax_batch_f32")?,
             argmax_mapped_prob_f32: ctx.function("argmax_mapped_prob_f32")?,
@@ -1006,16 +1078,56 @@ impl HipKernels {
             &qt_c as *const _ as *mut c_void,
             &nt as *const _ as *mut c_void,
         ];
-        let func = if nt <= 1 {
-            &self.hc_up_pregated_mt1_f32
-        } else if nt == 2 {
-            &self.hc_up_pregated_mt2_f32
-        } else if nt <= 5 {
-            &self.hc_up_pregated_mt4_f32
-        } else {
-            &self.hc_up_pregated_mt16_f32
+        let func = match (qt_up, nt) {
+            (QuantType::Q8_0, n) if n <= 1 => &self.hc_up_pregated_q8_0_mt1_f32,
+            (QuantType::Q8_0, 2) => &self.hc_up_pregated_q8_0_mt2_f32,
+            (QuantType::Q8_0, 3..=5) => &self.hc_up_pregated_q8_0_mt4_f32,
+            (QuantType::Q8_0, 6..=8) => &self.hc_up_pregated_q8_0_mt8_f32,
+            (QuantType::Q8_0, _) => &self.hc_up_pregated_q8_0_mt16_f32,
+            (_, n) if n <= 1 => &self.hc_up_pregated_mt1_f32,
+            (_, 2) => &self.hc_up_pregated_mt2_f32,
+            (_, 3..=5) => &self.hc_up_pregated_mt4_f32,
+            (_, 6..=8) => &self.hc_up_pregated_mt8_f32,
+            (_, _) => &self.hc_up_pregated_mt16_f32,
         };
         unsafe { func.launch((n_embd as u32, 1, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_up_pregated_wmma(
+        &self,
+        stream: &HipStream,
+        w_up: *const u8,
+        lo: *const f32,
+        xn: *const f32,
+        cur: *mut f32,
+        n_embd: i32,
+        hc_lr: i32,
+        qt_up: QuantType,
+        n_tokens: i32,
+    ) -> Result<(), HipError> {
+        let mut args: [*mut c_void; 7] = [
+            &w_up as *const _ as *mut c_void,
+            &lo as *const _ as *mut c_void,
+            &xn as *const _ as *mut c_void,
+            &cur as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &hc_lr as *const _ as *mut c_void,
+            &n_tokens as *const _ as *mut c_void,
+        ];
+        let func = match qt_up {
+            QuantType::Q8_0 => &self.hc_up_pregated_wmma_q8_0,
+            _ => &self.hc_up_pregated_wmma_bf16,
+        };
+        unsafe {
+            func.launch(
+                ((n_embd as u32).div_ceil(64), (n_tokens as u32).div_ceil(64), 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1030,24 +1142,17 @@ impl HipKernels {
         hc_lr: i32,
         n_tokens: i32,
     ) -> Result<(), HipError> {
-        let mut args: [*mut c_void; 7] = [
-            &w_up as *const _ as *mut c_void,
-            &lo as *const _ as *mut c_void,
-            &xn as *const _ as *mut c_void,
-            &cur as *const _ as *mut c_void,
-            &n_embd as *const _ as *mut c_void,
-            &hc_lr as *const _ as *mut c_void,
-            &n_tokens as *const _ as *mut c_void,
-        ];
-        unsafe {
-            self.hc_up_pregated_wmma_bf16.launch(
-                ((n_embd as u32).div_ceil(64), (n_tokens as u32).div_ceil(64), 1),
-                (256, 1, 1),
-                0,
-                stream,
-                &mut args,
-            )
-        }
+        self.hc_up_pregated_wmma(
+            stream,
+            w_up,
+            lo,
+            xn,
+            cur,
+            n_embd,
+            hc_lr,
+            QuantType::BF16,
+            n_tokens,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1233,6 +1338,52 @@ impl HipKernels {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn hc_down_silu_inject(
+        &self,
+        stream: &HipStream,
+        w_down: *const u8,
+        w_inject: *const u8,
+        xn: *const f32,
+        lo_out: *mut f32,
+        inject_out: *mut f32,
+        hc_lr: i32,
+        hc: i32,
+        n_cols: i32,
+        qt: QuantType,
+        scale: f32,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 {
+            return Ok(());
+        }
+        let has_inject = !w_inject.is_null() && !inject_out.is_null();
+        let blocks = (hc_lr + if has_inject { hc } else { 0 }) as u32;
+        let mut args: [*mut c_void; 10] = [
+            &w_down as *const _ as *mut c_void,
+            &w_inject as *const _ as *mut c_void,
+            &xn as *const _ as *mut c_void,
+            &lo_out as *const _ as *mut c_void,
+            &inject_out as *const _ as *mut c_void,
+            &hc_lr as *const _ as *mut c_void,
+            &hc as *const _ as *mut c_void,
+            &n_cols as *const _ as *mut c_void,
+            &scale as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        let func = match (qt, nt) {
+            (QuantType::Q8_0, 1) => &self.hc_down_silu_inject_q8_0_mt1,
+            (QuantType::Q8_0, 2) => &self.hc_down_silu_inject_q8_0_mt2,
+            (QuantType::Q8_0, 3..=5) => &self.hc_down_silu_inject_q8_0_mt4,
+            (QuantType::Q8_0, _) => &self.hc_down_silu_inject_q8_0_mt8,
+            (_, 1) => &self.hc_down_silu_inject_bf16_mt1,
+            (_, 2) => &self.hc_down_silu_inject_bf16_mt2,
+            (_, 3..=5) => &self.hc_down_silu_inject_bf16_mt4,
+            (_, _) => &self.hc_down_silu_inject_bf16_mt8,
+        };
+        unsafe { func.launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn hc_down_silu_inject_bf16(
         &self,
         stream: &HipStream,
@@ -1247,30 +1398,20 @@ impl HipKernels {
         scale: f32,
         nt: i32,
     ) -> Result<(), HipError> {
-        if nt <= 0 {
-            return Ok(());
-        }
-        let has_inject = !w_inject_bf16.is_null() && !inject_out.is_null();
-        let blocks = (hc_lr + if has_inject { hc } else { 0 }) as u32;
-        let mut args: [*mut c_void; 10] = [
-            &w_down_bf16 as *const _ as *mut c_void,
-            &w_inject_bf16 as *const _ as *mut c_void,
-            &xn as *const _ as *mut c_void,
-            &lo_out as *const _ as *mut c_void,
-            &inject_out as *const _ as *mut c_void,
-            &hc_lr as *const _ as *mut c_void,
-            &hc as *const _ as *mut c_void,
-            &n_cols as *const _ as *mut c_void,
-            &scale as *const _ as *mut c_void,
-            &nt as *const _ as *mut c_void,
-        ];
-        let func = match nt {
-            1 => &self.hc_down_silu_inject_bf16_mt1,
-            2 => &self.hc_down_silu_inject_bf16_mt2,
-            3..=5 => &self.hc_down_silu_inject_bf16_mt4,
-            _ => &self.hc_down_silu_inject_bf16_mt8,
-        };
-        unsafe { func.launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args) }
+        self.hc_down_silu_inject(
+            stream,
+            w_down_bf16,
+            w_inject_bf16,
+            xn,
+            lo_out,
+            inject_out,
+            hc_lr,
+            hc,
+            n_cols,
+            QuantType::BF16,
+            scale,
+            nt,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2164,6 +2305,21 @@ impl HipKernels {
         if n_tokens < 64 || n_rows < 64 {
             let bx = (n_rows as u32).div_ceil(32);
             let by = n_tokens.div_ceil(32);
+            if qt == QuantType::Q8_0 && (n_cols % 32) == 0 {
+                let mut sargs: [*mut c_void; 7] = [
+                    &w as *const _ as *mut c_void,
+                    &x as *const _ as *mut c_void,
+                    &y as *const _ as *mut c_void,
+                    &n_rows as *const _ as *mut c_void,
+                    &n_cols as *const _ as *mut c_void,
+                    &row_bytes as *const _ as *mut c_void,
+                    &nt_i as *const _ as *mut c_void,
+                ];
+                return unsafe {
+                    self.gemm_wmma_32x32_q8_0
+                        .launch((bx, by, 1), (128, 1, 1), 0, stream, &mut sargs)
+                };
+            }
             unsafe {
                 self.gemm_quant_wmma_32x32
                     .launch((bx, by, 1), (128, 1, 1), 0, stream, &mut args)
@@ -2735,6 +2891,9 @@ impl HipKernels {
                 QuantType::IQ4_XS => Some(&self.moe_gate_up_bkt_iq4xs),
                 QuantType::IQ2_XS => Some(&self.moe_gate_up_bkt_iq2xs),
                 QuantType::MXFP4 => Some(&self.moe_gate_up_bkt_mxfp4),
+                QuantType::Q4_K => Some(&self.moe_gate_up_bkt_q4k),
+                QuantType::Q5_K => Some(&self.moe_gate_up_bkt_q5k),
+                QuantType::Q6_K => Some(&self.moe_gate_up_bkt_q6k),
                 _ => None,
             }
         } else {
@@ -2876,6 +3035,9 @@ impl HipKernels {
                 QuantType::IQ4_XS => Some(&self.moe_wmma_gu_iq4xs),
                 QuantType::IQ2_XS => Some(&self.moe_wmma_gu_iq2xs),
                 QuantType::MXFP4 => Some(&self.moe_wmma_gu_mxfp4),
+                QuantType::Q4_K => Some(&self.moe_wmma_gu_q4k),
+                QuantType::Q5_K => Some(&self.moe_wmma_gu_q5k),
+                QuantType::Q6_K => Some(&self.moe_wmma_gu_q6k),
                 _ => None,
             }
         } else {
@@ -2966,6 +3128,9 @@ impl HipKernels {
                 QuantType::IQ2_XXS => Some(&self.moe_down_bkt_w_iq2xxs),
                 QuantType::IQ2_XS => Some(&self.moe_down_bkt_w_iq2xs),
                 QuantType::MXFP4 => Some(&self.moe_down_bkt_w_mxfp4),
+                QuantType::Q4_K => Some(&self.moe_down_bkt_w_q4k),
+                QuantType::Q5_K => Some(&self.moe_down_bkt_w_q5k),
+                QuantType::Q6_K => Some(&self.moe_down_bkt_w_q6k),
                 _ => None,
             }
         } else {
@@ -3037,6 +3202,100 @@ impl HipKernels {
         }
     }
 
+    pub fn supports_moe_down_bf16_reduce(qt_down: QuantType, n_ff: i32) -> bool {
+        (n_ff % 128) == 0
+            && matches!(
+                qt_down,
+                QuantType::MXFP4 | QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_prefill_bf16_reduce(
+        &self,
+        stream: &HipStream,
+        w_down_gpu: *const u8,
+        down_exp_stride: usize,
+        active_slots: *const i32,
+        bucket_offsets: *const i32,
+        bucket_assigns: *const i32,
+        d_n_active: *const i32,
+        top_wts: *const f32,
+        hidden_buf: *const f32,
+        out_bf16: *mut u16,
+        moe_out: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        top_k: i32,
+        qt_down: QuantType,
+        max_buckets: u32,
+        simt_max_m: i32,
+        wmma_min_m: i32,
+        max_m_cap: u32,
+        n_tokens: u32,
+    ) -> Result<(), HipError> {
+        let rb_d = qt_down.row_bytes(n_ff as usize);
+        let (simt_fn, wmma_fn) = match qt_down {
+            QuantType::MXFP4 => (&self.moe_down_bkt_bf16_mxfp4, &self.moe_wmma_dn_bf16_mxfp4),
+            QuantType::Q4_K => (&self.moe_down_bkt_bf16_q4k, &self.moe_wmma_dn_bf16_q4k),
+            QuantType::Q5_K => (&self.moe_down_bkt_bf16_q5k, &self.moe_wmma_dn_bf16_q5k),
+            QuantType::Q6_K => (&self.moe_down_bkt_bf16_q6k, &self.moe_wmma_dn_bf16_q6k),
+            _ => unreachable!("caller must check supports_moe_down_bf16_reduce"),
+        };
+        let simt_bx = (n_embd as u32).div_ceil(16);
+        let mut sargs: [*mut c_void; 13] = [
+            &w_down_gpu as *const _ as *mut c_void,
+            &down_exp_stride as *const _ as *mut c_void,
+            &active_slots as *const _ as *mut c_void,
+            &bucket_offsets as *const _ as *mut c_void,
+            &bucket_assigns as *const _ as *mut c_void,
+            &d_n_active as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &hidden_buf as *const _ as *mut c_void,
+            &out_bf16 as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_ff as *const _ as *mut c_void,
+            &rb_d as *const _ as *mut c_void,
+            &simt_max_m as *const _ as *mut c_void,
+        ];
+        unsafe {
+            simt_fn.launch((simt_bx, max_buckets, 1), (128, 1, 1), 0, stream, &mut sargs)?;
+        }
+        let wmma_bx = (n_embd as u32).div_ceil(64);
+        let tiles_z = max_m_cap.max(1).div_ceil(128);
+        let mut wargs: [*mut c_void; 14] = [
+            &w_down_gpu as *const _ as *mut c_void,
+            &down_exp_stride as *const _ as *mut c_void,
+            &active_slots as *const _ as *mut c_void,
+            &bucket_offsets as *const _ as *mut c_void,
+            &bucket_assigns as *const _ as *mut c_void,
+            &d_n_active as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &hidden_buf as *const _ as *mut c_void,
+            &out_bf16 as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_ff as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+            &rb_d as *const _ as *mut c_void,
+            &wmma_min_m as *const _ as *mut c_void,
+        ];
+        unsafe {
+            wmma_fn.launch((wmma_bx, max_buckets, tiles_z), (256, 1, 1), 0, stream, &mut wargs)?;
+        }
+        let red_bx = (n_embd as u32).div_ceil(256 * 8);
+        let out_bf16_c = out_bf16 as *const u16;
+        let mut rargs: [*mut c_void; 4] = [
+            &out_bf16_c as *const _ as *mut c_void,
+            &moe_out as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.moe_reduce_topk_bf16_add_f32
+                .launch((red_bx, n_tokens, 1), (256, 1, 1), 0, stream, &mut rargs)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn moe_down_bucketed_atomic(
         &self,
@@ -3069,6 +3328,9 @@ impl HipKernels {
                 QuantType::IQ2_XXS => Some(&self.moe_down_bkt_a_iq2xxs),
                 QuantType::IQ2_XS => Some(&self.moe_down_bkt_a_iq2xs),
                 QuantType::MXFP4 => Some(&self.moe_down_bkt_a_mxfp4),
+                QuantType::Q4_K => Some(&self.moe_down_bkt_a_q4k),
+                QuantType::Q5_K => Some(&self.moe_down_bkt_a_q5k),
+                QuantType::Q6_K => Some(&self.moe_down_bkt_a_q6k),
                 _ => None,
             }
         } else {
@@ -3152,6 +3414,9 @@ impl HipKernels {
                 QuantType::IQ2_XXS => Some(&self.moe_wmma_dn_iq2xxs),
                 QuantType::IQ2_XS => Some(&self.moe_wmma_dn_iq2xs),
                 QuantType::MXFP4 => Some(&self.moe_wmma_dn_mxfp4),
+                QuantType::Q4_K => Some(&self.moe_wmma_dn_q4k),
+                QuantType::Q5_K => Some(&self.moe_wmma_dn_q5k),
+                QuantType::Q6_K => Some(&self.moe_wmma_dn_q6k),
                 _ => None,
             }
         } else {

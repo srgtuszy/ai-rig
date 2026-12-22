@@ -52,7 +52,7 @@ On top sits `airig-serve`, a drop-in local HTTP/SSE server (`127.0.0.1:8091`) co
 
 | At a Glance *(1× 32 GB AMD GPU + 8-Core Ryzen CPU + 64 GB RAM)* | Measured Result |
 | :--- | :--- |
-| **Fastest daily coding (`35B` MoE, 100% in GPU)** | **`171.2 – 172.7 tokens/s`** solo &bull; **`225.5 tokens/s`** across 4 parallel agents &bull; **`3,300 – 5,685 tokens/s`** prefill |
+| **Fastest daily coding (`35B` MoE, 100% in GPU)** | **`180.6 – 181.9 tokens/s`** solo &bull; **`251.3 tokens/s`** across 4 parallel agents &bull; **`4,020 – 8,919 tokens/s`** prefill |
 | **Largest frontier model (`748B` MoE, zero pruned experts)** | **`37.7 tokens/s`** (`12/18` lossless parity) &bull; **`47.1 tokens/s`** (`turbo`, `33.6` `<think>`) &bull; **`485 tokens/s`** cold `20.7K` prefill |
 | **Maximum context window** | **`256,000` tokens** in GPU memory *(up to **`1,000,000` tokens** spilling to RAM)* |
 | **Cloning a live session for a sub-agent** | **`0.26 – 0.65 ms`** *(shared Copy-on-Write memory)* |
@@ -71,7 +71,7 @@ Every number below was measured on **a single desktop workstation**:
 
 | Model | Total Parameters | Prompt Reading Speed | Generation Speed | Best Use Case |
 | :--- | :--- | :--- | :--- | :--- |
-| **Qwen4-35B-A3B** | `35B` (`3B` active) | **`3,300 – 5,685 tok/s`** | **`171.2 – 172.7 tok/s`** solo (`225.5 tok/s` 4-agent swarm) | Instant daily coding & parallel agent swarms |
+| **Qwen4-35B-A3B** | `35B` (`3B` active) | **`4,020 – 8,919 tok/s`** | **`180.6 – 181.9 tok/s`** solo (`251.3 tok/s` 4-agent swarm) | Instant daily coding & parallel agent swarms |
 | **Qwen3.8-Flash-Next** | `~80B+` sparse MoE | **`1,475 tok/s`** | **`72.6 tok/s`** solo (`114.0 tok/s` swarm) | Mid-size MoE exceeding 32 GB VRAM |
 | **DeepSeek-V4.1-Flash** *(hardware-tuned + PSR)* | **`748B`** (`552B` MoE + `196B` memory) | **`485 tok/s`** cold `20.7K` (`10,642 eff tok/s` cached) | **`37.7 tok/s`** solo (`12/18` parity) &bull; **`47.1 tok/s`** `turbo` (**`29.9 – 33.6 tok/s`** `<think>` Rust) | Frontier reasoning, tool use, vision & 256K–1M context |
 
@@ -93,10 +93,10 @@ Measured via `./target/release/airig-ctl bench`:
 
 | Workload | Result | Notes |
 | :--- | :--- | :--- |
-| **GPU memory layout** | `40/40` layers, **`10,240 / 10,240` experts in VRAM** | `1,082 MiB` free VRAM headroom + built-in draft head |
-| **Prompt prefill (`1.2K` / `2.8K` / `6.2K` tokens)** | **`5,684.5 tok/s`** / **`3,300.0–3,355.4 tok/s`** / **`2,528.8–2,568.8 tok/s`** | Chunked 16-token FP16 WY-WMMA GDN + FP16 WMMA Sparse QSA + LDS-only barriers |
-| **Single-stream generation (`256` tokens)** | **`171.18–172.66 tok/s`** | `65.9–67.6%` speculative draft acceptance + dual-output decode GEMMs + `barrier_lds` |
-| **4-agent parallel swarm** | **`220.11–225.49 aggregate tok/s`** (`322–364 µs` avg session fork) | Automatic 5 ms request batching with CoW KV + GDN/PLE |
+| **GPU memory layout** | `40/40` layers, **`10,240 / 10,240` experts in VRAM** | `1,116 MiB` free VRAM headroom + built-in draft head (`0` spills across `302` HIP kernels) |
+| **Prompt prefill (`1.4K` / `2.9K` / `6.35K` tokens)** | **`8,661–8,919 tok/s`** / **`5,469–5,517 tok/s`** / **`4,020–4,050 tok/s`** | Specialized `Q4_K`/`Q5_K`/`Q6_K` FP8-E4M3 WMMA MoE + zero-atomic BF16 MoE down + zero-sync `all_gpu` prefill + fused `Q8_0` HC WMMA + WY-WMMA GDN |
+| **Single-stream generation (`256` tokens)** | **`180.60–181.85 tok/s`** (`190.6` @ `71.6%` acc) | Specialized `Q5_K`/`Q6_K` 4-token-blocked MoE decode + fused `Q8_0` HC down/up + `62.1–63.3%` speculative draft acceptance |
+| **4-agent parallel swarm** | **`250.72–251.29 aggregate tok/s`** (`329–334 µs` avg session fork) | Automatic 5 ms request batching with CoW KV + GDN/PLE + `mt8` `Q8_0` HC & `cs+=4` MoE |
 
 ### 2. DeepSeek-V4.1-Flash-1214 (`748B` Total — All `15,360` Routed Experts Intact)
 Comparing three local configurations of the same 748B model:
@@ -181,7 +181,7 @@ flowchart LR
 
 | Model Family | Verified Model | Size on Disk | Context | Vision & Docs | Sweet Spot |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`qwen4exp`** | `Qwen4-35B-A3B` (`Q5_K_XL`) | `40.2 GiB` | `229K` | Images, PDF, Office | Fastest coding & 4-agent swarms (`140–221 tok/s`) |
+| **`qwen4exp`** | `Qwen4-35B-A3B` (`Q5_K_XL`) | `40.2 GiB` | `229K` | Images, PDF, Office | Fastest coding & 4-agent swarms (`181–251 tok/s`) |
 | **`qwen4exp`** | `Qwen3.8-Flash-Next` (`IQ3_S`) | `78.1 GiB` | `131K` | Images, PDF, Office | Fast large MoE larger than 32 GB VRAM (`72.6 tok/s`) |
 | **`deepseek41`** | `DeepSeek-V4.1-Flash-1214` (`748B`) | `142–278 GiB` + Engram | `256K` / `1M` | Images, PDF, Office | Frontier reasoning, tool calling & massive context (**`30.6–47.1 tok/s`** `PSR`; `18.4–34.0` `0`-ULP) |
 | **`glm5-next`** | `GLM-5.3-Flash` (`IQ2` repacked) | `89.1 GiB` | `131K` | PDF & Office text | Sparse MLA + Delta Attention architecture |

@@ -1388,6 +1388,82 @@ fn test_wave2_fusions_wave32_attn_and_snap_rollback() {
         }
     }
 
+    // C2. Fused Q8_0 hc_down_silu_inject, hc_up_pregated_mt, and hc_up_pregated_wmma parity
+    {
+        let q8_t = full_model.req_tensor("blk.0.ssm_out.weight").unwrap();
+        assert_eq!(q8_t.desc.quant, QuantType::Q8_0);
+        let q8_bytes = q8_t.as_bytes();
+        let n_cols = 2048usize;
+        let hc_lr = 256usize;
+        let hc = 4usize;
+        let n_embd = 512usize;
+        let rb_down = QuantType::Q8_0.row_bytes(n_cols);
+        let rb_up = QuantType::Q8_0.row_bytes(hc_lr);
+        let d_wd = DeviceBuffer::from_slice(&q8_bytes[..hc_lr * rb_down], &stream).unwrap();
+        let d_wi = DeviceBuffer::from_slice(&q8_bytes[hc_lr * rb_down..(hc_lr + hc) * rb_down], &stream).unwrap();
+        let d_wu = DeviceBuffer::from_slice(&q8_bytes[..hc * n_embd * rb_up], &stream).unwrap();
+        let scale = 1.0f32 / (hc as f32);
+
+        for nt_s in [1usize, 5, 8] {
+            let xn_h: Vec<f32> = (0..nt_s * n_cols).map(|i| 0.25 * ((i as f32) * 0.017).cos()).collect();
+            let d_xn = DeviceBuffer::from_slice(&xn_h, &stream).unwrap();
+            let mut d_lo_ref = DeviceBuffer::<f32>::alloc(nt_s * hc_lr).unwrap();
+            let mut d_inj_ref = DeviceBuffer::<f32>::alloc(nt_s * hc).unwrap();
+            let mut d_lo_fused = DeviceBuffer::<f32>::alloc(nt_s * hc_lr).unwrap();
+            let mut d_inj_fused = DeviceBuffer::<f32>::alloc(nt_s * hc).unwrap();
+
+            k.gemm_quant_simt(&stream, d_wd.as_ptr(), d_xn.as_ptr(), d_lo_ref.as_mut_ptr(), hc_lr as i32, n_cols as i32, QuantType::Q8_0, nt_s as u32).unwrap();
+            k.silu_scale_inplace(&stream, d_lo_ref.as_mut_ptr(), scale, (nt_s * hc_lr) as i32).unwrap();
+            k.gemm_quant_simt(&stream, d_wi.as_ptr(), d_xn.as_ptr(), d_inj_ref.as_mut_ptr(), hc as i32, n_cols as i32, QuantType::Q8_0, nt_s as u32).unwrap();
+            k.hc_down_silu_inject(&stream, d_wd.as_ptr(), d_wi.as_ptr(), d_xn.as_ptr(), d_lo_fused.as_mut_ptr(), d_inj_fused.as_mut_ptr(), hc_lr as i32, hc as i32, n_cols as i32, QuantType::Q8_0, scale, nt_s as i32).unwrap();
+
+            let mut d_gate_ref = DeviceBuffer::<f32>::alloc(nt_s * hc * n_embd).unwrap();
+            let mut d_cur_ref = DeviceBuffer::<f32>::alloc(nt_s * n_embd).unwrap();
+            let mut d_cur_fused = DeviceBuffer::<f32>::alloc(nt_s * n_embd).unwrap();
+            k.gemm_quant_simt(&stream, d_wu.as_ptr(), d_lo_ref.as_ptr(), d_gate_ref.as_mut_ptr(), (hc * n_embd) as i32, hc_lr as i32, QuantType::Q8_0, nt_s as u32).unwrap();
+            k.hc_pre_gated(&stream, d_xn.as_ptr(), d_gate_ref.as_ptr(), d_cur_ref.as_mut_ptr(), n_embd as i32, hc as i32, nt_s as i32).unwrap();
+            k.hc_up_pregated_mt(&stream, d_wu.as_ptr(), d_lo_ref.as_ptr(), d_xn.as_ptr(), d_cur_fused.as_mut_ptr(), n_embd as i32, hc as i32, hc_lr as i32, QuantType::Q8_0, nt_s as i32).unwrap();
+
+            let mut lo_ref = vec![0.0f32; nt_s * hc_lr];
+            let mut lo_fused = vec![0.0f32; nt_s * hc_lr];
+            let mut inj_ref = vec![0.0f32; nt_s * hc];
+            let mut inj_fused = vec![0.0f32; nt_s * hc];
+            let mut cur_ref = vec![0.0f32; nt_s * n_embd];
+            let mut cur_fused = vec![0.0f32; nt_s * n_embd];
+            d_lo_ref.copy_to_host(&mut lo_ref, &stream).unwrap();
+            d_lo_fused.copy_to_host(&mut lo_fused, &stream).unwrap();
+            d_inj_ref.copy_to_host(&mut inj_ref, &stream).unwrap();
+            d_inj_fused.copy_to_host(&mut inj_fused, &stream).unwrap();
+            d_cur_ref.copy_to_host(&mut cur_ref, &stream).unwrap();
+            d_cur_fused.copy_to_host(&mut cur_fused, &stream).unwrap();
+            stream.synchronize().unwrap();
+            assert!(rel_l2(&lo_fused, &lo_ref) < 1e-5, "Q8_0 hc_down lo mismatch nt={nt_s}");
+            assert!(rel_l2(&inj_fused, &inj_ref) < 1e-5, "Q8_0 hc_down inj mismatch nt={nt_s}");
+            assert!(rel_l2(&cur_fused, &cur_ref) < 1e-5, "Q8_0 hc_up_mt cur mismatch nt={nt_s}");
+        }
+
+        // Prefill WMMA hc_up_pregated_wmma Q8_0 (nt=72)
+        let nt_w = 72usize;
+        let xn_w: Vec<f32> = (0..nt_w * hc * n_embd).map(|i| 0.25 * ((i as f32) * 0.013).sin()).collect();
+        let lo_w: Vec<f32> = (0..nt_w * hc_lr).map(|i| 0.2 * ((i as f32) * 0.023).cos()).collect();
+        let d_xn_w = DeviceBuffer::from_slice(&xn_w, &stream).unwrap();
+        let d_lo_w = DeviceBuffer::from_slice(&lo_w, &stream).unwrap();
+        let mut d_gate_ref = DeviceBuffer::<f32>::alloc(nt_w * hc * n_embd).unwrap();
+        let mut d_cur_ref = DeviceBuffer::<f32>::alloc(nt_w * n_embd).unwrap();
+        let mut d_cur_wmma = DeviceBuffer::<f32>::alloc(nt_w * n_embd).unwrap();
+        k.gemm_quant_simt(&stream, d_wu.as_ptr(), d_lo_w.as_ptr(), d_gate_ref.as_mut_ptr(), (hc * n_embd) as i32, hc_lr as i32, QuantType::Q8_0, nt_w as u32).unwrap();
+        k.hc_pre_gated(&stream, d_xn_w.as_ptr(), d_gate_ref.as_ptr(), d_cur_ref.as_mut_ptr(), n_embd as i32, hc as i32, nt_w as i32).unwrap();
+        k.hc_up_pregated_wmma(&stream, d_wu.as_ptr(), d_lo_w.as_ptr(), d_xn_w.as_ptr(), d_cur_wmma.as_mut_ptr(), n_embd as i32, hc_lr as i32, QuantType::Q8_0, nt_w as i32).unwrap();
+        let mut cur_ref = vec![0.0f32; nt_w * n_embd];
+        let mut cur_wmma = vec![0.0f32; nt_w * n_embd];
+        d_cur_ref.copy_to_host(&mut cur_ref, &stream).unwrap();
+        d_cur_wmma.copy_to_host(&mut cur_wmma, &stream).unwrap();
+        stream.synchronize().unwrap();
+        let err_wmma = rel_l2(&cur_wmma, &cur_ref);
+        println!("  Fused Q8_0 hc_down_silu_inject + hc_up_mt + hc_up_wmma(nt=72) rel_l2={err_wmma:.3e}");
+        assert!(err_wmma < 2e-3, "Q8_0 hc_up_wmma mismatch: {err_wmma}");
+    }
+
     // D. Specialized __shared__ LUT MoE gate_up & down_write across IQ3_XXS+IQ4_NL, IQ2_S+Q2_0, IQ3_S+IQ3_S
     for layer_idx in [0usize, 1, 17] {
         let g_t = full_model.req_tensor(&format!("blk.{layer_idx}.ffn_gate_exps.weight")).unwrap();
