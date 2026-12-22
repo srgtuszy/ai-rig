@@ -6121,17 +6121,44 @@ impl DSparkDraftEngine {
                 nt_i,
             )?;
 
-            // Attention
-            k.gemm_quant(
-                stream,
-                layer.q_a.as_u8_ptr(),
-                scratch.cur_norm.as_ptr(),
-                scratch.q_a_buf.as_mut_ptr(),
-                self.dhp.q_lora_rank as i32,
-                n_embd_i,
-                layer.q_a.qt,
-                nt_u,
-            )?;
+            // Attention (fuse q_a + kv reading cur_norm once when nt <= 8)
+            if nt_u <= 8 && layer.q_a.qt == layer.kv.qt {
+                k.gemm_quant_dual(
+                    stream,
+                    layer.q_a.as_u8_ptr(),
+                    scratch.q_a_buf.as_mut_ptr(),
+                    self.dhp.q_lora_rank as i32,
+                    layer.q_a.qt,
+                    layer.kv.as_u8_ptr(),
+                    scratch.kv_buf.as_mut_ptr(),
+                    COMP_DIM as i32,
+                    layer.kv.qt,
+                    scratch.cur_norm.as_ptr(),
+                    n_embd_i,
+                    nt_u,
+                )?;
+            } else {
+                k.gemm_quant(
+                    stream,
+                    layer.q_a.as_u8_ptr(),
+                    scratch.cur_norm.as_ptr(),
+                    scratch.q_a_buf.as_mut_ptr(),
+                    self.dhp.q_lora_rank as i32,
+                    n_embd_i,
+                    layer.q_a.qt,
+                    nt_u,
+                )?;
+                k.gemm_quant(
+                    stream,
+                    layer.kv.as_u8_ptr(),
+                    scratch.cur_norm.as_ptr(),
+                    scratch.kv_buf.as_mut_ptr(),
+                    COMP_DIM as i32,
+                    n_embd_i,
+                    layer.kv.qt,
+                    nt_u,
+                )?;
+            }
             k.rmsnorm_grouped(
                 stream,
                 scratch.q_a_buf.as_ptr(),
@@ -6168,16 +6195,6 @@ impl DSparkDraftEngine {
                 nt_i,
             )?;
 
-            k.gemm_quant(
-                stream,
-                layer.kv.as_u8_ptr(),
-                scratch.cur_norm.as_ptr(),
-                scratch.kv_buf.as_mut_ptr(),
-                COMP_DIM as i32,
-                n_embd_i,
-                layer.kv.qt,
-                nt_u,
-            )?;
             k.rmsnorm_grouped(
                 stream,
                 scratch.kv_buf.as_ptr(),
@@ -8910,17 +8927,44 @@ impl DeepSeekV41Engine {
                     nt_i,
                 )?;
 
-                // Batched Q & KV projections + tail-64 RoPE
-                k.gemm_quant(
-                    stream,
-                    layer.q_a.as_u8_ptr(),
-                    self.scratch.cur_norm.as_ptr(),
-                    self.scratch.q_a_buf.as_mut_ptr(),
-                    self.hp.q_lora_rank as i32,
-                    n_embd_i,
-                    layer.q_a.qt,
-                    nt_u,
-                )?;
+                // Batched Q & KV projections + tail-64 RoPE (fuse q_a + kv reading cur_norm once when nt <= 8)
+                if nt <= 8 && layer.q_a.qt == layer.kv.qt {
+                    k.gemm_quant_dual(
+                        stream,
+                        layer.q_a.as_u8_ptr(),
+                        self.scratch.q_a_buf.as_mut_ptr(),
+                        self.hp.q_lora_rank as i32,
+                        layer.q_a.qt,
+                        layer.kv.as_u8_ptr(),
+                        self.scratch.kv_buf.as_mut_ptr(),
+                        COMP_DIM as i32,
+                        layer.kv.qt,
+                        self.scratch.cur_norm.as_ptr(),
+                        n_embd_i,
+                        nt_u,
+                    )?;
+                } else {
+                    k.gemm_quant(
+                        stream,
+                        layer.q_a.as_u8_ptr(),
+                        self.scratch.cur_norm.as_ptr(),
+                        self.scratch.q_a_buf.as_mut_ptr(),
+                        self.hp.q_lora_rank as i32,
+                        n_embd_i,
+                        layer.q_a.qt,
+                        nt_u,
+                    )?;
+                    k.gemm_quant(
+                        stream,
+                        layer.kv.as_u8_ptr(),
+                        self.scratch.cur_norm.as_ptr(),
+                        self.scratch.kv_buf.as_mut_ptr(),
+                        COMP_DIM as i32,
+                        n_embd_i,
+                        layer.kv.qt,
+                        nt_u,
+                    )?;
+                }
                 k.rmsnorm_grouped(
                     stream,
                     self.scratch.q_a_buf.as_ptr(),
@@ -8957,16 +9001,6 @@ impl DeepSeekV41Engine {
                     nt_i,
                 )?;
 
-                k.gemm_quant(
-                    stream,
-                    layer.kv.as_u8_ptr(),
-                    self.scratch.cur_norm.as_ptr(),
-                    self.scratch.kv_buf.as_mut_ptr(),
-                    COMP_DIM as i32,
-                    n_embd_i,
-                    layer.kv.qt,
-                    nt_u,
-                )?;
                 k.rmsnorm_grouped(
                     stream,
                     self.scratch.kv_buf.as_ptr(),
@@ -18529,7 +18563,7 @@ fn gemm_f32_exact(
     nt: u32,
 ) -> Result<(), ModelError> {
     if t.qt == QuantType::F32 && nt > 16 {
-        k.gemm_quant_simt(stream, t.as_u8_ptr(), x, y, n_rows, n_cols, t.qt, nt)?;
+        k.gemm_f32_tiled(stream, t.as_f32_ptr(), x, y, n_rows, n_cols, nt)?;
     } else {
         k.gemm_quant(stream, t.as_u8_ptr(), x, y, n_rows, n_cols, t.qt, nt)?;
     }
@@ -18555,14 +18589,51 @@ fn run_clamped_shexp_add(
 ) -> Result<(), ModelError> {
     let nt_u = nt as u32;
     let n_ff = gate.ne1 as i32;
-    k.gemm_quant(stream, gate.as_u8_ptr(), cur_norm.as_ptr(), shexp_g, n_ff, gate.ne0 as i32, gate.qt, nt_u)?;
-    k.gemm_quant(stream, up.as_u8_ptr(), cur_norm.as_ptr(), shexp_u, n_ff, up.ne0 as i32, up.qt, nt_u)?;
-    k.silu_glu_clamped(stream, shexp_g, shexp_u, shexp_g, nt * n_ff, limit)?;
-    k.gemm_quant(stream, down.as_u8_ptr(), shexp_g, shexp_o, n_embd, down.ne0 as i32, down.qt, nt_u)?;
-    if let Some(lp) = down_lora {
-        lp.apply(k, stream, shexp_g, shexp_o, nt)?;
+    if nt <= 16 && (gate.ne0 % 8 == 0) {
+        k.shexp_gate_up_glu_mt_clamped(
+            stream,
+            gate.as_u8_ptr(),
+            up.as_u8_ptr(),
+            cur_norm.as_ptr(),
+            shexp_g,
+            n_ff,
+            gate.ne0 as i32,
+            gate.qt,
+            up.qt,
+            nt,
+            limit,
+        )?;
+    } else {
+        k.gemm_quant(stream, gate.as_u8_ptr(), cur_norm.as_ptr(), shexp_g, n_ff, gate.ne0 as i32, gate.qt, nt_u)?;
+        k.gemm_quant(stream, up.as_u8_ptr(), cur_norm.as_ptr(), shexp_u, n_ff, up.ne0 as i32, up.qt, nt_u)?;
+        k.silu_glu_clamped(stream, shexp_g, shexp_u, shexp_g, nt * n_ff, limit)?;
     }
-    k.add(stream, acc_out, shexp_o, acc_out, nt * n_embd)?;
+    if nt <= 8
+        && (n_embd % 8 == 0)
+        && (n_ff % 128 == 0)
+        && matches!(down.qt, QuantType::Q8_0 | QuantType::BF16 | QuantType::Q6_K)
+    {
+        k.shexp_down_sigmoid_acc_mt(
+            stream,
+            down.as_u8_ptr(),
+            shexp_g as *const f32,
+            std::ptr::null(),
+            acc_out,
+            n_embd,
+            n_ff,
+            down.qt,
+            nt,
+        )?;
+        if let Some(lp) = down_lora {
+            lp.apply(k, stream, shexp_g, acc_out, nt)?;
+        }
+    } else {
+        k.gemm_quant(stream, down.as_u8_ptr(), shexp_g, shexp_o, n_embd, down.ne0 as i32, down.qt, nt_u)?;
+        if let Some(lp) = down_lora {
+            lp.apply(k, stream, shexp_g, shexp_o, nt)?;
+        }
+        k.add(stream, acc_out, shexp_o, acc_out, nt * n_embd)?;
+    }
     Ok(())
 }
 
