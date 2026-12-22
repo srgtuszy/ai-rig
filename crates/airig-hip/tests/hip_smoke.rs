@@ -6035,6 +6035,28 @@ fn test_dsv41_fp8_kv_and_bf16_uva() {
         "  dsv41 FP8 KV (pool sc={:?}, isc_err={max_isc_err:.3e}, attn_dev_err={max_dev_err:.3e}, attn_uva_err={max_uva_err:.3e}) verified",
         ck_sc_h
     );
+
+    // 4. Exact FP32 tiled GEMM (`gemm_f32_tiled_gfx12`) vs SIMT reference (`nt=137, rows=384, cols=1024`)
+    let f_rows = 384usize;
+    let f_cols = 1024usize;
+    let f_nt = 137usize;
+    let fw: Vec<f32> = (0..f_rows * f_cols).map(|i| 0.1 * ((i as f32) * 0.013).sin()).collect();
+    let fx: Vec<f32> = (0..f_nt * f_cols).map(|i| 0.1 * ((i as f32) * 0.017).cos()).collect();
+    let d_fw = DeviceBuffer::from_slice(&fw, &stream).unwrap();
+    let d_fx = DeviceBuffer::from_slice(&fx, &stream).unwrap();
+    let mut d_fy_ref = DeviceBuffer::<f32>::alloc(f_nt * f_rows).unwrap();
+    let mut d_fy_tiled = DeviceBuffer::<f32>::alloc(f_nt * f_rows).unwrap();
+    k.gemm_quant_simt(&stream, d_fw.as_ptr() as *const u8, d_fx.as_ptr(), d_fy_ref.as_mut_ptr(), f_rows as i32, f_cols as i32, QuantType::F32, f_nt as u32).unwrap();
+    k.gemm_f32_tiled(&stream, d_fw.as_ptr(), d_fx.as_ptr(), d_fy_tiled.as_mut_ptr(), f_rows as i32, f_cols as i32, f_nt as u32).unwrap();
+    let mut fy_ref = vec![0.0f32; f_nt * f_rows];
+    let mut fy_tiled = vec![0.0f32; f_nt * f_rows];
+    d_fy_ref.copy_to_host(&mut fy_ref, &stream).unwrap();
+    d_fy_tiled.copy_to_host(&mut fy_tiled, &stream).unwrap();
+    stream.synchronize().unwrap();
+    let f32_err = rel_l2(&fy_tiled, &fy_ref);
+    println!("  gemm_f32_tiled_gfx12 (384x1024 @ nt=137) rel_l2={f32_err:.3e}");
+    assert!(f32_err < 1e-5, "gemm_f32_tiled mismatch: {f32_err}");
+
     let _ = ck_fp16_h;
     let _ = ck_fp8_h;
 }

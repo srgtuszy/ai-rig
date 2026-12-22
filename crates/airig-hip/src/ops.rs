@@ -89,6 +89,10 @@ pub struct HipKernels {
     pub shexp_gate_up_glu_mt2_f32: HipFunction,
     pub shexp_gate_up_glu_mt4_f32: HipFunction,
     pub shexp_gate_up_glu_mt16_f32: HipFunction,
+    pub shexp_gate_up_glu_q8_0_mt1_f32: HipFunction,
+    pub shexp_gate_up_glu_q8_0_mt2_f32: HipFunction,
+    pub shexp_gate_up_glu_q8_0_mt4_f32: HipFunction,
+    pub shexp_gate_up_glu_q8_0_mt8_f32: HipFunction,
     pub shexp_down_sigmoid_acc_q6k_mt1: HipFunction,
     pub shexp_down_sigmoid_acc_q6k_mt4: HipFunction,
     pub shexp_down_sigmoid_acc_q6k_mt8: HipFunction,
@@ -127,6 +131,7 @@ pub struct HipKernels {
     pub qsa_pool_keys_f32: HipFunction,
     pub qsa_select_mask_u8: HipFunction,
     pub gemm_quant_f32: HipFunction,
+    pub gemm_f32_tiled_gfx12: HipFunction,
     pub gemm_quant_mt1_f32: HipFunction,
     pub gemm_quant_mt4_f32: HipFunction,
     pub gemm_quant_mt8_f32: HipFunction,
@@ -270,6 +275,7 @@ pub struct HipKernels {
     pub moe_wmma_dn_q2_0: HipFunction,
     pub moe_wmma_dn_iq3s: HipFunction,
     pub moe_wmma_dn_iq3xxs: HipFunction,
+    pub moe_wmma_dn_iq2s: HipFunction,
     pub moe_wmma_dn_iq2xxs: HipFunction,
     pub moe_wmma_dn_iq2xs: HipFunction,
     pub moe_wmma_dn_mxfp4: HipFunction,
@@ -342,6 +348,7 @@ pub struct HipKernels {
     pub dsv41_radix_topk_i32: HipFunction,
     pub dsv41_mla_attn_512_f32: HipFunction,
     pub dsv41_mla_attn_512_fp8_f32: HipFunction,
+    pub dsv41_mla_attn_512_fp8_wmma_gfx12: HipFunction,
     pub cvt_f32_to_bf16_vec: HipFunction,
     pub cvt_bf16_to_f32_vec: HipFunction,
     pub dsv41_markov_add_bf16_f32: HipFunction,
@@ -400,6 +407,10 @@ impl HipKernels {
             shexp_gate_up_glu_mt2_f32: ctx.function("shexp_gate_up_glu_mt2_f32")?,
             shexp_gate_up_glu_mt4_f32: ctx.function("shexp_gate_up_glu_mt4_f32")?,
             shexp_gate_up_glu_mt16_f32: ctx.function("shexp_gate_up_glu_mt16_f32")?,
+            shexp_gate_up_glu_q8_0_mt1_f32: ctx.function("shexp_gate_up_glu_q8_0_mt1_f32")?,
+            shexp_gate_up_glu_q8_0_mt2_f32: ctx.function("shexp_gate_up_glu_q8_0_mt2_f32")?,
+            shexp_gate_up_glu_q8_0_mt4_f32: ctx.function("shexp_gate_up_glu_q8_0_mt4_f32")?,
+            shexp_gate_up_glu_q8_0_mt8_f32: ctx.function("shexp_gate_up_glu_q8_0_mt8_f32")?,
             shexp_down_sigmoid_acc_q6k_mt1: ctx.function("shexp_down_sigmoid_acc_q6k_mt1")?,
             shexp_down_sigmoid_acc_q6k_mt4: ctx.function("shexp_down_sigmoid_acc_q6k_mt4")?,
             shexp_down_sigmoid_acc_q6k_mt8: ctx.function("shexp_down_sigmoid_acc_q6k_mt8")?,
@@ -446,6 +457,7 @@ impl HipKernels {
             qsa_pool_keys_f32: ctx.function("qsa_pool_keys_f32")?,
             qsa_select_mask_u8: ctx.function("qsa_select_mask_u8")?,
             gemm_quant_f32: ctx.function("gemm_quant_f32")?,
+            gemm_f32_tiled_gfx12: ctx.function("gemm_f32_tiled_gfx12")?,
             gemm_quant_mt1_f32: ctx.function("gemm_quant_mt1_f32")?,
             gemm_quant_mt4_f32: ctx.function("gemm_quant_mt4_f32")?,
             gemm_quant_mt8_f32: ctx.function("gemm_quant_mt8_f32")?,
@@ -589,6 +601,7 @@ impl HipKernels {
             moe_wmma_dn_q2_0: ctx.function("moe_wmma_dn_q2_0")?,
             moe_wmma_dn_iq3s: ctx.function("moe_wmma_dn_iq3s")?,
             moe_wmma_dn_iq3xxs: ctx.function("moe_wmma_dn_iq3xxs")?,
+            moe_wmma_dn_iq2s: ctx.function("moe_wmma_dn_iq2s")?,
             moe_wmma_dn_iq2xxs: ctx.function("moe_wmma_dn_iq2xxs")?,
             moe_wmma_dn_iq2xs: ctx.function("moe_wmma_dn_iq2xs")?,
             moe_wmma_dn_mxfp4: ctx.function("moe_wmma_dn_mxfp4")?,
@@ -672,6 +685,7 @@ impl HipKernels {
             dsv41_radix_topk_i32: ctx.function("dsv41_radix_topk_i32")?,
             dsv41_mla_attn_512_f32: ctx.function("dsv41_mla_attn_512_f32")?,
             dsv41_mla_attn_512_fp8_f32: ctx.function("dsv41_mla_attn_512_fp8_f32")?,
+            dsv41_mla_attn_512_fp8_wmma_gfx12: ctx.function("dsv41_mla_attn_512_fp8_wmma_gfx12")?,
             cvt_f32_to_bf16_vec: ctx.function("cvt_f32_to_bf16_vec")?,
             cvt_bf16_to_f32_vec: ctx.function("cvt_bf16_to_f32_vec")?,
             dsv41_markov_add_bf16_f32: ctx.function("dsv41_markov_add_bf16_f32")?,
@@ -1286,7 +1300,17 @@ impl HipKernels {
             &shexp_gate_out as *const _ as *mut c_void,
             &swiglu_limit as *const _ as *mut c_void,
         ];
-        let func = if nt <= 1 {
+        let func = if qt_g == QuantType::Q8_0 && qt_u == QuantType::Q8_0 && (n_embd % 32 == 0) && nt <= 8 {
+            if nt <= 1 {
+                &self.shexp_gate_up_glu_q8_0_mt1_f32
+            } else if nt == 2 {
+                &self.shexp_gate_up_glu_q8_0_mt2_f32
+            } else if nt <= 5 {
+                &self.shexp_gate_up_glu_q8_0_mt4_f32
+            } else {
+                &self.shexp_gate_up_glu_q8_0_mt8_f32
+            }
+        } else if nt <= 1 {
             &self.shexp_gate_up_glu_mt1_f32
         } else if nt == 2 {
             &self.shexp_gate_up_glu_mt2_f32
@@ -2274,6 +2298,37 @@ impl HipKernels {
         unsafe {
             self.gemm_quant_f32
                 .launch((blocks_x, n_tokens, 1), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_f32_tiled(
+        &self,
+        stream: &HipStream,
+        w: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        n_rows: i32,
+        n_cols: i32,
+        n_tokens: u32,
+    ) -> Result<(), HipError> {
+        if n_tokens == 0 || n_rows <= 0 || n_cols <= 0 {
+            return Ok(());
+        }
+        let nt_i = n_tokens as i32;
+        let bx = (n_rows as u32).div_ceil(64);
+        let by = n_tokens.div_ceil(64);
+        let mut args: [*mut c_void; 6] = [
+            &w as *const _ as *mut c_void,
+            &x as *const _ as *mut c_void,
+            &y as *const _ as *mut c_void,
+            &n_rows as *const _ as *mut c_void,
+            &n_cols as *const _ as *mut c_void,
+            &nt_i as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.gemm_f32_tiled_gfx12
+                .launch((bx, by, 1), (256, 1, 1), 0, stream, &mut args)
         }
     }
 
@@ -3411,6 +3466,7 @@ impl HipKernels {
                 QuantType::Q2_0 => Some(&self.moe_wmma_dn_q2_0),
                 QuantType::IQ3_S => Some(&self.moe_wmma_dn_iq3s),
                 QuantType::IQ3_XXS => Some(&self.moe_wmma_dn_iq3xxs),
+                QuantType::IQ2_S => Some(&self.moe_wmma_dn_iq2s),
                 QuantType::IQ2_XXS => Some(&self.moe_wmma_dn_iq2xxs),
                 QuantType::IQ2_XS => Some(&self.moe_wmma_dn_iq2xs),
                 QuantType::MXFP4 => Some(&self.moe_wmma_dn_mxfp4),
@@ -6262,7 +6318,12 @@ impl HipKernels {
         if nt <= 0 || n_head <= 0 {
             return Ok(());
         }
-        let blocks_x = (n_head as u32).div_ceil(4);
+        static USE_MLA_WMMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_wmma = *USE_MLA_WMMA.get_or_init(|| {
+            std::env::var("AIRIG_DISABLE_MLA_WMMA")
+                .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+                .unwrap_or(true)
+        });
         let bidir_i: i32 = if bidir_batch { 1 } else { 0 };
         let mut args: [*mut c_void; 17] = [
             &q as *const _ as *mut c_void,
@@ -6283,6 +6344,14 @@ impl HipKernels {
             &bidir_i as *const _ as *mut c_void,
             &nt as *const _ as *mut c_void,
         ];
+        if use_wmma && n_head >= 16 {
+            let blocks_x = (n_head as u32).div_ceil(16);
+            return unsafe {
+                self.dsv41_mla_attn_512_fp8_wmma_gfx12
+                    .launch((blocks_x, nt as u32, 1), (128, 1, 1), 0, stream, &mut args)
+            };
+        }
+        let blocks_x = (n_head as u32).div_ceil(4);
         unsafe {
             self.dsv41_mla_attn_512_fp8_f32
                 .launch((blocks_x, nt as u32, 1), (128, 1, 1), 0, stream, &mut args)
