@@ -3785,7 +3785,7 @@ impl Qwen4ExpEngine {
                     topk_len as i32,
                     n_exp,
                 )?;
-                if missed_vec.is_none() {
+                if !all_gpu && missed_vec.is_none() {
                     scratch.top_idx.copy_slice_to_host(
                         0,
                         &mut scratch.h_top_idx.as_mut_slice()[..topk_len],
@@ -3823,7 +3823,13 @@ impl Qwen4ExpEngine {
                     nt_i,
                 )?;
 
-                let mut missed = if let Some(m) = missed_vec {
+                let mut missed = if all_gpu {
+                    res_n_active = max_buckets as usize;
+                    res_max_m = nt;
+                    *stat_lookups += topk_len as u64;
+                    *stat_hits += topk_len as u64;
+                    Vec::new()
+                } else if let Some(m) = missed_vec {
                     m
                 } else {
                     d2h_ev.synchronize()?;
@@ -3918,43 +3924,72 @@ impl Qwen4ExpEngine {
                         wmma_min_m,
                         res_max_m_u,
                     )?;
-                    k.moe_down_bucketed_atomic(
-                        stream,
-                        gpu_moe.down.as_u8_ptr(),
-                        gpu_moe.down_exp_stride,
-                        scratch.act_slots.as_ptr(),
-                        scratch.bkt_offs.as_ptr(),
-                        scratch.bkt_assigns.as_ptr(),
-                        scratch.d_n_act.as_ptr(),
-                        scratch.top_wts.as_ptr(),
-                        scratch.qkv_or_qfull.as_ptr(),
-                        scratch.moe_out.as_mut_ptr(),
-                        n_embd,
-                        n_ff,
-                        top_k,
-                        gpu_moe.down.qt,
-                        res_buckets,
-                        simt_max_m,
-                    )?;
-                    k.moe_wmma_down_bucketed_atomic(
-                        stream,
-                        gpu_moe.down.as_u8_ptr(),
-                        gpu_moe.down_exp_stride,
-                        scratch.act_slots.as_ptr(),
-                        scratch.bkt_offs.as_ptr(),
-                        scratch.bkt_assigns.as_ptr(),
-                        scratch.d_n_act.as_ptr(),
-                        scratch.top_wts.as_ptr(),
-                        scratch.qkv_or_qfull.as_ptr(),
-                        scratch.moe_out.as_mut_ptr(),
-                        n_embd,
-                        n_ff,
-                        top_k,
-                        gpu_moe.down.qt,
-                        res_buckets,
-                        wmma_min_m,
-                        res_max_m_u,
-                    )?;
+                    let bf16_need_bytes = nt * hp.expert_used_count * hp.n_embd * 2;
+                    let use_bf16_reduce = all_gpu
+                        && bf16_need_bytes <= scratch.conv_out.byte_len()
+                        && HipKernels::supports_moe_down_bf16_reduce(gpu_moe.down.qt, n_ff);
+                    if use_bf16_reduce {
+                        k.moe_down_prefill_bf16_reduce(
+                            stream,
+                            gpu_moe.down.as_u8_ptr(),
+                            gpu_moe.down_exp_stride,
+                            scratch.act_slots.as_ptr(),
+                            scratch.bkt_offs.as_ptr(),
+                            scratch.bkt_assigns.as_ptr(),
+                            scratch.d_n_act.as_ptr(),
+                            scratch.top_wts.as_ptr(),
+                            scratch.qkv_or_qfull.as_ptr(),
+                            scratch.conv_out.as_mut_ptr() as *mut u16,
+                            scratch.moe_out.as_mut_ptr(),
+                            n_embd,
+                            n_ff,
+                            top_k,
+                            gpu_moe.down.qt,
+                            res_buckets,
+                            simt_max_m,
+                            wmma_min_m,
+                            res_max_m_u,
+                            nt_u,
+                        )?;
+                    } else {
+                        k.moe_down_bucketed_atomic(
+                            stream,
+                            gpu_moe.down.as_u8_ptr(),
+                            gpu_moe.down_exp_stride,
+                            scratch.act_slots.as_ptr(),
+                            scratch.bkt_offs.as_ptr(),
+                            scratch.bkt_assigns.as_ptr(),
+                            scratch.d_n_act.as_ptr(),
+                            scratch.top_wts.as_ptr(),
+                            scratch.qkv_or_qfull.as_ptr(),
+                            scratch.moe_out.as_mut_ptr(),
+                            n_embd,
+                            n_ff,
+                            top_k,
+                            gpu_moe.down.qt,
+                            res_buckets,
+                            simt_max_m,
+                        )?;
+                        k.moe_wmma_down_bucketed_atomic(
+                            stream,
+                            gpu_moe.down.as_u8_ptr(),
+                            gpu_moe.down_exp_stride,
+                            scratch.act_slots.as_ptr(),
+                            scratch.bkt_offs.as_ptr(),
+                            scratch.bkt_assigns.as_ptr(),
+                            scratch.d_n_act.as_ptr(),
+                            scratch.top_wts.as_ptr(),
+                            scratch.qkv_or_qfull.as_ptr(),
+                            scratch.moe_out.as_mut_ptr(),
+                            n_embd,
+                            n_ff,
+                            top_k,
+                            gpu_moe.down.qt,
+                            res_buckets,
+                            wmma_min_m,
+                            res_max_m_u,
+                        )?;
+                    }
                 }
 
                 if !missed.is_empty() {
@@ -4242,11 +4277,12 @@ impl Qwen4ExpEngine {
             eps,
         )?;
         let hc_lr = self.output_hc_down.ne1 as i32;
-        if n_out <= 8
-            && self.output_hc_down.qt == QuantType::BF16
-            && (self.output_hc_down.ne0 % 8 == 0)
-        {
-            k.hc_down_silu_inject_bf16(
+        let out_down_ok = (self.output_hc_down.qt == QuantType::BF16
+            && (self.output_hc_down.ne0 % 8 == 0))
+            || (self.output_hc_down.qt == QuantType::Q8_0
+                && (self.output_hc_down.ne0 % 32 == 0));
+        if n_out <= 8 && out_down_ok {
+            k.hc_down_silu_inject(
                 stream,
                 self.output_hc_down.as_u8_ptr(),
                 std::ptr::null(),
@@ -4256,6 +4292,7 @@ impl Qwen4ExpEngine {
                 hc_lr,
                 hc,
                 self.output_hc_down.ne0 as i32,
+                self.output_hc_down.qt,
                 1.0 / (hc as f32),
                 n_out_i,
             )?;
@@ -4277,7 +4314,9 @@ impl Qwen4ExpEngine {
                 n_out_i * hc_lr,
             )?;
         }
-        if hc == 4 && n_out <= 16 && self.output_hc_up.qt == QuantType::BF16 && (hc_lr % 8 == 0) {
+        let out_up_ok = (self.output_hc_up.qt == QuantType::BF16 && (hc_lr % 8 == 0))
+            || (self.output_hc_up.qt == QuantType::Q8_0 && (hc_lr % 32 == 0));
+        if hc == 4 && n_out <= 16 && out_up_ok {
             k.hc_up_pregated_mt(
                 stream,
                 self.output_hc_up.as_u8_ptr(),
