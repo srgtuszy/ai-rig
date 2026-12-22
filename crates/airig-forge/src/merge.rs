@@ -5,8 +5,7 @@ use airig_gguf::writer::{
     DEFAULT_COPY_CHUNK_BYTES, PlannedWriteTensor, collect_merged_metadata,
     write_gguf_shards_streaming,
 };
-use airig_gguf::{AirwPack, GgufError, GgufModelSet, MetaValue, QuantType};
-use half::bf16;
+use airig_gguf::{GgufError, GgufModelSet, LoraSafetensors, MetaValue, QuantType};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
@@ -14,15 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const ADVISE_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
-
-#[inline]
-fn decode_bf16_slice(bytes: &[u8]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for ch in bytes.chunks_exact(2) {
-        out.push(bf16::from_le_bytes([ch[0], ch[1]]).to_f32());
-    }
-    out
-}
 
 fn target_merge_quant(src_qt: QuantType) -> QuantType {
     match src_qt {
@@ -47,11 +37,11 @@ fn target_merge_quant(src_qt: QuantType) -> QuantType {
     }
 }
 
-/// Permanently fuse an `AIRW` v1 LoRA/DoRA weight pack (`W' = dora_scale * (W + scale * B @ A)`)
+/// Permanently fuse a `.safetensors` LoRA/DoRA adapter (`W' = dora_scale * (W + scale * B @ A)`)
 /// into read-only base GGUF shards, emitting new standalone shards under `out_dir`.
-pub fn merge_airw_into_gguf(
+pub fn merge_lora_into_gguf(
     in_shards: &[PathBuf],
-    airw_path: &Path,
+    lora_path: &Path,
     out_dir: &Path,
     file_stem: &str,
     max_shard_gb: usize,
@@ -59,7 +49,7 @@ pub fn merge_airw_into_gguf(
 ) -> Result<Vec<PathBuf>, String> {
     validate_safe_output_dir(in_shards, out_dir)?;
     let model = GgufModelSet::open(in_shards).map_err(|e| format!("open base GGUF: {e}"))?;
-    let pack = AirwPack::open(airw_path).map_err(|e| format!("open AIRW pack: {e}"))?;
+    let pack = LoraSafetensors::open(lora_path).map_err(|e| format!("open LoRA safetensors: {e}"))?;
     let pool = PinnedPool::default_ryzen7700();
 
     let mut merged_meta = collect_merged_metadata(&model);
@@ -138,7 +128,7 @@ pub fn merge_airw_into_gguf(
                     source: io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "AIRW dim mismatch on {}: GGUF ({}, {}) vs AIRW ({in_dim}, {out_dim})",
+                            "LoRA dim mismatch on {}: GGUF ({}, {}) vs safetensors ({in_dim}, {out_dim})",
                             pt.name,
                             tref.desc.ne0(),
                             tref.desc.rows_total()
@@ -147,8 +137,8 @@ pub fn merge_airw_into_gguf(
                 });
             }
 
-            let a_f32 = decode_bf16_slice(pack.a_bytes(meta)); // [rank, in_dim]
-            let b_f32 = decode_bf16_slice(pack.b_bytes(meta)); // [out_dim, rank]
+            let a_f32 = pack.a_f32(meta); // [rank, in_dim]
+            let b_f32 = pack.b_f32(meta); // [out_dim, rank]
             let dora_mag = pack.dora_mag_f32(meta);
             let imat = imatrix_by_tensor.and_then(|m| m.get(&pt.name).map(|v| v.as_slice()));
 
@@ -223,7 +213,7 @@ pub fn merge_airw_into_gguf(
             Ok(written)
         },
     )
-    .map_err(|e| format!("merge_airw_into_gguf failed: {e}"))?;
+    .map_err(|e| format!("merge_lora_into_gguf failed: {e}"))?;
 
     // Copy `expert_rank.bin` from source directory if present
     if let Some(s0) = in_shards.first().and_then(|p| p.parent()) {

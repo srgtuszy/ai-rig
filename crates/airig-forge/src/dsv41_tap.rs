@@ -17,6 +17,7 @@ pub struct Dsv41TapOptions {
     pub keep_harex: bool,
     pub dspark_only: bool,
     pub on_policy_rollouts: bool,
+    pub rollouts_jsonl: Option<PathBuf>,
     pub mtp_path: Option<PathBuf>,
     pub val_batch_count: usize,
 }
@@ -27,6 +28,7 @@ impl Default for Dsv41TapOptions {
             keep_harex: false,
             dspark_only: false,
             on_policy_rollouts: false,
+            rollouts_jsonl: None,
             mtp_path: None,
             val_batch_count: 1,
         }
@@ -1372,6 +1374,130 @@ pub fn capture_dsv41_teacher_bundles(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Deserialize)]
+struct RolloutJsonlRecord {
+    prompt: String,
+    completion: String,
+    #[serde(default)]
+    advantage: f32,
+    #[serde(default)]
+    reward: f32,
+    #[serde(default)]
+    is_replay: bool,
+}
+
+struct LoadedRlRollouts {
+    seqs: Vec<Vec<u32>>,
+    action_masks: Vec<u8>,
+    advantages: Vec<f32>,
+    rewards: Vec<f32>,
+}
+
+/// Load scored RLVR rollout JSONL (`prompt`, `completion`, `advantage`, `reward`, `is_replay`),
+/// tokenize with DeepSeek-V4.1's exact BPE tokenizer, align to `seq_len` (preserving full completion
+/// tokens and maximum prompt prefix), and emit per-token `action_mask`:
+/// `0` = prompt/pad, `1` = `<think>` rollout token, `2` = post-`</think>` tool/answer rollout token,
+/// `3` = replay KL/SFT anchor token.
+fn load_rl_rollout_sequences(
+    path: &Path,
+    tok: &BpeTokenizer,
+    target_n_seqs: usize,
+    seq_len: usize,
+) -> Result<LoadedRlRollouts, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut records: Vec<RolloutJsonlRecord> = Vec::new();
+    for (ln, line) in raw.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let rec: RolloutJsonlRecord = serde_json::from_str(t)
+            .map_err(|e| format!("parse {} line {}: {e}", path.display(), ln + 1))?;
+        records.push(rec);
+    }
+    if records.is_empty() {
+        return Err(format!("rollouts JSONL {} contained 0 records", path.display()));
+    }
+
+    let bos_id = tok.bos_token_id;
+    let eos_id = tok.eos_token_id;
+    let end_think_id = tok.token_id("</think>");
+    let n_out = if target_n_seqs > 0 {
+        target_n_seqs.min(records.len())
+    } else {
+        records.len()
+    };
+
+    let mut seqs = Vec::with_capacity(n_out);
+    let mut action_masks = Vec::with_capacity(n_out * seq_len);
+    let mut advantages = Vec::with_capacity(n_out);
+    let mut rewards = Vec::with_capacity(n_out);
+
+    for rec in records.iter().take(n_out) {
+        let mut p_ids = tok.encode(&rec.prompt, true);
+        let c_ids = tok.encode(&rec.completion, false);
+        if p_ids.first().copied() != Some(bos_id) {
+            p_ids.insert(0, bos_id);
+        }
+
+        // Preserve completion tail + BOS-anchored prompt within `seq_len`.
+        let max_comp = seq_len.saturating_sub(16);
+        let comp_slice = if c_ids.len() > max_comp {
+            &c_ids[..max_comp]
+        } else {
+            &c_ids[..]
+        };
+        let avail_prompt = seq_len.saturating_sub(comp_slice.len());
+        let mut seq = Vec::with_capacity(seq_len);
+        let mut mask = Vec::with_capacity(seq_len);
+
+        if p_ids.len() <= avail_prompt {
+            seq.extend_from_slice(&p_ids);
+            mask.resize(p_ids.len(), 0u8);
+        } else if avail_prompt >= 1 {
+            // Keep BOS + trailing prompt context (closest to tool call)
+            seq.push(bos_id);
+            let tail_take = avail_prompt - 1;
+            let p_start = p_ids.len() - tail_take;
+            seq.extend_from_slice(&p_ids[p_start..]);
+            mask.resize(avail_prompt, 0u8);
+        }
+
+        let mut in_think = rec.prompt.ends_with("<think>");
+        for &tid in comp_slice {
+            seq.push(tid);
+            if rec.is_replay {
+                mask.push(3u8);
+            } else if in_think {
+                mask.push(1u8);
+                if Some(tid) == end_think_id {
+                    in_think = false;
+                }
+            } else {
+                mask.push(2u8);
+            }
+        }
+        while seq.len() < seq_len {
+            seq.push(eos_id);
+            mask.push(0u8);
+        }
+        seq.truncate(seq_len);
+        mask.truncate(seq_len);
+
+        seqs.push(seq);
+        action_masks.extend_from_slice(&mask);
+        advantages.push(rec.advantage);
+        rewards.push(rec.reward);
+    }
+
+    Ok(LoadedRlRollouts {
+        seqs,
+        action_masks,
+        advantages,
+        rewards,
+    })
+}
+
 pub fn capture_dsv41_teacher_bundles_with_opts(
     repo_root: &Path,
     teacher_dir: &Path,
@@ -1452,7 +1578,18 @@ pub fn capture_dsv41_teacher_bundles_with_opts(
         st.free_vram_mb,
     );
 
-    let (seqs, opt_masks): (Vec<Vec<u32>>, Option<Vec<u8>>) = if opts.on_policy_rollouts {
+    let (seqs, opt_masks, rl_adv_rew): (
+        Vec<Vec<u32>>,
+        Option<Vec<u8>>,
+        Option<(Vec<f32>, Vec<f32>)>,
+    ) = if let Some(ref rpath) = opts.rollouts_jsonl {
+        let loaded = load_rl_rollout_sequences(rpath, &engine.tokenizer, n_seqs, seq_len)?;
+        (
+            loaded.seqs,
+            Some(loaded.action_masks),
+            Some((loaded.advantages, loaded.rewards)),
+        )
+    } else if opts.on_policy_rollouts {
         let (s_vec, m_vec) =
             harvest_on_policy_rollout_sequences(repo_root, &mut engine, n_seqs, seq_len, spec_k)?;
         let mut flat_m = Vec::with_capacity(n_seqs * seq_len);
@@ -1460,30 +1597,37 @@ pub fn capture_dsv41_teacher_bundles_with_opts(
             assert_eq!(m.len(), seq_len);
             flat_m.extend_from_slice(&m);
         }
-        (s_vec, Some(flat_m))
+        (s_vec, Some(flat_m), None)
     } else {
         (
             build_dsv41_calibration_sequences(repo_root, &engine.tokenizer, n_seqs, seq_len)?,
             None,
+            None,
         )
     };
+    let eff_n_seqs = seqs.len();
+    let eff_batch_seqs = batch_seqs.min(eff_n_seqs).max(1);
+    let eff_n_batches = eff_n_seqs / eff_batch_seqs;
+    let used_n_seqs = eff_n_batches * eff_batch_seqs;
+    let seqs = &seqs[..used_n_seqs];
     println!(
-        "dsv41-tap: built {} BOS-anchored sequences x {} tokens = {} total tokens; running Mega-Slab capture...",
+        "dsv41-tap: built {} BOS-anchored sequences x {} tokens = {} total tokens (rl_mode={}); running Mega-Slab capture...",
         seqs.len(),
         seq_len,
         seqs.len() * seq_len,
+        rl_adv_rew.is_some(),
     );
 
     let t_cap = Instant::now();
     let tap = engine
-        .capture_calibration_slab(&seqs, seq_len, top_k_logits)
+        .capture_calibration_slab(seqs, seq_len, top_k_logits)
         .map_err(|e| format!("capture_calibration_slab: {e}"))?;
     let cap_secs = t_cap.elapsed().as_secs_f64();
     println!(
         "dsv41-tap: captured {} tokens in {:.2}s ({:.1} tok/s) | eval_tail_logits parity: {}/{} Top-1 (max |Δlogp| = {:.5})",
-        n_seqs * seq_len,
+        used_n_seqs * seq_len,
         cap_secs,
-        (n_seqs * seq_len) as f64 / cap_secs.max(1e-6),
+        (used_n_seqs * seq_len) as f64 / cap_secs.max(1e-6),
         tap.parity_top1_matches,
         tap.parity_checked,
         tap.parity_max_logprob_diff,
@@ -1502,7 +1646,9 @@ pub fn capture_dsv41_teacher_bundles_with_opts(
     }
 
     fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
-    let n_batches = n_seqs / batch_seqs;
+    let n_batches = eff_n_batches;
+    let batch_seqs = eff_batch_seqs;
+    let n_seqs = used_n_seqs;
     let b_toks = batch_seqs * seq_len;
     let cols_dim = tap.engram_cols_dim;
     let tk = tap.top_k_logits;
@@ -1526,6 +1672,112 @@ pub fn capture_dsv41_teacher_bundles_with_opts(
         let tok_sl = &tap.token_ids[t0_off..t1_off];
         let top_ids_sl = &tap.topk_ids[t0_off * tk..t1_off * tk];
         let top_lps_sl = &tap.topk_logprobs[t0_off * tk..t1_off * tk];
+
+        if let Some((ref advs, ref rews)) = rl_adv_rew {
+            let s0 = b * batch_seqs;
+            let s1 = s0 + batch_seqs;
+            let rl_name = format!("rl_batch_{b:02}.safetensors");
+            let rl_path = out_dir.join(&rl_name);
+            let ckv_fp8_sl = &tap.comp_kv_20_fp8[t0_off * 512..t1_off * 512];
+            let ckv_sc_sl = &tap.comp_kv_20_scale[t0_off..t1_off];
+            let idx_fp8_sl = &tap.idx_k_20_fp8[t0_off * 128..t1_off * 128];
+            let idx_sc_sl = &tap.idx_k_20_scale[t0_off..t1_off];
+            let pre35_sl = &tap.hc_pre_ffn_35[t0_off * 4..t1_off * 4];
+            let xhc36_sl = &tap.x_hc_36[t0_off * 20480..t1_off * 20480];
+            let mask_sl = opt_masks
+                .as_ref()
+                .map(|m| &m[t0_off..t1_off])
+                .unwrap_or(&[]);
+            let (rl_bytes, rl_sha) = write_safetensors_file(
+                &rl_path,
+                &[
+                    SafetensorSpec {
+                        name: "token_ids",
+                        dtype: "I32",
+                        shape: vec![batch_seqs, seq_len],
+                        bytes: slice_as_le_bytes(tok_sl),
+                    },
+                    SafetensorSpec {
+                        name: "action_mask",
+                        dtype: "U8",
+                        shape: vec![batch_seqs, seq_len],
+                        bytes: mask_sl,
+                    },
+                    SafetensorSpec {
+                        name: "advantage",
+                        dtype: "F32",
+                        shape: vec![batch_seqs],
+                        bytes: slice_as_le_bytes(&advs[s0..s1]),
+                    },
+                    SafetensorSpec {
+                        name: "reward",
+                        dtype: "F32",
+                        shape: vec![batch_seqs],
+                        bytes: slice_as_le_bytes(&rews[s0..s1]),
+                    },
+                    SafetensorSpec {
+                        name: "comp_kv_20_fp8",
+                        dtype: "U8",
+                        shape: vec![batch_seqs, seq_len, 512],
+                        bytes: ckv_fp8_sl,
+                    },
+                    SafetensorSpec {
+                        name: "comp_kv_20_scale",
+                        dtype: "F32",
+                        shape: vec![batch_seqs, seq_len],
+                        bytes: slice_as_le_bytes(ckv_sc_sl),
+                    },
+                    SafetensorSpec {
+                        name: "idx_k_20_fp8",
+                        dtype: "U8",
+                        shape: vec![batch_seqs, seq_len, 128],
+                        bytes: idx_fp8_sl,
+                    },
+                    SafetensorSpec {
+                        name: "idx_k_20_scale",
+                        dtype: "F32",
+                        shape: vec![batch_seqs, seq_len],
+                        bytes: slice_as_le_bytes(idx_sc_sl),
+                    },
+                    SafetensorSpec {
+                        name: "hc_pre_ffn_35",
+                        dtype: "F32",
+                        shape: vec![batch_seqs, seq_len, 4],
+                        bytes: slice_as_le_bytes(pre35_sl),
+                    },
+                    SafetensorSpec {
+                        name: "x_hc_36",
+                        dtype: "BF16",
+                        shape: vec![batch_seqs, seq_len, 20480],
+                        bytes: slice_as_le_bytes(xhc36_sl),
+                    },
+                    SafetensorSpec {
+                        name: "teacher_topk_ids",
+                        dtype: "I32",
+                        shape: vec![batch_seqs, seq_len, tk],
+                        bytes: slice_as_le_bytes(top_ids_sl),
+                    },
+                    SafetensorSpec {
+                        name: "teacher_topk_logprobs",
+                        dtype: "F32",
+                        shape: vec![batch_seqs, seq_len, tk],
+                        bytes: slice_as_le_bytes(top_lps_sl),
+                    },
+                ],
+            )?;
+            shard_records.push(TapShardRecord {
+                filename: rl_name,
+                kind: "rl_pilot".into(),
+                batch_idx: b,
+                split: split.into(),
+                seq_start: s0,
+                n_seqs: batch_seqs,
+                seq_len,
+                bytes: rl_bytes,
+                sha256: rl_sha,
+            });
+            continue;
+        }
 
         // 1. DSpark bundle (`~122 MiB` per 8x512 batch)
         let dsp_name = format!("dspark_batch_{b:02}.safetensors");

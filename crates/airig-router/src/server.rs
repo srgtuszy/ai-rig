@@ -425,6 +425,10 @@ enum EngineCmd {
         engine_cfg: EngineConfig,
         reply: oneshot::Sender<Result<String, String>>,
     },
+    LoadAdapter {
+        adapter_spec: Option<String>,
+        reply: oneshot::Sender<Result<Option<String>, String>>,
+    },
 }
 
 pub struct RouterState {
@@ -1709,18 +1713,27 @@ fn resolve_adapter_path(spec: &str) -> Option<PathBuf> {
         return None;
     }
     let direct = PathBuf::from(trimmed);
-    if direct.is_file() {
+    if direct.is_file() || (direct.is_dir() && direct.join("adapter_model.safetensors").is_file()) {
         return Some(direct);
     }
     let clean = trimmed.strip_prefix("repo:").unwrap_or(trimmed);
     let data_home = resolve_data_home();
-    let cand1 = data_home.join("adapters").join(format!("{clean}.airw"));
+    let cand1 = data_home
+        .join("adapters")
+        .join(format!("{clean}.safetensors"));
     if cand1.is_file() {
         return Some(cand1);
     }
-    let cand2 = data_home.join("adapters").join(clean);
+    let cand2 = data_home
+        .join("adapters")
+        .join(clean)
+        .join("adapter_model.safetensors");
     if cand2.is_file() {
         return Some(cand2);
+    }
+    let cand3 = data_home.join("adapters").join(clean);
+    if cand3.is_file() {
+        return Some(cand3);
     }
     None
 }
@@ -2677,6 +2690,61 @@ fn engine_worker_loop(
                             let _ = reply.send(Err(err_msg));
                         }
                     }
+                }
+                EngineCmd::LoadAdapter {
+                    adapter_spec,
+                    reply,
+                } => {
+                    if !active_slots.is_empty() || !chat_batch.is_empty() {
+                        swap_barrier = true;
+                        deferred.push_back(EngineCmd::LoadAdapter {
+                            adapter_spec,
+                            reply,
+                        });
+                        continue;
+                    }
+                    let Some(ref mut eng) = eng_opt else {
+                        let _ = reply.send(Err("no model loaded on GPU".into()));
+                        continue;
+                    };
+                    for sid in eng.session_ids() {
+                        if !(sid.starts_with(SYSCACHE_PREFIX) && disk_cache.has_session(&sid)) {
+                            disk_cache.spill_session(eng, &sid);
+                        }
+                        eng.release_session(&sid);
+                    }
+                    last_used.clear();
+                    transcript_tracker.clear();
+                    let res = match adapter_spec {
+                        None => {
+                            eng.clear_active_adapter();
+                            cur_adapter_spec = None;
+                            Ok(None)
+                        }
+                        Some(ref s)
+                            if s.trim().is_empty()
+                                || s.eq_ignore_ascii_case("none")
+                                || s.eq_ignore_ascii_case("base") =>
+                        {
+                            eng.clear_active_adapter();
+                            cur_adapter_spec = None;
+                            Ok(None)
+                        }
+                        Some(ref s) => match resolve_adapter_path(s) {
+                            Some(ap) => match eng.load_and_activate_adapter(s, &ap) {
+                                Ok(_hash64) => {
+                                    cur_adapter_spec = Some(s.clone());
+                                    let active_name =
+                                        eng.active_adapter_name().unwrap_or(s).to_owned();
+                                    Ok(Some(active_name))
+                                }
+                                Err(err) => Err(format!("failed to load adapter '{s}': {err}")),
+                            },
+                            None => Err(format!("adapter '{s}' not found")),
+                        },
+                    };
+                    state_mutated = true;
+                    let _ = reply.send(res);
                 }
                 EngineCmd::Fork {
                     parent_id,
@@ -4758,6 +4826,74 @@ async fn handle_conn(
                         "400 Bad Request",
                         "application/json",
                         json!({"error": err}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/v1/adapters/load") => {
+            let req: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": e.to_string()}).to_string().as_bytes(),
+                    )
+                    .await;
+                }
+            };
+            let adapter_spec = req
+                .get("adapter")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_owned());
+            let (tx, rx) = oneshot::channel();
+            if state
+                .cmd_tx
+                .send(EngineCmd::LoadAdapter {
+                    adapter_spec,
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    br#"{"error":"engine worker unavailable"}"#,
+                )
+                .await;
+            }
+            match rx.await {
+                Ok(Ok(active)) => {
+                    let resp = json!({
+                        "status": "ok",
+                        "active_adapter": active,
+                    });
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        resp.to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Ok(Err(err)) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": err}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(_) => {
+                    write_http_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json",
+                        br#"{"error":"adapter load channel closed"}"#,
                     )
                     .await?;
                 }

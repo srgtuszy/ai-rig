@@ -1,5 +1,5 @@
 use crate::common::ModelError;
-use airig_gguf::{AirwPack, AirwTensorMeta};
+use airig_gguf::{LoraSafetensors, LoraTensorMeta};
 use airig_hip::{DeviceBuffer, HipKernels, HipStream};
 use std::collections::HashMap;
 use std::path::Path;
@@ -16,12 +16,14 @@ pub struct GpuLoraPair {
 
 impl GpuLoraPair {
     fn upload(
-        pack: &AirwPack,
-        meta: &AirwTensorMeta,
+        pack: &LoraSafetensors,
+        meta: &LoraTensorMeta,
         stream: &HipStream,
     ) -> Result<Self, ModelError> {
-        let a_buf = DeviceBuffer::from_slice(pack.a_bytes(meta), stream)?;
-        let b_buf = DeviceBuffer::from_slice(pack.b_bytes(meta), stream)?;
+        let a_bytes = pack.a_bf16_bytes(meta);
+        let b_bytes = pack.b_bf16_bytes(meta);
+        let a_buf = DeviceBuffer::from_slice(&a_bytes, stream)?;
+        let b_buf = DeviceBuffer::from_slice(&b_bytes, stream)?;
         Ok(Self {
             a_buf,
             b_buf,
@@ -85,17 +87,17 @@ pub struct GpuLoraAdapter {
 }
 
 impl GpuLoraAdapter {
-    pub fn load_from_airw(
+    pub fn load_from_safetensors(
         path: &Path,
         n_layers: usize,
         stream: &HipStream,
     ) -> Result<Self, ModelError> {
-        let pack = AirwPack::open(path)?;
+        let pack = LoraSafetensors::open(path)?;
         let mut layers: Vec<LayerLoraSlots> = (0..n_layers).map(|_| LayerLoraSlots::default()).collect();
         let mut output_head: Option<GpuLoraPair> = None;
         let mut total_vram_bytes = 0usize;
 
-        for meta in &pack.header.tensors {
+        for meta in &pack.tensors {
             if meta.target_tensor == "output.weight" {
                 let p = GpuLoraPair::upload(&pack, meta, stream)?;
                 total_vram_bytes += p.byte_len();
@@ -108,7 +110,7 @@ impl GpuLoraAdapter {
                 && il < n_layers
             {
                 match suf {
-                    "attn_output.weight" | "ssm_out.weight" => {
+                    "attn_output.weight" | "attn_output_b.weight" | "ssm_out.weight" => {
                         let p = GpuLoraPair::upload(&pack, meta, stream)?;
                         total_vram_bytes += p.byte_len();
                         layers[il].attn_out = Some(p);
@@ -147,7 +149,7 @@ impl GpuLoraAdapter {
     }
 }
 
-/// Bounded VRAM LRU registry of hot `.airw` repo/domain weight packs (`max_cached` default 4).
+/// Bounded VRAM LRU registry of hot `.safetensors` LoRA adapters (`max_cached` default 4).
 pub struct GpuLoraRegistry {
     max_cached: usize,
     adapters: HashMap<String, Arc<GpuLoraAdapter>>,
@@ -202,7 +204,7 @@ impl GpuLoraRegistry {
             self.active = Some(existing.clone());
             return Ok(existing);
         }
-        let loaded = Arc::new(GpuLoraAdapter::load_from_airw(path, n_layers, stream)?);
+        let loaded = Arc::new(GpuLoraAdapter::load_from_safetensors(path, n_layers, stream)?);
         while self.adapters.len() >= self.max_cached
             && let Some(victim) = self.lru_order.first().cloned()
         {

@@ -894,11 +894,14 @@ impl ToolSchemaIndex {
 
     pub(crate) fn normalize_tool_name(&self, raw_name: &str) -> String {
         let trimmed = raw_name.trim();
-        if !self.param_types.contains_key(trimmed)
-            && let Some(stripped) = trimmed.strip_prefix("tools.")
-            && self.param_types.contains_key(stripped)
-        {
-            return stripped.to_owned();
+        if !self.param_types.contains_key(trimmed) {
+            for prefix in ["tools.", "functions.", "default_api."] {
+                if let Some(stripped) = trimmed.strip_prefix(prefix)
+                    && self.param_types.contains_key(stripped)
+                {
+                    return stripped.to_owned();
+                }
+            }
         }
         trimmed.to_owned()
     }
@@ -929,22 +932,150 @@ impl ToolSchemaIndex {
             Some("number") => serde_json::from_str::<serde_json::Number>(raw_val.trim())
                 .map(Value::Number)
                 .unwrap_or_else(|_| Value::String(raw_val.to_owned())),
-            Some("object") | Some("array") => serde_json::from_str::<Value>(raw_val.trim())
-                .unwrap_or_else(|_| Value::String(raw_val.to_owned())),
+            Some("object") | Some("array") => try_parse_or_repair_json(raw_val.trim())
+                .unwrap_or_else(|| Value::String(raw_val.to_owned())),
             _ => {
                 let trimmed = raw_val.trim();
                 if matches!(trimmed, "true" | "false" | "null")
                     || (trimmed.starts_with('{') && trimmed.ends_with('}'))
                     || (trimmed.starts_with('[') && trimmed.ends_with(']'))
                 {
-                    serde_json::from_str::<Value>(trimmed)
-                        .unwrap_or_else(|_| Value::String(raw_val.to_owned()))
+                    try_parse_or_repair_json(trimmed)
+                        .unwrap_or_else(|| Value::String(raw_val.to_owned()))
                 } else {
                     Value::String(raw_val.to_owned())
                 }
             }
         }
     }
+}
+
+fn is_valid_json_after_comma(s: &str, in_object: bool) -> bool {
+    let trimmed = s.trim_start();
+    let Some(first) = trimmed.as_bytes().first().copied() else {
+        return false;
+    };
+    if in_object {
+        if first != b'"' {
+            return false;
+        }
+        // In a JSON object, `,` after a value must start a quoted key followed by `:`!
+        let rest = &trimmed[1..];
+        let mut esc = false;
+        for (i, b) in rest.bytes().enumerate() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            if b == b'\\' {
+                esc = true;
+                continue;
+            }
+            if b == b'"' {
+                return rest[i + 1..].trim_start().starts_with(':');
+            }
+            if b == b'\n' || b == b'\r' {
+                return false;
+            }
+        }
+        false
+    } else {
+        matches!(first, b'"' | b'{' | b'[' | b'-' | b'0'..=b'9')
+            || trimmed.starts_with("true")
+            || trimmed.starts_with("false")
+            || trimmed.starts_with("null")
+    }
+}
+
+fn is_valid_json_after_closer(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    trimmed.is_empty()
+        || matches!(
+            trimmed.as_bytes()[0],
+            b',' | b'}' | b']'
+        )
+}
+
+/// Parse strict JSON first; on failure for `{...}` or `[...]`, repair unescaped inner double-quotes
+/// and raw control newlines inside string literals (the #1 DSML `edit` failure mode on Rust/TS code)
+/// and re-parse with `serde_json`, accepting the repair only if it yields valid JSON.
+pub(crate) fn try_parse_or_repair_json(trimmed: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+
+    let mut out = String::with_capacity(trimmed.len() + 32);
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_string = false;
+    let mut esc = false;
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let ch = trimmed[i..].chars().next()?;
+        let ch_len = ch.len_utf8();
+        if !in_string {
+            match ch {
+                '"' => {
+                    in_string = true;
+                    out.push('"');
+                }
+                '{' | '[' => {
+                    stack.push(ch as u8);
+                    out.push(ch);
+                }
+                '}' | ']' => {
+                    let _ = stack.pop();
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+            i += ch_len;
+            continue;
+        }
+
+        if esc {
+            esc = false;
+            out.push(ch);
+            i += ch_len;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                esc = true;
+                out.push('\\');
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '"' => {
+                let rest = &trimmed[i + 1..];
+                let after_ws = rest.trim_start();
+                let in_obj = stack.last().copied() == Some(b'{');
+                let is_closing = match after_ws.as_bytes().first().copied() {
+                    None => true,
+                    Some(b':') => in_obj,
+                    Some(b',') => is_valid_json_after_comma(&after_ws[1..], in_obj),
+                    Some(b'}') => in_obj && is_valid_json_after_closer(&after_ws[1..]),
+                    Some(b']') => !in_obj && is_valid_json_after_closer(&after_ws[1..]),
+                    _ => false,
+                };
+                if is_closing {
+                    in_string = false;
+                    out.push('"');
+                } else {
+                    out.push_str("\\\"");
+                }
+            }
+            _ => out.push(ch),
+        }
+        i += ch_len;
+    }
+
+    serde_json::from_str::<Value>(&out).ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1508,6 +1639,17 @@ pub fn detect_thinking_loop(think_tokens: &[u32]) -> bool {
         let tail = &think_tokens[n - l..n];
         if think_tokens[n - 2 * l..n - l] == *tail
             && think_tokens[n - 3 * l..n - 2 * l] == *tail
+            && has_min_distinct_tokens(tail, 4)
+        {
+            return true;
+        }
+    }
+    let max_l4 = (n / 4).min(7);
+    for l in 4..=max_l4 {
+        let tail = &think_tokens[n - l..n];
+        if think_tokens[n - 2 * l..n - l] == *tail
+            && think_tokens[n - 3 * l..n - 2 * l] == *tail
+            && think_tokens[n - 4 * l..n - 3 * l] == *tail
             && has_min_distinct_tokens(tail, 4)
         {
             return true;

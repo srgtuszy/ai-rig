@@ -209,7 +209,7 @@ async fn main() {
                        --no-mmproj                  Disable multimodal vision projector discovery/loading\n\
                        --engram <PATH>              Engram GGUF table path (overrides AIRIG_ENGRAM_PATH)\n\
                        --expert-ranks <PATH>        Calibrated AREX expert rank table path\n\
-                       --adapter <PATH>             Startup .airw weight pack adapter path\n\
+                       --adapter <PATH>             Startup .safetensors LoRA adapter path\n\
                        --kv-pages <N>               Paged FP8 KV pool pages (16 tok/page; default: 8192 = 131K)\n\
                        --recr-slots <N>             Recurrent GDN/Conv/PLE slot count (default: 5)\n\
                        --max-gpu-moe-layers <N>     Cap resident GPU MoE layer count\n\

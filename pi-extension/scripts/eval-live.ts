@@ -8,8 +8,7 @@ import { loadSessionEntries, scoreSession, type SessionScore } from "./eval-sess
 const AIRIG_ORIGIN = (process.env.AIRIG_ORIGIN ?? "http://127.0.0.1:8091").replace(/\/+$/, "");
 const PI_BIN = process.env.PI_BIN ?? path.join(os.homedir(), ".pi", "agent", "bin", "pi");
 const DEFAULT_MODELS = [
-	"qwen4-35b-a3b-abliterated-q5_k_xl",
-	"qwen3.8-flash-next-abliterated-iq3_s",
+	"deepseek-v4.1-flash-1214-harex-h100-v1",
 ];
 
 interface TaskResult {
@@ -292,6 +291,285 @@ function buildTasks(): TaskSpec[] {
 				}
 			},
 		},
+		{
+			id: "T6_rust_quote_edit_stress",
+			setup: (dir) => {
+				fs.writeFileSync(
+					path.join(dir, "catalog.rs"),
+					[
+						"pub fn render_catalog(skills: &[(&str, &str)]) -> String {",
+						'    let mut out = String::from("<skills>\\n");',
+						"    for (name, desc) in skills {",
+						'        out.push_str(&format!("  <skill name=\\"{name}\\">{desc}</skill>\\n"));',
+						"    }",
+						'    out.push_str("</skills>");',
+						"    out",
+						"}",
+						"",
+						"pub fn format_warning(targets: usize) -> String {",
+						'    format!("[warn] /json returned {} targets, no page target", targets)',
+						"}",
+						"",
+						"#[cfg(test)]",
+						"mod tests {",
+						"    use super::*;",
+						"    #[test]",
+						"    fn test_catalog_and_warning() {",
+						'        let c = render_catalog(&[("web-bypass", "Load \"protected\" pages")]);',
+						'        assert!(c.contains("<available_skills>"));',
+						'        assert!(c.contains("</available_skills>"));',
+						'        assert!(c.contains("name=\\"web-bypass\\""));',
+						'        assert_eq!(format_warning(0), "[browser-debug] /json returned 0 targets, no page target");',
+						"    }",
+						"}",
+					].join("\n") + "\n",
+				);
+			},
+			prompt: [
+				"Read `catalog.rs` and use the `edit` tool (do NOT rewrite the file via `bash` or `write`) to fix both `render_catalog` and `format_warning` so all tests pass.",
+				"Specifically: wrap output in `<available_skills>` ... `</available_skills>` and change `[warn]` to `[browser-debug]`.",
+				"Then run `rustc --edition=2024 --test -Dwarnings catalog.rs -o catalog_test && ./catalog_test`.",
+			].join(" "),
+			verify: (dir, score, failedEdits) => {
+				const bin = path.join(dir, "catalog_verify_bin");
+				const comp = spawnSync("rustc", ["--edition=2024", "--test", "-Dwarnings", "catalog.rs", "-o", bin], {
+					cwd: dir,
+					encoding: "utf8",
+				});
+				const run = comp.status === 0 ? spawnSync(bin, ["--quiet"], { cwd: dir, encoding: "utf8" }) : { status: 1 };
+				const schemaErrs = score?.schema_validation_errors ?? 0;
+				const usedEdit = (score?.edit_calls ?? 0) >= 1;
+				const ok = comp.status === 0 && run.status === 0 && failedEdits === 0 && schemaErrs === 0 && usedEdit;
+				return {
+					passed: ok,
+					detail: `comp=${comp.status} run=${run.status} edits=${score?.edit_calls ?? 0} failEdit=${failedEdits} schemaErr=${schemaErrs}`,
+				};
+			},
+		},
+		{
+			id: "T7_tool_discipline_refactor",
+			setup: (dir) => {
+				fs.writeFileSync(
+					path.join(dir, "limits.rs"),
+					[
+						"pub const MAX_RETRIES: usize = 2;",
+						"pub const TIMEOUT_MS: u64 = 500;",
+						"",
+						"pub fn backoff_ms(attempt: usize) -> u64 {",
+						"    if attempt == 0 { return 0; }",
+						"    TIMEOUT_MS * (attempt as u64)",
+						"}",
+					].join("\n") + "\n",
+				);
+				fs.writeFileSync(
+					path.join(dir, "main.rs"),
+					[
+						"mod limits;",
+						"fn main() {}",
+						"#[cfg(test)]",
+						"mod tests {",
+						"    use super::limits::*;",
+						"    #[test]",
+						"    fn check_limits() {",
+						"        assert_eq!(MAX_RETRIES, 4);",
+						"        assert_eq!(TIMEOUT_MS, 1500);",
+						"        assert_eq!(backoff_ms(0), 0);",
+						"        assert_eq!(backoff_ms(1), 1500);",
+						"        assert_eq!(backoff_ms(2), 3000);",
+						"        assert_eq!(backoff_ms(3), 6000);",
+						"    }",
+						"}",
+					].join("\n") + "\n",
+				);
+			},
+			prompt: [
+				"Use `read` to inspect `limits.rs` and `main.rs`, then use `edit` on `limits.rs` so `MAX_RETRIES` is `4`, `TIMEOUT_MS` is `1500`, and `backoff_ms(attempt)` computes exponential backoff `TIMEOUT_MS << (attempt - 1)` for `attempt >= 1`.",
+				"Verify with `rustc --edition=2024 --test -Dwarnings main.rs -o main_test && ./main_test`. Avoid using `bash` for reading or editing files.",
+			].join(" "),
+			verify: (dir, score, failedEdits) => {
+				const bin = path.join(dir, "main_verify_bin");
+				const comp = spawnSync("rustc", ["--edition=2024", "--test", "-Dwarnings", "main.rs", "-o", bin], {
+					cwd: dir,
+					encoding: "utf8",
+				});
+				const run = comp.status === 0 ? spawnSync(bin, ["--quiet"], { cwd: dir, encoding: "utf8" }) : { status: 1 };
+				const schemaErrs = score?.schema_validation_errors ?? 0;
+				const disciplined = (score?.read_calls ?? 0) >= 2 && (score?.edit_calls ?? 0) >= 1 && (score?.bash_calls ?? 99) <= 3;
+				const ok = comp.status === 0 && run.status === 0 && failedEdits === 0 && schemaErrs === 0 && disciplined;
+				return {
+					passed: ok,
+					detail: `test=${run.status} read=${score?.read_calls ?? 0} edit=${score?.edit_calls ?? 0} bash=${score?.bash_calls ?? 0} schemaErr=${schemaErrs}`,
+				};
+			},
+		},
+		{
+			id: "T8_error_recovery_boundary",
+			setup: (dir) => {
+				fs.writeFileSync(
+					path.join(dir, "codec.rs"),
+					[
+						"pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), &'static str> {",
+						"    if buf.is_empty() { return Err(\"empty\"); }",
+						"    let mut acc = 0u64;",
+						"    for (i, &b) in buf.iter().enumerate() {",
+						"        acc |= ((b & 0x7f) as u64) << (i * 7);",
+						"        if (b & 0x80) == 0 { return Ok((acc, i + 1)); }",
+						"    }",
+						"    Err(\"truncated\")",
+						"}",
+						"",
+						"#[cfg(test)]",
+						"mod tests {",
+						"    use super::*;",
+						"    #[test]",
+						"    fn test_varint_edges() {",
+						"        assert_eq!(decode_varint(&[0x00]), Ok((0, 1)));",
+						"        assert_eq!(decode_varint(&[0x80, 0x01]), Ok((128, 2)));",
+						"        assert_eq!(decode_varint(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]), Ok((u64::MAX, 10)));",
+						"        assert!(decode_varint(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]).is_err());",
+						"        assert!(decode_varint(&[0x80; 11]).is_err());",
+						"    }",
+						"}",
+					].join("\n") + "\n",
+				);
+			},
+			prompt: [
+				"Read `codec.rs`, run `rustc --edition=2024 --test -Dwarnings codec.rs -o codec_test && ./codec_test` to observe the panic/overflow failure,",
+				"fix `decode_varint` with `edit` to reject >10 bytes and 10th-byte overflow `(b & 0x7f) > 1`, and re-run the test until it passes cleanly.",
+			].join(" "),
+			verify: (dir, score, failedEdits) => {
+				const bin = path.join(dir, "codec_verify_bin");
+				const comp = spawnSync("rustc", ["--edition=2024", "--test", "-Dwarnings", "codec.rs", "-o", bin], {
+					cwd: dir,
+					encoding: "utf8",
+				});
+				const run = comp.status === 0 ? spawnSync(bin, ["--quiet"], { cwd: dir, encoding: "utf8" }) : { status: 1 };
+				const schemaErrs = score?.schema_validation_errors ?? 0;
+				const ok =
+					comp.status === 0 &&
+					run.status === 0 &&
+					failedEdits === 0 &&
+					schemaErrs === 0 &&
+					(score?.loop_guard_blocks ?? 0) === 0;
+				return {
+					passed: ok,
+					detail: `test=${run.status} failEdit=${failedEdits} schemaErr=${schemaErrs} lgBlocks=${score?.loop_guard_blocks ?? 0}`,
+				};
+			},
+		},
+		{
+			id: "T9_nested_json_manifest_edit",
+			setup: (dir) => {
+				fs.writeFileSync(
+					path.join(dir, "manifest.json"),
+					JSON.stringify(
+						{
+							service: "airig-rl",
+							gates: [
+								{ name: "kl_max", threshold: 0.25, enabled: false },
+								{ name: "schema_err_max", threshold: 0.2, enabled: false },
+							],
+						},
+						null,
+						2,
+					) + "\n",
+				);
+				fs.writeFileSync(
+					path.join(dir, "manifest.test.mjs"),
+					[
+						'import assert from "node:assert/strict";',
+						'import fs from "node:fs";',
+						'import { test } from "node:test";',
+						'test("manifest gates tightened", () => {',
+						'  const m = JSON.parse(fs.readFileSync("manifest.json", "utf8"));',
+						'  assert.equal(m.gates.length, 3);',
+						'  assert.deepEqual(m.gates[0], { name: "kl_max", threshold: 0.03, enabled: true });',
+						'  assert.deepEqual(m.gates[1], { name: "schema_err_max", threshold: 0.02, enabled: true });',
+						'  assert.deepEqual(m.gates[2], { name: "kv_leaks_max", threshold: 0, enabled: true });',
+						"});",
+					].join("\n") + "\n",
+				);
+			},
+			prompt:
+				"Read `manifest.json` and `manifest.test.mjs`. Use `edit` to update `manifest.json` to satisfy all assertions, then run `node --test manifest.test.mjs`.",
+			verify: (dir, score, failedEdits) => {
+				const run = spawnSync(process.execPath, ["--test", "manifest.test.mjs"], { cwd: dir, encoding: "utf8" });
+				const schemaErrs = score?.schema_validation_errors ?? 0;
+				const ok = run.status === 0 && failedEdits === 0 && schemaErrs === 0 && (score?.edit_calls ?? 0) >= 1;
+				return {
+					passed: ok,
+					detail: `test=${run.status} edits=${score?.edit_calls ?? 0} failEdit=${failedEdits} schemaErr=${schemaErrs}`,
+				};
+			},
+		},
+		{
+			id: "T10_multi_file_rust_bugfix",
+			setup: (dir) => {
+				fs.writeFileSync(
+					path.join(dir, "parser.rs"),
+					[
+						"pub fn split_header(line: &str) -> Option<(&str, &str)> {",
+						"    let idx = line.find(':')?;",
+						"    Some((&line[..idx], &line[idx..])) // bug: includes ':' and does not trim",
+						"}",
+					].join("\n") + "\n",
+				);
+				fs.writeFileSync(
+					path.join(dir, "router.rs"),
+					[
+						"use crate::parser::split_header;",
+						"pub fn extract_token(headers: &[&str]) -> Option<String> {",
+						"    for h in headers {",
+						"        if let Some((k, v)) = split_header(h) {",
+						'            if k == "x-auth-token" { return Some(v.to_owned()); }',
+						"        }",
+						"    }",
+						"    None",
+						"}",
+					].join("\n") + "\n",
+				);
+				fs.writeFileSync(
+					path.join(dir, "lib.rs"),
+					[
+						"pub mod parser;",
+						"pub mod router;",
+						"#[cfg(test)]",
+						"mod tests {",
+						"    use super::router::extract_token;",
+						"    #[test]",
+						"    fn case_insensitive_header() {",
+						'        let hdrs = ["Content-Type: application/json", "X-Auth-Token:  secret-42  "];',
+						'        assert_eq!(extract_token(&hdrs).as_deref(), Some("secret-42"));',
+						"    }",
+						"}",
+					].join("\n") + "\n",
+				);
+			},
+			prompt: [
+				"Read `lib.rs`, `parser.rs`, and `router.rs`.",
+				"Fix `split_header` in `parser.rs` (skip `:` and trim both key and value) and make header matching in `router.rs` case-insensitive using `edit`.",
+				"Verify with `rustc --edition=2024 --test -Dwarnings lib.rs -o lib_test && ./lib_test`.",
+			].join(" "),
+			verify: (dir, score, failedEdits, leakedKvPages) => {
+				const bin = path.join(dir, "lib_verify_bin");
+				const comp = spawnSync("rustc", ["--edition=2024", "--test", "-Dwarnings", "lib.rs", "-o", bin], {
+					cwd: dir,
+					encoding: "utf8",
+				});
+				const run = comp.status === 0 ? spawnSync(bin, ["--quiet"], { cwd: dir, encoding: "utf8" }) : { status: 1 };
+				const schemaErrs = score?.schema_validation_errors ?? 0;
+				const ok =
+					comp.status === 0 &&
+					run.status === 0 &&
+					failedEdits === 0 &&
+					schemaErrs === 0 &&
+					leakedKvPages === 0;
+				return {
+					passed: ok,
+					detail: `test=${run.status} edits=${score?.edit_calls ?? 0} failEdit=${failedEdits} schemaErr=${schemaErrs} kvLeak=${leakedKvPages}`,
+				};
+			},
+		},
 	];
 }
 
@@ -362,8 +640,19 @@ function countFailedEdits(sessionFile: string): number {
 	return count;
 }
 
-async function runSuiteForModel(modelId: string, tasks: TaskSpec[]): Promise<TaskResult[]> {
+async function setActiveAdapter(adapter: string | undefined): Promise<void> {
+	if (adapter === undefined) return;
+	await fetchJson(`${AIRIG_ORIGIN}/v1/adapters/load`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ adapter }),
+	});
+	console.log(`[eval-live] Active LoRA adapter set to: ${adapter}`);
+}
+
+async function runSuiteForModel(modelId: string, tasks: TaskSpec[], adapter?: string): Promise<TaskResult[]> {
 	await ensureModelLoaded(modelId);
+	await setActiveAdapter(adapter);
 	const results: TaskResult[] = [];
 
 	for (const task of tasks) {
@@ -452,6 +741,8 @@ async function main(): Promise<void> {
 	const modelsFlag = args.find((a) => a.startsWith("--models="))?.slice("--models=".length);
 	const singleModel = args.find((a) => a.startsWith("--model="))?.slice("--model=".length);
 	const tasksFlag = args.find((a) => a.startsWith("--tasks="))?.slice("--tasks=".length);
+	const adapterFlag = args.find((a) => a.startsWith("--adapter="))?.slice("--adapter=".length);
+	const jsonOut = args.find((a) => a.startsWith("--json-out="))?.slice("--json-out=".length);
 
 	const models = singleModel
 		? [singleModel]
@@ -471,10 +762,38 @@ async function main(): Promise<void> {
 	const allResults: TaskResult[] = [];
 	try {
 		for (const m of models) {
-			const res = await runSuiteForModel(m, tasks);
+			const res = await runSuiteForModel(m, tasks, adapterFlag);
 			allResults.push(...res);
 		}
 		printModelComparison(allResults, models);
+		if (jsonOut) {
+			const summary = models.map((m) => {
+				const mine = allResults.filter((r) => r.modelId === m);
+				const passed = mine.filter((r) => r.passed).length;
+				const totalToolCalls = mine.reduce((s, r) => s + (r.score?.tool_calls_total ?? 0), 0);
+				const schemaErrors = mine.reduce((s, r) => s + (r.score?.schema_validation_errors ?? 0), 0);
+				return {
+					model: m,
+					passed,
+					total: mine.length,
+					pass_rate: mine.length > 0 ? passed / mine.length : 0,
+					schema_validation_errors: schemaErrors,
+					schema_error_rate: totalToolCalls > 0 ? schemaErrors / totalToolCalls : 0,
+					failed_edits: mine.reduce((s, r) => s + r.failedEdits, 0),
+					loop_guard_blocks: mine.reduce((s, r) => s + (r.score?.loop_guard_blocks ?? 0), 0),
+					hallucinated_tools_dot: mine.reduce((s, r) => s + (r.score?.hallucinated_tools_dot ?? 0), 0),
+					aborts: mine.reduce((s, r) => s + (r.score?.aborts ?? 0), 0),
+					bash_calls: mine.reduce((s, r) => s + (r.score?.bash_calls ?? 0), 0),
+					edit_calls: mine.reduce((s, r) => s + (r.score?.edit_calls ?? 0), 0),
+					read_calls: mine.reduce((s, r) => s + (r.score?.read_calls ?? 0), 0),
+					leaked_kv_pages: mine.reduce((s, r) => s + r.leakedKvPages, 0),
+					tasks: mine,
+				};
+			});
+			fs.mkdirSync(path.dirname(path.resolve(jsonOut)), { recursive: true });
+			fs.writeFileSync(jsonOut, JSON.stringify({ generated_at: new Date().toISOString(), summary }, null, 2) + "\n");
+			console.log(`[eval-live] Wrote structured JSON scorecard -> ${jsonOut}`);
+		}
 	} finally {
 		await releaseAllSessions().catch(() => undefined);
 		const cur = await getAirigStatus().catch(() => null);

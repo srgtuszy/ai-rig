@@ -24,7 +24,7 @@ pub use ingest::{
     KnowledgeSeed, ReBinarySeed, VerificationOutcome, build_verified_stripped_re_pairs,
     ingest_repository_to_jsonl, verify_rust_snippet_standalone,
 };
-pub use merge::merge_airw_into_gguf;
+pub use merge::merge_lora_into_gguf;
 pub use recipe::{
     CarveSpec, DistillSpec, EvalSummaryLock, ForgeLock, ForgeRecipe, GateSpec, SourceSpec,
 };

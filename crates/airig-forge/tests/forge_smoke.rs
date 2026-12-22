@@ -1,11 +1,11 @@
 use airig_forge::{
     ForgeRecipe, ProfileMode, build_verified_stripped_re_pairs, execute_carve_recipe,
-    ingest_repository_to_jsonl, merge_airw_into_gguf, verify_rust_snippet_standalone,
+    ingest_repository_to_jsonl, merge_lora_into_gguf, verify_rust_snippet_standalone,
 };
 use airig_gguf::quant::{dequantize_row, quantize_row_with_imatrix};
 use airig_gguf::{
-    AirwWriteEntry, GgufModelSet, MetaValue, PlannedWriteTensor, QuantType, write_airw_pack,
-    write_gguf_shards_streaming,
+    GgufModelSet, LoraWriteEntry, MetaValue, PlannedWriteTensor, QuantType,
+    write_gguf_shards_streaming, write_lora_safetensors,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -41,7 +41,7 @@ preserve_active_topk = true
 }
 
 #[test]
-fn test_synthetic_glm5_carve_and_airw_merge_roundtrip() {
+fn test_synthetic_glm5_carve_and_lora_merge_roundtrip() {
     let tmp = std::env::temp_dir().join(format!("airig_forge_smoke_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let src_dir = tmp.join("src_glm");
@@ -174,21 +174,21 @@ fn test_synthetic_glm5_carve_and_airw_merge_roundtrip() {
     assert!(carved_dir.join("expert_rank.bin").is_file());
     assert!(carved_dir.join("Forgefile.lock").is_file());
 
-    // Write an AIRW v1 adapter targeting `blk.1.attn_output.weight` and fuse into standalone GGUF
+    // Write a standard `.safetensors` LoRA adapter targeting `blk.1.attn_output.weight` and fuse into standalone GGUF
     let rank = 4usize;
     let scale = 2.0f32;
     let a_f32: Vec<f32> = (0..rank * n_embd).map(|i| (i as f32 * 0.03).cos() * 0.1).collect();
     let b_f32: Vec<f32> = (0..n_embd * rank).map(|i| (i as f32 * 0.07).sin() * 0.1).collect();
-    let airw_path = tmp.join("repo.airw");
-    write_airw_pack(
-        &airw_path,
+    let lora_path = tmp.join("repo.safetensors");
+    write_lora_safetensors(
+        &lora_path,
         "test-repo",
         "glm5-next",
         "",
         rank,
         8.0,
         Some("[repo:test]".into()),
-        &[AirwWriteEntry {
+        &[LoraWriteEntry {
             target_tensor: "blk.1.attn_output.weight".into(),
             in_features: n_embd,
             out_features: n_embd,
@@ -203,7 +203,7 @@ fn test_synthetic_glm5_carve_and_airw_merge_roundtrip() {
 
     let carved_shards: Vec<_> = lock.output_artifacts.iter().map(std::path::PathBuf::from).collect();
     let merged_paths =
-        merge_airw_into_gguf(&carved_shards, &airw_path, &merged_dir, "merged", 10, None).unwrap();
+        merge_lora_into_gguf(&carved_shards, &lora_path, &merged_dir, "merged", 10, None).unwrap();
     let merged_gs = GgufModelSet::open(&merged_paths).unwrap();
     let m_tref = merged_gs.req_tensor("blk.1.attn_output.weight").unwrap();
 
@@ -229,7 +229,7 @@ fn test_synthetic_glm5_carve_and_airw_merge_roundtrip() {
         }
     }
     let cos = dot / (na.sqrt() * nb.sqrt());
-    println!("merged AIRW->GGUF cosine = {cos:.6}");
+    println!("merged LoRA->GGUF cosine = {cos:.6}");
     assert!(cos > 0.9995);
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -389,7 +389,7 @@ fn test_eval_graders_stripped_asm_and_kl_math() {
     let pi1_p = GlmStreamParser::parse_full(pi1_raw, true, &pi_tools, 1);
     assert!(grade_task_output("PI1_read_slice", &pi1_p, pi1_raw).0);
 
-    let pi2_raw = "</think><tool_call>subagent<arg_key>tasks</arg_key><arg_value>[{\"agent\":\"scout\",\"task\":\"inspect crates/airig-gguf/src/airw.rs\"},{\"agent\":\"analyst\",\"task\":\"inspect crates/airig-models/src/lora.rs\"},{\"agent\":\"scout\",\"task\":\"inspect crates/airig-forge/src/merge.rs\"}]</arg_value></tool_call>";
+    let pi2_raw = "</think><tool_call>subagent<arg_key>tasks</arg_key><arg_value>[{\"agent\":\"scout\",\"task\":\"inspect crates/airig-gguf/src/lora_safetensors.rs\"},{\"agent\":\"analyst\",\"task\":\"inspect crates/airig-models/src/lora.rs\"},{\"agent\":\"scout\",\"task\":\"inspect crates/airig-forge/src/merge.rs\"}]</arg_value></tool_call>";
     let pi2_p = GlmStreamParser::parse_full(pi2_raw, true, &pi_tools, 1);
     assert!(grade_task_output("PI2_parallel_subagent", &pi2_p, pi2_raw).0);
 
@@ -399,10 +399,10 @@ fn test_eval_graders_stripped_asm_and_kl_math() {
 }
 
 #[test]
-fn test_reduced_rank_ridge_and_airw_routed_scales() {
+fn test_reduced_rank_ridge_and_lora_routed_scales() {
     use airig_cpu::PinnedPool;
     use airig_forge::solve_reduced_rank_ridge;
-    use airig_gguf::{AirwPack, AirwWriteEntry, write_airw_pack_with_scales};
+    use airig_gguf::{LoraSafetensors, LoraWriteEntry, write_lora_safetensors_with_scales};
 
     let pool = PinnedPool::new(&[1, 2]);
     let n_tr = 160usize;
@@ -464,10 +464,10 @@ fn test_reduced_rank_ridge_and_airw_routed_scales() {
     let noise_fit = solve_reduced_rank_ridge(&x_all, &r_noise, n_tr, n_tot, p, d, 8, &pool);
     assert!(noise_fit.is_none(), "pure noise should be rejected by validation gate");
 
-    // Verify `write_airw_pack_with_scales` round-trips `layer_routed_scales` cleanly
-    let tmp_airw = std::env::temp_dir().join(format!("airig_heal_scales_{}.airw", std::process::id()));
+    // Verify `write_lora_safetensors_with_scales` round-trips `layer_routed_scales` cleanly
+    let tmp_lora = std::env::temp_dir().join(format!("airig_heal_scales_{}.safetensors", std::process::id()));
     let scales = vec![1.0f32, 1.0, 1.0, 0.875, 0.912];
-    let entry = AirwWriteEntry {
+    let entry = LoraWriteEntry {
         target_tensor: "blk.3.ffn_down_shexp.weight".into(),
         in_features: p,
         out_features: d,
@@ -477,10 +477,10 @@ fn test_reduced_rank_ridge_and_airw_routed_scales() {
         b_f32: &fit.b_f32,
         dora_mag_f32: None,
     };
-    write_airw_pack_with_scales(&tmp_airw, "heal-test", "glm5-next", "", 8, 8.0, None, &scales, &[entry]).unwrap();
-    let loaded = AirwPack::open(&tmp_airw).unwrap();
+    write_lora_safetensors_with_scales(&tmp_lora, "heal-test", "glm5-next", "", 8, 8.0, None, &scales, &[entry]).unwrap();
+    let loaded = LoraSafetensors::open(&tmp_lora).unwrap();
     assert_eq!(loaded.header.layer_routed_scales, scales);
-    let _ = std::fs::remove_file(&tmp_airw);
+    let _ = std::fs::remove_file(&tmp_lora);
 }
 
 #[test]

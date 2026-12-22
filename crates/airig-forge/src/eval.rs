@@ -1414,7 +1414,7 @@ pub fn evaluate_model_suite(
             id: "PI2_parallel_subagent",
             pillar: EvalPillar::PiToolHarness,
             system: "You are Pi coding agent running on AI-Rig. When asked to inspect multiple independent files in parallel, invoke `subagent` once with a `tasks` array of `scout` or `analyst` items.".into(),
-            user: "Use parallel read-only subagents in a single `subagent` tool call to simultaneously inspect: (1) `crates/airig-gguf/src/airw.rs`, (2) `crates/airig-models/src/lora.rs`, and (3) `crates/airig-forge/src/merge.rs`.".into(),
+            user: "Use parallel read-only subagents in a single `subagent` tool call to simultaneously inspect: (1) `crates/airig-gguf/src/lora_safetensors.rs`, (2) `crates/airig-models/src/lora.rs`, and (3) `crates/airig-forge/src/merge.rs`.".into(),
             tools: pi_tools.clone(),
             enable_thinking: true,
             use_triage_grammar: false,
@@ -1671,7 +1671,7 @@ pub fn grade_task_output(id: &str, parsed: &ParsedFullOutput, raw_text: &str) ->
                     .is_some_and(|a| matches!(a, "scout" | "analyst"))
             });
             let text_joined = serde_json::to_string(arr).unwrap_or_default();
-            let files_ok = text_joined.contains("airw.rs")
+            let files_ok = text_joined.contains("lora_safetensors.rs")
                 && text_joined.contains("lora.rs")
                 && text_joined.contains("merge.rs");
             (

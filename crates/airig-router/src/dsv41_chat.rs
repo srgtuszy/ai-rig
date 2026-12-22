@@ -1,7 +1,7 @@
 use crate::qwen_chat::{
     ParsedDelta, ParsedFullOutput, ParsedToolCall, ToolSchemaIndex, find_unquoted_end_think,
     is_think_quote_byte, parse_ordered_json_object_str, render_message_text,
-    serialize_ordered_json_object,
+    serialize_ordered_json_object, try_parse_or_repair_json,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -1321,8 +1321,8 @@ impl Dsv41StreamParser {
                 if expected == Some("string") {
                     self.schema.coerce(tool_name, param_name, raw_val)
                 } else {
-                    serde_json::from_str::<Value>(raw_val.trim())
-                        .unwrap_or_else(|_| self.schema.coerce(tool_name, param_name, raw_val))
+                    try_parse_or_repair_json(raw_val.trim())
+                        .unwrap_or_else(|| self.schema.coerce(tool_name, param_name, raw_val))
                 }
             }
             Some(true) => {

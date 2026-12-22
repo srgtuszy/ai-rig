@@ -1,5 +1,5 @@
 use crate::common::{HybridTensor, ModelError, ReapLayerProfile, ScreenedLmHead, build_think_token_mask};
-use crate::lora::GpuLoraRegistry;
+use crate::lora::{GpuLoraPair, GpuLoraRegistry, LayerLoraSlots};
 use crate::qwen4exp::{
     BatchPrefillReq, EngineConfig, EngineStats, GenerationStats, SamplingParams, SwarmStepItem,
     SwarmStepOutput, next_u01, sample_from_logits, sample_or_verify_topk,
@@ -6402,6 +6402,7 @@ impl DSparkDraftEngine {
                 n_embd_i,
                 nt_i,
                 clamp_sh,
+                None,
             )?;
             if !all_gpu {
                 d2h_ev.synchronize()?;
@@ -8246,6 +8247,15 @@ impl DeepSeekV41Engine {
                 .map(ToOwned::to_owned)
         });
 
+        let mut lora = GpuLoraRegistry::new(4);
+        if let Some(ref ap) = cfg.adapter_path {
+            let key = ap
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("startup");
+            lora.load_and_activate(key, ap, hp.n_layer, &stream)?;
+        }
+
         let after_info = hip.info()?;
         let stats = EngineStats {
             device_name: dev_info.name,
@@ -8318,7 +8328,7 @@ impl DeepSeekV41Engine {
             kv_lent_experts_cap,
             kv_lent_bytes,
             stats,
-            lora: GpuLoraRegistry::new(4),
+            lora,
             identity_vocab,
             calib_stats: None,
             _gguf: gguf,
@@ -9392,6 +9402,7 @@ impl DeepSeekV41Engine {
                     rb_oa,
                     layer.output_a.qt,
                 )?;
+                let layer_lora = self.lora.active().and_then(|a| a.layers.get(il));
                 k.gemm_quant(
                     stream,
                     layer.output_b.as_u8_ptr(),
@@ -9402,6 +9413,15 @@ impl DeepSeekV41Engine {
                     layer.output_b.qt,
                     nt_u,
                 )?;
+                if let Some(lp) = layer_lora.and_then(|s| s.attn_out.as_ref()) {
+                    lp.apply(
+                        k,
+                        stream,
+                        self.scratch.attn_mid.as_ptr(),
+                        self.scratch.sub_out.as_mut_ptr(),
+                        nt_i,
+                    )?;
+                }
                 k.mhc_post_combine(
                     stream,
                     self.scratch.sub_out.as_ptr(),
@@ -9488,6 +9508,8 @@ impl DeepSeekV41Engine {
                     )?;
                 }
 
+                let active_lora = self.lora.active_arc();
+                let layer_lora = active_lora.as_deref().and_then(|a| a.layers.get(il));
                 Self::run_hybrid_moe_layer(
                     k,
                     stream,
@@ -9511,7 +9533,17 @@ impl DeepSeekV41Engine {
                     &self.psr_cfg,
                     clamp_exp,
                     clamp_sh,
+                    layer_lora,
                 )?;
+                if let Some(lp) = layer_lora.and_then(|s| s.ffn_res.as_ref()) {
+                    lp.apply(
+                        k,
+                        stream,
+                        self.scratch.cur_norm.as_ptr(),
+                        self.scratch.sub_out.as_mut_ptr(),
+                        nt_i,
+                    )?;
+                }
                 if gpu_layer_trace && self.trace_ring.armed {
                     self.trace_ring.ev_moe_gpu_end[il].record(stream)?;
                 }
@@ -9584,6 +9616,7 @@ impl DeepSeekV41Engine {
         psr_cfg: &Dsv41PsrConfig,
         clamp_exp: f32,
         clamp_sh: f32,
+        layer_lora: Option<&LayerLoraSlots>,
     ) -> Result<(), ModelError> {
         let nt_u = nt as u32;
         let nt_i = nt as i32;
@@ -9607,6 +9640,15 @@ impl DeepSeekV41Engine {
             n_embd,
             nt_u,
         )?;
+        if let Some(lp) = layer_lora.and_then(|s| s.router.as_ref()) {
+            lp.apply(
+                k,
+                stream,
+                scratch.cur_norm.as_ptr(),
+                scratch.router_logits.as_mut_ptr(),
+                nt_i,
+            )?;
+        }
         let use_vl_bias = has_vl_tokens && layer.exp_probs_b_vl.is_some();
         let can_fuse_regime_b = small_cpu_path
             && !use_vl_bias
@@ -9943,6 +9985,7 @@ impl DeepSeekV41Engine {
                     n_embd,
                     nt_i,
                     clamp_sh,
+                    layer_lora.and_then(|s| s.ffn_down.as_ref()),
                 )?;
 
                 if all_gpu {
@@ -10236,6 +10279,7 @@ impl DeepSeekV41Engine {
                         n_embd,
                         nt_i,
                         clamp_sh,
+                        layer_lora.and_then(|s| s.ffn_down.as_ref()),
                     )?;
                     shexp_launched = true;
                     d2h_ev.synchronize()?;
@@ -10386,6 +10430,7 @@ impl DeepSeekV41Engine {
                         n_embd,
                         nt_i,
                         clamp_sh,
+                        layer_lora.and_then(|s| s.ffn_down.as_ref()),
                     )?;
                 }
 
@@ -10914,6 +10959,7 @@ impl DeepSeekV41Engine {
                 n_embd,
                 nt_i,
                 clamp_sh,
+                layer_lora.and_then(|s| s.ffn_down.as_ref()),
             )?;
 
             d2h_ev.synchronize()?;
@@ -11246,7 +11292,10 @@ impl DeepSeekV41Engine {
         head_mode: HeadOutMode,
         pen_specs: &[(usize, usize, usize, f32, f32, f32)],
     ) -> Result<Vec<u32>, ModelError> {
+        let head_lora = self.lora.active_arc();
+        let head_lora_pair = head_lora.as_deref().and_then(|a| a.output_head.as_ref());
         let can_screen = self.screened_head.is_some()
+            && head_lora_pair.is_none()
             && n_out > 0
             && n_out <= airig_hip::ops::HEAD_SCREEN_MAX_NT
             && !matches!(head_mode, HeadOutMode::FullLogits);
@@ -11295,6 +11344,15 @@ impl DeepSeekV41Engine {
                 self.output.qt,
                 n_out as u32,
             )?;
+            if let Some(lp) = head_lora_pair {
+                lp.apply(
+                    &self.kernels,
+                    &self.stream,
+                    x_ptr,
+                    self.scratch.logits.as_mut_ptr(),
+                    n_out as i32,
+                )?;
+            }
             if !pen_specs.is_empty() {
                 self.apply_prepared_penalties(pen_specs)?;
             }
@@ -12536,6 +12594,7 @@ impl DeepSeekV41Engine {
                         rb_oa,
                         layer.output_a.qt,
                     )?;
+                    let slab_layer_lora = self.lora.active().and_then(|a| a.layers.get(il));
                     k.gemm_quant(
                         stream,
                         layer.output_b.as_u8_ptr(),
@@ -12546,6 +12605,15 @@ impl DeepSeekV41Engine {
                         layer.output_b.qt,
                         nt_cu,
                     )?;
+                    if let Some(lp) = slab_layer_lora.and_then(|s| s.attn_out.as_ref()) {
+                        lp.apply(
+                            k,
+                            stream,
+                            self.scratch.attn_mid.as_ptr(),
+                            self.scratch.sub_out.as_mut_ptr(),
+                            nt_ci,
+                        )?;
+                    }
                     k.mhc_post_combine(
                         stream,
                         self.scratch.sub_out.as_ptr(),
@@ -12609,6 +12677,15 @@ impl DeepSeekV41Engine {
                         n_embd_i,
                         nt_cu,
                     )?;
+                    if let Some(lp) = slab_layer_lora.and_then(|s| s.router.as_ref()) {
+                        lp.apply(
+                            k,
+                            stream,
+                            self.scratch.cur_norm.as_ptr(),
+                            self.scratch.router_logits.as_mut_ptr(),
+                            nt_ci,
+                        )?;
+                    }
                     let slab_chunk_has_vl = !abs_slab_spans.is_empty() && {
                         let c_abs_start = base_start_pos + c_off;
                         let c_abs_end = c_abs_start + nt_c;
@@ -12708,6 +12785,7 @@ impl DeepSeekV41Engine {
                 }
 
                 self.scratch.sub_out.zero_async(stream)?;
+                let slab_layer_lora = self.lora.active().and_then(|a| a.layers.get(il));
                 let shexp_g = self.scratch.work1.as_mut_ptr();
                 let shexp_u = unsafe { shexp_g.add(nt_c * self.hp.n_ff_exp) };
                 let shexp_o = unsafe { shexp_u.add(nt_c * self.hp.n_ff_exp) };
@@ -12725,6 +12803,7 @@ impl DeepSeekV41Engine {
                     n_embd_i,
                     nt_ci,
                     clamp_sh,
+                    slab_layer_lora.and_then(|s| s.ffn_down.as_ref()),
                 )?;
 
                 self.d2h_ev.synchronize()?;
@@ -13096,6 +13175,20 @@ impl DeepSeekV41Engine {
                     )?;
                 }
 
+                if let Some(lp) = self
+                    .lora
+                    .active()
+                    .and_then(|a| a.layers.get(il))
+                    .and_then(|s| s.ffn_res.as_ref())
+                {
+                    lp.apply(
+                        k,
+                        stream,
+                        self.scratch.cur_norm.as_ptr(),
+                        self.scratch.sub_out.as_mut_ptr(),
+                        nt_ci,
+                    )?;
+                }
                 k.cvt_f32_to_bf16(
                     stream,
                     self.scratch.sub_out.as_ptr(),
@@ -18215,6 +18308,7 @@ fn run_clamped_shexp_add(
     n_embd: i32,
     nt: i32,
     limit: f32,
+    down_lora: Option<&GpuLoraPair>,
 ) -> Result<(), ModelError> {
     let nt_u = nt as u32;
     let n_ff = gate.ne1 as i32;
@@ -18222,6 +18316,9 @@ fn run_clamped_shexp_add(
     k.gemm_quant(stream, up.as_u8_ptr(), cur_norm.as_ptr(), shexp_u, n_ff, up.ne0 as i32, up.qt, nt_u)?;
     k.silu_glu_clamped(stream, shexp_g, shexp_u, shexp_g, nt * n_ff, limit)?;
     k.gemm_quant(stream, down.as_u8_ptr(), shexp_g, shexp_o, n_embd, down.ne0 as i32, down.qt, nt_u)?;
+    if let Some(lp) = down_lora {
+        lp.apply(k, stream, shexp_g, shexp_o, nt)?;
+    }
     k.add(stream, acc_out, shexp_o, acc_out, nt * n_embd)?;
     Ok(())
 }

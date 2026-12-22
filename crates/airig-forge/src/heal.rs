@@ -3,7 +3,8 @@ use crate::surgeon::discover_gguf_shards_in_dir;
 use airig_cpu::PinnedPool;
 use airig_gguf::quant::dequantize_row;
 use airig_gguf::{
-    AirwWriteEntry, BpeTokenizer, GgufModelSet, Glm5NextHyperParams, write_airw_pack_with_scales,
+    BpeTokenizer, GgufModelSet, Glm5NextHyperParams, LoraWriteEntry,
+    write_lora_safetensors_with_scales,
 };
 use airig_models::{EngineConfig, Glm5NextEngine, GlmLayerHealSample};
 use airig_router::glm_chat::{GlmPromptOptions, format_glm5_prompt};
@@ -72,7 +73,7 @@ pub struct LowRankFit {
     pub val_mse_after: f64,
 }
 
-struct OwnedAirwEntry {
+struct OwnedLoraEntry {
     target_tensor: String,
     in_features: usize,
     out_features: usize,
@@ -1065,17 +1066,17 @@ fn hidden_val_metrics(student: &[f32], teacher_bf16: &[u16], start_elem: usize) 
     (mse, cos)
 }
 
-fn write_owned_airw(
+fn write_owned_lora(
     out_path: &Path,
     name: &str,
     arch: &str,
     default_rank: usize,
     layer_routed_scales: &[f32],
-    owned: &[OwnedAirwEntry],
+    owned: &[OwnedLoraEntry],
 ) -> Result<(), String> {
-    let refs: Vec<AirwWriteEntry<'_>> = owned
+    let refs: Vec<LoraWriteEntry<'_>> = owned
         .iter()
-        .map(|e| AirwWriteEntry {
+        .map(|e| LoraWriteEntry {
             target_tensor: e.target_tensor.clone(),
             in_features: e.in_features,
             out_features: e.out_features,
@@ -1086,7 +1087,7 @@ fn write_owned_airw(
             dora_mag_f32: None,
         })
         .collect();
-    write_airw_pack_with_scales(
+    write_lora_safetensors_with_scales(
         out_path,
         name,
         arch,
@@ -1097,7 +1098,7 @@ fn write_owned_airw(
         layer_routed_scales,
         &refs,
     )
-    .map_err(|e| format!("write AIRW {}: {e}", out_path.display()))
+    .map_err(|e| format!("write LoRA safetensors {}: {e}", out_path.display()))
 }
 
 /// Stage-5 Local Post-Prune Healer: aligns a carved `GLM-5` specialist (`forged_dir`) to the unpruned
@@ -1108,7 +1109,7 @@ pub fn heal_glm5_specialist(
     teacher_cache: &Path,
     refresh_teacher_cache: bool,
     forged_dir: &Path,
-    out_airw: &Path,
+    out_lora: &Path,
     cfg: &HealConfig,
 ) -> Result<HealReport, String> {
     let t_start = Instant::now();
@@ -1197,7 +1198,7 @@ pub fn heal_glm5_specialist(
 
     let pool = std::sync::Arc::clone(&student.cpu_pool);
     let mut routed_scales = vec![1.0f32; meta.trunk_blocks];
-    let mut entries: Vec<OwnedAirwEntry> = Vec::new();
+    let mut entries: Vec<OwnedLoraEntry> = Vec::new();
     let mut layers_healed = 0usize;
     let mut scale_sum = 0.0f64;
     let mut mse_red_sum = 0.0f64;
@@ -1276,7 +1277,7 @@ pub fn heal_glm5_specialist(
         {
             apply_low_rank_sub_inplace(&s_ev.z_shexp_f32, &mut r_all, n_tot, &fit_sh, &pool);
             cur_val_mse = fit_sh.val_mse_after;
-            entries.push(OwnedAirwEntry {
+            entries.push(OwnedLoraEntry {
                 target_tensor: format!("blk.{il}.ffn_down_shexp.weight"),
                 in_features: n_shexp,
                 out_features: n_embd,
@@ -1302,7 +1303,7 @@ pub fn heal_glm5_specialist(
                 &pool,
             ) {
                 cur_val_mse = fit_res.val_mse_after;
-                entries.push(OwnedAirwEntry {
+                entries.push(OwnedLoraEntry {
                     target_tensor: format!("blk.{il}.ffn_res"),
                     in_features: n_embd,
                     out_features: n_embd,
@@ -1332,12 +1333,12 @@ pub fn heal_glm5_specialist(
         }
     }
 
-    let pack_name = out_airw
+    let pack_name = out_lora
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("healed");
-    write_owned_airw(
-        out_airw,
+    write_owned_lora(
+        out_lora,
         pack_name,
         "glm5-next",
         cfg.rank_shexp.max(cfg.rank_head),
@@ -1345,10 +1346,10 @@ pub fn heal_glm5_specialist(
         &entries,
     )?;
 
-    // Activate trunk-healed AIRW and verify end-to-end post-`output_norm` trajectory with Gauss-Newton step damping if needed!
+    // Activate trunk-healed LoRA and verify end-to-end post-`output_norm` trajectory with Gauss-Newton step damping if needed!
     student
-        .reload_adapter("heal", out_airw)
-        .map_err(|e| format!("reload trunk AIRW: {e}"))?;
+        .reload_adapter("heal", out_lora)
+        .map_err(|e| format!("reload trunk LoRA: {e}"))?;
     let orig_scales: Vec<f32> = entries.iter().map(|e| e.scale).collect();
     let mut best_damp = 1.0f32;
     let mut h_after_trunk = student
@@ -1366,9 +1367,9 @@ pub fn heal_glm5_specialist(
             for (e, &os) in entries.iter_mut().zip(orig_scales.iter()) {
                 e.scale = os * cand_damp;
             }
-            let write_slice: &[OwnedAirwEntry] = if cand_damp == 0.0 { &[] } else { &entries };
-            write_owned_airw(
-                out_airw,
+            let write_slice: &[OwnedLoraEntry] = if cand_damp == 0.0 { &[] } else { &entries };
+            write_owned_lora(
+                out_lora,
                 pack_name,
                 "glm5-next",
                 cfg.rank_shexp.max(cfg.rank_head),
@@ -1376,8 +1377,8 @@ pub fn heal_glm5_specialist(
                 write_slice,
             )?;
             student
-                .reload_adapter("heal", out_airw)
-                .map_err(|e| format!("reload damped trunk AIRW: {e}"))?;
+                .reload_adapter("heal", out_lora)
+                .map_err(|e| format!("reload damped trunk LoRA: {e}"))?;
             let h_cand = student
                 .capture_student_final_hidden(&meta.seqs)
                 .map_err(|e| format!("Student damped post-trunk capture: {e}"))?;
@@ -1403,8 +1404,8 @@ pub fn heal_glm5_specialist(
                 e.scale = os * best_damp;
             }
         }
-        write_owned_airw(
-            out_airw,
+        write_owned_lora(
+            out_lora,
             pack_name,
             "glm5-next",
             cfg.rank_shexp.max(cfg.rank_head),
@@ -1496,7 +1497,7 @@ pub fn heal_glm5_specialist(
                     }
                 }
 
-                entries.push(OwnedAirwEntry {
+                entries.push(OwnedLoraEntry {
                     target_tensor: "output.weight".into(),
                     in_features: n_embd,
                     out_features: vocab,
@@ -1505,8 +1506,8 @@ pub fn heal_glm5_specialist(
                     a_f32: fit_h.a_f32,
                     b_f32: b_out,
                 });
-                write_owned_airw(
-                    out_airw,
+                write_owned_lora(
+                    out_lora,
                     pack_name,
                     "glm5-next",
                     cfg.rank_shexp.max(cfg.rank_head),
@@ -1533,7 +1534,7 @@ pub fn heal_glm5_specialist(
     };
 
     Ok(HealReport {
-        adapter_path: out_airw.to_string_lossy().into_owned(),
+        adapter_path: out_lora.to_string_lossy().into_owned(),
         total_tokens: n_tot,
         train_tokens: n_tr,
         val_tokens: n_val,

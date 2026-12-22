@@ -2,7 +2,7 @@ use airig_forge::{
     Dsv41TapOptions, EvalConfig, ForgeLock, ForgeRecipe, HealConfig, ModelEvalRun, ProfileMode,
     build_eval_lock_summary, build_verified_stripped_re_pairs,
     capture_dsv41_teacher_bundles_with_opts, discover_gguf_shards_in_dir, evaluate_shard_dir,
-    execute_carve_recipe, heal_glm5_specialist, ingest_repository_to_jsonl, merge_airw_into_gguf,
+    execute_carve_recipe, heal_glm5_specialist, ingest_repository_to_jsonl, merge_lora_into_gguf,
     render_scorecard_markdown, verify_rust_snippet_standalone,
 };
 use std::fs;
@@ -27,12 +27,12 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
              Subcommands:\n\
                build <Forgefile.toml> [--mode gpu|cpu] [--out-dir DIR]   Run reproducible Forgefile recipe\n\
                prune --recipe <Forgefile.toml> [--mode gpu|cpu]          Carve giant model into specialist shards\n\
-               heal --forged-dir DIR --out PACK.airw [--base-dir DIR]    Stage-5 teacher-aligned post-prune healer\n\
-               merge --in-dir DIR --adapter PACK.airw --out-dir DIR      Fuse .airw weight pack into standalone GGUF\n\
+               heal --forged-dir DIR --out ADAPTER.safetensors [--base-dir DIR] Stage-5 teacher-aligned post-prune healer\n\
+               merge --in-dir DIR --adapter ADAPTER.safetensors --out-dir DIR   Fuse .safetensors LoRA into standalone GGUF\n\
                ingest --repo DIR --out SEEDS.jsonl                       Extract repo AST, unsafe & git-commit seeds\n\
                verify-rust --src FILE.rs [--test]                        Run deterministic rustc -Dwarnings gate\n\
                re-factory --symbol NAME --src FILE.rs --out RE.jsonl     Build stripped-ASM <-> source RE pairs\n\
-               learn --repo DIR --out PACK.airw [--offline-synth]        End-to-end repo weight-encoding pipeline\n\
+               learn --repo DIR --out ADAPTER.safetensors [--offline-synth] End-to-end repo weight-encoding pipeline\n\
                eval --base-dir DIR --forged-dir DIR [--baseline-cache F] Head-to-head KL + 6-pillar parity bench\n\
                dsv41-tap --teacher-dir DIR --out-dir DIR [--n-seqs 64]   Capture chunked DeepSeek-V4.1 teacher taps"
                 .into(),
@@ -136,7 +136,7 @@ fn run_merge(args: &[String]) -> Result<(), String> {
     let out_d = out_dir.ok_or("missing --out-dir")?;
     let shards = discover_gguf_shards_in_dir(&in_d)?;
     let t0 = Instant::now();
-    let out_paths = merge_airw_into_gguf(&shards, &adp, &out_d, &stem, max_shard_gb, None)?;
+    let out_paths = merge_lora_into_gguf(&shards, &adp, &out_d, &stem, max_shard_gb, None)?;
     println!(
         "forge merge: fused {} into {} shard(s) in {:.2}s -> {}",
         adp.display(),
@@ -246,7 +246,7 @@ fn run_re_factory(args: &[String]) -> Result<(), String> {
 
 fn run_learn(args: &[String]) -> Result<(), String> {
     let mut repo: Option<PathBuf> = None;
-    let mut out_airw: Option<PathBuf> = None;
+    let mut out_lora: Option<PathBuf> = None;
     let mut teacher_url = std::env::var("AIRIG_TEACHER_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:8091/v1".into());
     let mut base_hf: Option<String> = None;
@@ -261,7 +261,7 @@ fn run_learn(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--out" if i + 1 < args.len() => {
-                out_airw = Some(PathBuf::from(&args[i + 1]));
+                out_lora = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--teacher-url" if i + 1 < args.len() => {
@@ -288,7 +288,7 @@ fn run_learn(args: &[String]) -> Result<(), String> {
         }
     }
     let repo_p = repo.ok_or("missing --repo")?;
-    let out_p = out_airw.ok_or("missing --out")?;
+    let out_p = out_lora.ok_or("missing --out")?;
     let work_dir = out_p.with_extension("forge_work");
     fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
     let seeds_jsonl = work_dir.join("seeds.jsonl");
@@ -358,7 +358,7 @@ fn run_heal(args: &[String]) -> Result<(), String> {
     let mut teacher_cache: Option<PathBuf> = None;
     let mut refresh_teacher = false;
     let mut forged_dir: Option<PathBuf> = None;
-    let mut out_airw: Option<PathBuf> = None;
+    let mut out_lora: Option<PathBuf> = None;
     let mut cfg = HealConfig::default();
 
     let mut i = 0;
@@ -381,7 +381,7 @@ fn run_heal(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--out" if i + 1 < args.len() => {
-                out_airw = Some(PathBuf::from(&args[i + 1]));
+                out_lora = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--rank-shexp" if i + 1 < args.len() => {
@@ -409,7 +409,7 @@ fn run_heal(args: &[String]) -> Result<(), String> {
     }
 
     let fdir = forged_dir.ok_or("missing --forged-dir")?;
-    let out_p = out_airw.unwrap_or_else(|| fdir.join("healed.airw"));
+    let out_p = out_lora.unwrap_or_else(|| fdir.join("healed.safetensors"));
     let tcache = teacher_cache.unwrap_or_else(|| {
         fdir.parent()
             .unwrap_or(&fdir)
@@ -645,6 +645,10 @@ fn run_dsv41_tap(args: &[String]) -> Result<(), String> {
             "--on-policy" => {
                 tap_opts.on_policy_rollouts = true;
                 i += 1;
+            }
+            "--rollouts-jsonl" if i + 1 < args.len() => {
+                tap_opts.rollouts_jsonl = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
             }
             "--mtp-path" if i + 1 < args.len() => {
                 tap_opts.mtp_path = Some(PathBuf::from(&args[i + 1]));

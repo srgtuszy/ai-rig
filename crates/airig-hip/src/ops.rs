@@ -4351,7 +4351,7 @@ impl HipKernels {
         if let Some(ws) = self.lora_u_ws.get() {
             return Ok(ws);
         }
-        // 2048 tokens * max rank 256 = 524,288 f32 (2 MiB), allocated lazily only on .airw activation.
+        // 2048 tokens * max rank 256 = 524,288 f32 (2 MiB), allocated lazily only on LoRA adapter activation.
         let ws = DeviceBuffer::<f32>::alloc(2048 * 256)?;
         let _ = self.lora_u_ws.set(ws);
         Ok(self.lora_u_ws.get().unwrap())

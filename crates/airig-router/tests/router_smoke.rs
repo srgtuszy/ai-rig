@@ -1543,3 +1543,88 @@ async fn test_tools_registry_html_ssrf_and_custom_command() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_dsv41_dsml_json_repair_and_short_think_loop_guard() {
+    use airig_router::dsv41_chat::Dsv41StreamParser;
+    use airig_router::qwen_chat::detect_thinking_loop;
+
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "oldText": { "type": "string" },
+                                "newText": { "type": "string" }
+                            },
+                            "required": ["oldText", "newText"]
+                        }
+                    }
+                },
+                "required": ["path", "edits"]
+            }
+        }
+    })];
+
+    // Replay real Pi session L284 (`".into()`), L484 (`", arr.len()`), and L694 (`"));`) unescaped-quote failures
+    let cases = [
+        (
+            "L284_into",
+            r#"[{"oldText": "a", "newText": "description: \"read a bundled reference or script.".into(),\nkind: ToolKind::Builtin"}]"#,
+            "script.\".into()",
+        ),
+        (
+            "L484_comma_ident",
+            r#"[{"oldText": "a", "newText": "eprintln!(\"[browser-debug] no page target", arr.len());\n}"}]"#,
+            "no page target\", arr.len()",
+        ),
+        (
+            "L694_xml_tag",
+            r#"[{"oldText": "fn a() {}", "newText": "assert!(catalog.contains(\"<available_skills>"));\nassert!(catalog.contains(\"web-browser-bot-bypass"));"}]"#,
+            "contains(\"<available_skills>\")",
+        ),
+    ];
+
+    for (label, broken_edits, expected_substr) in cases {
+        let raw = format!(
+            "done</think>\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"tools.edit\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">crates/airig-router/src/skills.rs</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"edits\" string=\"false\">{broken_edits}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        );
+        let parsed = Dsv41StreamParser::parse_full(&raw, true, &tools, 42);
+        assert_eq!(parsed.tool_calls.len(), 1, "{label}: expected 1 tool call");
+        assert_eq!(parsed.tool_calls[0].name, "edit", "{label}: tools. prefix stripped");
+        let args: serde_json::Value =
+            serde_json::from_str(&parsed.tool_calls[0].arguments).expect("valid args JSON");
+        let arr = args
+            .get("edits")
+            .and_then(|v| v.as_array())
+            .unwrap_or_else(|| panic!("{label}: edits should repair to array, got {args}"));
+        assert_eq!(arr.len(), 1, "{label}: expected 1 edit hunk");
+        let new_text = arr[0].get("newText").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            new_text.contains(expected_substr),
+            "{label}: repaired newText missing {expected_substr:?}: {new_text:?}"
+        );
+    }
+
+    // Short 5-token phrase repeated 4x (`Let me do that.` x4 = 20 tokens) must trigger `detect_thinking_loop`
+    let mut toks = vec![10u32, 11, 12, 13, 14, 15, 16, 17];
+    for _ in 0..4 {
+        toks.extend_from_slice(&[100, 101, 102, 103, 104]);
+    }
+    assert!(detect_thinking_loop(&toks));
+
+    // Only 3x of a 5-token phrase must NOT false-positive
+    let mut ok_toks = vec![10u32, 11, 12, 13, 14, 15, 16, 17];
+    for _ in 0..3 {
+        ok_toks.extend_from_slice(&[100, 101, 102, 103, 104]);
+    }
+    assert!(!detect_thinking_loop(&ok_toks));
+}

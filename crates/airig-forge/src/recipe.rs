@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 pub struct ForgeRecipe {
     pub name: String,
     pub version: String,
-    /// `"merged_gguf"` (Tier 1 Core Base) or `"airw_pack"` (Tier 2 Repo Pack)
+    /// `"merged_gguf"` (Tier 1 Core Base) or `"lora_safetensors"` (Tier 2 Repo Pack)
     pub output_kind: String,
     pub source: SourceSpec,
     pub hardware_target: HardwareTargetSpec,

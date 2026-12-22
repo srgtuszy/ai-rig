@@ -48,10 +48,14 @@ export interface SessionScore {
 	aborts_per_100_turns: number;
 	tool_calls_total: number;
 	bash_calls: number;
+	read_calls: number;
+	edit_calls: number;
 	repeated_shape_hits: number;
 	repeated_shape_rate: number;
 	tool_errors_total: number;
 	tool_error_rate: number;
+	schema_validation_errors: number;
+	schema_error_rate: number;
 	hallucinated_tools_dot: number;
 	loop_guard_blocks: number;
 	other_errors: number;
@@ -146,10 +150,13 @@ export function scoreSession(filePath: string): SessionScore {
 	let aborts = 0;
 	let toolCallsTotal = 0;
 	let bashCalls = 0;
+	let readCalls = 0;
+	let editCalls = 0;
 	let repeatedShapeHits = 0;
 	const bashShapeWindow: string[] = [];
 
 	let toolErrorsTotal = 0;
+	let schemaValidationErrors = 0;
 	let hallucinatedToolsDot = 0;
 	let loopGuardBlocks = 0;
 	let otherErrors = 0;
@@ -249,6 +256,8 @@ export function scoreSession(filePath: string): SessionScore {
 					toolCallsTotal++;
 					const name = String(rec.name ?? "");
 					if (SWARM_TOOLS.has(name)) swarmCalls++;
+					if (name === "read") readCalls++;
+					if (name === "edit") editCalls++;
 					if (name === "bash" || name === "powershell") {
 						bashCalls++;
 						const args = (rec.arguments ?? {}) as Record<string, unknown>;
@@ -267,6 +276,9 @@ export function scoreSession(filePath: string): SessionScore {
 		if (msg.role === "toolResult" && msg.isError) {
 			toolErrorsTotal++;
 			const tName = msg.toolName ?? "";
+			if (stats.text.includes("Validation failed for tool")) {
+				schemaValidationErrors++;
+			}
 			if (tName.startsWith("tools.") || /\bTool\s+tools\./i.test(stats.text)) {
 				hallucinatedToolsDot++;
 			} else if (
@@ -304,10 +316,14 @@ export function scoreSession(filePath: string): SessionScore {
 		aborts_per_100_turns: assistantTurns > 0 ? Number(((aborts / assistantTurns) * 100).toFixed(2)) : 0,
 		tool_calls_total: toolCallsTotal,
 		bash_calls: bashCalls,
+		read_calls: readCalls,
+		edit_calls: editCalls,
 		repeated_shape_hits: repeatedShapeHits,
 		repeated_shape_rate: bashCalls > 0 ? Number(((repeatedShapeHits / bashCalls) * 100).toFixed(2)) : 0,
 		tool_errors_total: toolErrorsTotal,
 		tool_error_rate: toolCallsTotal > 0 ? Number(((toolErrorsTotal / toolCallsTotal) * 100).toFixed(2)) : 0,
+		schema_validation_errors: schemaValidationErrors,
+		schema_error_rate: toolCallsTotal > 0 ? Number(((schemaValidationErrors / toolCallsTotal) * 100).toFixed(2)) : 0,
 		hallucinated_tools_dot: hallucinatedToolsDot,
 		loop_guard_blocks: loopGuardBlocks,
 		other_errors: otherErrors,

@@ -151,7 +151,7 @@ Do **not** break these empirically proven RDNA4 (`gfx1201`) + Zen 4 (`Ryzen 7 77
 
 | If you need to change… | Start here |
 | :--- | :--- |
-| GGUF shard parsing, `mmproj` discovery/metadata, quant blocks, `deepseek41`/`qwen4exp`/`glm5next` metadata, tokenizers | `crates/airig-gguf/src/{gguf,mmproj,quant,deepseek41,qwen4exp,tokenizer}.rs` |
+| GGUF shard parsing, `mmproj` discovery/metadata, standard `.safetensors` LoRA (`lora_safetensors.rs`), quant blocks, `deepseek41`/`qwen4exp`/`glm5next` metadata, tokenizers | `crates/airig-gguf/src/{gguf,mmproj,lora_safetensors,quant,deepseek41,qwen4exp,tokenizer}.rs` |
 | Pure-Rust image/EXIF, `resvg` SVG, `hayro`+`lopdf` PDF, Office/spreadsheet ingestion, `deepseek41v`/`qwen3vl_merger` preprocessors | `crates/airig-media/src/{lib,pdf,office,preprocess}.rs` |
 | DeepSeek-V4.1 tiered mixed-precision quantizer, Phase B `.safetensors` delta/self-contained `H-AREX` merger, `DSpark` compactor, AREX permutation | `crates/airig-gguf/src/bin/airig-dsv41-quant.rs` |
 | Zen 4 AVX-512 zero-stall VBMI/VNNI `IQ*` dots, AoS async cold MoE, PLE/Engram (`129_264` mask), `PinnedPool`, `AREX` | `crates/airig-cpu/src/{kernels,ple,pool}.rs` |
@@ -159,7 +159,7 @@ Do **not** break these empirically proven RDNA4 (`gfx1201`) + Zen 4 (`Ryzen 7 77
 | JSON Schema DFA compilation, `compact_v1_schema`, vocab bitmask | `crates/airig-grammar/src/dfa.rs` |
 | Paged FP8 KV cache (GQA & MLA/KDA/KPool), 3D M-RoPE & `MediaSpanMeta`, CoW `fork_session`, `.airs` (`AIRSMM01`) NVMe swap, rollback | `crates/airig-scheduler/src/{radix_kv,mla_kv,batch}.rs` |
 | `EngineBackend`, `DeepSeekV41Engine`, `Qwen4ExpEngine` + `MtpDraftEngine`, `Glm5NextEngine`, `ScreenedLmHead`, `spec_verify`, `StreamedVisionEncoder` | `crates/airig-models/src/{backend,deepseek41,qwen4exp,glm5next,mtp,spec_verify,common,vision}.rs` |
-| `DeepSeek-V4.1` calibration tapper (`dsv41-tap`), 18-task 6-pillar verifier (`forge eval`), MoE surgery, exact-FP8 healing, Colab GPU Phase A/B forge | `crates/airig-forge/src/{dsv41_tap,eval,recipe}.rs`, `bins/airig-ctl/src/forge_cli.rs`, `scripts/colab/` |
+| `DeepSeek-V4.1` calibration/RL rollout tapper (`dsv41-tap --rollouts-jsonl`), 18-task 6-pillar verifier (`forge eval`), MoE surgery, exact-FP8 healing, Colab H100 Phase A/B & GRPO LoRA forge, nightly Antigravity SDK RLVR loop | `crates/airig-forge/src/{dsv41_tap,eval,recipe}.rs`, `bins/airig-ctl/src/forge_cli.rs`, `scripts/colab/{colab_orchestrate,train_rl_lora_h100}.py`, `scripts/rl/*.py` |
 | Local HTTP/HTTPS/SSE server, native rustls TLS, Passkey-only WebAuthn auth, built-in web/Agent-Skill/custom tool registry, stealth Chromium/Xvfb `web_browse`, Agent Skills discovery (`skills.rs`), embedded Chat PWA, `/v1/conversations`, `/v1/files`, multimodal ingestion, coalescing batcher, `｜DSML｜`/Qwen/GLM parsers, `TelemetrySnapshot`, `/v1/trajectories*` | `crates/airig-router/src/{server,tls,auth,tools,browser,skills,web_ui,conversations,media_router,dsv41_chat,qwen_chat,glm_chat,config}.rs`, `crates/airig-router/web/`, `.agents/skills/web-browser-bot-bypass/` |
 | Architecture, API, operations, multimodal, & self-improving loop docs | `docs/{API_AND_CLI,HOW_IT_WORKS,MULTIMODAL,OPERATIONS_AND_TUNING,SELF_IMPROVING_LOOP}.md` |
 | 6-lane `CLOCK_MONOTONIC_RAW` trajectory profiler, `SOL%` analyzer, bottleneck classifier, `SysfsSampler` | `crates/airig-trace/src/{lib,analyzer,sysfs,store}.rs` |
@@ -169,4 +169,4 @@ Do **not** break these empirically proven RDNA4 (`gfx1201`) + Zen 4 (`Ryzen 7 77
 | Server flags & expert calibration corpus | `bins/airig-serve/src/main.rs` |
 | CLI subcommands, `repack-glm5`, & 5-phase live benchmark | `bins/airig-ctl/src/main.rs` |
 | Pi coding agent extension (`context_trash`, `loop_guard`, `subagent`, `offload`) | `pi-extension/{extensions/index.ts,src/*.ts,test/harness.test.ts}` |
-| Linux kernel/GPU/IRQ/sysctl/systemd host tuning | `sys/{rig-tune.sh,install-root.sh,99-ai-rig.*.conf,ai-rig-tune.service}` |
+| Linux kernel/GPU/IRQ/sysctl/systemd host tuning & nightly RL timer | `sys/{rig-tune.sh,install-root.sh,99-ai-rig.*.conf,ai-rig-tune.service,ai-rig-rl-nightly.service,ai-rig-rl-nightly.timer}` |

@@ -1,0 +1,12 @@
+[Unit]
+Description=AI-Rig DeepSeek-V4.1 Nightly Tool-Calling RL Loop (Antigravity SDK + Colab H100)
+After=ai-rig-serve.service network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/ai-rig
+EnvironmentFile=-%h/.config/ai-rig/rl-nightly.env
+ExecStart=/usr/bin/env uv run --no-project python3 scripts/rl/rl_nightly_sdk.py \
+  --teacher-dir %h/models/deepseek-v4.1-flash-1214/harex-h100-v1 \
+  --auth-mode api_key
+Nice=10

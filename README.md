@@ -177,7 +177,7 @@ flowchart LR
 
 ## Supported Models
 
-`airig-serve` detects the model family automatically from GGUF metadata and can switch models live over HTTP (`POST /v1/models/load`).
+`airig-serve` detects the model family automatically from GGUF metadata, switches models live over HTTP (`POST /v1/models/load`), and hot-loads standard `.safetensors` LoRA adapters (`POST /v1/adapters/load`).
 
 | Model Family | Verified Model | Size on Disk | Context | Vision & Docs | Sweet Spot |
 | :--- | :--- | :--- | :--- | :--- | :--- |

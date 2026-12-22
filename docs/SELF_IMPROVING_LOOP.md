@@ -163,3 +163,14 @@ node scripts/airig-tools.mjs inspect-hsaco --filter moe_wmma_dn
 node scripts/airig-tools.mjs bridge-kernel dsv41_hc_apply_pre_dual
 node scripts/airig-tools.mjs search-knowledge "hipHostRegister GTT fork stall"
 ```
+
+---
+
+## 6. Nightly Tool-Calling RL Loop (Antigravity SDK + Colab H100 `.safetensors` LoRA)
+
+In addition to the engine-optimization Autopilot (`:8092`), `scripts/rl/` + `scripts/colab/train_rl_lora_h100.py` provide an automated overnight RLVR loop for improving `DeepSeek-V4.1` tool calling on Pi:
+
+1. **Curriculum Synthesis (`scripts/rl/rl_nightly_sdk.py`)**: Uses the Google Antigravity Python SDK (`google-antigravity`, via `GEMINI_API_KEY` or Vertex `ADC`, or `--auth-mode=offline`) to read the prior night's failure histogram and synthesize verified Rust/TS Pi tasks.
+2. **Local R9700 Rollouts & Taps (`scripts/rl/rollout_harness.py`, `scripts/rl/datasets.py`, `airig-ctl forge dsv41-tap --rollouts-jsonl`)**: Samples `G = 4` trajectories per task against `:8091`, grades deterministic RLVR rewards (`schema + tool discipline + compiler/test pass`), mixes verified Pi-session and public dataset (`SWE-smith`, `APIGen-MT-5k`, `xlam-function-calling-60k`, `ToolACE`) DSML replay traces, and captures `L36..L39` `rl_batch_*.safetensors` taps.
+3. **Colab H100 GRPO LoRA (`scripts/colab/colab_orchestrate.py rl-lora --stop-after`)**: Streams `L36..L39` + `output.weight` on 1x H100, trains clipped GRPO + Schulman k3 KL-anchored BF16 LoRA (`attn_output_b`, `ffn_gate_inp`, `ffn_down_shexp`, `ffn_res`), exports standard `adapter_model.safetensors`, downloads with SHA-256 verification, and stops the VM.
+4. **4-Layer Promotion Gate (`pi-extension/scripts/eval-live.ts --adapter=... --json-out=...`, `POST /v1/adapters/load`)**: Gates on frozen held-out live Pi tasks (`T1..T10`), schema validation error rate, loop-guard blocks, `0` KV leaks, and `val_kl <= 0.025`, hot-activating winning adapters via `POST /v1/adapters/load` with zero server restart (optional systemd timer in `sys/ai-rig-rl-nightly.{service,timer}`).
