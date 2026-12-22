@@ -82,7 +82,7 @@ Even workstations with **503 GiB of 8-channel server RAM and 24 CPU cores** top 
 | Operating Mode (`1× R9700 32 GB + 64 GB DDR5`) | Live `:8091` `bench` (`256`-tok Cold → Warm) | Live `:8091` `<think>` Rust (`256`-tok Cold → Warm) | 18-Task 6-Pillar Avg Speed | 18-Task 6-Pillar Quality *(`0` LLM-as-Judge)* |
 | :--- | :---: | :---: | :---: | :---: |
 | **Strict `0`-ULP Exact (`AIRIG_DSV41_PSR=off`)** | `16.5 → 18.4 tok/s` *(`34.0` Oracle)* | `12.5 → 16.5 tok/s` | `18.1 tok/s` (`1.28×`) | **`12 / 18` (`67%`)** *(matches `277.5 GiB` teacher)* |
-| **`AIRIG_DSV41_PSR=balanced`** *(recommended)* | **`30.6 → 37.7 tok/s` (`2.1×`)** | **`25.9 → 29.9 tok/s` (`2.1×`)** | **`27.0 tok/s` (`1.92×`)** | **`12 / 18` (`67%`) — Full 6-pillar teacher parity** |
+| **`AIRIG_DSV41_PSR=balanced`** *(recommended)* | **`28.5–30.6 → 36.3–37.7 tok/s` (`2.1×`)** | **`25.9 → 29.9 tok/s` (`2.1×`)** | **`27.0 tok/s`** (`1.92×`) | **`12 / 18` (`67%`) — Full 6-pillar teacher parity** |
 | **`AIRIG_DSV41_PSR=turbo`** *(max speed, `J=0`)* | **`41.5 → 47.1 tok/s` (`2.6×`)** | **`31.4 → 33.6 tok/s` (`2.5×`)** | **`32.7 tok/s` (`2.32×`)** | **`11 / 18` (`61%`)** *(5 of 6 pillars identical)* |
 
 <details>
@@ -93,7 +93,7 @@ Measured via `./target/release/airig-ctl bench`:
 
 | Workload | Result | Notes |
 | :--- | :--- | :--- |
-| **GPU memory layout** | `40/40` layers, **`10,240 / 10,240` experts in VRAM** | `1,116 MiB` free VRAM headroom + built-in draft head (`0` spills across `302` HIP kernels) |
+| **GPU memory layout** | `40/40` layers, **`10,240 / 10,240` experts in VRAM** | `1,116 MiB` free VRAM headroom + built-in draft head (`0` spills across `309` HIP kernels) |
 | **Prompt prefill (`1.4K` / `2.9K` / `6.35K` tokens)** | **`8,661–8,919 tok/s`** / **`5,469–5,517 tok/s`** / **`4,020–4,050 tok/s`** | Specialized `Q4_K`/`Q5_K`/`Q6_K` FP8-E4M3 WMMA MoE + zero-atomic BF16 MoE down + zero-sync `all_gpu` prefill + fused `Q8_0` HC WMMA + WY-WMMA GDN |
 | **Single-stream generation (`256` tokens)** | **`180.60–181.85 tok/s`** (`190.6` @ `71.6%` acc) | Specialized `Q5_K`/`Q6_K` 4-token-blocked MoE decode + fused `Q8_0` HC down/up + `62.1–63.3%` speculative draft acceptance |
 | **4-agent parallel swarm** | **`250.72–251.29 aggregate tok/s`** (`329–334 µs` avg session fork) | Automatic 5 ms request batching with CoW KV + GDN/PLE + `mt8` `Q8_0` HC & `cs+=4` MoE |
@@ -111,8 +111,9 @@ Comparing three local configurations of the same 748B model:
 | **Peak / coding speculative decode** | **`34.01 tok/s`** exact Oracle (`86.2%` accept) &bull; **`47.05 tok/s`** `PSR=turbo` live `bench` (`76.0%` accept) | `27.1 – 29.0 tok/s` | `6.15 – 7.57 tok/s` |
 | **18-task 6-pillar quality score** | **`12 / 18` (`67%`)** *(both exact & `PSR=balanced` match full 6-pillar parity; `PSR=turbo` scores `11 / 18`)* | `12 / 18` (`67%`) | Reference teacher |
 | **Held-out perplexity *(lower is better)*** | **`2.537`** (`37/48` Top-1) | `3.512 – 3.865` (`34/48`) | `3.129` (`38/48`) |
-| **Cold prompt prefill (`20.7K` / `27K` tok)** | **`485.3 tok/s`** (`20.7K` light-cone + 8-core pack) / **`309.3 – 332.1 tok/s`** | `332.1 tok/s` | — |
+| **Cold prompt prefill (`20.7K` / `27K` tok)** | **`485.3 tok/s`** (`20.7K` light-cone + 8-core pack) / **`309.3 – 332.1 tok/s`** *(warm `5.6K` Phase 1b: **`2,443.4 tok/s`**)* | `332.1 tok/s` | — |
 | **SSD-cached prompt resume (`16.5K` tok)** | **`1.55 s`** across restarts (**`10,642 effective tok/s`**) | `1.55 s` | — |
+| **`gfx1201` kernel profile (`PSR=balanced`, `7d3e52b`)** | **`-19.2%` GPU kernel time** (`24,853 → 20,069 ms`), **`-24.0%` launches** (`380,804 → 289,250`), FP16-WMMA MLA (`-34.3%`), `float4` F32 GEMM (`2.11×`), `IQ2` unpack (`-17%` to `-20%`), fused `q_a+kv` & `Q8_0` `shexp`, `309/309` `0`-spill HSACO | — | — |
 
 *(A lighter `142.4 GiB` `AREX-IQ2_TIERED` profile with 4-bit attention is also supported for `28.95–32.13 tok/s` smoke decode when disk space is tight.)*
 
