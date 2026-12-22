@@ -613,17 +613,27 @@ fn test_online_thinking_and_content_loop_detectors() {
     }
     assert!(detect_thinking_loop(&think_3x));
 
-    // 4. Non-adjacent `ABACADA` 12-token phrase oscillation inside `<think>`:
-    //    2 occurrences do not false-positive; 3rd occurrence triggers immediately!
-    let phrase12: Vec<u32> = (300..312).collect();
+    // 4a. Repeated 14-token Rust code idioms / file paths inside `<think>` (e.g. 4 env-var
+    //     builder chains) must NEVER false-positive as a thinking loop.
+    let idiom14: Vec<u32> = (300..314).collect();
+    let mut code_think: Vec<u32> = Vec::new();
+    for step in 0..4 {
+        code_think.extend((500 + step * 20..518 + step * 20).map(|x| x as u32));
+        code_think.extend_from_slice(&idiom14);
+    }
+    assert!(!detect_thinking_loop(&code_think));
+
+    // 4b. Non-adjacent `ABACADA` 28-token phrase oscillation inside `<think>`:
+    //     3 occurrences do not false-positive; 4th occurrence triggers cleanly!
+    let phrase28: Vec<u32> = (320..348).collect();
     let mut cyclic_think: Vec<u32> = Vec::new();
-    for step in 0..2 {
-        cyclic_think.extend((500 + step * 15..514 + step * 15).map(|x| x as u32));
-        cyclic_think.extend_from_slice(&phrase12);
+    for step in 0..3 {
+        cyclic_think.extend((500 + step * 35..530 + step * 35).map(|x| x as u32));
+        cyclic_think.extend_from_slice(&phrase28);
     }
     assert!(!detect_thinking_loop(&cyclic_think));
-    cyclic_think.extend(540..555);
-    cyclic_think.extend_from_slice(&phrase12);
+    cyclic_think.extend(650..680);
+    cyclic_think.extend_from_slice(&phrase28);
     assert!(detect_thinking_loop(&cyclic_think));
 
     // 5. Post-think 3x consecutive 22-token block repeat -> returns duplicate tail length (44)

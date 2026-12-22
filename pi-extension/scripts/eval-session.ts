@@ -535,7 +535,7 @@ export function replaySession(filePath: string): ReplayReport {
 					j++;
 				}
 
-				const burst = guard.recordTurnEnd(25, 60);
+				const burst = guard.recordTurnEnd();
 				if (hadToolResults) {
 					if (burst.shouldCheckpoint && firstCheckpointTurn === null) {
 						firstCheckpointTurn = turnsTotal;

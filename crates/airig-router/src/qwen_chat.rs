@@ -1487,8 +1487,10 @@ fn has_min_distinct_tokens(slice: &[u32], min_distinct: usize) -> bool {
 /// Online `<think>` reasoning loop detector (`< 2 us` per decode step):
 /// - Triggers on 2x consecutive exact block repetition for `L in 24..=256` (>= 48 tokens),
 ///   3x consecutive exact block repetition for `L in 8..24`, or 4x non-overlapping occurrence
-///   of the trailing 16-token shingle within the last 2,048 `<think>` tokens.
-/// - Guards against 1-3 token formatting runs (whitespace / Markdown dividers) via `>= 4` distinct tokens.
+///   of the trailing 28-token shingle (`>= 12` distinct tokens) within the last 2,048 `<think>` tokens.
+/// - Guards against repeated Rust/code builder chains (e.g. `.ok().map(|s| s.trim())`) and repeated
+///   file paths via the 28-token / 12-distinct / 4x non-adjacent bar, and guards against 1-3 token
+///   formatting runs (whitespace / Markdown dividers) via `>= 4` distinct tokens on consecutive checks.
 pub fn detect_thinking_loop(think_tokens: &[u32]) -> bool {
     let n = think_tokens.len();
     if n < 24 {
@@ -1511,22 +1513,24 @@ pub fn detect_thinking_loop(think_tokens: &[u32]) -> bool {
             return true;
         }
     }
-    if n >= 60 {
-        let shingle = &think_tokens[n - 12..n];
-        if has_min_distinct_tokens(shingle, 4) {
+    if n >= 140 {
+        const SHINGLE: usize = 28;
+        let shingle = &think_tokens[n - SHINGLE..n];
+        if has_min_distinct_tokens(shingle, 12) {
             let scan_start = n.saturating_sub(2048);
-            let end_limit = n - 24;
+            let end_limit = n - 2 * SHINGLE;
             let mut hits = 0usize;
             let mut pos = scan_start;
             while pos <= end_limit {
-                if &think_tokens[pos..pos + 12] == shingle {
+                if &think_tokens[pos..pos + SHINGLE] == shingle {
                     hits += 1;
-                    // `hits >= 2` non-overlapping prior matches + current tail = 3rd total occurrence
-                    // (catches `ABACADA` oscillations like `"Let me check X... Actually, let me reconsider."`).
-                    if hits >= 2 {
+                    // `hits >= 3` non-overlapping prior matches + current tail = 4th total occurrence
+                    // (catches genuine `ABACADA` reasoning oscillations without false-positiving on
+                    // repeated 12-20 token code idioms or file paths inside `<think>`).
+                    if hits >= 3 {
                         return true;
                     }
-                    pos += 12;
+                    pos += SHINGLE;
                 } else {
                     pos += 1;
                 }
