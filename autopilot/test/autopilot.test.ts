@@ -10,6 +10,7 @@ import { defaultGoalsConfig, loadGoalsConfig } from "../src/goals.ts";
 import { acquireGpuLease } from "../src/gpu_lease.ts";
 import { diffHsacoReports, findLatestHsaco, inspectHsaco } from "../src/intel/hsaco.ts";
 import { loadExperimentHistory, searchRigKnowledge } from "../src/intel/knowledge.ts";
+import { shouldRunToolRlTonight } from "../src/learning_runner.ts";
 import { computePhaseASteerMessage, runAutopilotIteration } from "../src/loop.ts";
 import { inspectBinaryLineage, promoteCandidateRelease } from "../src/promoter.ts";
 import { isServerIdleForAutopilot, isWithinLocalWindow } from "../src/scheduler.ts";
@@ -595,5 +596,43 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 		} finally {
 			fs.rmSync(miniRepo, { recursive: true, force: true });
 		}
+	});
+
+	it("enforces bounded tool_rl sprint handoff and parses [learning] config", () => {
+		const goals = loadGoalsConfig(REPO_ROOT);
+		assert.equal(goals.learning.mode, "unified");
+		assert.equal(goals.learning.consolidateKnowledgeNightly, true);
+		assert.equal(goals.learning.toolRlMaxNights, 5);
+		assert.equal(goals.learning.toolRlTargetPassRate, 0.9);
+
+		const fresh = {
+			nightsRun: 0,
+			lastRunDate: "",
+			lastPassRate: 0.7,
+			bestPassRate: 0.7,
+			lastVerdict: "NONE",
+			activeAdapter: null,
+			completedReason: null,
+		};
+		assert.equal(shouldRunToolRlTonight(goals, fresh, "2026-12-22").shouldRun, true);
+		// Same night -> do not re-run tool_rl twice in one night
+		assert.equal(
+			shouldRunToolRlTonight(goals, { ...fresh, lastRunDate: "2026-12-22" }, "2026-12-22").shouldRun,
+			false,
+		);
+		// Target >= 90% met -> hand back to engine_perf
+		assert.equal(
+			shouldRunToolRlTonight(goals, { ...fresh, bestPassRate: 0.9 }, "2026-12-23").shouldRun,
+			false,
+		);
+		// Sprint cap reached -> hand back to engine_perf
+		assert.equal(
+			shouldRunToolRlTonight(goals, { ...fresh, nightsRun: 5 }, "2026-12-23").shouldRun,
+			false,
+		);
+		// engine_perf mode -> never runs tool_rl
+		const engOnly = defaultGoalsConfig();
+		engOnly.learning.mode = "engine_perf";
+		assert.equal(shouldRunToolRlTonight(engOnly, fresh, "2026-12-23").shouldRun, false);
 	});
 });

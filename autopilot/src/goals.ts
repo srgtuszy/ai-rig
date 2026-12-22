@@ -67,6 +67,19 @@ export interface AutopilotGoalsConfig {
 		allowedApiHosts: string[];
 		watchedOrgs: string[];
 	};
+	learning: {
+		mode: "unified" | "engine_perf" | "tool_rl" | "knowledge_only";
+		consolidateKnowledgeNightly: boolean;
+		consolidationLocal: string;
+		lookbackDays: number;
+		toolRlEnabled: boolean;
+		toolRlMaxNights: number;
+		toolRlTargetPassRate: number;
+		toolRlColabGpu: string;
+		toolRlEpochs: number;
+		toolRlLoraRank: number;
+		toolRlMaxValKl: number;
+	};
 }
 
 export function defaultGoalsConfig(): AutopilotGoalsConfig {
@@ -191,6 +204,19 @@ export function defaultGoalsConfig(): AutopilotGoalsConfig {
 			allowedApiHosts: ["huggingface.co", "api.github.com"],
 			watchedOrgs: ["deepseek-ai", "Qwen", "THUDM", "zai-org", "moonshotai", "MiniMaxAI", "unsloth"],
 		},
+		learning: {
+			mode: "unified",
+			consolidateKnowledgeNightly: true,
+			consolidationLocal: "05:35",
+			lookbackDays: 14,
+			toolRlEnabled: true,
+			toolRlMaxNights: 5,
+			toolRlTargetPassRate: 0.9,
+			toolRlColabGpu: "A100",
+			toolRlEpochs: 3,
+			toolRlLoraRank: 32,
+			toolRlMaxValKl: 0.025,
+		},
 	};
 }
 
@@ -257,6 +283,39 @@ export function loadGoalsConfig(repoRoot: string): AutopilotGoalsConfig {
 				}
 				if (key === "max_ppl_delta" && typeof val === "number") cfg.invariants.maxPplDelta = val;
 				if (key === "min_free_vram_mb" && typeof val === "number") cfg.invariants.minFreeVramMb = Math.max(400, val);
+			} else if (section === "learning") {
+				if (
+					key === "mode" &&
+					(val === "unified" || val === "engine_perf" || val === "tool_rl" || val === "knowledge_only")
+				) {
+					cfg.learning.mode = val;
+				}
+				if (key === "consolidate_knowledge_nightly" && typeof val === "boolean") {
+					cfg.learning.consolidateKnowledgeNightly = val;
+				}
+				if (key === "consolidation_local" && typeof val === "string") {
+					cfg.learning.consolidationLocal = val;
+				}
+				if (key === "lookback_days" && typeof val === "number") {
+					cfg.learning.lookbackDays = Math.max(1, Math.min(90, val));
+				}
+				if (key === "tool_rl_enabled" && typeof val === "boolean") cfg.learning.toolRlEnabled = val;
+				if (key === "tool_rl_max_nights" && typeof val === "number") {
+					cfg.learning.toolRlMaxNights = Math.max(1, Math.min(30, val));
+				}
+				if (key === "tool_rl_target_pass_rate" && typeof val === "number") {
+					cfg.learning.toolRlTargetPassRate = Math.max(0.5, Math.min(1.0, val));
+				}
+				if (key === "tool_rl_colab_gpu" && typeof val === "string") cfg.learning.toolRlColabGpu = val;
+				if (key === "tool_rl_epochs" && typeof val === "number") {
+					cfg.learning.toolRlEpochs = Math.max(1, Math.min(10, val));
+				}
+				if (key === "tool_rl_lora_rank" && typeof val === "number") {
+					cfg.learning.toolRlLoraRank = Math.max(4, Math.min(128, val));
+				}
+				if (key === "tool_rl_max_val_kl" && typeof val === "number") {
+					cfg.learning.toolRlMaxValKl = Math.max(0.005, Math.min(0.1, val));
+				}
 			}
 		}
 	}
@@ -290,6 +349,28 @@ export function loadGoalsConfig(repoRoot: string): AutopilotGoalsConfig {
 			if (ov.promotion?.mode === "auto_promote" || ov.promotion?.mode === "staging_branch") {
 				cfg.promotion.mode = ov.promotion.mode;
 			}
+			if (ov.learning && typeof ov.learning === "object") {
+				if (
+					ov.learning.mode === "unified" ||
+					ov.learning.mode === "engine_perf" ||
+					ov.learning.mode === "tool_rl" ||
+					ov.learning.mode === "knowledge_only"
+				) {
+					cfg.learning.mode = ov.learning.mode;
+				}
+				if (typeof ov.learning.consolidateKnowledgeNightly === "boolean") {
+					cfg.learning.consolidateKnowledgeNightly = ov.learning.consolidateKnowledgeNightly;
+				}
+				if (typeof ov.learning.toolRlEnabled === "boolean") {
+					cfg.learning.toolRlEnabled = ov.learning.toolRlEnabled;
+				}
+				if (typeof ov.learning.toolRlMaxNights === "number") {
+					cfg.learning.toolRlMaxNights = Math.max(1, Math.min(30, ov.learning.toolRlMaxNights));
+				}
+				if (typeof ov.learning.toolRlTargetPassRate === "number") {
+					cfg.learning.toolRlTargetPassRate = Math.max(0.5, Math.min(1.0, ov.learning.toolRlTargetPassRate));
+				}
+			}
 		} catch {
 			// ignore malformed override
 		}
@@ -308,6 +389,7 @@ export function saveGoalsOverride(
 		activeProfile?: string;
 		schedule?: Partial<AutopilotGoalsConfig["schedule"]>;
 		promotion?: { mode?: "auto_promote" | "staging_branch" };
+		learning?: Partial<AutopilotGoalsConfig["learning"]>;
 	},
 ): AutopilotGoalsConfig {
 	const overridePath = path.join(repoRoot, "knowledge", "goals_override.json");
@@ -323,6 +405,7 @@ export function saveGoalsOverride(
 	if (patch.activeProfile) cur.activeProfile = patch.activeProfile;
 	if (patch.schedule) cur.schedule = { ...(cur.schedule ?? {}), ...patch.schedule };
 	if (patch.promotion) cur.promotion = { ...(cur.promotion ?? {}), ...patch.promotion };
+	if (patch.learning) cur.learning = { ...(cur.learning ?? {}), ...patch.learning };
 	fs.writeFileSync(overridePath, JSON.stringify(cur, null, 2), "utf8");
 	return loadGoalsConfig(repoRoot);
 }

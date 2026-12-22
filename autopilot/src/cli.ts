@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadGoalsConfig } from "./goals.ts";
+import { runKnowledgeConsolidation, runToolRlSprintIteration } from "./learning_runner.ts";
 import { runAutopilotIteration } from "./loop.ts";
 import { runAdvisoryModelScoutScan } from "./model_scout.ts";
 import { rollbackToLastKnownGood } from "./promoter.ts";
@@ -66,13 +67,42 @@ async function main(): Promise<void> {
 		return;
 	}
 
+	if (cmd === "consolidate") {
+		const goals = loadGoalsConfig(REPO_ROOT);
+		const out = await runKnowledgeConsolidation({
+			repoRoot: REPO_ROOT,
+			lookbackDays: goals.learning.lookbackDays,
+			onEvent: (ev) => {
+				if (ev.message) console.log(ev.message);
+			},
+		});
+		console.log(JSON.stringify(out.report, null, 2));
+		return;
+	}
+
+	if (cmd === "tool-rl") {
+		const goals = loadGoalsConfig(REPO_ROOT);
+		const now = new Date();
+		const dateKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+		const out = await runToolRlSprintIteration({
+			repoRoot: REPO_ROOT,
+			goals,
+			dateKey,
+			onEvent: (ev) => {
+				if (ev.message) console.log(ev.message);
+			},
+		});
+		console.log(JSON.stringify(out, null, 2));
+		return;
+	}
+
 	if (cmd === "rollback") {
 		const out = await rollbackToLastKnownGood();
 		console.log(JSON.stringify(out, null, 2));
 		process.exit(out.ok ? 0 : 1);
 	}
 
-	console.error(`Unknown command '${cmd}'. Expected: serve | run-once [--mock-gpu] | scout | rollback`);
+	console.error(`Unknown command '${cmd}'. Expected: serve | run-once [--mock-gpu] | scout | consolidate | tool-rl | rollback`);
 	process.exit(1);
 }
 
