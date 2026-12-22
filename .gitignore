@@ -9,6 +9,7 @@ autopilot/node_modules/
 config/nodes.toml
 knowledge/goals_override.json
 knowledge/model_watch.json
+knowledge/nightly_reports/
 **/__pycache__/
 *.pyc
 *.log

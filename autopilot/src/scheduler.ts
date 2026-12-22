@@ -3,6 +3,12 @@ import * as path from "node:path";
 import type { BenchTrialMetrics } from "./gates.ts";
 import { type AutopilotGoalsConfig, loadGoalsConfig } from "./goals.ts";
 import type { ExperimentRecord } from "./intel/knowledge.ts";
+import {
+	loadSprintState,
+	runKnowledgeConsolidation,
+	runToolRlSprintIteration,
+	shouldRunToolRlTonight,
+} from "./learning_runner.ts";
 import { type AutopilotEvent, type AutopilotPhase, runAutopilotIteration } from "./loop.ts";
 import { runAdvisoryModelScoutScan } from "./model_scout.ts";
 
@@ -107,6 +113,7 @@ export class NightlyAutopilotScheduler {
 	private cachedBaselineTonight: { arch: string; metrics: BenchTrialMetrics } | null = null;
 	private lastAutopilotFinishMs = 0;
 	private lastScoutDateKey = "";
+	private lastConsolidationDateKey = "";
 
 	constructor(params: {
 		repoRoot: string;
@@ -166,6 +173,66 @@ export class NightlyAutopilotScheduler {
 		}
 		const goals = loadGoalsConfig(this.repoRoot);
 		await this.executeSingleIteration(goals, Boolean(options?.mockGpu));
+	}
+
+	public async triggerKnowledgeConsolidation(): Promise<ReturnType<typeof runKnowledgeConsolidation>> {
+		const goals = loadGoalsConfig(this.repoRoot);
+		const out = await runKnowledgeConsolidation({
+			repoRoot: this.repoRoot,
+			lookbackDays: goals.learning.lookbackDays,
+			onEvent: this.onEvent,
+		});
+		this.recordsTonight.push(out.record);
+		return out;
+	}
+
+	public async triggerToolRlSprint(): Promise<void> {
+		if (this.running) {
+			throw new Error("An Autopilot iteration is already in progress");
+		}
+		const goals = loadGoalsConfig(this.repoRoot);
+		const now = new Date();
+		const dateKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+		await this.executeToolRlSprint(goals, dateKey);
+	}
+
+	private async executeToolRlSprint(goals: AutopilotGoalsConfig, dateKey: string): Promise<void> {
+		this.running = true;
+		this.abortController = new AbortController();
+		try {
+			// Refresh fast-layer repo tasks & learned skills right before RLVR rollouts (zero GPU)
+			if (goals.learning.consolidateKnowledgeNightly && this.lastConsolidationDateKey !== dateKey) {
+				this.lastConsolidationDateKey = dateKey;
+				const consol = await runKnowledgeConsolidation({
+					repoRoot: this.repoRoot,
+					lookbackDays: goals.learning.lookbackDays,
+					onEvent: this.onEvent,
+					abortSignal: this.abortController.signal,
+				}).catch((err) => {
+					this.onEvent({
+						message: `[learning] Pre-RL knowledge consolidation failed: ${err instanceof Error ? err.message : String(err)}`,
+					});
+					return null;
+				});
+				if (consol?.record) this.recordsTonight.push(consol.record);
+			}
+			const out = await runToolRlSprintIteration({
+				repoRoot: this.repoRoot,
+				goals,
+				dateKey,
+				onEvent: this.onEvent,
+				abortSignal: this.abortController.signal,
+			});
+			this.recordsTonight.push(out.record);
+			if (out.promoted) {
+				this.consecutiveFailuresTonight = 0;
+			}
+		} finally {
+			this.lastAutopilotFinishMs = Date.now();
+			this.running = false;
+			this.abortController = null;
+			this.phase = "IDLE";
+		}
 	}
 
 	private async checkServerIdleForNightly(goals: AutopilotGoalsConfig): Promise<boolean> {
@@ -237,6 +304,27 @@ export class NightlyAutopilotScheduler {
 			this.lastAutopilotFinishMs = 0;
 		}
 
+		// Daily Fast-Layer Knowledge & Skill Consolidation (zero GPU, auto-discovered SKILL.md playbooks)
+		if (
+			goals.learning.consolidateKnowledgeNightly &&
+			this.lastConsolidationDateKey !== dateKey &&
+			isWithinLocalWindow(now, goals.learning.consolidationLocal, goals.schedule.windowEndLocal)
+		) {
+			this.lastConsolidationDateKey = dateKey;
+			this.onEvent({ message: `[learning] Running daily fast-layer knowledge consolidation (${dateKey})...` });
+			const consol = await runKnowledgeConsolidation({
+				repoRoot: this.repoRoot,
+				lookbackDays: goals.learning.lookbackDays,
+				onEvent: this.onEvent,
+			}).catch((err) => {
+				this.onEvent({
+					message: `[learning] Daily consolidation failed: ${err instanceof Error ? err.message : String(err)}`,
+				});
+				return null;
+			});
+			if (consol?.record) this.recordsTonight.push(consol.record);
+		}
+
 		// Daily 05:45 Advisory Model Scout scan (suggestion-only, zero GPU needed)
 		if (
 			goals.modelScout.enabled &&
@@ -253,6 +341,7 @@ export class NightlyAutopilotScheduler {
 		}
 
 		if (!goals.schedule.enabled) return;
+		if (goals.learning.mode === "knowledge_only") return;
 		if (!isWithinLocalWindow(now, goals.schedule.windowStartLocal, goals.schedule.windowCutoffLocal)) {
 			return;
 		}
@@ -262,9 +351,24 @@ export class NightlyAutopilotScheduler {
 		const isIdle = await this.checkServerIdleForNightly(goals);
 		if (!isIdle) return;
 
+		// Unified mode selector: run bounded `tool_rl` sprint (at most 1/night until >= 9/10 or cap),
+		// then hand remaining nightly iterations back to `engine_perf`.
+		const rlDecision = shouldRunToolRlTonight(goals, loadSprintState(), dateKey);
+		if (rlDecision.shouldRun) {
+			this.iterationsTonight += 1;
+			this.onEvent({
+				message: `[scheduler] Nightly window active & idle — running unified tool_rl sprint (${rlDecision.reason})`,
+			});
+			await this.executeToolRlSprint(goals, dateKey);
+			return;
+		}
+		if (goals.learning.mode === "tool_rl") {
+			return;
+		}
+
 		this.iterationsTonight += 1;
 		this.onEvent({
-			message: `[scheduler] Nightly window active & :8091 idle >= ${goals.schedule.minIdleMinutes}m — launching iteration ${this.iterationsTonight}/${goals.schedule.maxIterationsPerNight}`,
+			message: `[scheduler] Nightly window active & :8091 idle >= ${goals.schedule.minIdleMinutes}m — launching engine_perf iteration ${this.iterationsTonight}/${goals.schedule.maxIterationsPerNight} (tool_rl skipped: ${rlDecision.reason})`,
 		});
 		await this.executeSingleIteration(goals, false);
 	}

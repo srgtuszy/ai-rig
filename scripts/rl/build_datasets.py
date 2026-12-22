@@ -207,6 +207,59 @@ def convert_hf_xlam_or_toolace(
                     "group_id": f"{dataset_name.replace('/', '_')}_{idx}",
                 }
             )
+            continue
+
+        # Multi-turn ShareGPT-style (`Salesforce/APIGen-MT-5k`: conversations + tools + system)
+        convs = row.get("conversations")
+        if isinstance(convs, list) and convs:
+            sys_txt = str(row.get("system") or "Invoke the exact required tools with valid JSON arguments.")[:1500]
+            hist: list[dict[str, Any]] = [{"role": "system", "content": sys_txt}]
+            for turn in convs:
+                if len(records) >= max_records:
+                    break
+                if not isinstance(turn, dict):
+                    continue
+                frm = str(turn.get("from", ""))
+                val = str(turn.get("value", ""))
+                if frm == "human":
+                    hist.append({"role": "user", "content": val[:2000]})
+                elif frm == "observation":
+                    hist.append({"role": "tool", "content": val[:2000]})
+                elif frm == "gpt":
+                    hist.append({"role": "assistant", "content": val[:1500]})
+                elif frm == "function_call":
+                    try:
+                        fc = json.loads(val)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(fc, dict) or not fc.get("name"):
+                        continue
+                    tname = str(fc["name"])
+                    targs = fc.get("arguments", {})
+                    if tname == "think":
+                        continue
+                    if validate_tool_call_schema(tname, targs, tools_norm):
+                        continue
+                    tc = {"name": tname, "arguments": targs}
+                    if len(hist) >= 2:
+                        prompt = format_dsv41_chat(
+                            hist[:1] + hist[1:][-6:],
+                            tools=tools_norm,
+                            enable_thinking=False,
+                            add_generation_prompt=True,
+                        )
+                        comp = render_dsml_tool_calls([tc]) + DSV41_EOS
+                        records.append(
+                            {
+                                "prompt": prompt,
+                                "completion": comp,
+                                "advantage": 1.0,
+                                "reward": 1.0,
+                                "is_replay": True,
+                                "group_id": f"{dataset_name.replace('/', '_')}_{idx}",
+                            }
+                        )
+                    hist.append({"role": "assistant", "content": "", "tool_calls": [tc]})
     return records
 
 

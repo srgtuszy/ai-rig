@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -236,7 +237,7 @@ def main() -> None:
     # 2. Refresh verified replay pool from recent Pi sessions
     replay_jsonl = run_dir / "replay.jsonl"
     run_cmd(
-        ["python3", "scripts/rl/datasets.py", "--out", str(replay_jsonl), "--max-pi", "48"],
+        [sys.executable, "scripts/rl/build_datasets.py", "--out", str(replay_jsonl), "--max-pi", "48"],
         cwd=args.repo_root,
     )
     if args.dry_run:
@@ -262,8 +263,18 @@ def main() -> None:
     # 4. Run local R9700 RLVR rollouts (`G=4`) against live :8091
     rollouts_jsonl = run_dir / "rollouts.jsonl"
     failures_json = run_dir / "failures.json"
+    merged_extra = run_dir / "extra_tasks_merged.jsonl"
+    extra_lines: list[str] = []
+    for cand_extra in (synth_pool, args.work_dir / "repo_tasks.jsonl"):
+        if cand_extra.is_file():
+            for ln in cand_extra.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    extra_lines.append(ln.strip())
+    if extra_lines:
+        merged_extra.write_text("\n".join(extra_lines) + "\n", encoding="utf-8")
+
     rollout_cmd = [
-        "python3",
+        sys.executable,
         "scripts/rl/rollout_harness.py",
         "--model",
         args.model_id,
@@ -276,8 +287,8 @@ def main() -> None:
         "--out-failures",
         str(failures_json),
     ]
-    if synth_pool.is_file():
-        rollout_cmd.extend(["--extra-tasks-jsonl", str(synth_pool)])
+    if merged_extra.is_file():
+        rollout_cmd.extend(["--extra-tasks-jsonl", str(merged_extra)])
     if cur_adapter.is_file():
         rollout_cmd.extend(["--adapter", str(cur_adapter)])
     run_cmd(rollout_cmd, cwd=args.repo_root)
@@ -309,10 +320,10 @@ def main() -> None:
     finally:
         run_cmd(["systemctl", "--user", "start", "ai-rig-serve.service"], cwd=args.repo_root, check=False)
 
-    # 6. Train L36..L39 GRPO LoRA `.safetensors` on Colab H100 (`--stop-after` saves compute units!)
+    # 6. Train L36..L39 GRPO LoRA `.safetensors` on Colab (`--stop-after` saves compute units!)
     colab_out = run_dir / "colab_out"
     colab_cmd = [
-        "python3",
+        sys.executable,
         "scripts/colab/colab_orchestrate.py",
         "rl-lora",
         "--gpu",
@@ -323,6 +334,8 @@ def main() -> None:
         str(colab_out),
         "--epochs",
         str(args.epochs),
+        "--lr",
+        "6e-5",
         "--lora-rank",
         str(args.lora_rank),
         "--max-delta-kl",
@@ -401,7 +414,24 @@ def main() -> None:
         )
         print(f"[rl-nightly] REJECTED candidate (kept previous adapter) | {verdict_detail}", flush=True)
 
-    # Write morning Markdown report
+    # Write morning Markdown + machine-readable JSON summary for `:8092` Autopilot
+    summary = {
+        "stamp": stamp,
+        "promoted": promoted,
+        "verdict": "PROMOTED" if promoted else "REJECTED",
+        "gate_detail": verdict_detail,
+        "base_passed": int(base_eval.get("passed", 0)),
+        "base_total": int(base_eval.get("total", 0)),
+        "cand_passed": int(cand_eval.get("passed", 0)),
+        "cand_total": int(cand_eval.get("total", 0)),
+        "cand_pass_rate": round(float(cand_eval.get("passed", 0)) / max(int(cand_eval.get("total", 1)), 1), 4),
+        "adapter_path": str(cur_adapter) if promoted else None,
+        "rl_report": rl_report,
+    }
+    summary_path = run_dir / "summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    (args.work_dir / "latest_rl_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
     report_md = run_dir / "morning_report.md"
     report_md.write_text(
         f"# DeepSeek-V4.1 Tool-Calling RL Nightly Report ({stamp})\n\n"
@@ -411,7 +441,7 @@ def main() -> None:
         f"- **Colab Report**: `{json.dumps(rl_report)}`\n",
         encoding="utf-8",
     )
-    print(f"[rl-nightly] Morning report -> {report_md}", flush=True)
+    print(f"[rl-nightly] Morning report -> {report_md} (summary -> {summary_path})", flush=True)
 
 
 if __name__ == "__main__":

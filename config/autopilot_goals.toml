@@ -122,3 +122,21 @@ advisory_only = true            # Hard-locked in code: never downloads, quantize
 allowed_api_hosts = ["huggingface.co", "api.github.com"]
 watched_orgs = ["deepseek-ai", "Qwen", "THUDM", "zai-org", "moonshotai", "MiniMaxAI", "unsloth"]
 min_coding_focus = true
+
+[learning]
+# Unified Nightly Learning Mode inside :8092 Autopilot:
+#   "unified"        -> Fast-layer daily skill/memory consolidation + bounded tool_rl sprint -> engine_perf handoff
+#   "engine_perf"    -> Engine/kernel self-improvement only
+#   "tool_rl"        -> Bounded DeepSeek-V4.1 RLVR LoRA sprint only
+#   "knowledge_only" -> Zero-GPU daytime Pi session & git consolidation into ~/.agents/skills/airig-learned-*
+mode = "unified"
+consolidate_knowledge_nightly = true
+consolidation_local = "05:35"   # Zero-GPU fast-layer skill & episodic memory distillation
+lookback_days = 14
+tool_rl_enabled = true
+tool_rl_max_nights = 5          # Bounded sprint cap so Colab units never burn endlessly
+tool_rl_target_pass_rate = 0.90 # Auto-hand back to engine_perf once frozen Pi T1..T10 >= 9/10
+tool_rl_colab_gpu = "A100"
+tool_rl_epochs = 3
+tool_rl_lora_rank = 32
+tool_rl_max_val_kl = 0.025

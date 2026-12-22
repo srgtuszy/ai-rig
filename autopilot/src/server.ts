@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { loadGoalsConfig, saveGoalsOverride } from "./goals.ts";
 import { loadExperimentHistory } from "./intel/knowledge.ts";
+import { getLearningStatus } from "./learning_runner.ts";
 import {
 	loadModelWatchState,
 	runAdvisoryModelScoutScan,
@@ -536,6 +537,31 @@ export async function startControlPlaneServer(
 			if (req.method === "POST" && p === "/api/autopilot/rollback") {
 				const out = await rollbackToLastKnownGood();
 				sendJson(res, out.ok ? 200 : 400, out);
+				return;
+			}
+
+			// Unified Nightly Learning Endpoints (Fast-Layer Knowledge Consolidation + Bounded Tool-RL Sprint)
+			if (req.method === "GET" && p === "/api/learning/status") {
+				sendJson(res, 200, getLearningStatus(opts.repoRoot));
+				return;
+			}
+			if (req.method === "POST" && p === "/api/learning/consolidate") {
+				const out = await scheduler.triggerKnowledgeConsolidation();
+				sendJson(res, 200, { ok: true, report: out.report });
+				return;
+			}
+			if (req.method === "POST" && p === "/api/learning/tool-rl") {
+				if (scheduler.getState().running) {
+					sendJson(res, 409, { error: "Autopilot iteration already running" });
+					return;
+				}
+				scheduler.triggerToolRlSprint().catch((err) => {
+					broadcastSse("autopilot_event", {
+						phase: "IDLE",
+						message: `[tool_rl error] ${err instanceof Error ? err.message : String(err)}`,
+					});
+				});
+				sendJson(res, 202, { ok: true, started: true });
 				return;
 			}
 

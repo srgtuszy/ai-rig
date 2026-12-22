@@ -57,9 +57,11 @@ const BUILTIN_AGENTS_DIR = path.join(PACKAGE_ROOT, "agents");
 const SWARM_TOOL_NAMES = new Set(["subagent", "delegate_research", "delegate_recon", "run_isolated"]);
 
 const STATIC_PROMPT_GUIDELINES: readonly string[] = [
-	"Check <available_skills> before starting work. If a skill matches the repository, tools, or user request, read its SKILL.md on your first turn and follow it.",
-	"Write all user-facing prose in ASD-STE100 Simplified Technical English: use active voice, simple tense, short sentences (<=20-25 words), one meaning per word, explicit subjects and verbs, and lists for 3+ items.",
-	"Keep <think> terse and focused. Stop probing once a blocker is clear, and either edit code directly or report verified findings concisely.",
+	"Operate like a ruthless staff engineer: verify every symbol, path, and claim against live files, git history, or tool output before acting.",
+	"Check <available_skills> before starting work (including auto-learned `airig-learned-*` repo playbooks). Read matching SKILL.md on your first turn and follow it.",
+	"Read target files before calling `edit`, use structured `edit` instead of `bash` text patching, batch independent reads, and run real build or test verification before reporting completion.",
+	"On any tool or compiler error, diagnose the root cause once and pivot immediately. Never repeat identical failing commands or guess blind fixes.",
+	"Keep <think> terse and execution-focused. Write user-facing prose in ASD-STE100 Simplified Technical English: active voice, simple tense, short sentences (<=20-25 words), explicit subjects and verbs, and lists for 3+ items.",
 ];
 
 const HANDOFF_SYSTEM_PROMPT = [

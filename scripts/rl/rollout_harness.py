@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tempfile
 import urllib.request
+import uuid
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -30,9 +31,10 @@ from pi_tasks import PiRlTask, build_tool_env, builtin_train_tasks, load_externa
 
 
 SYSTEM_PROMPT = (
-    "You are Pi coding agent running on AI-Rig. "
-    "Use `read` to inspect files and `edit` with valid JSON `edits` arrays to modify files. "
-    "Avoid using `bash` to patch files when `edit` applies. Keep reasoning concise."
+    "You are a ruthless staff software engineer running on Pi and AI-Rig. "
+    "Verify file contents with `read` before editing, modify files with valid JSON `edit` arrays "
+    "(never patch code via `bash`), pivot immediately on any error without repeating failing calls, "
+    "run exact verification commands before finishing, and keep `<think>` terse and execution-focused."
 )
 
 
@@ -44,6 +46,7 @@ def call_airig_chat(
     temperature: float,
     max_tokens: int,
     adapter: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": model,
@@ -56,6 +59,8 @@ def call_airig_chat(
     }
     if adapter:
         payload["airig_adapter"] = adapter
+    if session_id:
+        payload["session_id"] = session_id
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -64,6 +69,20 @@ def call_airig_chat(
     )
     with urllib.request.urlopen(req, timeout=240) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def release_airig_session(base_url: str, session_id: str) -> None:
+    try:
+        req = urllib.request.Request(
+            f"{base_url.rstrip('/')}/swarm/release",
+            data=json.dumps({"session_id": session_id}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as _:
+            pass
+    except Exception:
+        pass
 
 
 def execute_sandbox_tool(
@@ -161,6 +180,7 @@ def run_single_rollout(
     adapter: str | None,
 ) -> dict[str, Any]:
     work_dir = Path(tempfile.mkdtemp(prefix=f"airig_rl_{task.id}_"))
+    session_id = f"rl-{task.id}-{uuid.uuid4().hex[:8]}"
     try:
         for rel, content in task.files.items():
             fp = work_dir / rel
@@ -175,6 +195,7 @@ def run_single_rollout(
         schema_errors = 0
         edit_failures = 0
         think_loops = 0
+        verbose_think_turns = 0
         duplicate_calls = 0
         seen_sigs: set[str] = set()
         tool_counts: Counter[str] = Counter()
@@ -196,6 +217,7 @@ def run_single_rollout(
                 temperature=temperature,
                 max_tokens=max_tokens,
                 adapter=adapter,
+                session_id=session_id,
             )
             choice = resp["choices"][0]["message"]
             reasoning = str(choice.get("reasoning_content") or "")
@@ -204,6 +226,9 @@ def run_single_rollout(
             if has_short_think_loop(reasoning):
                 think_loops += 1
                 failure_tags.append("think_short_loop")
+            if len(reasoning.split()) > 450:
+                verbose_think_turns += 1
+                failure_tags.append("verbose_think")
 
             norm_tcs = []
             for tc in tcs:
@@ -294,9 +319,9 @@ def run_single_rollout(
         if task.expect_subagent and tool_counts["subagent"] == 0:
             disc_ok = False
             failure_tags.append("skipped_subagent")
-        if duplicate_calls > 0 or think_loops > 0 or edit_failures > 0:
+        if duplicate_calls > 0 or think_loops > 0 or edit_failures > 0 or verbose_think_turns > 1:
             disc_ok = False
-        r_disc = 0.20 if disc_ok else max(0.0, 0.10 - 0.05 * (duplicate_calls + think_loops + edit_failures))
+        r_disc = 0.20 if disc_ok else max(0.0, 0.10 - 0.05 * (duplicate_calls + think_loops + edit_failures + max(0, verbose_think_turns - 1)))
         r_verify = 0.50 if verified_ok else 0.0
         reward = round(r_schema + r_disc + r_verify, 4)
 
@@ -315,6 +340,7 @@ def run_single_rollout(
             "turns": turn_records,
         }
     finally:
+        release_airig_session(base_url, session_id)
         shutil.rmtree(work_dir, ignore_errors=True)
 
 

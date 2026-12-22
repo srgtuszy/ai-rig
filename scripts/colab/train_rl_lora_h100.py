@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -40,6 +41,7 @@ from gguf_io import (
     decode_fp8_e4m3_torch,
 )
 from train_phase_b_window_h100 import (
+    SafeCastLinearFn,
     ShardCacheManager,
     load_arex_layer_orders,
     mxfp4_swiglu_expert,
@@ -108,7 +110,9 @@ class FrozenDsv41LayerWithLora(nn.Module):
         self.n_ff = 2304
         self.n_expert = 384
         self.top_k = 6
-        self.routed_scale = 2.5
+        self.routed_scale = 1.5
+        self.compress_ratio = 1
+        self.sliding_window = 128
         self.rms_eps = 1e-20
         self.hc_eps = 1e-6
         self.hc_iters = 20
@@ -146,13 +150,17 @@ class FrozenDsv41LayerWithLora(nn.Module):
         self.register_buffer("gate_shexp", _ld("ffn_gate_shexp.weight", compute_dt), persistent=False)
         self.register_buffer("up_shexp", _ld("ffn_up_shexp.weight", compute_dt), persistent=False)
         self.register_buffer("down_shexp", _ld("ffn_down_shexp.weight", compute_dt), persistent=False)
-        self.register_buffer("thetas", build_yarn_thetas(self.rope_dim, 10000.0, 64.0, 4096.0, 32.0, 1.0, device=device), persistent=False)
+        self.register_buffer(
+            "thetas",
+            build_yarn_thetas(self.rope_dim, 160000.0, 16.0, 65536, 32.0, 1.0, device=device),
+            persistent=False,
+        )
 
         # Permute router to AREX order and load packed MXFP4 routed experts (kept on CPU/GPU)
         perm = torch.tensor(arex_order, device=device, dtype=torch.long)
         self.gate_inp.copy_(self.gate_inp[perm])
         self.exp_probs_b.copy_(self.exp_probs_b[perm])
-        self.experts_mxfp4 = self._load_mxfp4_experts(mgr, p, arex_order, device)
+        self.gpu_gud_mxfp4, self.cpu_gud_mxfp4, self.n_gpu_exps = self._load_mxfp4_experts(mgr, p, arex_order, device)
 
         # Trainable LoRA modules matching `crates/airig-models/src/lora.rs`
         self.lora_attn_out = LoraLinearDelta(f"{p}.attn_output_b.weight", self.attn_out_groups * self.attn_out_lora_rank, self.n_embd, rank, alpha, device)
@@ -160,29 +168,32 @@ class FrozenDsv41LayerWithLora(nn.Module):
         self.lora_ffn_down = LoraLinearDelta(f"{p}.ffn_down_shexp.weight", self.n_ff, self.n_embd, rank, alpha, device)
         self.lora_ffn_res = LoraLinearDelta(f"{p}.ffn_res.weight", self.n_embd, self.n_embd, rank, alpha, device)
 
-    def _load_mxfp4_experts(self, mgr: ShardCacheManager, p: str, arex_order: list[int], device: torch.device) -> list[torch.Tensor]:
-        g_name, u_name, d_name = f"{p}.ffn_gate_exps.weight", f"{p}.ffn_up_exps.weight", f"{p}.ffn_down_exps.weight"
-        g_r, u_r, d_r = mgr.reader_for(g_name), mgr.reader_for(u_name), mgr.reader_for(d_name)
-        g_t, u_t, d_t = g_r.tensors[g_name], u_r.tensors[u_name], d_r.tensors[d_name]
-        if g_t.qtype != GGML_TYPE_MXFP4:
-            raise RuntimeError(f"Expected MXFP4 experts for {g_name}, got qtype={g_t.qtype}")
-        exp_bytes = (self.n_ff * self.n_embd // 32) * 17
-        packed: list[torch.Tensor] = []
-        vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3)
-        gpu_cap = 96 if vram_gb >= 70.0 else 24
-        for new_i, orig_e in enumerate(arex_order):
-            gb = g_r.read_tensor_slice_bytes(g_name, orig_e * exp_bytes, exp_bytes)
-            ub = u_r.read_tensor_slice_bytes(u_name, orig_e * exp_bytes, exp_bytes)
-            db = d_r.read_tensor_slice_bytes(d_name, orig_e * exp_bytes, exp_bytes)
-            stacked = torch.empty((3, exp_bytes // 17, 17), dtype=torch.uint8)
-            stacked[0].copy_(torch.frombuffer(bytearray(gb), dtype=torch.uint8).view(-1, 17))
-            stacked[1].copy_(torch.frombuffer(bytearray(ub), dtype=torch.uint8).view(-1, 17))
-            stacked[2].copy_(torch.frombuffer(bytearray(db), dtype=torch.uint8).view(-1, 17))
-            if new_i < gpu_cap:
-                packed.append(stacked.to(device=device, non_blocking=True))
-            else:
-                packed.append(stacked.pin_memory())
-        return packed
+    def _load_mxfp4_experts(self, mgr: ShardCacheManager, p: str, arex_order: list[int], device: torch.device) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
+        n_blks = (self.n_ff * self.n_embd) // 32
+        exp_bytes = n_blks * 17
+        vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3) if device.type == "cuda" else 0.0
+        gpu_cap = self.n_expert if vram_gb >= 65.0 else (192 if vram_gb >= 38.0 else (128 if vram_gb >= 20.0 else 96))
+        gpu_idx = arex_order[:gpu_cap]
+        cpu_idx = arex_order[gpu_cap:]
+
+        gpu_parts = []
+        cpu_parts = []
+        for kind in ("gate", "up", "down"):
+            tname = f"{p}.ffn_{kind}_exps.weight"
+            rdr = mgr.reader_for(tname)
+            info = rdr.tensors[tname]
+            if info.qtype != GGML_TYPE_MXFP4:
+                raise RuntimeError(f"Expected MXFP4 experts for {tname}, got qtype={info.qtype}")
+            raw_mv = rdr.raw_tensor_bytes(tname)
+            raw_np = np.frombuffer(raw_mv, dtype=np.uint8).reshape(self.n_expert, exp_bytes)
+            if gpu_idx:
+                gpu_parts.append(torch.from_numpy(raw_np[gpu_idx].copy()).view(len(gpu_idx), n_blks, 17))
+            if cpu_idx:
+                cpu_parts.append(torch.from_numpy(raw_np[cpu_idx].copy()).view(len(cpu_idx), n_blks, 17))
+
+        gpu_gud = torch.stack(gpu_parts, dim=1).contiguous().to(device=device) if gpu_parts else None
+        cpu_gud = torch.stack(cpu_parts, dim=1).contiguous() if cpu_parts else None
+        return gpu_gud, cpu_gud, gpu_cap
 
     def lora_modules(self) -> list[LoraLinearDelta]:
         return [self.lora_attn_out, self.lora_router, self.lora_ffn_down, self.lora_ffn_res]
@@ -199,17 +210,21 @@ class FrozenDsv41LayerWithLora(nn.Module):
         pos_ids = torch.arange(seq_len, device=dev).unsqueeze(0).expand(bsz, seq_len)
 
         # 1. Pre-Attn mHC + MLA/SWA Attention
+        x_flat = x_hc.view(bsz, seq_len, 4 * self.n_embd)
+        mixes_a = F.linear(rmsnorm(x_flat, None, self.rms_eps), self.hc_attn_fn)
         hc_pre_attn, hc_post_attn, hc_comb_attn = dsv41_hc_sinkhorn(
-            x_hc, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self.hc_eps, self.hc_iters
+            mixes_a, self.hc_attn_scale, self.hc_attn_base, self.hc_eps, self.hc_iters
         )
         cur_a = dsv41_hc_apply_pre(x_hc, hc_pre_prev, self.attn_norm, self.rms_eps).to(self.compute_dt)
         qa = rmsnorm(F.linear(cur_a, self.q_a), self.q_a_norm, self.rms_eps).to(self.compute_dt)
         q_full = F.linear(qa, self.q_b).view(bsz, seq_len, self.n_head, self.comp_dim)
-        q_rot = apply_rope_tail(q_full, pos_ids, self.thetas, self.rope_dim, inverse=False)
+        q_rot = apply_rope_tail(q_full, pos_ids, self.thetas, self.rope_dim, inverse=False).to(torch.float32)
 
-        kv_raw = rmsnorm(F.linear(cur_a, self.kv), self.kv_a_norm, self.rms_eps)
-        k_rot = apply_rope_tail(kv_raw.unsqueeze(2), pos_ids, self.thetas, self.rope_dim, inverse=False).squeeze(2)
-        attn_raw = mla_swa_comp_attention(q_rot, k_rot, kv_raw, comp_kv_20, self.sinks, swa_win=256)
+        kv_raw = rmsnorm(F.linear(cur_a, self.kv), self.kv_a_norm, self.rms_eps).unsqueeze(2)
+        raw_kv = apply_rope_tail(kv_raw, pos_ids, self.thetas, self.rope_dim, inverse=False).squeeze(2)
+        attn_raw = mla_swa_comp_attention(
+            q_rot, raw_kv, comp_kv_20, self.sinks, sliding_window=self.sliding_window, compress_ratio=self.compress_ratio
+        )
         attn_raw = apply_rope_tail(attn_raw, pos_ids, self.thetas, self.rope_dim, inverse=True).to(self.compute_dt)
 
         # Grouped output_a -> output_b (+ optional attn_out LoRA)
@@ -217,40 +232,50 @@ class FrozenDsv41LayerWithLora(nn.Module):
         ar_g = attn_raw.view(bsz, seq_len, self.attn_out_groups, heads_per_g * self.comp_dim)
         oa_w = self.output_a.view(self.attn_out_groups, self.attn_out_lora_rank, heads_per_g * self.comp_dim)
         attn_mid = torch.einsum("btgi,gri->btgr", ar_g, oa_w).reshape(bsz, seq_len, self.attn_out_groups * self.attn_out_lora_rank)
-        sub_attn = F.linear(attn_mid, self.output_b).to(torch.float32)
+        sub_attn = SafeCastLinearFn.apply(attn_mid, self.output_b)
         if use_lora:
             sub_attn = sub_attn + self.lora_attn_out(attn_mid)
         x_hc = mhc_post_combine(sub_attn, x_hc, hc_post_attn, hc_comb_attn)
 
         # 2. Pre-FFN mHC + Router + Shared Expert + Frozen MXFP4 Routed Experts (+ LoRA)
+        xf_flat = x_hc.view(bsz, seq_len, 4 * self.n_embd)
+        mixes_f = F.linear(rmsnorm(xf_flat, None, self.rms_eps), self.hc_ffn_fn)
         hc_pre_ffn, hc_post_ffn, hc_comb_ffn = dsv41_hc_sinkhorn(
-            x_hc, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self.hc_eps, self.hc_iters
+            mixes_f, self.hc_ffn_scale, self.hc_ffn_base, self.hc_eps, self.hc_iters
         )
         cur_f = dsv41_hc_apply_pre(x_hc, hc_pre_attn, self.ffn_norm, self.rms_eps)
         cur_f_flat = cur_f.reshape(-1, self.n_embd)
         r_logits = F.linear(cur_f_flat.to(torch.float32), self.gate_inp)
         if use_lora:
             r_logits = r_logits + self.lora_router(cur_f_flat)
-        top_idx, top_wts = moe_sqrtsoftplus_gate(
+        top_idx, top_wts, _ = moe_sqrtsoftplus_gate(
             r_logits, self.exp_probs_b, self.top_k, True, self.routed_scale
         )
 
         # Shared expert (+ ffn_down LoRA)
         cur_dt = cur_f_flat.to(self.compute_dt)
-        sh_act = swiglu_clamped(F.linear(cur_dt, self.gate_shexp), F.linear(cur_dt, self.up_shexp), self.clamp_sh).to(self.compute_dt)
-        sub_ffn = F.linear(sh_act, self.down_shexp).to(torch.float32)
+        sh_act = swiglu_clamped(F.linear(cur_dt, self.gate_shexp), F.linear(cur_dt, self.up_shexp), self.clamp_sh)
+        sub_ffn = SafeCastLinearFn.apply(sh_act, self.down_shexp)
         if use_lora:
             sub_ffn = sub_ffn + self.lora_ffn_down(sh_act)
 
-        # Routed MXFP4 experts (frozen weights, exact gradient through `cur_dt` and `top_wts`)
+        # Routed MXFP4 experts (single-sync CSR dispatch; frozen weights, exact grad through cur_dt & top_wts)
         flat_e = top_idx.reshape(-1)
-        flat_w = top_wts.reshape(-1)
-        flat_tok = torch.arange(cur_f_flat.shape[0], device=dev).repeat_interleave(self.top_k)
-        for e_id in torch.unique(flat_e).tolist():
-            mask = flat_e == e_id
-            tok_ids_e = flat_tok[mask]
-            w_e = flat_w[mask].unsqueeze(-1)
-            y_e = mxfp4_swiglu_expert(cur_dt[tok_ids_e], self.experts_mxfp4[e_id], self.n_ff, self.n_embd).to(torch.float32)
+        counts_cpu = torch.bincount(flat_e, minlength=self.n_expert).tolist()
+        order = torch.argsort(flat_e)
+        tok_all = torch.div(order, self.top_k, rounding_mode="floor")
+        slot_all = order % self.top_k
+        off = 0
+        for e_id in range(self.n_expert):
+            cnt = counts_cpu[e_id]
+            if cnt == 0:
+                continue
+            tok_ids_e = tok_all[off : off + cnt]
+            slot_cols = slot_all[off : off + cnt]
+            off += cnt
+            w_e = top_wts[tok_ids_e, slot_cols].unsqueeze(-1)
+            gud = self.gpu_gud_mxfp4[e_id] if (e_id < self.n_gpu_exps and self.gpu_gud_mxfp4 is not None) else self.cpu_gud_mxfp4[e_id - self.n_gpu_exps]
+            y_e = mxfp4_swiglu_expert(cur_dt.index_select(0, tok_ids_e), gud, self.n_ff, self.n_embd).to(torch.float32)
             sub_ffn.index_add_(0, tok_ids_e, y_e * w_e)
 
         if use_lora:
@@ -305,7 +330,7 @@ def gather_next_token_logprobs(
     for s0 in range(0, n_pos, chunk_toks):
         s1 = min(s0 + chunk_toks, n_pos)
         hc = h_pred[s0:s1]
-        logits = F.linear(hc.to(dt), lm_head).to(torch.float32)
+        logits = SafeCastLinearFn.apply(hc, lm_head)
         if head_lora is not None:
             logits = logits + head_lora(hc)
         log_probs = F.log_softmax(logits, dim=-1)
@@ -326,17 +351,22 @@ def main() -> None:
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--alpha", type=float, default=32.0)
     ap.add_argument("--epochs", type=int, default=3)
-    ap.add_argument("--lr", type=float, default=1.5e-4)
+    ap.add_argument("--lr", type=float, default=6e-5)
     ap.add_argument("--clip-eps", type=float, default=0.2)
     ap.add_argument("--beta-kl", type=float, default=0.04)
     ap.add_argument("--think-weight", type=float, default=0.35)
     ap.add_argument("--replay-kl-weight", type=float, default=1.0)
     ap.add_argument("--max-val-kl", type=float, default=0.025)
     ap.add_argument("--seqs-per-step", type=int, default=2)
+    ap.add_argument("--effective-batch-size", type=int, default=4)
     ap.add_argument("--train-lm-head", action="store_true")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3) if device.type == "cuda" else 0.0
+    if vram_gb > 0.0 and vram_gb < 20.0 and args.seqs_per_step > 1:
+        print(f"[rl-lora] VRAM={vram_gb:.1f} GiB < 20 GiB; clamping seqs_per_step {args.seqs_per_step} -> 1 for T4 safety.", flush=True)
+        args.seqs_per_step = 1
     args.work_dir.mkdir(parents=True, exist_ok=True)
     tap_mf = json.loads((args.taps_dir / "manifest.json").read_text())
     arex_orders = load_arex_layer_orders(args.arex_ranks)
@@ -388,14 +418,20 @@ def main() -> None:
         loaded_cnt = sum(1 for m in all_loras if m.load_from_dict(init_tensors, device))
         print(f"[rl-lora] Warm-started {loaded_cnt}/{len(all_loras)} LoRA modules from {args.init_adapter}", flush=True)
 
-    # Precompute exact base-model reference logprobs (`use_lora=False`) across all batches once!
+    # Precompute exact base-model reference logprobs (`use_lora=False`) + Step-0 parity vs local R9700 taps!
     t_ref = time.time()
+    s0_t1_hits = 0
+    s0_t1_tot = 0
+    s0_kl_sum = 0.0
+    s0_kl_cnt = 0
+    val_ids_set = {id(vb) for vb in val_batches}
     with torch.no_grad():
         for b in train_batches + val_batches:
             n_seq = b["token_ids"].shape[0]
             seq_len = b["token_ids"].shape[1]
             xhc_all = b["x_hc_36"].view(n_seq, seq_len, 4, 5120)
             ref_chunks = []
+            is_val = id(b) in val_ids_set
             for s0 in range(0, n_seq, args.seqs_per_step):
                 s1 = min(s0 + args.seqs_per_step, n_seq)
                 xhc = xhc_all[s0:s1].to(device=device, dtype=torch.float32)
@@ -405,10 +441,30 @@ def main() -> None:
                     xhc, pre = lyr.forward_layer(xhc, pre, ckv, use_lora=False)
                 h_fin = dsv41_hc_apply_pre(xhc, pre, output_norm, 1e-20)
                 tids = b["token_ids"][s0:s1].to(device=device, dtype=torch.long)
-                ref_lp, _ = gather_next_token_logprobs(h_fin, lm_head, tids, None)
+                ref_lp, h_pred = gather_next_token_logprobs(h_fin, lm_head, tids, None)
                 ref_chunks.append(ref_lp.cpu())
+                if is_val:
+                    tk_ids = b["teacher_topk_ids"][s0:s1, :-1].to(device=device, dtype=torch.long).reshape(-1, 64)
+                    tk_lps = b["teacher_topk_logprobs"][s0:s1, :-1].to(device=device, dtype=torch.float32).reshape(-1, 64)
+                    for r0 in range(0, h_pred.shape[0], 256):
+                        r1 = min(r0 + 256, h_pred.shape[0])
+                        lg_c = F.linear(h_pred[r0:r1].to(compute_dt), lm_head).to(torch.float32)
+                        s0_t1_hits += int((lg_c.argmax(dim=-1) == tk_ids[r0:r1, 0]).sum().item())
+                        s0_t1_tot += (r1 - r0)
+                        s0_kl_sum += float(sparse_topk_kl_loss(lg_c, tk_ids[r0:r1], tk_lps[r0:r1]).item()) * (r1 - r0)
+                        s0_kl_cnt += (r1 - r0)
             b["ref_logprobs"] = torch.cat(ref_chunks, dim=0)
-    print(f"[rl-lora] Precomputed exact L36..L39 reference logprobs in {time.time() - t_ref:.1f}s.", flush=True)
+    step0_top1_pct = 100.0 * s0_t1_hits / max(s0_t1_tot, 1)
+    step0_teacher_kl = s0_kl_sum / max(s0_kl_cnt, 1)
+    print(
+        f"[rl-lora] Precomputed exact L36..L39 reference logprobs in {time.time() - t_ref:.1f}s | "
+        f"Step-0 parity vs R9700 taps: Top-1={step0_top1_pct:.2f}% KL={step0_teacher_kl:.5f} nats",
+        flush=True,
+    )
+    if step0_top1_pct < 70.0:
+        raise RuntimeError(
+            f"Step-0 R9700 tap parity check failed (Top-1={step0_top1_pct:.2f}% < 70%); aborting before training."
+        )
 
     opt = torch.optim.AdamW([p for m in all_loras for p in m.parameters()], lr=args.lr, betas=(0.9, 0.95), weight_decay=1e-4)
 
@@ -439,18 +495,22 @@ def main() -> None:
 
     best_state = {m.target_tensor: (m.lora_A.detach().cpu().clone(), m.lora_B.detach().cpu().clone()) for m in all_loras}
     best_obj = float("inf")
+    has_nonzero_best = False
+    grad_accum = max(1, (args.effective_batch_size + args.seqs_per_step - 1) // args.seqs_per_step)
+    print(f"[rl-lora] Training config: epochs={args.epochs} lr={args.lr} seqs_per_step={args.seqs_per_step} grad_accum={grad_accum} max_val_kl={args.max_val_kl}", flush=True)
     history: list[dict[str, Any]] = []
 
     for ep in range(1, args.epochs + 1):
         ep_pg = 0.0
         ep_kl = 0.0
         ep_steps = 0
+        micro_in_acc = 0
+        opt.zero_grad(set_to_none=True)
         for b in train_batches:
             n_seq, seq_len = b["token_ids"].shape
             xhc_all = b["x_hc_36"].view(n_seq, seq_len, 4, 5120)
             for s0 in range(0, n_seq, args.seqs_per_step):
                 s1 = min(s0 + args.seqs_per_step, n_seq)
-                opt.zero_grad(set_to_none=True)
                 xhc = xhc_all[s0:s1].to(device=device, dtype=torch.float32)
                 pre = b["hc_pre_ffn_35"][s0:s1].to(device=device, dtype=torch.float32)
                 ckv = decode_fp8_e4m3_torch(b["comp_kv_20_fp8"][s0:s1].to(device), b["comp_kv_20_scale"][s0:s1].to(device))
@@ -484,32 +544,69 @@ def main() -> None:
                     tk_ids = b["teacher_topk_ids"][s0:s1, :-1].to(device=device, dtype=torch.long).reshape(-1, 64)[rep_mask]
                     tk_lps = b["teacher_topk_logprobs"][s0:s1, :-1].to(device=device, dtype=torch.float32).reshape(-1, 64)[rep_mask]
                     h_rep = h_pred[rep_mask]
-                    logits_rep = F.linear(h_rep.to(compute_dt), lm_head).to(torch.float32)
+                    logits_rep = SafeCastLinearFn.apply(h_rep, lm_head)
                     if head_lora is not None:
                         logits_rep = logits_rep + head_lora(h_rep)
                     rep_loss = sparse_topk_kl_loss(logits_rep, tk_ids, tk_lps)
 
-                loss = pg_loss + args.beta_kl * kl_k3 + args.replay_kl_weight * rep_loss
+                loss = (pg_loss + args.beta_kl * kl_k3 + args.replay_kl_weight * rep_loss) / float(grad_accum)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_([p for m in all_loras for p in m.parameters()], 1.0)
-                opt.step()
+                micro_in_acc += 1
+                if micro_in_acc >= grad_accum:
+                    torch.nn.utils.clip_grad_norm_([p for m in all_loras for p in m.parameters()], 1.0)
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
+                    micro_in_acc = 0
 
                 ep_pg += float(pg_loss.item())
                 ep_kl += float(kl_k3.item())
                 ep_steps += 1
 
+        if micro_in_acc > 0:
+            torch.nn.utils.clip_grad_norm_([p for m in all_loras for p in m.parameters()], 1.0)
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+
         val_kl = _eval_val_kl()
         avg_pg = ep_pg / max(ep_steps, 1)
         avg_kl = ep_kl / max(ep_steps, 1)
-        rec_ep = {"epoch": ep, "pg_loss": round(avg_pg, 5), "train_kl": round(avg_kl, 5), "val_kl": round(val_kl, 5)}
+        shrunk = False
+        if val_kl > args.max_val_kl:
+            # Trust-region backtracking: quadratic KL(s * dW) ~ s^2 * KL(dW), shrink lora_B toward best_state
+            for bt_try in range(3):
+                shrink_s = min(0.92, 0.82 * math.sqrt(args.max_val_kl / max(val_kl, 1e-8)))
+                with torch.no_grad():
+                    for m in all_loras:
+                        _, prev_b = best_state[m.target_tensor]
+                        prev_b_gpu = prev_b.to(device)
+                        m.lora_B.data.copy_(prev_b_gpu + shrink_s * (m.lora_B.data - prev_b_gpu))
+                val_kl = _eval_val_kl()
+                shrunk = True
+                print(
+                    f"[rl-lora] Trust-region backtrack {bt_try + 1}/3 (s={shrink_s:.3f}) -> val_kl={val_kl:.5f}",
+                    flush=True,
+                )
+                if val_kl <= args.max_val_kl:
+                    break
+            for pg in opt.param_groups:
+                pg["lr"] *= 0.5
+
+        rec_ep = {
+            "epoch": ep,
+            "pg_loss": round(avg_pg, 5),
+            "train_kl": round(avg_kl, 5),
+            "val_kl": round(val_kl, 5),
+            "backtracked": shrunk,
+        }
         history.append(rec_ep)
         print(f"[rl-lora] Epoch {ep}/{args.epochs} | pg={avg_pg:.5f} | train_kl={avg_kl:.5f} | val_kl={val_kl:.5f}", flush=True)
 
-        if val_kl <= args.max_val_kl and avg_pg <= best_obj:
+        if val_kl <= args.max_val_kl and (not has_nonzero_best or avg_pg <= best_obj):
             best_obj = avg_pg
+            has_nonzero_best = True
             best_state = {m.target_tensor: (m.lora_A.detach().cpu().clone(), m.lora_B.detach().cpu().clone()) for m in all_loras}
         elif val_kl > args.max_val_kl:
-            print(f"[rl-lora] val_kl={val_kl:.5f} > max_val_kl={args.max_val_kl:.5f}; stopping early & restoring best checkpoint.", flush=True)
+            print(f"[rl-lora] val_kl={val_kl:.5f} still > max_val_kl={args.max_val_kl:.5f}; stopping early & restoring best checkpoint.", flush=True)
             break
 
     # Restore best KL-safe checkpoint before export
@@ -517,6 +614,10 @@ def main() -> None:
         a_cpu, b_cpu = best_state[m.target_tensor]
         m.lora_A.data.copy_(a_cpu.to(device))
         m.lora_B.data.copy_(b_cpu.to(device))
+
+    max_abs_b = max(float(m.lora_B.detach().abs().max().item()) for m in all_loras)
+    if max_abs_b <= 1e-12:
+        raise RuntimeError("Best checkpoint has max|lora_B| == 0 (all-zero identity adapter); refusing to export.")
 
     final_val_kl = _eval_val_kl()
     sha, n_bytes = export_standard_lora_safetensors(
@@ -529,7 +630,10 @@ def main() -> None:
         "bytes": n_bytes,
         "rank": args.rank,
         "alpha": args.alpha,
+        "step0_top1_pct": round(step0_top1_pct, 3),
+        "step0_teacher_kl": round(step0_teacher_kl, 6),
         "final_val_kl": round(final_val_kl, 6),
+        "max_abs_lora_b": round(max_abs_b, 6),
         "n_lora_modules": len(all_loras),
         "history": history,
     }
