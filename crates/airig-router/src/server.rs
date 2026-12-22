@@ -3453,6 +3453,96 @@ pub async fn serve_with_base_config(
     }
 }
 
+fn dummy_telemetry_snapshot() -> TelemetrySnapshot {
+    TelemetrySnapshot {
+        loaded_model: "tools-only".into(),
+        arch_name: "tools-only".into(),
+        is_glm5: false,
+        is_qwen4: false,
+        is_deepseek41: false,
+        swapping_to: None,
+        estats: EngineStats {
+            device_name: "tools-only".into(),
+            total_vram_mb: 0,
+            free_vram_mb: 0,
+            dense_vram_mb: 0,
+            mtp_vram_mb: 0,
+            moe_gpu_layers: 0,
+            moe_total_layers: 0,
+            moe_gpu_experts: 0,
+            moe_total_experts: 0,
+            moe_vram_mb: 0,
+            kv_state_vram_mb: 0,
+            mtp_enabled: false,
+            qsa_enabled: false,
+            moe_lookups: 0,
+            moe_hits: 0,
+            moe_hit_rate: 0.0,
+            drafts_proposed: 0,
+            drafts_accepted: 0,
+            draft_accept_rate: 0.0,
+            vision_enabled: false,
+            mmproj_name: None,
+            vision_cache_hits: 0,
+            vision_cache_misses: 0,
+        },
+        kv_pages_used: 0,
+        kv_pages_total: 0,
+        active_sessions: 0,
+        max_recr_slots: 0,
+        active_decode_slots: 0,
+        cpu_pinned_workers: 0,
+        default_spec_k: 0,
+        vision_hp: None,
+        quant: airig_trace::QuantIntegrityAttestation::default(),
+    }
+}
+
+/// Serve only the tool registry endpoints (`/v1/tools*`) without loading a model.
+/// This is intended for offline tool verification and skill discovery checks.
+pub async fn serve_tools_only(config: SwarmConfig) -> std::io::Result<()> {
+    let listener = TcpListener::bind(&config.gateway.listen).await?;
+    let auth_store = Arc::new(PasskeyAuthStore::new(
+        config.gateway.auth_passkey_enabled,
+        config.gateway.auth_allow_loopback,
+        config.gateway.auth_rp_ids.clone(),
+        None,
+    ));
+    let tool_registry = Arc::new(ToolRegistry::from_env());
+    let colab = ColabCircuitBreaker::from_config(&config);
+    let trace_store = Arc::new(airig_trace::TrajectoryStore::default());
+    let (sse_tx, _) = broadcast::channel(512);
+    let (cmd_tx, _rx) = mpsc::channel::<EngineCmd>();
+    let telemetry = Arc::new(RwLock::new(dummy_telemetry_snapshot()));
+    let state = Arc::new(RouterState {
+        config,
+        base_engine_cfg: EngineConfig::default(),
+        swap_lock: Mutex::new(()),
+        colab_breaker: Mutex::new(colab),
+        metrics: RouterMetrics::default(),
+        session_counter: AtomicU64::new(1),
+        file_store: Arc::new(LocalFileStore::from_env()),
+        conversation_store: Arc::new(LocalConversationStore::from_env()),
+        auth_store,
+        tool_registry,
+        tls_info: TlsRuntimeInfo::default(),
+        tls_ca_pem: None,
+        media_ingest_sem: Arc::new(Semaphore::new(MEDIA_INGEST_CONCURRENCY)),
+        cmd_tx,
+        telemetry,
+        trace_store,
+        sse_tx,
+    });
+    loop {
+        let (stream, peer_addr) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = handle_conn(RouterStream::Plain(stream), peer_addr, false, st).await;
+        });
+    }
+}
+
 pub async fn start_background(
     engine: impl Into<EngineBackend>,
     config: SwarmConfig,
@@ -5310,6 +5400,51 @@ async fn ingest_and_encode_request_media(
     Ok((norm_msgs, encoded))
 }
 
+fn inject_skills_into_messages(messages: Vec<Value>) -> Vec<Value> {
+    inject_skills_catalog_into_messages(messages, crate::skills::available_skills_block())
+}
+
+fn inject_skills_catalog_into_messages(mut messages: Vec<Value>, catalog: Option<String>) -> Vec<Value> {
+    let Some(catalog) = catalog else {
+        return messages;
+    };
+    let already_present = messages.iter().any(|m| {
+        m.get("content")
+            .map(|c| match c {
+                Value::String(s) => s.contains("<available_skills>"),
+                Value::Array(arr) => arr.iter().any(|b| {
+                    b.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.contains("<available_skills>"))
+                }),
+                _ => false,
+            })
+            .unwrap_or(false)
+    });
+    if already_present {
+        return messages;
+    }
+    if let Some(first) = messages.first_mut()
+        && first.get("role").and_then(Value::as_str) == Some("system")
+    {
+        match first.get_mut("content") {
+            Some(Value::String(s)) => {
+                s.push_str("\n\n");
+                s.push_str(&catalog);
+            }
+            Some(Value::Array(arr)) => {
+                arr.push(json!({"type": "text", "text": catalog}));
+            }
+            _ => {
+                first["content"] = Value::String(catalog);
+            }
+        }
+        return messages;
+    }
+    messages.insert(0, json!({"role": "system", "content": catalog}));
+    messages
+}
+
 async fn handle_chat_completions(
     stream: &mut RouterStream,
     state: Arc<RouterState>,
@@ -5392,6 +5527,7 @@ async fn handle_chat_completions(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let raw_msgs_val = inject_skills_into_messages(raw_msgs_val);
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     let (msgs_val, media_images) =
@@ -6000,6 +6136,7 @@ async fn handle_anthropic_messages(
     if let Some(arr) = req.get("messages").and_then(|v| v.as_array()) {
         raw_msgs.extend(arr.iter().cloned());
     }
+    let raw_msgs = inject_skills_into_messages(raw_msgs);
     let sampling = SamplingParams {
         max_tokens: req.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(512) as usize,
         temperature: req.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
@@ -6334,5 +6471,37 @@ mod tests {
         assert_eq!(resolve_dsv41_thinking_budget(Some(8192), Some("high"), true, Some("0")), 8192);
         assert_eq!(resolve_dsv41_thinking_budget(Some(0), Some("high"), true, None), 1);
         assert_eq!(resolve_dsv41_thinking_budget(Some(8192), Some("high"), false, None), 8192);
+    }
+
+    #[test]
+    fn injects_skill_catalog_into_system_string_and_array_messages() {
+        let catalog = Some("<available_skills>\n<skill>demo</skill>\n</available_skills>".to_owned());
+        let msgs = vec![json!({"role": "system", "content": "base prompt"})];
+        let out = inject_skills_catalog_into_messages(msgs.clone(), catalog.clone());
+        let content = out[0]["content"].as_str().unwrap();
+        assert!(content.starts_with("base prompt"));
+        assert!(content.contains("<available_skills>"));
+        assert!(content.contains("demo"));
+
+        let arr_msgs = vec![json!({"role": "system", "content": [{"type": "text", "text": "base"}]})];
+        let out_arr = inject_skills_catalog_into_messages(arr_msgs, catalog.clone());
+        let arr = out_arr[0]["content"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert!(arr[1]["text"].as_str().unwrap().contains("<available_skills>"));
+
+        let msgs_no_system = vec![json!({"role": "user", "content": "hello"})];
+        let out = inject_skills_catalog_into_messages(msgs_no_system, catalog.clone());
+        assert_eq!(out[0]["role"], "system");
+        assert!(out[0]["content"].as_str().unwrap().contains("<available_skills>"));
+        assert_eq!(out.len(), 2);
+
+        let already = vec![json!({"role": "system", "content": "<available_skills>existing</available_skills>"})];
+        let out_same = inject_skills_catalog_into_messages(already, catalog);
+        assert_eq!(out_same.len(), 1);
+        assert_eq!(out_same[0]["content"].as_str().unwrap(), "<available_skills>existing</available_skills>");
+
+        let out_none = inject_skills_catalog_into_messages(msgs.clone(), None);
+        assert_eq!(out_none.len(), 1);
+        assert_eq!(out_none[0]["content"], "base prompt");
     }
 }

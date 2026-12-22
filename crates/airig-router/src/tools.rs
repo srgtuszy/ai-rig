@@ -1,3 +1,5 @@
+use crate::browser::StealthBrowseOptions;
+use crate::skills;
 use airig_gguf::resolve_data_home;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,7 +21,7 @@ const BROWSER_CONCURRENCY: usize = 1;
 
 const DESKTOP_CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
-pub const BUILTIN_TOOL_NAMES: &[&str] = &["web_search", "web_fetch", "web_browse"];
+pub const BUILTIN_TOOL_NAMES: &[&str] = &["web_search", "web_fetch", "web_browse", "skill"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -137,6 +139,7 @@ fn default_builtin_enabled() -> HashMap<String, bool> {
     m.insert("web_search".into(), true);
     m.insert("web_fetch".into(), true);
     m.insert("web_browse".into(), true);
+    m.insert("skill".into(), true);
     m
 }
 
@@ -437,6 +440,7 @@ impl ToolRegistry {
             "web_search" => self.exec_web_search(arguments).await,
             "web_fetch" => self.exec_web_fetch(arguments).await,
             "web_browse" => self.exec_web_browse(arguments).await,
+            "skill" => self.exec_skill(arguments).await,
             _ => {
                 let custom = self
                     .load_custom_tools_from_disk()
@@ -834,6 +838,22 @@ impl ToolRegistry {
         }
     }
 
+    async fn exec_skill(
+        &self,
+        args: &Value,
+    ) -> Result<(String, bool, Option<Value>), String> {
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing required string parameter 'name'")?;
+        let file = args.get("file").and_then(Value::as_str);
+        let (content, truncated) = skills::load_skill_file(name, file)?;
+        let meta = skills::skill_metadata(name);
+        Ok((content, truncated, meta))
+    }
+
     async fn exec_web_browse(
         &self,
         args: &Value,
@@ -880,67 +900,59 @@ impl ToolRegistry {
             None
         };
 
-        let run_chromium = |pdir: Option<&Path>| {
-            let mut cmd = Command::new(&chrome_bin);
-            cmd.kill_on_drop(true)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .arg("--headless=new")
-                .arg("--dump-dom")
-                .arg("--window-size=1440,900")
-                .arg("--lang=en-US")
-                .arg(format!("--user-agent={DESKTOP_CHROME_UA}"))
-                .arg(format!("--virtual-time-budget={wait_ms}"))
-                .arg("--disable-gpu")
-                .arg("--no-first-run")
-                .arg("--no-default-browser-check")
-                .arg("--disable-background-networking")
-                .arg("--disable-sync")
-                .arg("--metrics-recording-only");
-            if let Some(d) = pdir {
-                cmd.arg(format!("--user-data-dir={}", d.display()));
-            }
-            cmd.arg(url_str);
-            cmd
+        let locale = std::env::var("AIRIG_BROWSER_LOCALE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "pl-PL".into());
+        let accept_lang = std::env::var("AIRIG_BROWSER_ACCEPT_LANG")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "pl-PL,pl,en-US,en".into());
+        let window_size = std::env::var("AIRIG_BROWSER_WINDOW_SIZE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "1440,900".into());
+        let opts = StealthBrowseOptions {
+            chrome_bin,
+            url: url_str.to_owned(),
+            wait_ms,
+            max_wait_ms: wait_ms.saturating_add(5000),
+            profile_dir,
+            persist_profile,
+            locale,
+            accept_lang,
+            window_size,
         };
 
-        let mut output = tokio::time::timeout(
-            Duration::from_secs(25),
-            run_chromium(profile_dir.as_deref()).output(),
+        let result = tokio::time::timeout(
+            Duration::from_secs(35),
+            tokio::task::spawn_blocking(move || crate::browser::run_stealth_browse(opts)),
         )
         .await
-        .map_err(|_| "web_browse timed out after 25s waiting for Chromium")?
-        .map_err(|e| format!("failed to launch Chromium ({}): {e}", chrome_bin.display()))?;
+        .map_err(|_| "web_browse timed out after 30s waiting for stealth Chromium")?
+        .map_err(|e| format!("browser task join error: {e}"))??;
 
-        // Fallback if profile dir is rejected by sandbox/AppArmor
-        if output.stdout.is_empty() && profile_dir.is_some() {
-            if let Ok(Ok(retry)) =
-                tokio::time::timeout(Duration::from_secs(25), run_chromium(None).output()).await
-                && !retry.stdout.is_empty()
-            {
-                output = retry;
-            }
-        }
-
-        let html = String::from_utf8_lossy(&output.stdout);
-        if html.trim().is_empty() {
-            let err_tail = String::from_utf8_lossy(&output.stderr);
-            return Err(format!(
-                "Chromium returned empty DOM (exit={:?}): {}",
-                output.status.code(),
-                err_tail.chars().take(400).collect::<String>()
-            ));
-        }
-
-        let challenge = detect_bot_challenge(200, &html);
-        let extracted = html_to_markdown(&html, url_str, include_links);
+        let challenge = if result.blocked_by_challenge {
+            result.challenge_reason.clone()
+        } else {
+            detect_bot_challenge(200, &result.html)
+        };
+        let extracted = html_to_markdown(&result.html, &result.final_url, include_links);
         let (body, truncated) = truncate_str_chars(&extracted.markdown, max_chars);
+        let title = if result.title.trim().is_empty() {
+            extracted.title.clone()
+        } else {
+            result.title.clone()
+        };
 
         let mut out = String::new();
-        if !extracted.title.is_empty() {
-            out.push_str(&format!("# {}\n", extracted.title));
+        if !title.is_empty() {
+            out.push_str(&format!("# {}\n", title));
         }
-        out.push_str(&format!("Source (rendered via Chromium): {url_str}\n"));
+        out.push_str(&format!("Source (rendered via stealth Chromium/Xvfb): {url_str}\n"));
         if let Some(ref reason) = challenge {
             out.push_str(&format!(
                 "\n> Note: Page appears gated by an anti-bot/human-verification challenge ({reason}).\n"
@@ -951,10 +963,11 @@ impl ToolRegistry {
 
         let meta = json!({
             "url": url_str,
-            "title": extracted.title,
+            "resolved_url": result.final_url,
+            "title": title,
             "blocked_by_challenge": challenge.is_some(),
             "challenge_reason": challenge,
-            "renderer": "chromium",
+            "renderer": "stealth-chromium-xvfb",
             "persistent_profile": persist_profile,
         });
         Ok((out, truncated, Some(meta)))
@@ -1263,6 +1276,16 @@ fn builtin_tool_descriptors(settings: &ToolsSettings) -> Vec<ToolDescriptor> {
                 },
                 "required": ["url"]
             }),
+            http: None,
+            command: None,
+        },
+        ToolDescriptor {
+            name: "skill".into(),
+            description: "Load an Agent Skill's instructions or supporting file. Use when a task matches an available skill from <available_skills>; call with the skill name to read its SKILL.md before acting, or pass a relative `file` path to read a bundled reference or script.".into(),
+            kind: ToolKind::Builtin,
+            source: "builtin".into(),
+            enabled: is_on("skill"),
+            parameters: skills::skill_tool_descriptor(),
             http: None,
             command: None,
         },

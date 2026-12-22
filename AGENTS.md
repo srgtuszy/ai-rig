@@ -139,6 +139,14 @@ Do **not** break these empirically proven RDNA4 (`gfx1201`) + Zen 4 (`Ryzen 7 77
 
 ---
 
+11. **Stealth Browser `web_browse` & Agent Skills Discovery** (`crates/airig-router/src/{browser,skills,tools,server}.rs`, `.agents/skills/web-browser-bot-bypass/`):
+   - Keep `web_browse` on non-headless Chromium under Xvfb (`1920x1080`) with CDP control, `--disable-blink-features=AutomationControlled`, native user-agent (never a stale `Chrome/136` override), locale flags (`--lang=pl-PL`, `--accept-lang=pl-PL,pl,en-US,en`), `--disable-gpu`, and a persistent profile inside `~/snap/chromium/common` when snap-confined. Do **not** revert to `--headless=new` / `--dump-dom` for bot-protected sites (DataDome/Cloudflare/reCAPTCHA/hCaptcha detect headless mode).
+   - Keep process-group cleanup (`ChildGuard` kills `-pid` with `SIGKILL`) for Chromium/Xvfb wrappers (`chromium-browser` execs `/snap/bin/chromium` -> `snap-confine` + real `chrome`), and keep `BROWSER_CONCURRENCY = 1` plus `spawn_blocking` off `PinnedPool` cores.
+   - Keep Agent Skills discovery roots (`AIRIG_SKILLS_DIR`, `~/.agents/skills`, `~/.config/opencode/skills`, `~/.claude/skills`, `~/.pi/agent/skills`, repo-local `.agents/skills`, `.opencode/skills`, `.pi/skills`), YAML frontmatter validation (`name`, `description`, `disable-model-invocation`), `<available_skills>` catalog injection into OpenAI/Anthropic system prompts, and relative-path containment checks in `load_skill_file`.
+   - Keep the bundled skill `.agents/skills/web-browser-bot-bypass/` (`SKILL.md`, `scripts/probe_browser.mjs`, `references/verification.md`, `references/cdp-protocol.md`) and verified Allegro evidence (`title = "Allegro - atrakcyjne ceny - Strona Główna"`, `resolved_url = https://allegro.pl/?dd_referrer=`, `blocked_by_challenge = false`).
+   - Keep `airig-serve --tools-only` for offline `/v1/tools*` verification without loading a model.
+
+
 ## 5. Subsystem Navigation Map
 
 | If you need to change… | Start here |
@@ -152,11 +160,12 @@ Do **not** break these empirically proven RDNA4 (`gfx1201`) + Zen 4 (`Ryzen 7 77
 | Paged FP8 KV cache (GQA & MLA/KDA/KPool), 3D M-RoPE & `MediaSpanMeta`, CoW `fork_session`, `.airs` (`AIRSMM01`) NVMe swap, rollback | `crates/airig-scheduler/src/{radix_kv,mla_kv,batch}.rs` |
 | `EngineBackend`, `DeepSeekV41Engine`, `Qwen4ExpEngine` + `MtpDraftEngine`, `Glm5NextEngine`, `ScreenedLmHead`, `spec_verify`, `StreamedVisionEncoder` | `crates/airig-models/src/{backend,deepseek41,qwen4exp,glm5next,mtp,spec_verify,common,vision}.rs` |
 | `DeepSeek-V4.1` calibration tapper (`dsv41-tap`), 18-task 6-pillar verifier (`forge eval`), MoE surgery, exact-FP8 healing, Colab GPU Phase A/B forge | `crates/airig-forge/src/{dsv41_tap,eval,recipe}.rs`, `bins/airig-ctl/src/forge_cli.rs`, `scripts/colab/` |
-| Local HTTP/HTTPS/SSE server, native rustls TLS, Passkey-only WebAuthn auth, built-in web/custom tool registry, embedded Chat PWA, `/v1/conversations`, `/v1/files`, multimodal ingestion, coalescing batcher, `｜DSML｜`/Qwen/GLM parsers, `TelemetrySnapshot`, `/v1/trajectories*` | `crates/airig-router/src/{server,tls,auth,tools,web_ui,conversations,media_router,dsv41_chat,qwen_chat,glm_chat,config}.rs`, `crates/airig-router/web/` |
+| Local HTTP/HTTPS/SSE server, native rustls TLS, Passkey-only WebAuthn auth, built-in web/Agent-Skill/custom tool registry, stealth Chromium/Xvfb `web_browse`, Agent Skills discovery (`skills.rs`), embedded Chat PWA, `/v1/conversations`, `/v1/files`, multimodal ingestion, coalescing batcher, `｜DSML｜`/Qwen/GLM parsers, `TelemetrySnapshot`, `/v1/trajectories*` | `crates/airig-router/src/{server,tls,auth,tools,browser,skills,web_ui,conversations,media_router,dsv41_chat,qwen_chat,glm_chat,config}.rs`, `crates/airig-router/web/`, `.agents/skills/web-browser-bot-bypass/` |
 | Architecture, API, operations, multimodal, & self-improving loop docs | `docs/{API_AND_CLI,HOW_IT_WORKS,MULTIMODAL,OPERATIONS_AND_TUNING,SELF_IMPROVING_LOOP}.md` |
 | 6-lane `CLOCK_MONOTONIC_RAW` trajectory profiler, `SOL%` analyzer, bottleneck classifier, `SysfsSampler` | `crates/airig-trace/src/{lib,analyzer,sysfs,store}.rs` |
 | `:8092` Control Plane, Realtime Dashboard, Pi SDK self-improving loop, HSACO & Rust↔HIP intel, Model Scout | `autopilot/src/*.ts`, `autopilot/src/intel/*.ts`, `dashboard/{index.html,styles.css,app.js}`, `config/autopilot_goals.toml` |
 | RDNA4/Zen4/H-AREX silicon playbooks, official ISA audits, `experiments.jsonl`, CLI tools | `knowledge/{*.md,experiments.jsonl}`, `.pi/skills/ai-rig-engineering/SKILL.md`, `scripts/airig-tools.mjs` |
+| Agent Skills (`SKILL.md` + bundled scripts/references) & stealth browser bot-bypass playbook | `.agents/skills/web-browser-bot-bypass/{SKILL.md,scripts/probe_browser.mjs,references/*.md}` |
 | Server flags & expert calibration corpus | `bins/airig-serve/src/main.rs` |
 | CLI subcommands, `repack-glm5`, & 5-phase live benchmark | `bins/airig-ctl/src/main.rs` |
 | Pi coding agent extension (`context_trash`, `loop_guard`, `subagent`, `offload`) | `pi-extension/{extensions/index.ts,src/*.ts,test/harness.test.ts}` |

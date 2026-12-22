@@ -33,6 +33,7 @@ async fn main() {
     let mut model_override: Option<String> = None;
     let mut config_path = PathBuf::from("config/nodes.toml");
     let mut calibrate_out: Option<PathBuf> = None;
+    let mut tools_only = false;
     let mut eng_cfg = EngineConfig::default();
     let mut explicit_shards = std::env::var("AIRIG_MODEL_SHARDS")
         .ok()
@@ -130,6 +131,10 @@ async fn main() {
                 calibrate_out = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--tools-only" => {
+                tools_only = true;
+                i += 1;
+            }
             "--shard" if i + 1 < args.len() => {
                 if !explicit_shards || args.iter().take(i).all(|a| a != "--shard") {
                     eng_cfg.model_shards.clear();
@@ -211,7 +216,8 @@ async fn main() {
                        --spec-k <K>                 Speculative draft length (default: 4; 0 disables MTP)\n\
                        --spec-min-p <P>             Speculative draft confidence threshold (default model-specific)\n\
                        --no-mtp                     Disable Multi-Token Prediction drafting\n\
-                       --calibrate-experts <OUT>    Run offline AREX expert calibration and write binary table"
+                       --calibrate-experts <OUT>    Run offline AREX expert calibration and write binary table\n\
+                       --tools-only                 Serve only /v1/tools* without loading a model (offline tool/skill checks)"
                 );
                 return;
             }
@@ -289,6 +295,17 @@ async fn main() {
         } else {
             swarm_cfg.gateway.default_model = m_id.clone();
         }
+    }
+
+    if tools_only {
+        eprintln!(
+            "AI-Rig tools-only mode on {} (no model load)",
+            swarm_cfg.gateway.listen
+        );
+        airig_router::serve_tools_only(swarm_cfg)
+            .await
+            .expect("airig-serve tools-only failed");
+        return;
     }
 
     let mut base_eng_cfg = eng_cfg.clone();

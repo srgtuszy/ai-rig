@@ -104,12 +104,13 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 | `--spec-min-p <P>` | model entry (`0.30` `dsv41`) | Speculative draft confidence floor |
 | `--no-mtp` | disabled | Disable MTP / `DSpark` loading (`spec_k = 0`) |
 | `--calibrate-experts <OUT>` | `None` | Run built-in calibration corpus, write `AREX` ranks to `<OUT>`, and exit |
+| `--tools-only` | disabled | Serve only `/v1/tools*` without loading a model (offline tool/skill checks) |
 
 **Environment Variables**:
 - `AIRIG_DATA_DIR`, `AIRIG_MODEL_SHARDS`, `AIRIG_MTP_PATH`, `AIRIG_MMPROJ_PATH`, `AIRIG_DISABLE_VISION`, `AIRIG_DSPARK_PATH`, `AIRIG_ENGRAM_PATH`, `AIRIG_EXPERT_RANK_PATH`, `AIRIG_DSV41_DIR`: Shard/sidecar/`mmproj` discovery overrides.
 - `AIRIG_VISION_LRU_MB`, `AIRIG_FILE_STORE_DIR`, `AIRIG_FILE_STORE_MB`, `AIRIG_MAX_BODY_MB`, `AIRIG_MAX_PDF_VISUAL_PAGES`, `AIRIG_ALLOW_LOCAL_FILE_URLS`, `AIRIG_CONVERSATIONS_DIR`, `AIRIG_MAX_CONVERSATIONS`, `AIRIG_WEB_DIR`: Host BF16 vision embedding LRU size (`64` MiB), local `/v1/files` dir (`~/.cache/ai-rig/files`) & cap (`2048` MiB), HTTP upload cap (`128` MiB), default PDF visual page cap (`16`), opt-in `file://` URL reads (`1`), local `/v1/conversations` dir (`~/.cache/ai-rig/conversations`) & cap (`500`), and optional dev override directory for the embedded Chat PWA assets.
 - `AIRIG_TLS_LISTEN`, `AIRIG_TLS_CERT`, `AIRIG_TLS_KEY`, `AIRIG_TLS_DIR`, `AIRIG_AUTH_PASSKEY`, `AIRIG_AUTH_RP_IDS`: Native rustls HTTPS listener, PEM/local-CA directory (`~/.local/share/ai-rig/tls`), and WebAuthn Passkey-only auth overrides.
-- `AIRIG_TOOLS_DIR`, `AIRIG_SEARCH_PROVIDER`, `AIRIG_SEARCH_URL`, `AIRIG_SEARCH_API_KEY`, `AIRIG_CHROMIUM_BIN`: Custom tool manifest directory (`~/.config/ai-rig/tools.d/*.json`), web search backend (`duckduckgo` | `searxng` | `brave` | `tavily`), and Chromium binary override for `web_browse`.
+- `AIRIG_TOOLS_DIR`, `AIRIG_SEARCH_PROVIDER`, `AIRIG_SEARCH_URL`, `AIRIG_SEARCH_API_KEY`, `AIRIG_CHROMIUM_BIN`, `AIRIG_XVFB_BIN`, `AIRIG_BROWSER_PROFILE_DIR`, `AIRIG_BROWSER_LOCALE`, `AIRIG_BROWSER_ACCEPT_LANG`, `AIRIG_BROWSER_WINDOW_SIZE`, `AIRIG_SKILLS_DIR`: Custom tool manifest directory (`~/.config/ai-rig/tools.d/*.json`), web search backend (`duckduckgo` | `searxng` | `brave` | `tavily`), Chromium/Xvfb binary overrides for `web_browse`, stealth browser locale (`pl-PL`), accept-language (`pl-PL,pl,en-US,en`), window size (`1440,900`), persistent profile dir (`~/snap/chromium/common/airig-browser-profile` when snap-confined), and colon-separated Agent Skills roots (`AIRIG_SKILLS_DIR`; defaults also include `~/.agents/skills`, `~/.config/opencode/skills`, `~/.claude/skills`, `~/.pi/agent/skills`, and repo-local `.agents/skills`, `.opencode/skills`, `.pi/skills`).
 - `AIRIG_CACHE_DIR`: Base cache dir (default `~/.cache/ai-rig`) storing `sessions/*.airs`, `dsv41_cold_v1_*.{bin,idx}`, and `dsv41_radix_kv_v1/*.{rkv,swa}`.
 - `AIRIG_RADIX_KV_DIR`: Override DeepSeek-V4.1 persistent NVMe Radix KV directory.
 - `AIRIG_DISK_CACHE_MB`: `.airs` LRU cap in MiB (default `16384`; `0` disables).
@@ -127,7 +128,12 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 ```
 - `status`, `models`, `fork <PARENT> <CHILD>`, `release <--all | SESSION_ID>`, `repack-glm5`, and `bench` (5-phase gated benchmark verifying placement, prefill, solo MTP decode, `SchemaDfa` JSON, `4×` CoW forks, 4-agent barrier swarm, SSE chunks, and zero-leak cleanup).
 - `auth <status | invite [--label NAME] | list | revoke PASSKEY_ID [--force]>`: Inspect Passkey/TLS status, mint a single-use 10-minute enrollment code for a new device, list registered passkeys, or revoke a passkey and its sessions.
-- `tools <list | test TOOL_NAME JSON_ARGS>`: List built-in (`web_search`, `web_fetch`, `web_browse`) + custom tools and execute a live tool test.
+- `tools <list | test TOOL_NAME JSON_ARGS>`: List built-in (`web_search`, `web_fetch`, `web_browse`, `skill`) + custom tools and execute a live tool test.
+
+**Agent Skills & Stealth Browser**:
+- Built-in `skill` tool loads `SKILL.md` or a relative bundled file (`references/`, `scripts/`, `assets/`) from discovered Agent Skills. The catalog is injected as `<available_skills>` into OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` system prompts.
+- `web_browse` runs non-headless Chromium under Xvfb (`1920x1080`) with CDP control, `--disable-blink-features=AutomationControlled`, native user-agent, locale flags, and a persistent profile. Verified on `https://allegro.pl/`: `title = "Allegro - atrakcyjne ceny - Strona Główna"`, `resolved_url = https://allegro.pl/?dd_referrer=`, `blocked_by_challenge = false`.
+- Bundled skill `.agents/skills/web-browser-bot-bypass/` includes `SKILL.md`, `scripts/probe_browser.mjs` (standalone Node CDP probe), `references/verification.md`, and `references/cdp-protocol.md`.
 - `upload <FILE>`: Uploads a binary file to `POST /v1/files` (auto-detecting MIME from extension) and prints the `file_<sha256>` JSON receipt.
 - `chat [--image IMG] [--file DOC] [--pages RANGE] [--pdf-mode hybrid|vision|text] [--max-tokens N] <PROMPT...>`: Sends text or multimodal queries (`< 1 MiB` images inline via `data:` URI; `>= 1 MiB` images & `--file` documents uploaded once via `POST /v1/files`).
 - `forge <eval | dsv41-tap | run | status>`:

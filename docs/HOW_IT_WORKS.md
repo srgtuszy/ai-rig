@@ -25,7 +25,7 @@ This guide walks through what happens inside AI-Rig (`v0.1.0`) from process star
      - On `AREX-IQ2_TIERED`, packs `2,268 / 15,360` hot experts into VRAM (`20,596 MiB`, `570 MiB` free) under 8-class `ClassLRU` (`CRF` half-life = 128), `3,297` warm experts in DDR5 (`34.67 GiB`), and `1,440` zero-copy GTT slots (`12.79 GiB`).
      - Above `256K` (`kv_pages > 16384`, or `> 64K` on uniform `>= 200 GiB` packs with `AIRIG_DISABLE_HAREX=1`), `comp_kv_fp8` overflows to `PinnedHostBuffer` UVA while `idx_k_fp8` and `raw_kv` remain in VRAM.
    - **`Qwen3.8-Flash-Next`**: Packs `11,628–11,915 / 24,576` hot experts across all `48/48` layers using `config/expert_rank_qwen4exp.bin`, with `8,192` FP8 KV pages (`131K` tok) and `5` recurrent slots.
-6. **Gateway Thread Launch (`airig-router`)**: `spawn_engine_worker` moves `EngineBackend` onto `"airig-engine-worker"`, calls `bind_hip_thread()` once, publishes the initial `TelemetrySnapshot`, and opens `127.0.0.1:8091`.
+6. **Gateway Thread Launch (`airig-router`)**: `spawn_engine_worker` moves `EngineBackend` onto `"airig-engine-worker"`, calls `bind_hip_thread()` once, publishes the initial `TelemetrySnapshot`, and opens `127.0.0.1:8091`. `airig-serve --tools-only` bypasses model loading and serves only `/v1/tools*` for offline tool/skill checks. OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` inject the discovered Agent Skills catalog as `<available_skills>` into the system prompt; the built-in `skill` tool loads `SKILL.md` or bundled relative files, and `web_browse` runs non-headless Chromium under Xvfb with CDP control for bot-protected pages.
 
 ---
 

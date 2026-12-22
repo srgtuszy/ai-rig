@@ -56,10 +56,12 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rustls-pemfile = "2.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml = "0.9"
 sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros", "process"] }
 tokio-rustls = "0.26"
+tungstenite = "0.24"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
