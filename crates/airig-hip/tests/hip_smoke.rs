@@ -7117,3 +7117,139 @@ fn test_lemon_squeeze_kernels_parity_and_bench() {
         }
     }
 }
+
+#[test]
+fn test_multibank_moe_gate_up_down_parity_and_bench() {
+    let ctx = HipContext::init(0).unwrap();
+    let k = HipKernels::load(ctx).unwrap();
+    let stream = HipStream::new_non_blocking().unwrap();
+
+    // 1. Parity across all 4 multibank QTs (Bank B + Bank A MXFP4 + Lent Bank) at nt=6 (m=1,2,3,5,6).
+    let n_embd = 512usize;
+    let n_ff = 256usize;
+    let n_exp = 32usize;
+    let nt = 6usize;
+    let top_k = 8usize;
+    let topk_len = nt * top_k;
+    let limit = 7.0f32;
+
+    let x_host: Vec<f32> = (0..nt * n_embd)
+        .map(|i| 0.35 * ((i as f32) * 0.037).sin() - 0.15 * ((i as f32) * 0.013).cos())
+        .collect();
+    let d_x = DeviceBuffer::from_slice(&x_host, &stream).unwrap();
+
+    // Assign experts:
+    //   0..10  -> Bank B slots 0..10
+    //   10..16 -> Bank A (MXFP4) slots 0..6
+    //   16..19 -> Lent Bank slots 0..3
+    //   19..32 -> host miss (-1)
+    let mut e2s_b = vec![-1i32; n_exp];
+    let mut e2s_hot = vec![-1i32; n_exp];
+    let mut e2s_lent = vec![-1i32; n_exp];
+    let mut combined = vec![-1i32; n_exp];
+    for s in 0..10 {
+        e2s_b[s] = s as i32;
+        combined[s] = s as i32;
+    }
+    for s in 0..6 {
+        e2s_hot[10 + s] = s as i32;
+        combined[10 + s] = (1 << 24) | (s as i32);
+    }
+    for s in 0..3 {
+        e2s_lent[16 + s] = s as i32;
+        combined[16 + s] = (2 << 24) | (s as i32);
+    }
+    let d_e2s_b = DeviceBuffer::from_slice(&e2s_b, &stream).unwrap();
+    let d_e2s_hot = DeviceBuffer::from_slice(&e2s_hot, &stream).unwrap();
+    let d_e2s_lent = DeviceBuffer::from_slice(&e2s_lent, &stream).unwrap();
+    let d_comb = DeviceBuffer::from_slice(&combined, &stream).unwrap();
+
+    // Build top_idx covering m=6 (exp 10 Bank A, exp 0 Bank B), m=5 (exp 11 Bank A, exp 1 Bank B),
+    // m=3 (exp 16 Lent), m=2 (exp 2 Bank B), m=1 (exp 12 Bank A, exp 17 Lent), plus misses (exp 20..25).
+    let rows: [[i32; 8]; 6] = [
+        [10, 0, 11, 1, 16, 2, 12, 20],
+        [10, 0, 11, 1, 16, 2, 17, 21],
+        [10, 0, 11, 1, 16, 3, 22, 23],
+        [10, 0, 11, 1, 4,  5, 24, 25],
+        [10, 0, 11, 1, 6,  7, 13, 26],
+        [10, 0, 8,  9, 14, 15, 18, 27],
+    ];
+    let top_idx: Vec<i32> = rows.iter().flat_map(|r| r.iter().copied()).collect();
+    let top_wts: Vec<f32> = (0..topk_len)
+        .map(|i| 0.08 + 0.03 * ((i % 7) as f32))
+        .collect();
+    let d_tidx = DeviceBuffer::from_slice(&top_idx, &stream).unwrap();
+    let d_twts = DeviceBuffer::from_slice(&top_wts, &stream).unwrap();
+
+    let mut d_as = DeviceBuffer::<i32>::alloc(n_exp).unwrap();
+    let mut d_bo = DeviceBuffer::<i32>::alloc(n_exp + 1).unwrap();
+    let mut d_ba = DeviceBuffer::<i32>::alloc(topk_len).unwrap();
+    let mut d_na = DeviceBuffer::<i32>::alloc(1).unwrap();
+    let mut d_miss = DeviceBuffer::<i32>::alloc(1).unwrap();
+    let mut d_hid_ref = DeviceBuffer::<f32>::alloc(topk_len * n_ff).unwrap();
+    let mut d_hid_mb = DeviceBuffer::<f32>::alloc(topk_len * n_ff).unwrap();
+    let mut d_out_ref = DeviceBuffer::<f32>::alloc(topk_len * n_embd).unwrap();
+    let mut d_out_mb = DeviceBuffer::<f32>::alloc(topk_len * n_embd).unwrap();
+    let mut d_red_ref = DeviceBuffer::<f32>::alloc(nt * n_embd).unwrap();
+    let mut d_red_mb = DeviceBuffer::<f32>::alloc(nt * n_embd).unwrap();
+
+    let make_bytes = |n: usize, seed: u64| -> Vec<u8> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let b = (s >> 33) as u8;
+                // Keep FP16/E8M0 exponents finite and moderate for synthetic quant blocks.
+                b & 0x3f
+            })
+            .collect()
+    };
+
+    let gs_hot = QuantType::MXFP4.row_bytes(n_embd) * n_ff;
+    let ds_hot = QuantType::MXFP4.row_bytes(n_ff) * n_embd;
+    let d_wg_hot = DeviceBuffer::from_slice(&make_bytes(6 * gs_hot, 101), &stream).unwrap();
+    let d_wu_hot = DeviceBuffer::from_slice(&make_bytes(6 * gs_hot, 102), &stream).unwrap();
+    let d_wd_hot = DeviceBuffer::from_slice(&make_bytes(6 * ds_hot, 103), &stream).unwrap();
+
+    for qt_b in [QuantType::MXFP4, QuantType::IQ2_XXS, QuantType::IQ2_S, QuantType::IQ3_S] {
+        let gs_b = qt_b.row_bytes(n_embd) * n_ff;
+        let ds_b = qt_b.row_bytes(n_ff) * n_embd;
+        let d_wg_b = DeviceBuffer::from_slice(&make_bytes(10 * gs_b, 201 + qt_b as u64), &stream).unwrap();
+        let d_wu_b = DeviceBuffer::from_slice(&make_bytes(10 * gs_b, 202 + qt_b as u64), &stream).unwrap();
+        let d_wd_b = DeviceBuffer::from_slice(&make_bytes(10 * ds_b, 203 + qt_b as u64), &stream).unwrap();
+        let d_wg_lent = DeviceBuffer::from_slice(&make_bytes(3 * gs_b, 301 + qt_b as u64), &stream).unwrap();
+        let d_wu_lent = DeviceBuffer::from_slice(&make_bytes(3 * gs_b, 302 + qt_b as u64), &stream).unwrap();
+        let d_wd_lent = DeviceBuffer::from_slice(&make_bytes(3 * ds_b, 303 + qt_b as u64), &stream).unwrap();
+
+        d_hid_ref.zero_async(&stream).unwrap();
+        d_out_ref.zero_async(&stream).unwrap();
+        // Legacy 3-bank path
+        for &(e2s_ptr, wg_p, gs, wu_p, us, wd_p, ds, qt, mb) in &[
+            (d_e2s_b.as_ptr(), d_wg_b.as_ptr(), gs_b, d_wu_b.as_ptr(), gs_b, d_wd_b.as_ptr(), ds_b, qt_b, 10u32),
+            (d_e2s_hot.as_ptr(), d_wg_hot.as_ptr(), gs_hot, d_wu_hot.as_ptr(), gs_hot, d_wd_hot.as_ptr(), ds_hot, QuantType::MXFP4, 6u32),
+            (d_e2s_lent.as_ptr(), d_wg_lent.as_ptr(), gs_b, d_wu_lent.as_ptr(), gs_b, d_wd_lent.as_ptr(), ds_b, qt_b, 3u32),
+        ] {
+            k.moe_build_buckets(&stream, d_tidx.as_ptr(), e2s_ptr, d_as.as_mut_ptr(), d_bo.as_mut_ptr(), d_ba.as_mut_ptr(), d_na.as_mut_ptr(), d_miss.as_mut_ptr(), topk_len as i32, n_exp as i32).unwrap();
+            k.moe_gate_up_bucketed_clamped(&stream, wg_p, gs, wu_p, us, d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_x.as_ptr(), d_hid_ref.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32, qt, qt, mb, i32::MAX, limit).unwrap();
+            k.moe_down_bucketed_write(&stream, wd_p, ds, d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_twts.as_ptr(), d_hid_ref.as_ptr(), d_out_ref.as_mut_ptr(), n_embd as i32, n_ff as i32, qt, mb).unwrap();
+        }
+        k.moe_reduce_topk(&stream, d_out_ref.as_ptr(), d_tidx.as_ptr(), d_comb.as_ptr(), d_red_ref.as_mut_ptr(), n_embd as i32, top_k as i32, nt as u32).unwrap();
+
+        // Unified multi-bank path
+        d_hid_mb.zero_async(&stream).unwrap();
+        d_out_mb.zero_async(&stream).unwrap();
+        k.moe_build_buckets(&stream, d_tidx.as_ptr(), d_comb.as_ptr(), d_as.as_mut_ptr(), d_bo.as_mut_ptr(), d_ba.as_mut_ptr(), d_na.as_mut_ptr(), d_miss.as_mut_ptr(), topk_len as i32, n_exp as i32).unwrap();
+        k.moe_gate_up_bucketed_multibank_clamped(&stream, d_wg_b.as_ptr(), gs_b, d_wu_b.as_ptr(), gs_b, qt_b, d_wg_hot.as_ptr(), gs_hot, d_wu_hot.as_ptr(), gs_hot, d_wg_lent.as_ptr(), d_wu_lent.as_ptr(), d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_x.as_ptr(), d_hid_mb.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32, 19, i32::MAX, limit).unwrap();
+        k.moe_down_bucketed_write_multibank(&stream, d_wd_b.as_ptr(), ds_b, qt_b, d_wd_hot.as_ptr(), ds_hot, d_wd_lent.as_ptr(), d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_twts.as_ptr(), d_hid_mb.as_ptr(), d_out_mb.as_mut_ptr(), n_embd as i32, n_ff as i32, 19).unwrap();
+        k.moe_reduce_topk(&stream, d_out_mb.as_ptr(), d_tidx.as_ptr(), d_comb.as_ptr(), d_red_mb.as_mut_ptr(), n_embd as i32, top_k as i32, nt as u32).unwrap();
+
+        let mut h_ref = vec![0.0f32; nt * n_embd];
+        let mut h_mb = vec![0.0f32; nt * n_embd];
+        d_red_ref.copy_to_host(&mut h_ref, &stream).unwrap();
+        d_red_mb.copy_to_host(&mut h_mb, &stream).unwrap();
+        stream.synchronize().unwrap();
+        let max_abs = h_ref.iter().zip(&h_mb).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("  Multibank MoE ({qt_b:?} + MXFP4 + Lent, nt=6): max_abs={max_abs:.2e}");
+        assert!(max_abs < 1e-6, "multibank parity failed for {qt_b:?}: max_abs={max_abs}");
+    }
+}

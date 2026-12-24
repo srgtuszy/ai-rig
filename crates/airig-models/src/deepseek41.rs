@@ -1811,10 +1811,28 @@ fn dsv41_crf_decay(dt: u32) -> f32 {
     }
 }
 
-/// Sentinel in `Dsv41GpuMoeWeights::combined_e2s` marking an expert resident in the dynamic
-/// KV-to-Bank-B lent VRAM pool (`gpu_moe_lent`, carved from unused `> watermark` `comp_kv_fp8` /
-/// `idx_k_fp8` tail VRAM and reclaimed instantaneously when any session grows past the watermark).
-const DSV41_LENT_SENTINEL: i32 = i32::MAX - 1;
+/// High-byte bank tags in `Dsv41GpuMoeWeights::combined_e2s` (`>= 0` for all VRAM-resident slots):
+/// - `bank == 0`: dynamic Bank B (`gpu_moe`, `0..n_slots`)
+/// - `bank == 1`: pinned Native `MXFP4` Bank A (`gpu_moe_hot`, `DSV41_HOT_BANK_TAG | slot`)
+/// - `bank == 2`: dynamic KV-to-Bank-B lent pool (`gpu_moe_lent`, `DSV41_LENT_BANK_TAG | slot`)
+const DSV41_BANK_SHIFT: u32 = 24;
+const DSV41_HOT_BANK_TAG: i32 = 1 << DSV41_BANK_SHIFT;
+const DSV41_LENT_BANK_TAG: i32 = 2 << DSV41_BANK_SHIFT;
+
+#[inline]
+const fn dsv41_comb_is_hot(comb: i32) -> bool {
+    comb >= 0 && (comb >> DSV41_BANK_SHIFT) == 1
+}
+
+#[inline]
+const fn dsv41_comb_is_lent(comb: i32) -> bool {
+    comb >= 0 && (comb >> DSV41_BANK_SHIFT) == 2
+}
+
+#[inline]
+const fn dsv41_comb_is_bank_b(comb: i32) -> bool {
+    comb >= 0 && (comb >> DSV41_BANK_SHIFT) == 0
+}
 
 /// Opt-in Deterministic Tiered Prefetch-Steered Routing (`PSR`, `arXiv:2610.34721`) configuration
 /// for `DeepSeekV41Engine` decode (`is_decode == true`, `0`-ULP exact routing during prefill & default).
@@ -8060,7 +8078,7 @@ impl DeepSeekV41Engine {
             if let Some(ref hb) = layers[il].gpu_moe_hot {
                 for (ex, &hs) in hb.exp_to_slot_host.iter().enumerate() {
                     if hs >= 0 {
-                        combined_e2s_host[ex] = i32::MAX;
+                        combined_e2s_host[ex] = DSV41_HOT_BANK_TAG | hs;
                     }
                 }
             }
@@ -8321,7 +8339,7 @@ impl DeepSeekV41Engine {
                         }
                         lent_e2s_host[ex] = slot_i as i32;
                         if let Some(ref mut gm) = layers[il].gpu_moe {
-                            gm.combined_e2s_host[ex] = DSV41_LENT_SENTINEL;
+                            gm.combined_e2s_host[ex] = DSV41_LENT_BANK_TAG | (slot_i as i32);
                         }
                         slot_i += 1;
                     }
@@ -8879,7 +8897,7 @@ impl DeepSeekV41Engine {
                 if let Some(ref mut gm) = layer.gpu_moe {
                     gm.wait_promo_on(&self.stream)?;
                     for slot in &mut gm.combined_e2s_host {
-                        if *slot == DSV41_LENT_SENTINEL {
+                        if dsv41_comb_is_lent(*slot) {
                             *slot = -1;
                         }
                     }
@@ -8963,7 +8981,7 @@ impl DeepSeekV41Engine {
                     break;
                 }
                 lb.exp_to_slot_host[ex] = slot_i as i32;
-                gm.combined_e2s_host[ex] = DSV41_LENT_SENTINEL;
+                gm.combined_e2s_host[ex] = DSV41_LENT_BANK_TAG | (slot_i as i32);
                 slot_i += 1;
             }
             if ok && slot_i > 0 {
@@ -10340,6 +10358,47 @@ impl DeepSeekV41Engine {
             if small_cpu_path {
                 cold_moe.drain_lookahead()?;
                 let use_psr = psr_cfg.enabled && is_decode && !all_gpu && calib.is_none();
+                let lent_slots = layer
+                    .gpu_moe_lent
+                    .as_ref()
+                    .filter(|l| l.active)
+                    .map_or(0, |l| l.n_slots);
+                let hot_qt_ok = layer.gpu_moe_hot.as_ref().is_none_or(|hb| {
+                    hb.n_slots == 0
+                        || (hb.gate.qt == QuantType::MXFP4
+                            && hb.up.qt == QuantType::MXFP4
+                            && hb.down.qt == QuantType::MXFP4)
+                });
+                let lent_qt_ok = layer.gpu_moe_lent.as_ref().is_none_or(|lb| {
+                    !lb.active
+                        || lb.n_slots == 0
+                        || (lb.qt_gate == gm.gate.qt
+                            && lb.qt_up == gm.up.qt
+                            && lb.qt_down == gm.down.qt
+                            && lb.gate_exp_stride == gm.gate_exp_stride
+                            && lb.up_exp_stride == gm.up_exp_stride
+                            && lb.down_exp_stride == gm.down_exp_stride)
+                });
+                let use_multibank = (hot_slots > 0 || lent_slots > 0)
+                    && hot_qt_ok
+                    && lent_qt_ok
+                    && HipKernels::supports_moe_multibank_gu(
+                        gm.gate.qt,
+                        gm.up.qt,
+                        QuantType::MXFP4,
+                        QuantType::MXFP4,
+                        n_embd,
+                    )
+                    && HipKernels::supports_moe_multibank_down(
+                        gm.down.qt,
+                        QuantType::MXFP4,
+                        n_ff,
+                    );
+                let bkt_e2s_ptr = if use_multibank {
+                    gm.combined_e2s.as_ptr()
+                } else {
+                    gm.exp_to_slot.as_ptr()
+                };
                 let mut expected_moe_seq: Option<u32> = None;
                 if can_fuse_regime_b {
                     let out_u32 = if all_gpu {
@@ -10381,7 +10440,7 @@ impl DeepSeekV41Engine {
                             stream,
                             scratch.router_logits.as_ptr(),
                             layer.exp_probs_b.as_f32_ptr(),
-                            gm.exp_to_slot.as_ptr(),
+                            bkt_e2s_ptr,
                             gm.combined_e2s.as_ptr(),
                             gm.host_res_bits_dev.as_ptr(),
                             p_idx_ptr,
@@ -10416,7 +10475,7 @@ impl DeepSeekV41Engine {
                             stream,
                             scratch.router_logits.as_ptr(),
                             layer.exp_probs_b.as_f32_ptr(),
-                            gm.exp_to_slot.as_ptr(),
+                            bkt_e2s_ptr,
                             scratch.top_idx.as_mut_ptr(),
                             scratch.top_wts.as_mut_ptr(),
                             scratch.act_slots.as_mut_ptr(),
@@ -10441,7 +10500,7 @@ impl DeepSeekV41Engine {
                     k.moe_build_buckets(
                         stream,
                         scratch.top_idx.as_ptr(),
-                        gm.exp_to_slot.as_ptr(),
+                        bkt_e2s_ptr,
                         scratch.act_slots.as_mut_ptr(),
                         scratch.bkt_offs.as_mut_ptr(),
                         scratch.bkt_assigns.as_mut_ptr(),
@@ -10463,13 +10522,51 @@ impl DeepSeekV41Engine {
                     }
                 }
 
-                if !gm.slot_to_exp.is_empty() {
-                    k.moe_gate_up_bucketed_clamped(
+                if use_multibank {
+                    let mb_max_buckets = (gm.slot_to_exp.len() + hot_slots + lent_slots)
+                        .min(topk_len)
+                        .max(1) as u32;
+                    let (wg_hot, gs_hot, wu_hot, us_hot, wd_hot, ds_hot) =
+                        if let Some(ref hb) = layer.gpu_moe_hot
+                            && hb.n_slots > 0
+                        {
+                            (
+                                hb.gate.as_u8_ptr(),
+                                hb.gate_exp_stride,
+                                hb.up.as_u8_ptr(),
+                                hb.up_exp_stride,
+                                hb.down.as_u8_ptr(),
+                                hb.down_exp_stride,
+                            )
+                        } else {
+                            (std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), 0)
+                        };
+                    let (wg_lent, wu_lent, wd_lent) =
+                        if let Some(ref lb) = layer.gpu_moe_lent
+                            && lb.active
+                            && lb.n_slots > 0
+                        {
+                            (
+                                lb.gate_ptr as *const u8,
+                                lb.up_ptr as *const u8,
+                                lb.down_ptr as *const u8,
+                            )
+                        } else {
+                            (std::ptr::null(), std::ptr::null(), std::ptr::null())
+                        };
+                    k.moe_gate_up_bucketed_multibank_clamped(
                         stream,
                         gm.gate.as_u8_ptr(),
                         gm.gate_exp_stride,
                         gm.up.as_u8_ptr(),
                         gm.up_exp_stride,
+                        gm.gate.qt,
+                        wg_hot,
+                        gs_hot,
+                        wu_hot,
+                        us_hot,
+                        wg_lent,
+                        wu_lent,
                         scratch.act_slots.as_ptr(),
                         scratch.bkt_offs.as_ptr(),
                         scratch.bkt_assigns.as_ptr(),
@@ -10479,71 +10576,18 @@ impl DeepSeekV41Engine {
                         n_embd,
                         n_ff,
                         top_k,
-                        gm.gate.qt,
-                        gm.up.qt,
-                        max_buckets,
+                        mb_max_buckets,
                         i32::MAX,
                         clamp_exp,
                     )?;
-                    k.moe_down_bucketed_write(
+                    k.moe_down_bucketed_write_multibank(
                         stream,
                         gm.down.as_u8_ptr(),
                         gm.down_exp_stride,
-                        scratch.act_slots.as_ptr(),
-                        scratch.bkt_offs.as_ptr(),
-                        scratch.bkt_assigns.as_ptr(),
-                        scratch.d_n_act.as_ptr(),
-                        scratch.top_wts.as_ptr(),
-                        scratch.work0.as_ptr(),
-                        scratch.moe_out_tmp.as_mut_ptr(),
-                        n_embd,
-                        n_ff,
                         gm.down.qt,
-                        max_buckets,
-                    )?;
-                }
-
-                if let Some(ref hb) = layer.gpu_moe_hot
-                    && hb.n_slots > 0
-                {
-                    let hot_max_bkt = hb.n_slots.min(topk_len).max(1) as u32;
-                    k.moe_build_buckets(
-                        stream,
-                        scratch.top_idx.as_ptr(),
-                        hb.exp_to_slot.as_ptr(),
-                        scratch.act_slots.as_mut_ptr(),
-                        scratch.bkt_offs.as_mut_ptr(),
-                        scratch.bkt_assigns.as_mut_ptr(),
-                        scratch.d_n_act.as_mut_ptr(),
-                        scratch.d_miss.as_mut_ptr(),
-                        topk_len as i32,
-                        n_exp,
-                    )?;
-                    k.moe_gate_up_bucketed_clamped(
-                        stream,
-                        hb.gate.as_u8_ptr(),
-                        hb.gate_exp_stride,
-                        hb.up.as_u8_ptr(),
-                        hb.up_exp_stride,
-                        scratch.act_slots.as_ptr(),
-                        scratch.bkt_offs.as_ptr(),
-                        scratch.bkt_assigns.as_ptr(),
-                        scratch.d_n_act.as_ptr(),
-                        scratch.cur_norm.as_ptr(),
-                        scratch.work0.as_mut_ptr(),
-                        n_embd,
-                        n_ff,
-                        top_k,
-                        hb.gate.qt,
-                        hb.up.qt,
-                        hot_max_bkt,
-                        i32::MAX,
-                        clamp_exp,
-                    )?;
-                    k.moe_down_bucketed_write(
-                        stream,
-                        hb.down.as_u8_ptr(),
-                        hb.down_exp_stride,
+                        wd_hot,
+                        ds_hot,
+                        wd_lent,
                         scratch.act_slots.as_ptr(),
                         scratch.bkt_offs.as_ptr(),
                         scratch.bkt_assigns.as_ptr(),
@@ -10553,65 +10597,159 @@ impl DeepSeekV41Engine {
                         scratch.moe_out_tmp.as_mut_ptr(),
                         n_embd,
                         n_ff,
-                        hb.down.qt,
-                        hot_max_bkt,
+                        mb_max_buckets,
                     )?;
-                }
+                } else {
+                    if !gm.slot_to_exp.is_empty() {
+                        k.moe_gate_up_bucketed_clamped(
+                            stream,
+                            gm.gate.as_u8_ptr(),
+                            gm.gate_exp_stride,
+                            gm.up.as_u8_ptr(),
+                            gm.up_exp_stride,
+                            scratch.act_slots.as_ptr(),
+                            scratch.bkt_offs.as_ptr(),
+                            scratch.bkt_assigns.as_ptr(),
+                            scratch.d_n_act.as_ptr(),
+                            scratch.cur_norm.as_ptr(),
+                            scratch.work0.as_mut_ptr(),
+                            n_embd,
+                            n_ff,
+                            top_k,
+                            gm.gate.qt,
+                            gm.up.qt,
+                            max_buckets,
+                            i32::MAX,
+                            clamp_exp,
+                        )?;
+                        k.moe_down_bucketed_write(
+                            stream,
+                            gm.down.as_u8_ptr(),
+                            gm.down_exp_stride,
+                            scratch.act_slots.as_ptr(),
+                            scratch.bkt_offs.as_ptr(),
+                            scratch.bkt_assigns.as_ptr(),
+                            scratch.d_n_act.as_ptr(),
+                            scratch.top_wts.as_ptr(),
+                            scratch.work0.as_ptr(),
+                            scratch.moe_out_tmp.as_mut_ptr(),
+                            n_embd,
+                            n_ff,
+                            gm.down.qt,
+                            max_buckets,
+                        )?;
+                    }
 
-                if let Some(ref lb) = layer.gpu_moe_lent
-                    && lb.active
-                    && lb.n_slots > 0
-                {
-                    let lent_max_bkt = lb.n_slots.min(topk_len).max(1) as u32;
-                    k.moe_build_buckets(
-                        stream,
-                        scratch.top_idx.as_ptr(),
-                        lb.exp_to_slot.as_ptr(),
-                        scratch.act_slots.as_mut_ptr(),
-                        scratch.bkt_offs.as_mut_ptr(),
-                        scratch.bkt_assigns.as_mut_ptr(),
-                        scratch.d_n_act.as_mut_ptr(),
-                        scratch.d_miss.as_mut_ptr(),
-                        topk_len as i32,
-                        n_exp,
-                    )?;
-                    k.moe_gate_up_bucketed_clamped(
-                        stream,
-                        lb.gate_ptr as *const u8,
-                        lb.gate_exp_stride,
-                        lb.up_ptr as *const u8,
-                        lb.up_exp_stride,
-                        scratch.act_slots.as_ptr(),
-                        scratch.bkt_offs.as_ptr(),
-                        scratch.bkt_assigns.as_ptr(),
-                        scratch.d_n_act.as_ptr(),
-                        scratch.cur_norm.as_ptr(),
-                        scratch.work0.as_mut_ptr(),
-                        n_embd,
-                        n_ff,
-                        top_k,
-                        lb.qt_gate,
-                        lb.qt_up,
-                        lent_max_bkt,
-                        i32::MAX,
-                        clamp_exp,
-                    )?;
-                    k.moe_down_bucketed_write(
-                        stream,
-                        lb.down_ptr as *const u8,
-                        lb.down_exp_stride,
-                        scratch.act_slots.as_ptr(),
-                        scratch.bkt_offs.as_ptr(),
-                        scratch.bkt_assigns.as_ptr(),
-                        scratch.d_n_act.as_ptr(),
-                        scratch.top_wts.as_ptr(),
-                        scratch.work0.as_ptr(),
-                        scratch.moe_out_tmp.as_mut_ptr(),
-                        n_embd,
-                        n_ff,
-                        lb.qt_down,
-                        lent_max_bkt,
-                    )?;
+                    if let Some(ref hb) = layer.gpu_moe_hot
+                        && hb.n_slots > 0
+                    {
+                        let hot_max_bkt = hb.n_slots.min(topk_len).max(1) as u32;
+                        k.moe_build_buckets(
+                            stream,
+                            scratch.top_idx.as_ptr(),
+                            hb.exp_to_slot.as_ptr(),
+                            scratch.act_slots.as_mut_ptr(),
+                            scratch.bkt_offs.as_mut_ptr(),
+                            scratch.bkt_assigns.as_mut_ptr(),
+                            scratch.d_n_act.as_mut_ptr(),
+                            scratch.d_miss.as_mut_ptr(),
+                            topk_len as i32,
+                            n_exp,
+                        )?;
+                        k.moe_gate_up_bucketed_clamped(
+                            stream,
+                            hb.gate.as_u8_ptr(),
+                            hb.gate_exp_stride,
+                            hb.up.as_u8_ptr(),
+                            hb.up_exp_stride,
+                            scratch.act_slots.as_ptr(),
+                            scratch.bkt_offs.as_ptr(),
+                            scratch.bkt_assigns.as_ptr(),
+                            scratch.d_n_act.as_ptr(),
+                            scratch.cur_norm.as_ptr(),
+                            scratch.work0.as_mut_ptr(),
+                            n_embd,
+                            n_ff,
+                            top_k,
+                            hb.gate.qt,
+                            hb.up.qt,
+                            hot_max_bkt,
+                            i32::MAX,
+                            clamp_exp,
+                        )?;
+                        k.moe_down_bucketed_write(
+                            stream,
+                            hb.down.as_u8_ptr(),
+                            hb.down_exp_stride,
+                            scratch.act_slots.as_ptr(),
+                            scratch.bkt_offs.as_ptr(),
+                            scratch.bkt_assigns.as_ptr(),
+                            scratch.d_n_act.as_ptr(),
+                            scratch.top_wts.as_ptr(),
+                            scratch.work0.as_ptr(),
+                            scratch.moe_out_tmp.as_mut_ptr(),
+                            n_embd,
+                            n_ff,
+                            hb.down.qt,
+                            hot_max_bkt,
+                        )?;
+                    }
+
+                    if let Some(ref lb) = layer.gpu_moe_lent
+                        && lb.active
+                        && lb.n_slots > 0
+                    {
+                        let lent_max_bkt = lb.n_slots.min(topk_len).max(1) as u32;
+                        k.moe_build_buckets(
+                            stream,
+                            scratch.top_idx.as_ptr(),
+                            lb.exp_to_slot.as_ptr(),
+                            scratch.act_slots.as_mut_ptr(),
+                            scratch.bkt_offs.as_mut_ptr(),
+                            scratch.bkt_assigns.as_mut_ptr(),
+                            scratch.d_n_act.as_mut_ptr(),
+                            scratch.d_miss.as_mut_ptr(),
+                            topk_len as i32,
+                            n_exp,
+                        )?;
+                        k.moe_gate_up_bucketed_clamped(
+                            stream,
+                            lb.gate_ptr as *const u8,
+                            lb.gate_exp_stride,
+                            lb.up_ptr as *const u8,
+                            lb.up_exp_stride,
+                            scratch.act_slots.as_ptr(),
+                            scratch.bkt_offs.as_ptr(),
+                            scratch.bkt_assigns.as_ptr(),
+                            scratch.d_n_act.as_ptr(),
+                            scratch.cur_norm.as_ptr(),
+                            scratch.work0.as_mut_ptr(),
+                            n_embd,
+                            n_ff,
+                            top_k,
+                            lb.qt_gate,
+                            lb.qt_up,
+                            lent_max_bkt,
+                            i32::MAX,
+                            clamp_exp,
+                        )?;
+                        k.moe_down_bucketed_write(
+                            stream,
+                            lb.down_ptr as *const u8,
+                            lb.down_exp_stride,
+                            scratch.act_slots.as_ptr(),
+                            scratch.bkt_offs.as_ptr(),
+                            scratch.bkt_assigns.as_ptr(),
+                            scratch.d_n_act.as_ptr(),
+                            scratch.top_wts.as_ptr(),
+                            scratch.work0.as_ptr(),
+                            scratch.moe_out_tmp.as_mut_ptr(),
+                            n_embd,
+                            n_ff,
+                            lb.qt_down,
+                            lent_max_bkt,
+                        )?;
+                    }
                 }
 
                 k.moe_reduce_topk(
@@ -10813,7 +10951,7 @@ impl DeepSeekV41Engine {
                                     let comb_slot = gm.combined_e2s_host[ex];
                                     if comb_slot < 0 {
                                         true_miss_count += 1;
-                                    } else if comb_slot == i32::MAX {
+                                    } else if dsv41_comb_is_hot(comb_slot) {
                                         bank_a_hits += 1;
                                     } else {
                                         bank_b_hits += 1;
@@ -10857,7 +10995,7 @@ impl DeepSeekV41Engine {
                         }
                         for &ex in &unique_active[..n_unique_active] {
                             let comb = gm.combined_e2s_host[ex];
-                            if comb != i32::MAX && comb != DSV41_LENT_SENTINEL {
+                            if !dsv41_comb_is_hot(comb) && !dsv41_comb_is_lent(comb) {
                                 gm.touch_crf(ex, tok_hits[ex].max(probe_tok_hits[ex]));
                                 crf_touched[ex >> 6] |= 1u64 << (ex & 63);
                             }
@@ -10871,7 +11009,7 @@ impl DeepSeekV41Engine {
                             for (ex, &ph) in probe_tok_hits[..n_exp_u].iter().enumerate() {
                                 if ph > 0 && ((crf_touched[ex >> 6] >> (ex & 63)) & 1) == 0 {
                                     let comb = gm.combined_e2s_host[ex];
-                                    if comb != i32::MAX && comb != DSV41_LENT_SENTINEL {
+                                    if !dsv41_comb_is_hot(comb) && !dsv41_comb_is_lent(comb) {
                                         gm.touch_crf(ex, ph);
                                     }
                                 }
@@ -10887,7 +11025,7 @@ impl DeepSeekV41Engine {
                             let mut uniq_bank_b = 0u64;
                             for &ex in &unique_active[..n_unique_active] {
                                 let comb = gm.combined_e2s_host[ex];
-                                if comb == i32::MAX {
+                                if dsv41_comb_is_hot(comb) {
                                     uniq_bank_a += 1;
                                 } else if comb >= 0 {
                                     uniq_bank_b += 1;
@@ -11002,13 +11140,13 @@ impl DeepSeekV41Engine {
                                     missed.push(ex);
                                 }
                                 miss_freq[ex] = miss_freq[ex].saturating_add(1);
-                            } else if comb == i32::MAX {
+                            } else if dsv41_comb_is_hot(comb) {
                                 hot_freq[ex] = hot_freq[ex].saturating_add(1);
                                 if hot_freq[ex] == 1 {
                                     hot_n_active += 1;
                                 }
                                 hot_max_m = hot_max_m.max(hot_freq[ex] as usize);
-                            } else if comb == DSV41_LENT_SENTINEL {
+                            } else if dsv41_comb_is_lent(comb) {
                                 lent_freq[ex] = lent_freq[ex].saturating_add(1);
                                 if lent_freq[ex] == 1 {
                                     lent_n_active += 1;
@@ -11172,13 +11310,13 @@ impl DeepSeekV41Engine {
                                     m.push(ex);
                                 }
                                 miss_freq[ex] = miss_freq[ex].saturating_add(1);
-                            } else if comb == i32::MAX {
+                            } else if dsv41_comb_is_hot(comb) {
                                 hot_freq[ex] = hot_freq[ex].saturating_add(1);
                                 if hot_freq[ex] == 1 {
                                     hot_n_active += 1;
                                 }
                                 hot_max_m = hot_max_m.max(hot_freq[ex] as usize);
-                            } else if comb == DSV41_LENT_SENTINEL {
+                            } else if dsv41_comb_is_lent(comb) {
                                 lent_freq[ex] = lent_freq[ex].saturating_add(1);
                                 if lent_freq[ex] == 1 {
                                     lent_n_active += 1;
@@ -13534,13 +13672,13 @@ impl DeepSeekV41Engine {
                                     layer_missed.push(ex);
                                 }
                                 layer_miss_freq[ex] = layer_miss_freq[ex].saturating_add(1);
-                            } else if comb == i32::MAX {
+                            } else if dsv41_comb_is_hot(comb) {
                                 hot_freq[ex] = hot_freq[ex].saturating_add(1);
                                 if hot_freq[ex] == 1 {
                                     hot_n_active += 1;
                                 }
                                 hot_max_m = hot_max_m.max(hot_freq[ex] as usize);
-                            } else if comb == DSV41_LENT_SENTINEL {
+                            } else if dsv41_comb_is_lent(comb) {
                                 lent_freq[ex] = lent_freq[ex].saturating_add(1);
                                 if lent_freq[ex] == 1 {
                                     lent_n_active += 1;
@@ -17660,7 +17798,7 @@ fn enqueue_regime_b_pci_and_compute_pipelined(
             let old_ex = gm.slot_to_exp[victim] as usize;
             if old_ex < gm.exp_to_slot_host.len() {
                 gm.exp_to_slot_host[old_ex] = -1;
-                if gm.combined_e2s_host[old_ex] != i32::MAX {
+                if dsv41_comb_is_bank_b(gm.combined_e2s_host[old_ex]) {
                     gm.combined_e2s_host[old_ex] = -1;
                 }
             }
@@ -18105,7 +18243,7 @@ fn enqueue_regime_b_split_join_compute_and_promo(
             let old_ex = gm.slot_to_exp[victim] as usize;
             if old_ex < gm.exp_to_slot_host.len() {
                 gm.exp_to_slot_host[old_ex] = -1;
-                if gm.combined_e2s_host[old_ex] != i32::MAX {
+                if dsv41_comb_is_bank_b(gm.combined_e2s_host[old_ex]) {
                     gm.combined_e2s_host[old_ex] = -1;
                 }
             }
@@ -19963,7 +20101,7 @@ fn page_missed_experts_pool(
             let victim = victims[ci * cap + i];
             let old_ex = gpu_moe.slot_to_exp[victim] as usize;
             gpu_moe.exp_to_slot_host[old_ex] = -1;
-            if gpu_moe.combined_e2s_host[old_ex] != i32::MAX {
+            if dsv41_comb_is_bank_b(gpu_moe.combined_e2s_host[old_ex]) {
                 gpu_moe.combined_e2s_host[old_ex] = -1;
             }
             gpu_moe.exp_to_slot_host[ex] = victim as i32;

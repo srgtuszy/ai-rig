@@ -6301,17 +6301,15 @@ extern "C" __global__ void moe_gate_up_bucketed_f32(
     }
 }
 
-// Specialized MoE gate_up with 2-rows/warp (`8` rows/block) + optional cooperative __shared__ LUT preload (`n_embd % 8 == 0`, `qt_g == qt_u == QT`).
-template <int QT, bool USE_LDS_LUT = true>
-__device__ __forceinline__ void moe_gate_up_bucketed_q_impl(
-    const uint8_t* __restrict__ w_gate_gpu,
-    size_t gate_exp_stride,
-    const uint8_t* __restrict__ w_up_gpu,
-    size_t up_exp_stride,
-    const int32_t* __restrict__ active_slots,
-    const int32_t* __restrict__ bucket_offsets,
+// Specialized MoE gate_up inner core (2 rows/warp = 8 rows/block, single-pass up to `MC_CHUNK` tokens).
+template <int QT, bool USE_LDS_LUT = true, int MC_CHUNK = 6>
+__device__ __forceinline__ void moe_gate_up_bucketed_core(
+    const uint8_t* __restrict__ g_exp,
+    const uint8_t* __restrict__ u_exp,
     const int32_t* __restrict__ bucket_assigns,
-    const int32_t* __restrict__ d_n_active,
+    int start,
+    int end,
+    int m,
     const float* __restrict__ x,
     float* __restrict__ hidden_buf,
     int n_embd,
@@ -6319,16 +6317,8 @@ __device__ __forceinline__ void moe_gate_up_bucketed_q_impl(
     int top_k,
     size_t rb_g,
     size_t rb_u,
-    int max_m,
     float swiglu_limit
 ) {
-    int b = (int)blockIdx.y;
-    if (b >= *d_n_active) return;
-    int start = bucket_offsets[b];
-    int end = bucket_offsets[b + 1];
-    int m = end - start;
-    if (m <= 0 || m > max_m) return;
-
     int tid = (int)threadIdx.x;
     const void* sh_lut = nullptr;
     if constexpr (USE_LDS_LUT && (QT == QT_IQ3_S || QT == QT_IQ3_XXS || QT == QT_IQ2_S || QT == QT_IQ2_XXS)) {
@@ -6341,10 +6331,6 @@ __device__ __forceinline__ void moe_gate_up_bucketed_q_impl(
     int lane = tid & 31;
     int r0 = (int)blockIdx.x * 8 + warp * 2;
     if (r0 >= n_ff) return;
-
-    int slot = active_slots[b];
-    const uint8_t* g_exp = w_gate_gpu + (size_t)slot * gate_exp_stride;
-    const uint8_t* u_exp = w_up_gpu   + (size_t)slot * up_exp_stride;
 
     int in_b = lane * 8;
     if (m == 1) {
@@ -6445,22 +6431,22 @@ __device__ __forceinline__ void moe_gate_up_bucketed_q_impl(
         return;
     }
 
-    for (int cs = start; cs < end; cs += 4) {
-        int mc = min(4, end - cs);
-        int toks[4];
-        int flats[4];
-        float ag[2][4];
-        float au[2][4];
+    for (int cs = start; cs < end; cs += MC_CHUNK) {
+        int mc = min(MC_CHUNK, end - cs);
+        int toks[MC_CHUNK];
+        int flats[MC_CHUNK];
+        float ag[2][MC_CHUNK];
+        float au[2][MC_CHUNK];
         #pragma unroll
         for (int dr = 0; dr < 2; ++dr) {
             #pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
+            for (int mi = 0; mi < MC_CHUNK; ++mi) {
                 ag[dr][mi] = 0.0f;
                 au[dr][mi] = 0.0f;
             }
         }
         #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
+        for (int mi = 0; mi < MC_CHUNK; ++mi) {
             if (mi < mc) {
                 int flat = bucket_assigns[cs + mi];
                 flats[mi] = flat;
@@ -6478,7 +6464,7 @@ __device__ __forceinline__ void moe_gate_up_bucketed_q_impl(
                         unpack_quant_8_ct<QT>(g_exp + (size_t)r * rb_g, col8, g8, sh_lut);
                         unpack_quant_8_ct<QT>(u_exp + (size_t)r * rb_u, col8, u8, sh_lut);
                         #pragma unroll
-                        for (int mi = 0; mi < 4; ++mi) {
+                        for (int mi = 0; mi < MC_CHUNK; ++mi) {
                             if (mi < mc) {
                                 const float* xt = x + (size_t)toks[mi] * (size_t)n_embd + (size_t)col8;
                                 float4 x0 = *(const float4*)xt;
@@ -6502,7 +6488,7 @@ __device__ __forceinline__ void moe_gate_up_bucketed_q_impl(
             int r = r0 + dr;
             if (r < n_ff) {
                 #pragma unroll
-                for (int mi = 0; mi < 4; ++mi) {
+                for (int mi = 0; mi < MC_CHUNK; ++mi) {
                     if (mi < mc) {
                         float gs = warp_reduce_sum(ag[dr][mi]);
                         float us = warp_reduce_sum(au[dr][mi]);
@@ -6516,6 +6502,42 @@ __device__ __forceinline__ void moe_gate_up_bucketed_q_impl(
     }
 }
 
+// Specialized MoE gate_up with 2-rows/warp (`8` rows/block) + optional cooperative __shared__ LUT preload (`n_embd % 8 == 0`, `qt_g == qt_u == QT`).
+template <int QT, bool USE_LDS_LUT = true, int MC_CHUNK = 6>
+__device__ __forceinline__ void moe_gate_up_bucketed_q_impl(
+    const uint8_t* __restrict__ w_gate_gpu,
+    size_t gate_exp_stride,
+    const uint8_t* __restrict__ w_up_gpu,
+    size_t up_exp_stride,
+    const int32_t* __restrict__ active_slots,
+    const int32_t* __restrict__ bucket_offsets,
+    const int32_t* __restrict__ bucket_assigns,
+    const int32_t* __restrict__ d_n_active,
+    const float* __restrict__ x,
+    float* __restrict__ hidden_buf,
+    int n_embd,
+    int n_ff,
+    int top_k,
+    size_t rb_g,
+    size_t rb_u,
+    int max_m,
+    float swiglu_limit
+) {
+    int b = (int)blockIdx.y;
+    if (b >= *d_n_active) return;
+    int start = bucket_offsets[b];
+    int end = bucket_offsets[b + 1];
+    int m = end - start;
+    if (m <= 0 || m > max_m) return;
+
+    int slot = active_slots[b];
+    const uint8_t* g_exp = w_gate_gpu + (size_t)slot * gate_exp_stride;
+    const uint8_t* u_exp = w_up_gpu   + (size_t)slot * up_exp_stride;
+    moe_gate_up_bucketed_core<QT, USE_LDS_LUT, MC_CHUNK>(
+        g_exp, u_exp, bucket_assigns, start, end, m, x, hidden_buf,
+        n_embd, n_ff, top_k, rb_g, rb_u, swiglu_limit);
+}
+
 #define DEFINE_MOE_GU_BKT(SUFFIX, QT_ENUM) \
 extern "C" __global__ void __launch_bounds__(128, 6) moe_gate_up_bkt_##SUFFIX( \
     const uint8_t* __restrict__ wg, size_t gs, const uint8_t* __restrict__ wu, size_t us, \
@@ -6523,7 +6545,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) moe_gate_up_bkt_##SUFFIX( \
     const int32_t* __restrict__ dna, const float* __restrict__ x, float* __restrict__ hb, \
     int n_embd, int n_ff, int top_k, size_t rbg, size_t rbu, int max_m, float swiglu_limit \
 ) { \
-    moe_gate_up_bucketed_q_impl<QT_ENUM, (QT_ENUM != QT_IQ2_XXS && QT_ENUM != QT_IQ2_S)>(wg, gs, wu, us, as, bo, ba, dna, x, hb, n_embd, n_ff, top_k, rbg, rbu, max_m, swiglu_limit); \
+    moe_gate_up_bucketed_q_impl<QT_ENUM, (QT_ENUM != QT_IQ2_XXS && QT_ENUM != QT_IQ2_S), ((QT_ENUM == QT_MXFP4 || QT_ENUM == QT_IQ2_XXS || QT_ENUM == QT_IQ2_S) ? 6 : 4)>(wg, gs, wu, us, as, bo, ba, dna, x, hb, n_embd, n_ff, top_k, rbg, rbu, max_m, swiglu_limit); \
 }
 
 DEFINE_MOE_GU_BKT(iq3s, QT_IQ3_S)
@@ -6538,6 +6560,96 @@ DEFINE_MOE_GU_BKT(q4k, QT_Q4_K)
 DEFINE_MOE_GU_BKT(q5k, QT_Q5_K)
 DEFINE_MOE_GU_BKT(q6k, QT_Q6_K)
 #undef DEFINE_MOE_GU_BKT
+
+// Unified single-launch multi-bank resident MoE gate_up (`bank = slot_enc >> 24`: 0=Bank B, 1=Bank A MXFP4, 2=Lent Bank B).
+template <int QT_B, bool USE_LDS_LUT = true, int MC_CHUNK = 6>
+__device__ __forceinline__ void moe_gate_up_bucketed_mb_q_impl(
+    const uint8_t* __restrict__ wg_b, size_t gs_b,
+    const uint8_t* __restrict__ wu_b, size_t us_b,
+    size_t rbg_b, size_t rbu_b,
+    const uint8_t* __restrict__ wg_hot, size_t gs_hot,
+    const uint8_t* __restrict__ wu_hot, size_t us_hot,
+    size_t rbg_hot, size_t rbu_hot,
+    const uint8_t* __restrict__ wg_lent,
+    const uint8_t* __restrict__ wu_lent,
+    const int32_t* __restrict__ active_slots,
+    const int32_t* __restrict__ bucket_offsets,
+    const int32_t* __restrict__ bucket_assigns,
+    const int32_t* __restrict__ d_n_active,
+    const float* __restrict__ x,
+    float* __restrict__ hidden_buf,
+    int n_embd, int n_ff, int top_k, int max_m, float swiglu_limit
+) {
+    int b = (int)blockIdx.y;
+    if (b >= *d_n_active) return;
+    int start = bucket_offsets[b];
+    int end = bucket_offsets[b + 1];
+    int m = end - start;
+    if (m <= 0 || m > max_m) return;
+
+    int slot_enc = active_slots[b];
+    int bank = slot_enc >> 24;
+    int slot = slot_enc & 0x00FFFFFF;
+
+    if constexpr (QT_B == QT_MXFP4) {
+        const uint8_t* g_exp;
+        const uint8_t* u_exp;
+        size_t rbg, rbu;
+        if (bank == 1) {
+            g_exp = wg_hot + (size_t)slot * gs_hot;
+            u_exp = wu_hot + (size_t)slot * us_hot;
+            rbg = rbg_hot;
+            rbu = rbu_hot;
+        } else if (bank == 2) {
+            g_exp = wg_lent + (size_t)slot * gs_b;
+            u_exp = wu_lent + (size_t)slot * us_b;
+            rbg = rbg_b;
+            rbu = rbu_b;
+        } else {
+            g_exp = wg_b + (size_t)slot * gs_b;
+            u_exp = wu_b + (size_t)slot * us_b;
+            rbg = rbg_b;
+            rbu = rbu_b;
+        }
+        moe_gate_up_bucketed_core<QT_MXFP4, false, MC_CHUNK>(
+            g_exp, u_exp, bucket_assigns, start, end, m, x, hidden_buf,
+            n_embd, n_ff, top_k, rbg, rbu, swiglu_limit);
+    } else if (bank == 1) {
+        const uint8_t* g_exp = wg_hot + (size_t)slot * gs_hot;
+        const uint8_t* u_exp = wu_hot + (size_t)slot * us_hot;
+        moe_gate_up_bucketed_core<QT_MXFP4, false, MC_CHUNK>(
+            g_exp, u_exp, bucket_assigns, start, end, m, x, hidden_buf,
+            n_embd, n_ff, top_k, rbg_hot, rbu_hot, swiglu_limit);
+    } else {
+        const uint8_t* g_base = (bank == 2) ? wg_lent : wg_b;
+        const uint8_t* u_base = (bank == 2) ? wu_lent : wu_b;
+        const uint8_t* g_exp = g_base + (size_t)slot * gs_b;
+        const uint8_t* u_exp = u_base + (size_t)slot * us_b;
+        moe_gate_up_bucketed_core<QT_B, USE_LDS_LUT, MC_CHUNK>(
+            g_exp, u_exp, bucket_assigns, start, end, m, x, hidden_buf,
+            n_embd, n_ff, top_k, rbg_b, rbu_b, swiglu_limit);
+    }
+}
+
+#define DEFINE_MOE_GU_BKT_MB(SUFFIX, QT_ENUM, MC_CH) \
+extern "C" __global__ void __launch_bounds__(128, 6) moe_gate_up_bkt_mb_##SUFFIX( \
+    const uint8_t* __restrict__ wg_b, size_t gs_b, const uint8_t* __restrict__ wu_b, size_t us_b, size_t rbg_b, size_t rbu_b, \
+    const uint8_t* __restrict__ wg_h, size_t gs_h, const uint8_t* __restrict__ wu_h, size_t us_h, size_t rbg_h, size_t rbu_h, \
+    const uint8_t* __restrict__ wg_l, const uint8_t* __restrict__ wu_l, \
+    const int32_t* __restrict__ as, const int32_t* __restrict__ bo, const int32_t* __restrict__ ba, \
+    const int32_t* __restrict__ dna, const float* __restrict__ x, float* __restrict__ hb, \
+    int n_embd, int n_ff, int top_k, int max_m, float swiglu_limit \
+) { \
+    moe_gate_up_bucketed_mb_q_impl<QT_ENUM, (QT_ENUM != QT_IQ2_XXS && QT_ENUM != QT_IQ2_S), MC_CH>( \
+        wg_b, gs_b, wu_b, us_b, rbg_b, rbu_b, wg_h, gs_h, wu_h, us_h, rbg_h, rbu_h, wg_l, wu_l, \
+        as, bo, ba, dna, x, hb, n_embd, n_ff, top_k, max_m, swiglu_limit); \
+}
+
+DEFINE_MOE_GU_BKT_MB(mxfp4, QT_MXFP4, 6)
+DEFINE_MOE_GU_BKT_MB(iq2xxs, QT_IQ2_XXS, 6)
+DEFINE_MOE_GU_BKT_MB(iq2s, QT_IQ2_S, 6)
+DEFINE_MOE_GU_BKT_MB(iq3s, QT_IQ3_S, 4)
+#undef DEFINE_MOE_GU_BKT_MB
 
 // RDNA4 gfx1201 Wave32 WMMA MoE gate_up + silu for hot prefill buckets with `m >= min_m`.
 // Launch: grid = (ceil(n_ff / 32), max_buckets, 1), block = 128 (`BM=32, BN=32, BK=32`).
@@ -7606,31 +7718,21 @@ extern "C" __global__ void moe_down_bucketed_write_f32(
     }
 }
 
-// Specialized MoE down write with 16-lane half-warps (2 rows/half-warp = 16 rows/block, col8 += 128 -> 100% active lanes for n_ff=640)
-// + cooperative __shared__ LUT preload (`n_ff % 128 == 0`). Supports both F32 decode write and zero-atomic BF16 prefill write.
-template <int QT, bool WRITE_BF16 = false, bool USE_LDS_LUT = true>
-__device__ __forceinline__ void moe_down_bucketed_write_q_impl(
-    const uint8_t* __restrict__ w_down_gpu,
-    size_t down_exp_stride,
-    const int32_t* __restrict__ active_slots,
-    const int32_t* __restrict__ bucket_offsets,
+// Specialized MoE down inner core (16-lane half-warps, 2 rows/half-warp = 16 rows/block, single-pass up to `MC_CHUNK` tokens).
+template <int QT, bool WRITE_BF16 = false, bool USE_LDS_LUT = true, int MC_CHUNK = 6>
+__device__ __forceinline__ void moe_down_bucketed_write_core(
+    const uint8_t* __restrict__ d_exp,
     const int32_t* __restrict__ bucket_assigns,
-    const int32_t* __restrict__ d_n_active,
+    int start,
+    int end,
+    int m,
     const float* __restrict__ top_wts,
     const float* __restrict__ hidden_buf,
     void* __restrict__ out_tmp_v,
     int n_embd,
     int n_ff,
-    size_t rb_d,
-    int max_m = 0x7fffffff
+    size_t rb_d
 ) {
-    int b = (int)blockIdx.y;
-    if (b >= *d_n_active) return;
-    int start = bucket_offsets[b];
-    int end = bucket_offsets[b + 1];
-    int m = end - start;
-    if (m <= 0 || m > max_m) return;
-
     float* out_tmp = (float*)out_tmp_v;
     __bf16* out_bf16 = (__bf16*)out_tmp_v;
 
@@ -7648,9 +7750,6 @@ __device__ __forceinline__ void moe_down_bucketed_write_q_impl(
     int hlane = lane & 15;
     int r0 = (int)blockIdx.x * 16 + warp * 4 + half_w * 2;
     if (r0 >= n_embd) return;
-
-    int slot = active_slots[b];
-    const uint8_t* d_exp = w_down_gpu + (size_t)slot * down_exp_stride;
 
     if (m == 1) {
         int flat = bucket_assigns[start];
@@ -7739,18 +7838,18 @@ __device__ __forceinline__ void moe_down_bucketed_write_q_impl(
         return;
     }
 
-    for (int cs = start; cs < end; cs += 4) {
-        int mc = min(4, end - cs);
-        int flats[4];
-        float wts[4];
-        float acc[2][4];
+    for (int cs = start; cs < end; cs += MC_CHUNK) {
+        int mc = min(MC_CHUNK, end - cs);
+        int flats[MC_CHUNK];
+        float wts[MC_CHUNK];
+        float acc[2][MC_CHUNK];
         #pragma unroll
         for (int dr = 0; dr < 2; ++dr) {
             #pragma unroll
-            for (int mi = 0; mi < 4; ++mi) acc[dr][mi] = 0.0f;
+            for (int mi = 0; mi < MC_CHUNK; ++mi) acc[dr][mi] = 0.0f;
         }
         #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
+        for (int mi = 0; mi < MC_CHUNK; ++mi) {
             if (mi < mc) {
                 int flat = bucket_assigns[cs + mi];
                 flats[mi] = flat;
@@ -7765,7 +7864,7 @@ __device__ __forceinline__ void moe_down_bucketed_write_q_impl(
                     float d8[8];
                     unpack_quant_8_ct<QT>(d_exp + (size_t)r * rb_d, col8, d8, sh_lut);
                     #pragma unroll
-                    for (int mi = 0; mi < 4; ++mi) {
+                    for (int mi = 0; mi < MC_CHUNK; ++mi) {
                         if (mi < mc) {
                             const float* ht = hidden_buf + (size_t)flats[mi] * (size_t)n_ff + (size_t)col8;
                             float4 h0 = *(const float4*)ht;
@@ -7788,7 +7887,7 @@ __device__ __forceinline__ void moe_down_bucketed_write_q_impl(
             int r = r0 + dr;
             if (r < n_embd) {
                 #pragma unroll
-                for (int mi = 0; mi < 4; ++mi) {
+                for (int mi = 0; mi < MC_CHUNK; ++mi) {
                     if (mi < mc) {
                         float s = half_warp_reduce_sum(acc[dr][mi]);
                         if (hlane == 0) {
@@ -7802,6 +7901,37 @@ __device__ __forceinline__ void moe_down_bucketed_write_q_impl(
     }
 }
 
+// Specialized MoE down write with 16-lane half-warps (2 rows/half-warp = 16 rows/block, col8 += 128 -> 100% active lanes for n_ff=640)
+// + cooperative __shared__ LUT preload (`n_ff % 128 == 0`). Supports both F32 decode write and zero-atomic BF16 prefill write.
+template <int QT, bool WRITE_BF16 = false, bool USE_LDS_LUT = true, int MC_CHUNK = 6>
+__device__ __forceinline__ void moe_down_bucketed_write_q_impl(
+    const uint8_t* __restrict__ w_down_gpu,
+    size_t down_exp_stride,
+    const int32_t* __restrict__ active_slots,
+    const int32_t* __restrict__ bucket_offsets,
+    const int32_t* __restrict__ bucket_assigns,
+    const int32_t* __restrict__ d_n_active,
+    const float* __restrict__ top_wts,
+    const float* __restrict__ hidden_buf,
+    void* __restrict__ out_tmp_v,
+    int n_embd,
+    int n_ff,
+    size_t rb_d,
+    int max_m = 0x7fffffff
+) {
+    int b = (int)blockIdx.y;
+    if (b >= *d_n_active) return;
+    int start = bucket_offsets[b];
+    int end = bucket_offsets[b + 1];
+    int m = end - start;
+    if (m <= 0 || m > max_m) return;
+
+    int slot = active_slots[b];
+    const uint8_t* d_exp = w_down_gpu + (size_t)slot * down_exp_stride;
+    moe_down_bucketed_write_core<QT, WRITE_BF16, USE_LDS_LUT, MC_CHUNK>(
+        d_exp, bucket_assigns, start, end, m, top_wts, hidden_buf, out_tmp_v, n_embd, n_ff, rb_d);
+}
+
 #define DEFINE_MOE_DN_BKT(SUFFIX, QT_ENUM) \
 extern "C" __global__ void __launch_bounds__(128, 6) moe_down_bkt_w_##SUFFIX( \
     const uint8_t* __restrict__ wd, size_t ds, \
@@ -7809,7 +7939,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) moe_down_bkt_w_##SUFFIX( \
     const int32_t* __restrict__ dna, const float* __restrict__ tw, const float* __restrict__ hb, \
     float* __restrict__ ot, int n_embd, int n_ff, size_t rbd \
 ) { \
-    moe_down_bucketed_write_q_impl<QT_ENUM, false, (QT_ENUM != QT_IQ2_XXS && QT_ENUM != QT_IQ2_S)>(wd, ds, as, bo, ba, dna, tw, hb, ot, n_embd, n_ff, rbd); \
+    moe_down_bucketed_write_q_impl<QT_ENUM, false, (QT_ENUM != QT_IQ2_XXS && QT_ENUM != QT_IQ2_S), 6>(wd, ds, as, bo, ba, dna, tw, hb, ot, n_embd, n_ff, rbd); \
 }
 
 DEFINE_MOE_DN_BKT(iq3s, QT_IQ3_S)
@@ -7825,6 +7955,78 @@ DEFINE_MOE_DN_BKT(q4k, QT_Q4_K)
 DEFINE_MOE_DN_BKT(q5k, QT_Q5_K)
 DEFINE_MOE_DN_BKT(q6k, QT_Q6_K)
 #undef DEFINE_MOE_DN_BKT
+
+// Unified single-launch multi-bank resident MoE down write (`bank = slot_enc >> 24`: 0=Bank B, 1=Bank A MXFP4, 2=Lent Bank B).
+template <int QT_B, bool USE_LDS_LUT = true, int MC_CHUNK = 6>
+__device__ __forceinline__ void moe_down_bucketed_write_mb_q_impl(
+    const uint8_t* __restrict__ wd_b, size_t ds_b, size_t rbd_b,
+    const uint8_t* __restrict__ wd_hot, size_t ds_hot, size_t rbd_hot,
+    const uint8_t* __restrict__ wd_lent,
+    const int32_t* __restrict__ active_slots,
+    const int32_t* __restrict__ bucket_offsets,
+    const int32_t* __restrict__ bucket_assigns,
+    const int32_t* __restrict__ d_n_active,
+    const float* __restrict__ top_wts,
+    const float* __restrict__ hidden_buf,
+    float* __restrict__ out_tmp,
+    int n_embd, int n_ff
+) {
+    int b = (int)blockIdx.y;
+    if (b >= *d_n_active) return;
+    int start = bucket_offsets[b];
+    int end = bucket_offsets[b + 1];
+    int m = end - start;
+    if (m <= 0) return;
+
+    int slot_enc = active_slots[b];
+    int bank = slot_enc >> 24;
+    int slot = slot_enc & 0x00FFFFFF;
+
+    if constexpr (QT_B == QT_MXFP4) {
+        const uint8_t* d_exp;
+        size_t rbd;
+        if (bank == 1) {
+            d_exp = wd_hot + (size_t)slot * ds_hot;
+            rbd = rbd_hot;
+        } else if (bank == 2) {
+            d_exp = wd_lent + (size_t)slot * ds_b;
+            rbd = rbd_b;
+        } else {
+            d_exp = wd_b + (size_t)slot * ds_b;
+            rbd = rbd_b;
+        }
+        moe_down_bucketed_write_core<QT_MXFP4, false, false, MC_CHUNK>(
+            d_exp, bucket_assigns, start, end, m, top_wts, hidden_buf, out_tmp, n_embd, n_ff, rbd);
+    } else if (bank == 1) {
+        const uint8_t* d_exp = wd_hot + (size_t)slot * ds_hot;
+        moe_down_bucketed_write_core<QT_MXFP4, false, false, MC_CHUNK>(
+            d_exp, bucket_assigns, start, end, m, top_wts, hidden_buf, out_tmp, n_embd, n_ff, rbd_hot);
+    } else {
+        const uint8_t* d_base = (bank == 2) ? wd_lent : wd_b;
+        const uint8_t* d_exp = d_base + (size_t)slot * ds_b;
+        moe_down_bucketed_write_core<QT_B, false, USE_LDS_LUT, MC_CHUNK>(
+            d_exp, bucket_assigns, start, end, m, top_wts, hidden_buf, out_tmp, n_embd, n_ff, rbd_b);
+    }
+}
+
+#define DEFINE_MOE_DN_BKT_MB(SUFFIX, QT_ENUM, MC_CH) \
+extern "C" __global__ void __launch_bounds__(128, 6) moe_down_bkt_w_mb_##SUFFIX( \
+    const uint8_t* __restrict__ wd_b, size_t ds_b, size_t rbd_b, \
+    const uint8_t* __restrict__ wd_h, size_t ds_h, size_t rbd_h, \
+    const uint8_t* __restrict__ wd_l, \
+    const int32_t* __restrict__ as, const int32_t* __restrict__ bo, const int32_t* __restrict__ ba, \
+    const int32_t* __restrict__ dna, const float* __restrict__ tw, const float* __restrict__ hb, \
+    float* __restrict__ ot, int n_embd, int n_ff \
+) { \
+    moe_down_bucketed_write_mb_q_impl<QT_ENUM, (QT_ENUM != QT_IQ2_XXS && QT_ENUM != QT_IQ2_S), MC_CH>( \
+        wd_b, ds_b, rbd_b, wd_h, ds_h, rbd_h, wd_l, as, bo, ba, dna, tw, hb, ot, n_embd, n_ff); \
+}
+
+DEFINE_MOE_DN_BKT_MB(mxfp4, QT_MXFP4, 6)
+DEFINE_MOE_DN_BKT_MB(iq2xxs, QT_IQ2_XXS, 6)
+DEFINE_MOE_DN_BKT_MB(iq2s, QT_IQ2_S, 6)
+DEFINE_MOE_DN_BKT_MB(iq3s, QT_IQ3_S, 6)
+#undef DEFINE_MOE_DN_BKT_MB
 
 #define DEFINE_MOE_DN_BKT_BF16(SUFFIX, QT_ENUM) \
 extern "C" __global__ void __launch_bounds__(128, 6) moe_down_bkt_bf16_##SUFFIX( \
