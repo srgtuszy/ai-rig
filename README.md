@@ -111,7 +111,7 @@ Comparing three local configurations of the same 748B model:
 | **Peak / coding speculative decode** | **`34.01 tok/s`** exact Oracle (`86.2%` accept) &bull; **`47.05 tok/s`** `PSR=turbo` live `bench` (`76.0%` accept) | `27.1 – 29.0 tok/s` | `6.15 – 7.57 tok/s` |
 | **18-task 6-pillar quality score** | **`12 / 18` (`67%`)** *(both exact & `PSR=balanced` match full 6-pillar parity; `PSR=turbo` scores `11 / 18`)* | `12 / 18` (`67%`) | Reference teacher |
 | **Held-out perplexity *(lower is better)*** | **`2.537`** (`37/48` Top-1) | `3.512 – 3.865` (`34/48`) | `3.129` (`38/48`) |
-| **Cold prompt prefill (`20.7K` / `27K` tok)** | **`485.3 tok/s`** (`20.7K` light-cone + 8-core pack) / **`309.3 – 332.1 tok/s`** *(warm `5.6K` Phase 1b: **`2,443.4 tok/s`**)* | `332.1 tok/s` | — |
+| **Cold prompt prefill (`20.7K` / `27K` tok)** | **`485.3 tok/s`** (`20.7K` light-cone + 8-core pack) / **`309.3 – 332.1 tok/s`** *(warm `5.6K` Phase 1b: **`2,469.2 tok/s`**)* | `332.1 tok/s` | — |
 | **SSD-cached prompt resume (`16.5K` tok)** | **`1.55 s`** across restarts (**`10,642 effective tok/s`**) | `1.55 s` | — |
 | **`gfx1201` kernel profile (`PSR=balanced`, `7d3e52b`)** | **`-19.2%` GPU kernel time** (`24,853 → 20,069 ms`), **`-24.0%` launches** (`380,804 → 289,250`), FP16-WMMA MLA (`-34.3%`), `float4` F32 GEMM (`2.11×`), `IQ2` unpack (`-17%` to `-20%`), fused `q_a+kv` & `Q8_0` `shexp`, `309/309` `0`-spill HSACO | — | — |
 

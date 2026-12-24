@@ -14,9 +14,10 @@ use crate::vision::{
 };
 use airig_cpu::{
     ColdExpertAosRef, ExpertRankEntry, PinnedPool, PleGatherer, compute_engram_indices,
-    is_expert_slices_resident, load_expert_rank_table_header, moe_ffn_cpu_missed_aos_clamped,
-    moe_ffn_cpu_missed_aos_clamped_async_cold, moe_ffn_cpu_missed_ext_clamped,
-    moe_ffn_cpu_sparse_compact_with_host_clamped, save_expert_rank_table,
+    copy_bytes_nt, is_expert_slices_resident, load_expert_rank_table_header,
+    moe_ffn_cpu_missed_aos_clamped, moe_ffn_cpu_missed_aos_clamped_async_cold,
+    moe_ffn_cpu_missed_ext_clamped, moe_ffn_cpu_sparse_compact_with_host_clamped,
+    save_expert_rank_table,
 };
 use airig_gguf::{
     BpeTokenizer, DSparkHyperParams, DeepSeekV41HyperParams, GgufModelSet, MetaValue,
@@ -2106,9 +2107,20 @@ struct Dsv41GpuMoeWeights {
     gate_exp_stride: usize,
     up_exp_stride: usize,
     down_exp_stride: usize,
+    promo_done_ev: Option<HipEvent>,
+    promo_pending: std::sync::atomic::AtomicBool,
 }
 
 impl Dsv41GpuMoeWeights {
+    #[inline]
+    fn wait_promo_on(&self, stream: &HipStream) -> Result<(), ModelError> {
+        if self.promo_pending.swap(false, Ordering::AcqRel)
+            && let Some(ref ev) = self.promo_done_ev
+        {
+            stream.wait_event(ev)?;
+        }
+        Ok(())
+    }
     #[inline]
     fn advance_crf_clock(&mut self) -> u32 {
         let next = self.crf_clock.wrapping_add(1);
@@ -2546,6 +2558,7 @@ struct Dsv41ColdMoeGpu {
     h2d_gu_ev: Vec<HipEvent>,
     h2d_ev: Vec<HipEvent>,
     comp_ev: Vec<HipEvent>,
+    promo_war_ev: Vec<HipEvent>,
     slot_used: [bool; COLD_MOE_SLOTS],
     hslot_h2d_ev: Vec<HipEvent>,
     hslot_used: [bool; COLD_HOST_SLOTS],
@@ -2580,11 +2593,13 @@ impl Dsv41ColdMoeGpu {
         let mut h2d_gu_ev = Vec::with_capacity(COLD_MOE_SLOTS);
         let mut h2d_ev = Vec::with_capacity(COLD_MOE_SLOTS);
         let mut comp_ev = Vec::with_capacity(COLD_MOE_SLOTS);
+        let mut promo_war_ev = Vec::with_capacity(COLD_MOE_SLOTS);
         for _ in 0..COLD_MOE_SLOTS {
             bufs.push(DeviceBuffer::<u8>::alloc(slot_cap_bytes)?);
             h2d_gu_ev.push(HipEvent::new_disable_timing()?);
             h2d_ev.push(HipEvent::new_disable_timing()?);
             comp_ev.push(HipEvent::new_disable_timing()?);
+            promo_war_ev.push(HipEvent::new_disable_timing()?);
         }
         let mut hslot_h2d_ev = Vec::with_capacity(COLD_HOST_SLOTS);
         for _ in 0..COLD_HOST_SLOTS {
@@ -2622,6 +2637,7 @@ impl Dsv41ColdMoeGpu {
             h2d_gu_ev,
             h2d_ev,
             comp_ev,
+            promo_war_ev,
             slot_used: [false; COLD_MOE_SLOTS],
             hslot_h2d_ev,
             hslot_used: [false; COLD_HOST_SLOTS],
@@ -7766,6 +7782,8 @@ impl DeepSeekV41Engine {
                 gate_exp_stride: g_eb,
                 up_exp_stride: u_eb,
                 down_exp_stride: d_eb,
+                promo_done_ev: Some(HipEvent::new_disable_timing()?),
+                promo_pending: std::sync::atomic::AtomicBool::new(false),
             };
             moe_vram_bytes += gm.vram_byte_len();
             layers[il].gpu_moe = Some(gm);
@@ -8481,6 +8499,7 @@ impl DeepSeekV41Engine {
                 lb.exp_to_slot
                     .copy_chunk_from_host(0, &lb.exp_to_slot_host, &self.stream)?;
                 if let Some(ref mut gm) = layer.gpu_moe {
+                    gm.wait_promo_on(&self.stream)?;
                     for slot in &mut gm.combined_e2s_host {
                         if *slot == DSV41_LENT_SENTINEL {
                             *slot = -1;
@@ -8528,6 +8547,7 @@ impl DeepSeekV41Engine {
             let Some(ref mut gm) = layer.gpu_moe else {
                 continue;
             };
+            let _ = gm.wait_promo_on(&self.stream);
             let g_eb = lb.gate_exp_stride;
             let u_eb = lb.up_exp_stride;
             let d_eb = lb.down_exp_stride;
@@ -8868,6 +8888,7 @@ impl DeepSeekV41Engine {
                         && self.hp.n_expert_used <= 16
                         && let Some(ref gm) = layer.gpu_moe
                     {
+                        gm.wait_promo_on(stream)?;
                         k.moe_topk_sqrtsoftplus_buckets_pack(
                             stream,
                             self.scratch.router_logits.as_ptr(),
@@ -9849,6 +9870,7 @@ impl DeepSeekV41Engine {
 
         let hot_slots = layer.gpu_moe_hot.as_ref().map_or(0, |h| h.n_slots);
         if let Some(gm) = layer.gpu_moe.as_mut() {
+            gm.wait_promo_on(stream)?;
             let max_buckets = gm.slot_to_exp.len().min(topk_len).max(1) as u32;
             let all_gpu = (hot_slots + gm.slot_to_exp.len()) >= hp.n_expert && calib.is_none();
 
@@ -12940,6 +12962,7 @@ impl DeepSeekV41Engine {
                 self.d2h_ev.record(stream)?;
 
                 if let Some(ref gm) = self.layers[il].gpu_moe {
+                    gm.wait_promo_on(stream)?;
                     k.moe_build_buckets(
                         stream,
                         self.scratch.top_idx.as_ptr(),
@@ -16711,82 +16734,9 @@ fn enqueue_regime_b_pci_h2d(
     let need_staging = pci_exps.iter().any(|x| !x.2);
     let hslot = il % COLD_HOST_SLOTS;
     let hslot_base = cold_moe.hslot_base_addr(hslot);
-    if need_staging {
-        if cold_moe.hslot_used[hslot] {
-            cold_moe.hslot_h2d_ev[hslot].synchronize()?;
-            cold_moe.hslot_used[hslot] = false;
-        }
-        for (slot_i, &(ex, ts, is_zc)) in pci_exps.iter().enumerate() {
-            if is_zc {
-                continue;
-            }
-            let stg_exp_base = hslot_base + slot_i * raw_eb;
-            if let Some(tslot) = ts
-                && let Some(ref tc) = cold_moe.tail_cache
-            {
-                let src_base = tc.slot_addr(il, tslot);
-                let n_tiles = 8usize;
-                let tile_b = raw_eb.div_ceil(n_tiles);
-                cpu_pool.dispatch(n_tiles, |ti| {
-                    let off = ti * tile_b;
-                    if off < raw_eb {
-                        let len = (raw_eb - off).min(tile_b);
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                (src_base + off) as *const u8,
-                                (stg_exp_base + off) as *mut u8,
-                                len,
-                            );
-                        }
-                    }
-                });
-            } else {
-                let g_src = g_slice.as_ptr() as usize + ex * g_eb;
-                let u_src = u_slice.as_ptr() as usize + ex * u_eb;
-                let d_src = d_slice.as_ptr() as usize + ex * d_eb;
-                let n_tiles = 8usize;
-                cpu_pool.dispatch(n_tiles, |ti| {
-                    let g_tile = g_eb.div_ceil(n_tiles);
-                    let g_off = ti * g_tile;
-                    if g_off < g_eb {
-                        let len = (g_eb - g_off).min(g_tile);
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                (g_src + g_off) as *const u8,
-                                (stg_exp_base + g_off) as *mut u8,
-                                len,
-                            );
-                        }
-                    }
-                    let u_tile = u_eb.div_ceil(n_tiles);
-                    let u_off = ti * u_tile;
-                    if u_off < u_eb {
-                        let len = (u_eb - u_off).min(u_tile);
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                (u_src + u_off) as *const u8,
-                                (stg_exp_base + g_eb + u_off) as *mut u8,
-                                len,
-                            );
-                        }
-                    }
-                    let d_tile = d_eb.div_ceil(n_tiles);
-                    let d_off = ti * d_tile;
-                    if d_off < d_eb {
-                        let len = (d_eb - d_off).min(d_tile);
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                (d_src + d_off) as *const u8,
-                                (stg_exp_base + gu_stride + d_off) as *mut u8,
-                                len,
-                            );
-                        }
-                    }
-                });
-            }
-        }
-    }
 
+    // 1. Start PCIe 4.0 x16 SDMA at t=0: enqueue `e2s` + all zero-copy (`GTT` / host-registered)
+    //    `gate+up` copies BEFORE touching `hslot` or running CPU staging, eliminating startup bubbles.
     if cold_moe.slot_used[gslot] {
         cold_moe.h2d_stream.wait_event(&cold_moe.comp_ev[gslot])?;
     }
@@ -16804,33 +16754,97 @@ fn enqueue_regime_b_pci_h2d(
     }
 
     for (slot_i, &(ex, ts, is_zc)) in pci_exps.iter().enumerate() {
+        if !is_zc {
+            continue;
+        }
         let dst_gu = unsafe { dev_base.add(hdr_bytes + slot_i * gu_stride) };
-        if is_zc {
+        if let Some(tslot) = ts
+            && let Some(ref tc) = cold_moe.tail_cache
+        {
+            let src_gu = unsafe {
+                std::slice::from_raw_parts(tc.slot_addr(il, tslot) as *const u8, gu_stride)
+            };
+            unsafe {
+                cold_moe.h2d_stream.copy_htod_raw(dst_gu, src_gu)?;
+            }
+        } else {
+            unsafe {
+                cold_moe.h2d_stream.copy_htod_raw(
+                    dst_gu,
+                    &g_slice[ex * g_eb..(ex + 1) * g_eb],
+                )?;
+                cold_moe.h2d_stream.copy_htod_raw(
+                    dst_gu.add(g_eb),
+                    &u_slice[ex * u_eb..(ex + 1) * u_eb],
+                )?;
+            }
+        }
+    }
+
+    // 2. Pipelined per-expert AVX-512 non-temporal staging for `gate+up` only: immediately kick
+    //    `h2d_stream` after each expert so expert `i`'s PCIe DMA overlaps expert `i+1`'s NT copy,
+    //    and record `h2d_gu_ev` BEFORE staging a single byte of `down`.
+    if need_staging {
+        if cold_moe.hslot_used[hslot] {
+            cold_moe.hslot_h2d_ev[hslot].synchronize()?;
+            cold_moe.hslot_used[hslot] = false;
+        }
+        for (slot_i, &(ex, ts, is_zc)) in pci_exps.iter().enumerate() {
+            if is_zc {
+                continue;
+            }
+            let stg_exp_base = hslot_base + slot_i * raw_eb;
+            let n_tiles = 8usize;
             if let Some(tslot) = ts
                 && let Some(ref tc) = cold_moe.tail_cache
             {
-                let src_gu = unsafe {
-                    std::slice::from_raw_parts(tc.slot_addr(il, tslot) as *const u8, gu_stride)
-                };
-                unsafe {
-                    cold_moe.h2d_stream.copy_htod_raw(dst_gu, src_gu)?;
-                }
+                let src_base = tc.slot_addr(il, tslot);
+                let tile_b = gu_stride.div_ceil(n_tiles);
+                cpu_pool.dispatch(n_tiles, |ti| {
+                    let off = ti * tile_b;
+                    if off < gu_stride {
+                        let len = (gu_stride - off).min(tile_b);
+                        unsafe {
+                            copy_bytes_nt(
+                                (src_base + off) as *const u8,
+                                (stg_exp_base + off) as *mut u8,
+                                len,
+                            );
+                        }
+                    }
+                });
             } else {
-                unsafe {
-                    cold_moe.h2d_stream.copy_htod_raw(
-                        dst_gu,
-                        &g_slice[ex * g_eb..(ex + 1) * g_eb],
-                    )?;
-                    cold_moe.h2d_stream.copy_htod_raw(
-                        dst_gu.add(g_eb),
-                        &u_slice[ex * u_eb..(ex + 1) * u_eb],
-                    )?;
-                }
+                let g_src = g_slice.as_ptr() as usize + ex * g_eb;
+                let u_src = u_slice.as_ptr() as usize + ex * u_eb;
+                let g_tile = g_eb.div_ceil(n_tiles);
+                let u_tile = u_eb.div_ceil(n_tiles);
+                cpu_pool.dispatch(n_tiles, |ti| {
+                    let g_off = ti * g_tile;
+                    if g_off < g_eb {
+                        let len = (g_eb - g_off).min(g_tile);
+                        unsafe {
+                            copy_bytes_nt(
+                                (g_src + g_off) as *const u8,
+                                (stg_exp_base + g_off) as *mut u8,
+                                len,
+                            );
+                        }
+                    }
+                    let u_off = ti * u_tile;
+                    if u_off < u_eb {
+                        let len = (u_eb - u_off).min(u_tile);
+                        unsafe {
+                            copy_bytes_nt(
+                                (u_src + u_off) as *const u8,
+                                (stg_exp_base + g_eb + u_off) as *mut u8,
+                                len,
+                            );
+                        }
+                    }
+                });
             }
-        } else {
-            let src_gu = unsafe {
-                std::slice::from_raw_parts((hslot_base + slot_i * raw_eb) as *const u8, gu_stride)
-            };
+            let dst_gu = unsafe { dev_base.add(hdr_bytes + slot_i * gu_stride) };
+            let src_gu = unsafe { std::slice::from_raw_parts(stg_exp_base as *const u8, gu_stride) };
             unsafe {
                 cold_moe.h2d_stream.copy_htod_raw(dst_gu, src_gu)?;
             }
@@ -16838,36 +16852,65 @@ fn enqueue_regime_b_pci_h2d(
     }
     cold_moe.h2d_gu_ev[gslot].record(&cold_moe.h2d_stream)?;
 
+    // 3. Enqueue zero-copy `down` copies immediately, then pipeline staged `down` NT copies behind
+    //    in-flight `gate+up` PCIe DMA and GPU `moe_gate_up_bucketed_clamped`.
     for (slot_i, &(ex, ts, is_zc)) in pci_exps.iter().enumerate() {
+        if !is_zc {
+            continue;
+        }
         let dst_d = unsafe { dev_base.add(d_off_base + slot_i * d_eb) };
-        if is_zc {
-            if let Some(tslot) = ts
-                && let Some(ref tc) = cold_moe.tail_cache
-            {
-                let src_d = unsafe {
-                    std::slice::from_raw_parts(
-                        (tc.slot_addr(il, tslot) + gu_stride) as *const u8,
-                        d_eb,
-                    )
-                };
-                unsafe {
-                    cold_moe.h2d_stream.copy_htod_raw(dst_d, src_d)?;
-                }
-            } else {
-                unsafe {
-                    cold_moe.h2d_stream.copy_htod_raw(
-                        dst_d,
-                        &d_slice[ex * d_eb..(ex + 1) * d_eb],
-                    )?;
-                }
-            }
-        } else {
+        if let Some(tslot) = ts
+            && let Some(ref tc) = cold_moe.tail_cache
+        {
             let src_d = unsafe {
                 std::slice::from_raw_parts(
-                    (hslot_base + slot_i * raw_eb + gu_stride) as *const u8,
+                    (tc.slot_addr(il, tslot) + gu_stride) as *const u8,
                     d_eb,
                 )
             };
+            unsafe {
+                cold_moe.h2d_stream.copy_htod_raw(dst_d, src_d)?;
+            }
+        } else {
+            unsafe {
+                cold_moe.h2d_stream.copy_htod_raw(
+                    dst_d,
+                    &d_slice[ex * d_eb..(ex + 1) * d_eb],
+                )?;
+            }
+        }
+    }
+
+    if need_staging {
+        for (slot_i, &(ex, ts, is_zc)) in pci_exps.iter().enumerate() {
+            if is_zc {
+                continue;
+            }
+            let stg_d_base = hslot_base + slot_i * raw_eb + gu_stride;
+            let n_tiles = 8usize;
+            let d_tile = d_eb.div_ceil(n_tiles);
+            let d_src = if let Some(tslot) = ts
+                && let Some(ref tc) = cold_moe.tail_cache
+            {
+                tc.slot_addr(il, tslot) + gu_stride
+            } else {
+                d_slice.as_ptr() as usize + ex * d_eb
+            };
+            cpu_pool.dispatch(n_tiles, |ti| {
+                let d_off = ti * d_tile;
+                if d_off < d_eb {
+                    let len = (d_eb - d_off).min(d_tile);
+                    unsafe {
+                        copy_bytes_nt(
+                            (d_src + d_off) as *const u8,
+                            (stg_d_base + d_off) as *mut u8,
+                            len,
+                        );
+                    }
+                }
+            });
+            let dst_d = unsafe { dev_base.add(d_off_base + slot_i * d_eb) };
+            let src_d = unsafe { std::slice::from_raw_parts(stg_d_base as *const u8, d_eb) };
             unsafe {
                 cold_moe.h2d_stream.copy_htod_raw(dst_d, src_d)?;
             }
@@ -16921,6 +16964,13 @@ fn enqueue_regime_b_split_join_compute_and_promo(
     let u_dev = unsafe { g_dev.add(g_eb) };
     let d_dev = unsafe { dev_base.add(d_off_base) as *const u8 };
     let shexp_o = unsafe { scratch.work1.as_mut_ptr().add(2 * nt * hp.n_ff_exp) };
+    let has_promo = gpu_pci_exps.iter().any(|x| x.3.is_some());
+    if has_promo {
+        // Record WAR barrier right after Bank B finished on `stream` (before waiting on `h2d_gu_ev`),
+        // so `h2d_stream` can asynchronously run all ClassLRU VRAM D2D + e2s promotion copies
+        // completely off the main compute `stream` without overwriting active Bank B slots.
+        cold_moe.promo_war_ev[gslot].record(stream)?;
+    }
 
     stream.wait_event(&cold_moe.h2d_gu_ev[gslot])?;
     k.moe_build_buckets(
@@ -16992,11 +17042,17 @@ fn enqueue_regime_b_split_join_compute_and_promo(
         cur_len as i32,
     )?;
 
-    if gpu_pci_exps.iter().any(|x| x.3.is_some()) {
+    if has_promo {
         if cold_moe.rb_gm_used[ring] {
             cold_moe.rb_gm_ev[ring].synchronize()?;
             cold_moe.rb_gm_used[ring] = false;
         }
+        // Async `h2d_stream` ClassLRU promotion: `h2d_stream` already finished populating
+        // `cold_moe.bufs[gslot]` (FIFO) and waits on `promo_war_ev[gslot]` before overwriting
+        // victim slots in `gm`, removing all 6 D2D + 2 H2D `__amd_rocclr_copyBuffer` launches
+        // from the main compute `stream`!
+        let promo_stream = &cold_moe.h2d_stream;
+        promo_stream.wait_event(&cold_moe.promo_war_ev[gslot])?;
         for (slot_i, &(ex, _, _, opt_vic)) in gpu_pci_exps.iter().enumerate() {
             let Some(victim) = opt_vic else {
                 continue;
@@ -17018,33 +17074,37 @@ fn enqueue_regime_b_split_join_compute_and_promo(
                 &cold_moe.bufs[gslot],
                 hdr_bytes + slot_i * gu_stride,
                 g_eb,
-                stream,
+                promo_stream,
             )?;
             gm.up.buf.copy_slice_from_device(
                 victim * u_eb,
                 &cold_moe.bufs[gslot],
                 hdr_bytes + slot_i * gu_stride + g_eb,
                 u_eb,
-                stream,
+                promo_stream,
             )?;
             gm.down.buf.copy_slice_from_device(
                 victim * d_eb,
                 &cold_moe.bufs[gslot],
                 d_off_base + slot_i * d_eb,
                 d_eb,
-                stream,
+                promo_stream,
             )?;
         }
         let gm_pinned = &mut cold_moe.rb_gm_e2s_host.as_mut_slice()
             [ring * ring_stride..ring * ring_stride + hp.n_expert];
         gm_pinned.copy_from_slice(&gm.exp_to_slot_host[..hp.n_expert]);
-        gm.exp_to_slot.copy_chunk_from_host(0, gm_pinned, stream)?;
+        gm.exp_to_slot.copy_chunk_from_host(0, gm_pinned, promo_stream)?;
         let comb_pinned = &mut cold_moe.rb_comb_e2s_host.as_mut_slice()
             [ring * ring_stride..ring * ring_stride + hp.n_expert];
         comb_pinned.copy_from_slice(&gm.combined_e2s_host[..hp.n_expert]);
-        gm.combined_e2s.copy_chunk_from_host(0, comb_pinned, stream)?;
-        cold_moe.rb_gm_ev[ring].record(stream)?;
+        gm.combined_e2s.copy_chunk_from_host(0, comb_pinned, promo_stream)?;
+        cold_moe.rb_gm_ev[ring].record(promo_stream)?;
         cold_moe.rb_gm_used[ring] = true;
+        if let Some(ref ev) = gm.promo_done_ev {
+            ev.record(promo_stream)?;
+            gm.promo_pending.store(true, Ordering::Release);
+        }
     }
 
     cold_moe.comp_ev[gslot].record(stream)?;
@@ -18457,6 +18517,7 @@ fn page_missed_experts_pool(
     if to_page.is_empty() {
         return Ok(0);
     }
+    gpu_moe.wait_promo_on(stream)?;
     let g_eb = gpu_moe.gate_exp_stride;
     let u_eb = gpu_moe.up_exp_stride;
     let d_eb = gpu_moe.down_exp_stride;
@@ -19037,6 +19098,8 @@ mod linux_uring_tests {
             gate_exp_stride: 32,
             up_exp_stride: 32,
             down_exp_stride: 32,
+            promo_done_ev: None,
+            promo_pending: std::sync::atomic::AtomicBool::new(false),
         };
         // Slot 0 is frozen (255); slot 2 is protected by stamp=7;
         // Between slot 1 (crf ~5.0, age=10, class=2 -> score=2.5) and slot 3 (crf ~1.5, age=20, class=0 -> score=20.0),

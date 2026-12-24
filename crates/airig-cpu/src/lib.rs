@@ -4,7 +4,8 @@ pub mod pool;
 
 pub use kernels::{
     BlockQ8F, ColdExpertAosRef, ColdExpertPackRef, CpuCapabilities, ExpertRankEntry,
-    cpu_capabilities, gemv_quant_row_major, is_expert_slices_resident, is_page_resident,
+    copy_bytes_nt, cpu_capabilities, gemv_quant_row_major, is_expert_slices_resident,
+    is_page_resident,
     load_expert_rank_table, load_expert_rank_table_header, moe_ffn_cpu, moe_ffn_cpu_batch,
     moe_ffn_cpu_clamped, moe_ffn_cpu_missed, moe_ffn_cpu_missed_aos_clamped,
     moe_ffn_cpu_missed_aos_clamped_async_cold, moe_ffn_cpu_missed_ext,

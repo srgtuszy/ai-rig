@@ -1544,3 +1544,35 @@ fn test_moe_ffn_cpu_sparse_compact_multi_vnni_parity() {
         }
     }
 }
+
+#[test]
+fn test_copy_bytes_nt_exact_parity() {
+    let max_len = 262_144 + 137;
+    let src: Vec<u8> = (0..max_len)
+        .map(|i: usize| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xff) as u8)
+        .collect();
+    let mut dst = vec![0xA5u8; max_len + 128];
+    for &(src_off, dst_off, len) in &[
+        (0usize, 0usize, 0usize),
+        (1, 3, 63),
+        (7, 13, 4095),
+        (0, 0, 4096),
+        (5, 19, 4096 + 33),
+        (17, 61, 65_536 + 111),
+        (3, 64, 262_144 + 77),
+    ] {
+        dst[dst_off..dst_off + len].fill(0x5A);
+        unsafe {
+            airig_cpu::copy_bytes_nt(
+                src.as_ptr().add(src_off),
+                dst.as_mut_ptr().add(dst_off),
+                len,
+            );
+        }
+        assert_eq!(
+            &dst[dst_off..dst_off + len],
+            &src[src_off..src_off + len],
+            "copy_bytes_nt mismatch for src_off={src_off} dst_off={dst_off} len={len}"
+        );
+    }
+}
