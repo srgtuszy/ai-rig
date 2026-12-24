@@ -1,7 +1,7 @@
 use crate::{
-    BottleneckFinding, BottleneckSeverity, ComponentAttribution, ComponentDelta, LayerDelta,
-    TraceLane, TrajectoryCollector, TrajectoryDiff, TrajectoryRecord, TrajectorySummary,
-    mono_now_ns,
+    BottleneckFinding, BottleneckSeverity, ComponentAttribution, ComponentDelta, HardwareSample,
+    HardwareSummary, LayerDelta, TraceLane, TrajectoryCollector, TrajectoryDiff, TrajectoryRecord,
+    TrajectorySummary, mono_now_ns,
 };
 use std::borrow::Cow;
 
@@ -31,6 +31,84 @@ fn intervals_total_ns(ivs: &[(u64, u64)]) -> u64 {
     ivs.iter().map(|&(s, e)| e.saturating_sub(s)).sum()
 }
 
+fn summarize_hw_samples(samples: &[HardwareSample]) -> HardwareSummary {
+    if samples.is_empty() {
+        return HardwareSummary::default();
+    }
+    let n = samples.len() as f64;
+    let mut sum_gpu_busy = 0.0f64;
+    let mut peak_gpu_busy = 0u8;
+    let mut sum_sclk = 0.0f64;
+    let mut sum_mclk = 0.0f64;
+    let mut sum_power = 0.0f64;
+    let mut peak_power = 0.0f32;
+    let mut sum_edge = 0.0f64;
+    let mut sum_vram_t = 0.0f64;
+    let mut sum_cpu = 0.0f64;
+    let mut cpu_cnt = 0usize;
+    let mut sum_cpu_worker = 0.0f64;
+    let mut cpu_worker_cnt = 0usize;
+    let mut sum_nvme_mb_s = 0.0f64;
+    let mut peak_nvme_mb_s = 0.0f64;
+    let mut peak_swap_kb = 0u64;
+
+    for s in samples {
+        sum_gpu_busy += s.gpu.busy_pct as f64;
+        peak_gpu_busy = peak_gpu_busy.max(s.gpu.busy_pct);
+        sum_sclk += s.gpu.sclk_mhz as f64;
+        sum_mclk += s.gpu.mclk_mhz as f64;
+        sum_power += s.gpu.power_w as f64;
+        peak_power = peak_power.max(s.gpu.power_w);
+        sum_edge += s.gpu.edge_temp_c as f64;
+        sum_vram_t += s.gpu.vram_temp_c as f64;
+        peak_swap_kb = peak_swap_kb.max(s.mem.proc_swap_kb);
+        if !s.cores.is_empty() {
+            let all_avg =
+                s.cores.iter().map(|c| c.busy_pct as f64).sum::<f64>() / (s.cores.len() as f64);
+            sum_cpu += all_avg;
+            cpu_cnt += 1;
+            let workers: Vec<f64> = s
+                .cores
+                .iter()
+                .filter(|c| c.core_id >= 1 && c.core_id <= 7)
+                .map(|c| c.busy_pct as f64)
+                .collect();
+            if !workers.is_empty() {
+                sum_cpu_worker += workers.iter().sum::<f64>() / (workers.len() as f64);
+                cpu_worker_cnt += 1;
+            }
+        }
+        let nvme_tot: f64 = s.nvme.iter().map(|d| d.read_mb_s).sum();
+        sum_nvme_mb_s += nvme_tot;
+        peak_nvme_mb_s = peak_nvme_mb_s.max(nvme_tot);
+    }
+
+    HardwareSummary {
+        sample_count: samples.len(),
+        avg_gpu_busy_pct: sum_gpu_busy / n,
+        peak_gpu_busy_pct: peak_gpu_busy,
+        avg_gpu_sclk_mhz: sum_sclk / n,
+        avg_gpu_mclk_mhz: sum_mclk / n,
+        avg_gpu_power_w: sum_power / n,
+        peak_gpu_power_w: peak_power,
+        avg_gpu_edge_temp_c: sum_edge / n,
+        avg_gpu_vram_temp_c: sum_vram_t / n,
+        avg_cpu_busy_pct: if cpu_cnt > 0 {
+            sum_cpu / (cpu_cnt as f64)
+        } else {
+            0.0
+        },
+        avg_cpu_worker_busy_pct: if cpu_worker_cnt > 0 {
+            sum_cpu_worker / (cpu_worker_cnt as f64)
+        } else {
+            0.0
+        },
+        avg_nvme_read_mb_s: sum_nvme_mb_s / n,
+        peak_nvme_read_mb_s: peak_nvme_mb_s,
+        peak_vm_swap_kb: peak_swap_kb,
+    }
+}
+
 pub fn analyze_trajectory(mut c: TrajectoryCollector) -> TrajectoryRecord {
     let end_abs_ns = mono_now_ns();
     let wall_ns = end_abs_ns.saturating_sub(c.t0_ns).max(1);
@@ -40,10 +118,12 @@ pub fn analyze_trajectory(mut c: TrajectoryCollector) -> TrajectoryRecord {
     // when running in `TraceLevel::StepSummary`.
     let mut lane_intervals: [Vec<(u64, u64)>; 6] = Default::default();
     let mut lane_bytes = [0u64; 6];
+    let mut lane_flops = [0u64; 6];
     for sp in &c.spans {
         let idx = sp.lane as usize;
         lane_intervals[idx].push((sp.start_ns, sp.end_ns.min(wall_ns)));
         lane_bytes[idx] = lane_bytes[idx].saturating_add(sp.bytes);
+        lane_flops[idx] = lane_flops[idx].saturating_add(sp.flops);
     }
     let mut merged_per_lane: [Vec<(u64, u64)>; 6] = Default::default();
     for i in 0..6 {
@@ -67,6 +147,19 @@ pub fn analyze_trajectory(mut c: TrajectoryCollector) -> TrajectoryRecord {
     let mut lane_active_ns = [0u64; 6];
     let mut lane_overlapped_ns = [0u64; 6];
     let mut lane_exposed_ns = [0u64; 6];
+    let mut multi_engine_overlap_ns = 0u64;
+    let mut sum_engine_active_ns = 0u64;
+    let decode_start_ns = if c.decode_ms > 0.5 && c.prefill_ms > 0.0 {
+        ((c.prefill_ms * 1_000_000.0) as u64).min(wall_ns.saturating_sub(1))
+    } else {
+        0u64
+    };
+    let mut dec_multi_overlap_ns = 0u64;
+    let mut dec_sum_engine_ns = 0u64;
+    const PHYS_MASK: u8 = (1u8 << (TraceLane::GpuCompute as usize))
+        | (1u8 << (TraceLane::PcieSdma as usize))
+        | (1u8 << (TraceLane::CpuAvx512 as usize))
+        | (1u8 << (TraceLane::NvmeIo as usize));
 
     for win in coords.windows(2) {
         let (a, b) = (win[0], win[1]);
@@ -85,6 +178,23 @@ pub fn analyze_trajectory(mut c: TrajectoryCollector) -> TrajectoryRecord {
                 active_mask |= 1u8 << lane_i;
                 active_cnt += 1;
                 lane_active_ns[lane_i] += dt;
+            }
+        }
+        let phys_cnt = (active_mask & PHYS_MASK).count_ones();
+        if phys_cnt >= 1 {
+            sum_engine_active_ns = sum_engine_active_ns.saturating_add(dt.saturating_mul(phys_cnt as u64));
+        }
+        if phys_cnt >= 2 {
+            multi_engine_overlap_ns = multi_engine_overlap_ns.saturating_add(dt);
+        }
+        if b > decode_start_ns {
+            let dec_dt = b.saturating_sub(a.max(decode_start_ns));
+            if phys_cnt >= 1 {
+                dec_sum_engine_ns =
+                    dec_sum_engine_ns.saturating_add(dec_dt.saturating_mul(phys_cnt as u64));
+            }
+            if phys_cnt >= 2 {
+                dec_multi_overlap_ns = dec_multi_overlap_ns.saturating_add(dec_dt);
             }
         }
         if active_cnt == 1 {
@@ -188,6 +298,12 @@ pub fn analyze_trajectory(mut c: TrajectoryCollector) -> TrajectoryRecord {
         } else {
             0.0
         };
+        let flops = lane_flops[i];
+        let eff_tflops = if lane_active_ns[i] > 0 && flops > 0 {
+            (flops as f64) / (lane_active_ns[i] as f64 * 1000.0)
+        } else {
+            0.0
+        };
         // Speed-of-Light (SOL%) against gigachad physical bus ceilings (EvoKernel SOL-ExecBench pattern):
         // GpuCompute: 640 GB/s GDDR6 | PcieSdma: 26.5 GB/s PCIe 4.0 x16 | CpuAvx512: 48.0 GB/s Zen 4 GMI3 | NvmeIo: 8.8 GB/s 2xNVMe
         let ceiling_gb_s = match lane {
@@ -214,6 +330,8 @@ pub fn analyze_trajectory(mut c: TrajectoryCollector) -> TrajectoryRecord {
             exposed_critical_pct: exp_pct,
             bytes_moved: bytes,
             effective_gb_s: eff_gb_s,
+            flops,
+            effective_tflops: eff_tflops,
             sol_pct,
         });
     }
@@ -444,6 +562,32 @@ pub fn analyze_trajectory(mut c: TrajectoryCollector) -> TrajectoryRecord {
             || !c.quant.dense_q8_intact
             || c.quant.bank_a_mxfp4_experts >= 380);
 
+    let hw_summary = summarize_hw_samples(&c.hw_samples);
+    let rig_concurrency_pct =
+        ((multi_engine_overlap_ns as f64) / (wall_ns as f64) * 100.0).clamp(0.0, 100.0);
+    let mean_active_lanes = if sum_engine_active_ns > 0 {
+        (sum_engine_active_ns as f64) / (wall_ns as f64)
+    } else {
+        // Fallback when StepSummary has no span timelines
+        let phys_sum_ns = lane_active_ns[TraceLane::GpuCompute as usize]
+            + lane_active_ns[TraceLane::PcieSdma as usize]
+            + lane_active_ns[TraceLane::CpuAvx512 as usize]
+            + lane_active_ns[TraceLane::NvmeIo as usize];
+        (phys_sum_ns as f64) / (wall_ns as f64)
+    };
+    let dec_win_ns = wall_ns.saturating_sub(decode_start_ns).max(1);
+    let decode_concurrency_pct = if c.decode_ms > 0.5 && dec_sum_engine_ns > 0 {
+        ((dec_multi_overlap_ns as f64) / (dec_win_ns as f64) * 100.0).clamp(0.0, 100.0)
+    } else {
+        rig_concurrency_pct
+    };
+    let decode_mean_active_lanes = if c.decode_ms > 0.5 && dec_sum_engine_ns > 0 {
+        (dec_sum_engine_ns as f64) / (dec_win_ns as f64)
+    } else {
+        mean_active_lanes
+    };
+    let gpu_comp = &components[TraceLane::GpuCompute as usize];
+
     c.spans.sort_by_key(|s| s.start_ns);
 
     TrajectoryRecord {
@@ -466,12 +610,24 @@ pub fn analyze_trajectory(mut c: TrajectoryCollector) -> TrajectoryRecord {
             critical_lane,
             top_bottleneck: bottlenecks.first().map(|b| b.code.to_string()),
             quant_ok,
+            rig_concurrency_pct,
+            mean_active_lanes,
+            decode_concurrency_pct,
+            decode_mean_active_lanes,
+            gpu_true_busy_pct: gpu_comp.utilization_pct,
+            gpu_gddr_gb_s: gpu_comp.effective_gb_s,
+            gpu_gddr_sol_pct: gpu_comp.sol_pct,
+            gpu_tflops: gpu_comp.effective_tflops,
+            hw_gpu_busy_pct: hw_summary.avg_gpu_busy_pct,
+            hw_gpu_power_w: hw_summary.avg_gpu_power_w,
         },
         trace_level: c.level,
         quant: c.quant,
         speculative: c.speculative,
         components,
         bottlenecks,
+        hw_summary,
+        hw_samples: c.hw_samples,
         cores: c.cores,
         layers: c.layers,
         spans: c.spans,
@@ -616,6 +772,7 @@ pub fn to_perfetto_json(rec: &TrajectoryRecord) -> Value {
                 "layer": sp.layer,
                 "step": sp.step,
                 "bytes": sp.bytes,
+                "flops": sp.flops,
                 "items": sp.items
             }
         }));

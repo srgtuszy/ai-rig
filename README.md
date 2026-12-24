@@ -39,7 +39,7 @@ General-purpose local engines still hit a wall on a **32 GB GPU + 64 GB RAM** de
 **`ai-rig` is built specifically to break that wall by treating your GPU, CPU, RAM, and SSDs as one coordinated engine:**
 
 - **Uses your whole machine in parallel** — Your GPU runs the core model and most frequently used experts, your CPU simultaneously computes medium-traffic experts pinned in DDR5 RAM, and dual NVMe SSDs stream rare experts directly without evicting RAM.
-- **Flips 748B generation from SSD-bound to GPU-compute bound** — Pretraining load-balancing biases (`exp_probs_b`) normally drag low-weight cold SSD experts into every decode step. A fused 1-block GPU 4-tier cache-aware router (**Deterministic `PSR`**) plus dynamic KV-to-expert VRAM lending cuts cold NVMe traffic by **78%**, lifting live `748B` generation from **`18.4 → 37.7 tokens/s`** (`2.1×`) with **zero loss on 18-task 6-pillar quality (`12/18` teacher parity)** — and up to **`47.1 tokens/s`** (`2.6×`, **`33.6 tokens/s`** inside `<think>` reasoning) in `turbo` mode.
+- **Flips 748B generation from SSD-bound to GPU-compute bound** — Pretraining load-balancing biases (`exp_probs_b`) normally drag low-weight cold SSD experts into every decode step. A fused 1-block GPU 4-tier cache-aware router (**Deterministic `PSR`**), concurrent SMT Core 8 DDR5 staging + pipelined 2-stage GPU `gate+up`/`down` overlap, `POSIX_FADV_WILLNEED` Engram readahead, and dynamic KV-to-expert VRAM lending cut cold NVMe traffic by **78%**, lifting live `748B` generation from **`18.4 → 44.3–45.4 tokens/s`** (`2.47×`) with **zero loss on 18-task 6-pillar quality (`12/18` teacher parity)** — and up to **`47.1 tokens/s`** (`2.6×`, **`33.6 tokens/s`** inside `<think>` reasoning) in `turbo` mode.
 - **Preserves precision where quality lives** — Every always-active layer (attention, shared reasoning blocks, vision, and the hottest experts) stays at crisp 8-bit or native RDNA 4 FP8-WMMA 4-bit precision in GPU memory. Only the rarely triggered "long-tail" experts use 2–3 bit compression so they stream quickly.
 - **Remembers long contexts across restarts** — Processed conversation history is saved in content-addressed blocks on SSD, so resuming a 16,000+ token coding session takes ~1.5 seconds instead of re-reading the prompt from scratch.
 - **Branches parallel coding agents in under a millisecond** — Multiple agents working on the same codebase share prompt memory (Copy-on-Write) and fork in **0.3–0.65 ms**.
@@ -73,7 +73,7 @@ Every number below was measured on **a single desktop workstation**:
 | :--- | :--- | :--- | :--- | :--- |
 | **Qwen4-35B-A3B** | `35B` (`3B` active) | **`4,020 – 8,919 tok/s`** | **`180.6 – 181.9 tok/s`** solo (`251.3 tok/s` 4-agent swarm) | Instant daily coding & parallel agent swarms |
 | **Qwen3.8-Flash-Next** | `~80B+` sparse MoE | **`1,475 tok/s`** | **`72.6 tok/s`** solo (`114.0 tok/s` swarm) | Mid-size MoE exceeding 32 GB VRAM |
-| **DeepSeek-V4.1-Flash** *(hardware-tuned + PSR)* | **`748B`** (`552B` MoE + `196B` memory) | **`485 tok/s`** cold `20.7K` (`10,642 eff tok/s` cached) | **`37.7 tok/s`** solo (`12/18` parity) &bull; **`47.1 tok/s`** `turbo` (**`29.9 – 33.6 tok/s`** `<think>` Rust) | Frontier reasoning, tool use, vision & 256K–1M context |
+| **DeepSeek-V4.1-Flash** *(hardware-tuned + PSR)* | **`748B`** (`552B` MoE + `196B` memory) | **`485 tok/s`** cold `20.7K` (`10,642 eff tok/s` cached) | **`44.8 tok/s`** solo (`12/18` parity) &bull; **`47.1 tok/s`** `turbo` (**`29.9 – 33.6 tok/s`** `<think>` Rust) | Frontier reasoning, tool use, vision & 256K–1M context |
 
 #### Breaking the Single-GPU `748B` NVMe/RAM Wall (`DeepSeek-V4.1-Flash-1214`, All `15,360` Experts Intact)
 
@@ -82,7 +82,7 @@ Even workstations with **503 GiB of 8-channel server RAM and 24 CPU cores** top 
 | Operating Mode (`1× R9700 32 GB + 64 GB DDR5`) | Live `:8091` `bench` (`256`-tok Cold → Warm) | Live `:8091` `<think>` Rust (`256`-tok Cold → Warm) | 18-Task 6-Pillar Avg Speed | 18-Task 6-Pillar Quality *(`0` LLM-as-Judge)* |
 | :--- | :---: | :---: | :---: | :---: |
 | **Strict `0`-ULP Exact (`AIRIG_DSV41_PSR=off`)** | `16.5 → 18.4 tok/s` *(`34.0` Oracle)* | `12.5 → 16.5 tok/s` | `18.1 tok/s` (`1.28×`) | **`12 / 18` (`67%`)** *(matches `277.5 GiB` teacher)* |
-| **`AIRIG_DSV41_PSR=balanced`** *(recommended)* | **`28.5–30.6 → 36.3–37.7 tok/s` (`2.1×`)** | **`25.9 → 29.9 tok/s` (`2.1×`)** | **`27.0 tok/s`** (`1.92×`) | **`12 / 18` (`67%`) — Full 6-pillar teacher parity** |
+| **`AIRIG_DSV41_PSR=balanced`** *(recommended)* | **`28.3–33.1 → 44.3–45.4 tok/s` (`2.47×`)** | **`25.9 → 29.9 tok/s` (`2.1×`)** | **`27.0 tok/s`** (`1.92×`) | **`12 / 18` (`67%`) — Full 6-pillar teacher parity** |
 | **`AIRIG_DSV41_PSR=turbo`** *(max speed, `J=0`)* | **`41.5 → 47.1 tok/s` (`2.6×`)** | **`31.4 → 33.6 tok/s` (`2.5×`)** | **`32.7 tok/s` (`2.32×`)** | **`11 / 18` (`61%`)** *(5 of 6 pillars identical)* |
 
 <details>
@@ -107,7 +107,7 @@ Comparing three local configurations of the same 748B model:
 | Metric | Hardware-Tuned `H-AREX V1` (`190 GiB`) | Baseline `H-AREX` | Uniform 4-Bit (`277.5 GiB`) |
 | :--- | :--- | :--- | :--- |
 | **Experts kept in 32 GB GPU (`256K` ctx)** | **`1,790 / 15,360`** (`380` 4-bit + `1,381` dynamic cache + **`+29` KV-lent `<=64K`**) | `1,638 / 15,360` | `1,070 / 15,360` |
-| **18-task 6-pillar & live `:8091` speed** | **`18.09+ tok/s`** exact (`18.39` `bench`) &bull; **`27.00 tok/s`** `PSR=balanced` (`32.2` cold / `39.0–41.3` warm `bench`, `25.9–29.9` `<think>`) &bull; **`32.73 tok/s`** `PSR=turbo` (`41.5–47.1` `bench`, `31.4–33.6` `<think>`) | `14.10 tok/s` | `~6.2 – 7.6 tok/s` |
+| **18-task 6-pillar & live `:8091` speed** | **`18.09+ tok/s`** exact (`18.39` `bench`) &bull; **`27.00 tok/s`** `PSR=balanced` (`28.3–33.1` cold / `44.3–45.4` warm `bench`, `42.1%` decode multi-engine concurrency, `25.9–29.9` `<think>`) &bull; **`32.73 tok/s`** `PSR=turbo` (`41.5–47.1` `bench`, `31.4–33.6` `<think>`) | `14.10 tok/s` | `~6.2 – 7.6 tok/s` |
 | **Peak / coding speculative decode** | **`34.01 tok/s`** exact Oracle (`86.2%` accept) &bull; **`47.05 tok/s`** `PSR=turbo` live `bench` (`76.0%` accept) | `27.1 – 29.0 tok/s` | `6.15 – 7.57 tok/s` |
 | **18-task 6-pillar quality score** | **`12 / 18` (`67%`)** *(both exact & `PSR=balanced` match full 6-pillar parity; `PSR=turbo` scores `11 / 18`)* | `12 / 18` (`67%`) | Reference teacher |
 | **Held-out perplexity *(lower is better)*** | **`2.537`** (`37/48` Top-1) | `3.512 – 3.865` (`34/48`) | `3.129` (`38/48`) |

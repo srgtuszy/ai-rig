@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 const MAX_RAM_TRAJECTORIES: usize = 64;
-const MAX_RAM_HW_SAMPLES: usize = 1800; // ~6 min at 200ms
+const MAX_RAM_HW_SAMPLES: usize = 3600; // ~6 min at 100ms
 const MAX_RAM_EVENTS: usize = 512;
 const DEFAULT_TRAJ_DISK_CAP_MB: u64 = 512;
 
@@ -139,6 +139,47 @@ impl TrajectoryStore {
         let n = g.hw_samples.len();
         let skip = n.saturating_sub(limit);
         g.hw_samples.iter().skip(skip).cloned().collect()
+    }
+
+    /// Return `SysfsSampler` hardware snapshots covering `[start_ms, end_ms]` (padded by +/-250 ms
+    /// so short requests capture bracketing samples). Falls back to the latest snapshot within 2 s.
+    pub fn hw_samples_in_window(
+        &self,
+        start_ms: u64,
+        end_ms: u64,
+        max_samples: usize,
+    ) -> Vec<HardwareSample> {
+        let Ok(g) = self.inner.read() else {
+            return Vec::new();
+        };
+        if g.hw_samples.is_empty() || max_samples == 0 {
+            return Vec::new();
+        }
+        let lo = start_ms.saturating_sub(250);
+        let hi = end_ms.max(start_ms).saturating_add(250);
+        let mut matched: Vec<HardwareSample> = g
+            .hw_samples
+            .iter()
+            .filter(|s| s.timestamp_ms >= lo && s.timestamp_ms <= hi)
+            .cloned()
+            .collect();
+        if matched.is_empty()
+            && let Some(last) = g.hw_samples.back()
+            && end_ms.abs_diff(last.timestamp_ms) <= 2_000
+        {
+            matched.push(last.clone());
+        }
+        if matched.len() > max_samples {
+            // Downsample evenly so long trajectories stay compact on disk.
+            let step = (matched.len() as f64) / (max_samples as f64);
+            let mut sampled = Vec::with_capacity(max_samples);
+            for i in 0..max_samples {
+                let idx = ((i as f64) * step) as usize;
+                sampled.push(matched[idx.min(matched.len() - 1)].clone());
+            }
+            matched = sampled;
+        }
+        matched
     }
 
     pub fn recent_events_since(&self, after_seq: u64, limit: usize) -> Vec<EngineEvent> {

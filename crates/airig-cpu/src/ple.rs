@@ -347,6 +347,37 @@ impl PleGatherer {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    fn advise_uncached_willneed(&self, row_indices: &[u32]) {
+        let fd = self.shard_file.as_raw_fd();
+        let row_len = self.row_bytes as libc::off_t;
+        for &ri in row_indices {
+            let row_idx = ri as usize;
+            if row_idx >= self.n_rows_total {
+                continue;
+            }
+            let slot = row_idx & (PLE_CACHE_SLOTS - 1);
+            let desired_tag = ri.wrapping_add(1);
+            let cur = self.tags[slot].load(Ordering::Relaxed);
+            if (cur & 1) == 0 && ((cur >> 32) as u32) == desired_tag {
+                continue;
+            }
+            let phys_row_opt = if let Some(ref keys) = self.sparse_keys {
+                keys.binary_search(&ri).ok()
+            } else {
+                Some(row_idx)
+            };
+            if let Some(phys_row) = phys_row_opt {
+                let file_off =
+                    (self.abs_base_offset + (phys_row as u64) * (self.row_bytes as u64))
+                        as libc::off_t;
+                unsafe {
+                    libc::posix_fadvise(fd, file_off, row_len, libc::POSIX_FADV_WILLNEED);
+                }
+            }
+        }
+    }
+
     /// Gather and dequantize all PLE head rows into `[n_tokens, n_heads * embd_dim]` f32 (`2560` per token).
     pub fn gather_f32(&self, row_indices: &[u32], pool: &PinnedPool, out: &mut [f32]) {
         let n_rows = row_indices.len();
@@ -399,6 +430,9 @@ impl PleGatherer {
                 return;
             }
         }
+
+        #[cfg(target_os = "linux")]
+        self.advise_uncached_willneed(row_indices);
 
         let n_chunks = (pool.num_workers() + 1).min(n_rows);
         let chunk_size = n_rows.div_ceil(n_chunks);
@@ -474,6 +508,8 @@ impl PleGatherer {
         if row_indices.is_empty() {
             return;
         }
+        #[cfg(target_os = "linux")]
+        self.advise_uncached_willneed(row_indices);
         let mut raw_u16 = [0u16; MAX_PLE_ROW_BYTES / 2];
         for &ri in row_indices {
             let row_idx = ri as usize;

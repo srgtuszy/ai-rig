@@ -177,6 +177,8 @@ pub struct TraceSpan {
     pub step: Option<u32>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub flops: u64,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub items: u32,
 }
@@ -262,7 +264,30 @@ pub struct ComponentAttribution {
     pub exposed_critical_pct: f64,
     pub bytes_moved: u64,
     pub effective_gb_s: f64,
+    #[serde(default)]
+    pub flops: u64,
+    #[serde(default)]
+    pub effective_tflops: f64,
     pub sol_pct: f64,
+}
+
+/// Aggregated physical hardware telemetry from `SysfsSampler` over a trajectory's execution window.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HardwareSummary {
+    pub sample_count: usize,
+    pub avg_gpu_busy_pct: f64,
+    pub peak_gpu_busy_pct: u8,
+    pub avg_gpu_sclk_mhz: f64,
+    pub avg_gpu_mclk_mhz: f64,
+    pub avg_gpu_power_w: f64,
+    pub peak_gpu_power_w: f32,
+    pub avg_gpu_edge_temp_c: f64,
+    pub avg_gpu_vram_temp_c: f64,
+    pub avg_cpu_busy_pct: f64,
+    pub avg_cpu_worker_busy_pct: f64,
+    pub avg_nvme_read_mb_s: f64,
+    pub peak_nvme_read_mb_s: f64,
+    pub peak_vm_swap_kb: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +330,36 @@ pub struct TrajectorySummary {
     pub critical_lane: TraceLane,
     pub top_bottleneck: Option<String>,
     pub quant_ok: bool,
+    /// Percentage of wall time with >= 2 physical engines (GPU, PCIe, CPU AVX-512, NVMe) active in parallel.
+    #[serde(default)]
+    pub rig_concurrency_pct: f64,
+    /// Mean number of simultaneously active physical engines across wall time (0.0..=4.0).
+    #[serde(default)]
+    pub mean_active_lanes: f64,
+    /// Decode-window percentage of time with >= 2 physical engines active in parallel.
+    #[serde(default)]
+    pub decode_concurrency_pct: f64,
+    /// Decode-window mean number of simultaneously active physical engines (0.0..=4.0).
+    #[serde(default)]
+    pub decode_mean_active_lanes: f64,
+    /// True GPU kernel duty cycle (% of wall time executing GPU compute spans, excluding CPU/NVMe stalls).
+    #[serde(default)]
+    pub gpu_true_busy_pct: f64,
+    /// Effective GDDR6 bandwidth across active GPU spans (GB/s).
+    #[serde(default)]
+    pub gpu_gddr_gb_s: f64,
+    /// GDDR6 Speed-of-Light percentage against 640 GB/s physical ceiling.
+    #[serde(default)]
+    pub gpu_gddr_sol_pct: f64,
+    /// Effective GPU compute throughput across active GPU spans (TFLOP/s).
+    #[serde(default)]
+    pub gpu_tflops: f64,
+    /// Mean kernel-reported sysfs `gpu_busy_percent` during this request.
+    #[serde(default)]
+    pub hw_gpu_busy_pct: f64,
+    /// Mean kernel-reported GPU board power draw (W) during this request.
+    #[serde(default)]
+    pub hw_gpu_power_w: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,6 +370,10 @@ pub struct TrajectoryRecord {
     pub speculative: SpeculativeProfile,
     pub components: Vec<ComponentAttribution>,
     pub bottlenecks: Vec<BottleneckFinding>,
+    #[serde(default)]
+    pub hw_summary: HardwareSummary,
+    #[serde(default)]
+    pub hw_samples: Vec<HardwareSample>,
     pub cores: Vec<CoreUtilization>,
     pub layers: Vec<LayerProfile>,
     pub spans: Vec<TraceSpan>,
@@ -377,6 +436,7 @@ pub struct TrajectoryCollector {
     pub cur_layer: Option<u16>,
     pub quant: QuantIntegrityAttestation,
     pub speculative: SpeculativeProfile,
+    pub hw_samples: Vec<HardwareSample>,
     pub cores: Vec<CoreUtilization>,
     pub layers: Vec<LayerProfile>,
     pub spans: Vec<TraceSpan>,
@@ -415,6 +475,7 @@ impl TrajectoryCollector {
             cur_layer: None,
             quant: QuantIntegrityAttestation::default(),
             speculative: SpeculativeProfile::default(),
+            hw_samples: Vec::new(),
             cores: Vec::new(),
             layers,
             spans: Vec::with_capacity(span_cap),
@@ -435,6 +496,22 @@ impl TrajectoryCollector {
         end_abs_ns: u64,
         layer: Option<u16>,
         bytes: u64,
+        items: u32,
+    ) {
+        self.push_span_abs_full(lane, phase, start_abs_ns, end_abs_ns, layer, bytes, 0, items);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn push_span_abs_full(
+        &mut self,
+        lane: TraceLane,
+        phase: &'static str,
+        start_abs_ns: u64,
+        end_abs_ns: u64,
+        layer: Option<u16>,
+        bytes: u64,
+        flops: u64,
         items: u32,
     ) {
         if self.level == TraceLevel::Off || end_abs_ns <= start_abs_ns {
@@ -494,6 +571,7 @@ impl TrajectoryCollector {
                 layer: eff_layer,
                 step: self.cur_step,
                 bytes,
+                flops,
                 items,
             });
         }
@@ -586,6 +664,32 @@ pub fn record_span_abs(
 ) {
     with_active_collector(|c| {
         c.push_span_abs(lane, phase, start_abs_ns, end_abs_ns, layer, bytes, items);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn record_span_abs_flops(
+    lane: TraceLane,
+    phase: &'static str,
+    start_abs_ns: u64,
+    end_abs_ns: u64,
+    layer: Option<u16>,
+    bytes: u64,
+    flops: u64,
+    items: u32,
+) {
+    with_active_collector(|c| {
+        c.push_span_abs_full(
+            lane,
+            phase,
+            start_abs_ns,
+            end_abs_ns,
+            layer,
+            bytes,
+            flops,
+            items,
+        );
     });
 }
 

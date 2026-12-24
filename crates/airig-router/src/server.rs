@@ -470,7 +470,7 @@ fn spawn_hw_sampler_task(
     tokio::spawn(async move {
         let mut sampler = airig_trace::SysfsSampler::new();
         let _ = sampler.sample();
-        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        let mut interval = tokio::time::interval(Duration::from_millis(100));
         loop {
             interval.tick().await;
             let sample = sampler.sample();
@@ -782,6 +782,8 @@ fn finalize_slot_trajectory(
         });
     }
     col.cores = core_deltas;
+    let end_ms = airig_trace::unix_now_ms();
+    col.hw_samples = trace_store.hw_samples_in_window(col.timestamp_ms, end_ms, 600);
 
     let rec = airig_trace::analyze_trajectory(col);
     let tid = rec.summary.id.clone();

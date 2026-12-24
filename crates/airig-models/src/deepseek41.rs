@@ -3325,6 +3325,38 @@ struct Dsv41TrunkLayer {
     cpu_moe: Dsv41CpuMoeRef,
 }
 
+impl Dsv41TrunkLayer {
+    fn attn_dense_bytes(&self) -> u64 {
+        let mut b = self.hc_attn_fn.byte_len()
+            + self.q_a.byte_len()
+            + self.q_b.byte_len()
+            + self.kv.byte_len()
+            + self.output_a.byte_len()
+            + self.output_b.byte_len();
+        if let Some(ref kp) = self.kv_prod {
+            b += kp.comp_kv.byte_len() + kp.idx_attn_k.byte_len();
+            if let Some(ref cg) = kp.comp_gate {
+                b += cg.byte_len();
+            }
+        }
+        if let Some(ref iq) = self.idx_query {
+            b += iq.attn_q_b.byte_len() + iq.proj.byte_len();
+        }
+        if let Some(ref eg) = self.engram {
+            b += eg.kv.byte_len();
+        }
+        b as u64
+    }
+
+    fn shexp_and_router_bytes(&self) -> u64 {
+        (self.hc_ffn_fn.byte_len()
+            + self.gate_inp.byte_len()
+            + self.gate_shexp.byte_len()
+            + self.up_shexp.byte_len()
+            + self.down_shexp.byte_len()) as u64
+    }
+}
+
 struct DSparkLayer {
     hc_attn_fn: Dsv41Tensor,
     hc_attn_scale: Dsv41Tensor,
@@ -3394,6 +3426,51 @@ struct DSparkDraftEngine {
     d_kv_blk: DeviceBuffer<u16>,
     vram_bytes: usize,
     host_warm_bytes: usize,
+}
+
+impl DSparkDraftEngine {
+    fn estimate_draft_work(&self, n_steps: usize, vocab_size: usize) -> (u64, u64) {
+        let steps = n_steps.max(1) as u64;
+        // `fc_parts` and `markov` run once per draft call; block-diffusion / batched forward passes
+        // stream dense weights once per pass while active MoE experts scale up to `gpu_slots`.
+        let mut total_bytes = (self.markov_w1.byte_len() + self.markov_w2.byte_len()) as u64;
+        for fc in &self.fc_parts {
+            total_bytes += fc.byte_len() as u64;
+        }
+        let top_k = self.dhp.n_expert_used.max(1) as u64;
+        let mut per_tok_flops = 0u64;
+        for l in &self.layers {
+            let dense_b = (l.hc_attn_fn.byte_len()
+                + l.q_a.byte_len()
+                + l.q_b.byte_len()
+                + l.kv.byte_len()
+                + l.output_a.byte_len()
+                + l.output_b.byte_len()
+                + l.hc_ffn_fn.byte_len()
+                + l.gate_inp.byte_len()
+                + l.gate_shexp.byte_len()
+                + l.up_shexp.byte_len()
+                + l.down_shexp.byte_len()) as u64;
+            let exp_b = (l.gate_exp_stride + l.up_exp_stride + l.down_exp_stride) as u64;
+            let est_uniq_exps = (steps * top_k).min(l.gpu_slots.max(1) as u64);
+            total_bytes += dense_b + est_uniq_exps * exp_b;
+            let n_embd = N_EMBD as u64;
+            let n_ff = self.dhp.n_ff_exp as u64;
+            per_tok_flops += 2
+                * (n_embd * (self.dhp.q_lora_rank as u64 + COMP_DIM as u64)
+                    + (self.dhp.n_head as u64) * (COMP_DIM as u64) * (self.dhp.q_lora_rank as u64)
+                    + (self.dhp.n_head as u64) * (COMP_DIM as u64) * n_embd
+                    + n_embd * (self.dhp.n_expert as u64)
+                    + (1 + top_k) * 3 * n_embd * n_ff);
+        }
+        // Screened 2-bit LM head reads the 2-bit table once across the drafted block + Top-512 rescore
+        let head_b = ((vocab_size * N_EMBD) / 4 + 512 * N_EMBD) as u64;
+        let head_f = 2 * (vocab_size as u64 + 512) * (N_EMBD as u64);
+        (
+            total_bytes + head_b,
+            steps.saturating_mul(per_tok_flops + head_f),
+        )
+    }
 }
 
 enum Dsv41KvBuf<T: Copy> {
@@ -5420,14 +5497,199 @@ impl Dsv41SlabWorkspace {
     }
 }
 
+#[inline]
+fn dsv41_stage_overlap_enabled() -> bool {
+    static VAL: OnceLock<bool> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("AIRIG_STAGE_OVERLAP")
+            .ok()
+            .map(|s| {
+                let t = s.trim();
+                !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
+            })
+            .unwrap_or(true)
+    })
+}
+
+#[inline]
+fn dsv41_stage_threads() -> usize {
+    static VAL: OnceLock<usize> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("AIRIG_STAGE_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 3)
+    })
+}
+
+struct AsyncStageShared {
+    epoch: AtomicUsize,
+    done_epoch: AtomicUsize,
+    job_ptr: AtomicUsize,
+    job_meta: AtomicUsize,
+    shutdown: std::sync::atomic::AtomicBool,
+    parked: std::sync::atomic::AtomicBool,
+    park_lock: std::sync::Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+/// Persistent lock-free spin-then-park background runner pinned to SMT Core 8 (Core 0's sibling)
+/// so Regime B DDR5->pinned NT staging + `h2d_stream` + GPU PCIe MoE submission overlaps
+/// concurrently with 8-core Zen 4 AVX-512 MoE evaluation and `io_uring` cold NVMe I/O.
+struct AsyncStageRunner {
+    shared: Arc<AsyncStageShared>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncStageRunner {
+    fn new(pin_cpu: usize) -> Self {
+        let shared = Arc::new(AsyncStageShared {
+            epoch: AtomicUsize::new(0),
+            done_epoch: AtomicUsize::new(0),
+            job_ptr: AtomicUsize::new(0),
+            job_meta: AtomicUsize::new(0),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+            parked: std::sync::atomic::AtomicBool::new(false),
+            park_lock: std::sync::Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        });
+        let s = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name(format!("airig-stage-{pin_cpu}"))
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let mut set: libc::cpu_set_t = std::mem::zeroed();
+                    libc::CPU_ZERO(&mut set);
+                    libc::CPU_SET(pin_cpu, &mut set);
+                    let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+                }
+                const SPIN_ITERS: usize = 20_000_000;
+                let mut seen = 0usize;
+                loop {
+                    let mut spins = 0usize;
+                    let mut cur = s.epoch.load(Ordering::Acquire);
+                    while cur == seen && !s.shutdown.load(Ordering::Acquire) {
+                        if spins < SPIN_ITERS {
+                            std::hint::spin_loop();
+                            spins += 1;
+                            cur = s.epoch.load(Ordering::Acquire);
+                        } else {
+                            let guard = s.park_lock.lock().unwrap();
+                            s.parked.store(true, Ordering::SeqCst);
+                            cur = s.epoch.load(Ordering::SeqCst);
+                            if cur == seen && !s.shutdown.load(Ordering::SeqCst) {
+                                let _guard = s.cv.wait(guard).unwrap();
+                            }
+                            s.parked.store(false, Ordering::Relaxed);
+                            cur = s.epoch.load(Ordering::Acquire);
+                            spins = 0;
+                        }
+                    }
+                    if s.shutdown.load(Ordering::Acquire) && cur == seen {
+                        break;
+                    }
+                    seen = cur;
+                    let ptr = s.job_ptr.load(Ordering::Relaxed);
+                    let meta = s.job_meta.load(Ordering::Relaxed);
+                    if ptr != 0 {
+                        let job: &mut (dyn FnMut() + Send) =
+                            unsafe { std::mem::transmute((ptr, meta)) };
+                        job();
+                    }
+                    s.done_epoch.store(seen, Ordering::Release);
+                }
+            })
+            .expect("spawn airig-stage worker");
+        Self {
+            shared,
+            handle: Some(handle),
+        }
+    }
+
+    fn run_scoped<B, F, R>(&self, bg_job: B, fg_job: F) -> R
+    where
+        B: FnOnce() + Send,
+        F: FnOnce() -> R,
+    {
+        let mut bg_opt = Some(bg_job);
+        let mut bg_fn = move || {
+            if let Some(f) = bg_opt.take() {
+                f();
+            }
+        };
+        let dyn_ref: &mut (dyn FnMut() + Send) = &mut bg_fn;
+        let (ptr, meta): (usize, usize) = unsafe { std::mem::transmute(dyn_ref) };
+        self.shared.job_ptr.store(ptr, Ordering::Relaxed);
+        self.shared.job_meta.store(meta, Ordering::Relaxed);
+        let target_epoch = self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.shared.parked.load(Ordering::SeqCst) {
+            let _g = self.shared.park_lock.lock().unwrap();
+            self.shared.cv.notify_one();
+        }
+        struct JoinGuard<'a> {
+            shared: &'a AsyncStageShared,
+            target_epoch: usize,
+        }
+        impl Drop for JoinGuard<'_> {
+            fn drop(&mut self) {
+                while self.shared.done_epoch.load(Ordering::Acquire) < self.target_epoch {
+                    std::hint::spin_loop();
+                }
+                self.shared.job_ptr.store(0, Ordering::Relaxed);
+                self.shared.job_meta.store(0, Ordering::Relaxed);
+            }
+        }
+        let _guard = JoinGuard {
+            shared: &self.shared,
+            target_epoch,
+        };
+        fg_job()
+    }
+}
+
+impl Drop for AsyncStageRunner {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        {
+            let _g = self.shared.park_lock.lock().unwrap();
+            self.shared.cv.notify_one();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 struct Dsv41GpuTraceRing {
     ev_anchor: HipEvent,
     ev_dspark_start: HipEvent,
     ev_dspark_end: HipEvent,
     ev_layer_start: Vec<HipEvent>,
     ev_attn_end: Vec<HipEvent>,
+    ev_moe_res_end: Vec<HipEvent>,
+    ev_moe_pci_start: Vec<HipEvent>,
+    ev_moe_pci_gu_end: Vec<HipEvent>,
+    ev_moe_pci_dn_start: Vec<HipEvent>,
+    ev_moe_pci_end: Vec<HipEvent>,
     ev_moe_gpu_end: Vec<HipEvent>,
     ev_head_end: HipEvent,
+    has_moe_res: Vec<bool>,
+    has_moe_pci: Vec<bool>,
+    has_moe_pci_split: Vec<bool>,
+    dspark_bytes: u64,
+    dspark_flops: u64,
+    attn_bytes: Vec<u64>,
+    attn_flops: Vec<u64>,
+    moe_res_bytes: Vec<u64>,
+    moe_res_flops: Vec<u64>,
+    moe_pci_gu_bytes: Vec<u64>,
+    moe_pci_gu_flops: Vec<u64>,
+    moe_pci_bytes: Vec<u64>,
+    moe_pci_flops: Vec<u64>,
+    head_bytes: u64,
+    head_flops: u64,
     armed: bool,
     has_dspark: bool,
     has_layers: bool,
@@ -5439,10 +5701,20 @@ impl Dsv41GpuTraceRing {
     fn new(n_layer: usize) -> Result<Self, HipError> {
         let mut ev_layer_start = Vec::with_capacity(n_layer);
         let mut ev_attn_end = Vec::with_capacity(n_layer);
+        let mut ev_moe_res_end = Vec::with_capacity(n_layer);
+        let mut ev_moe_pci_start = Vec::with_capacity(n_layer);
+        let mut ev_moe_pci_gu_end = Vec::with_capacity(n_layer);
+        let mut ev_moe_pci_dn_start = Vec::with_capacity(n_layer);
+        let mut ev_moe_pci_end = Vec::with_capacity(n_layer);
         let mut ev_moe_gpu_end = Vec::with_capacity(n_layer);
         for _ in 0..n_layer {
             ev_layer_start.push(HipEvent::new()?);
             ev_attn_end.push(HipEvent::new()?);
+            ev_moe_res_end.push(HipEvent::new()?);
+            ev_moe_pci_start.push(HipEvent::new()?);
+            ev_moe_pci_gu_end.push(HipEvent::new()?);
+            ev_moe_pci_dn_start.push(HipEvent::new()?);
+            ev_moe_pci_end.push(HipEvent::new()?);
             ev_moe_gpu_end.push(HipEvent::new()?);
         }
         Ok(Self {
@@ -5451,8 +5723,28 @@ impl Dsv41GpuTraceRing {
             ev_dspark_end: HipEvent::new()?,
             ev_layer_start,
             ev_attn_end,
+            ev_moe_res_end,
+            ev_moe_pci_start,
+            ev_moe_pci_gu_end,
+            ev_moe_pci_dn_start,
+            ev_moe_pci_end,
             ev_moe_gpu_end,
             ev_head_end: HipEvent::new()?,
+            has_moe_res: vec![false; n_layer],
+            has_moe_pci: vec![false; n_layer],
+            has_moe_pci_split: vec![false; n_layer],
+            dspark_bytes: 0,
+            dspark_flops: 0,
+            attn_bytes: vec![0; n_layer],
+            attn_flops: vec![0; n_layer],
+            moe_res_bytes: vec![0; n_layer],
+            moe_res_flops: vec![0; n_layer],
+            moe_pci_gu_bytes: vec![0; n_layer],
+            moe_pci_gu_flops: vec![0; n_layer],
+            moe_pci_bytes: vec![0; n_layer],
+            moe_pci_flops: vec![0; n_layer],
+            head_bytes: 0,
+            head_flops: 0,
             armed: false,
             has_dspark: false,
             has_layers: false,
@@ -5469,6 +5761,21 @@ impl Dsv41GpuTraceRing {
         self.has_dspark = false;
         self.has_layers = false;
         self.has_head = false;
+        self.has_moe_res.fill(false);
+        self.has_moe_pci.fill(false);
+        self.has_moe_pci_split.fill(false);
+        self.dspark_bytes = 0;
+        self.dspark_flops = 0;
+        self.attn_bytes.fill(0);
+        self.attn_flops.fill(0);
+        self.moe_res_bytes.fill(0);
+        self.moe_res_flops.fill(0);
+        self.moe_pci_gu_bytes.fill(0);
+        self.moe_pci_gu_flops.fill(0);
+        self.moe_pci_bytes.fill(0);
+        self.moe_pci_flops.fill(0);
+        self.head_bytes = 0;
+        self.head_flops = 0;
         Ok(())
     }
 
@@ -5493,13 +5800,14 @@ impl Dsv41GpuTraceRing {
                 to_abs(&self.ev_dspark_end, &self.ev_anchor),
             )
         {
-            airig_trace::record_span_abs(
+            airig_trace::record_span_abs_flops(
                 airig_trace::TraceLane::GpuCompute,
                 "dspark_draft",
                 s,
                 e,
                 None,
-                0,
+                self.dspark_bytes,
+                self.dspark_flops,
                 1,
             );
         }
@@ -5512,24 +5820,90 @@ impl Dsv41GpuTraceRing {
                     to_abs(&self.ev_attn_end[il], &self.ev_anchor),
                     to_abs(&self.ev_moe_gpu_end[il], &self.ev_anchor),
                 ) {
-                    airig_trace::record_span_abs(
+                    airig_trace::record_span_abs_flops(
                         airig_trace::TraceLane::GpuCompute,
                         "mla_swa_indexer_attn",
                         ls,
                         ae,
                         Some(il as u16),
-                        0,
+                        self.attn_bytes[il],
+                        self.attn_flops[il],
                         1,
                     );
-                    airig_trace::record_span_abs(
-                        airig_trace::TraceLane::GpuCompute,
-                        "moe_gpu_banks_shexp",
-                        ae,
-                        me,
-                        Some(il as u16),
-                        0,
-                        1,
-                    );
+                    if self.has_moe_res[il]
+                        && let Some(re) = to_abs(&self.ev_moe_res_end[il], &self.ev_anchor)
+                    {
+                        airig_trace::record_span_abs_flops(
+                            airig_trace::TraceLane::GpuCompute,
+                            "moe_gpu_resident_shexp",
+                            ae,
+                            re,
+                            Some(il as u16),
+                            self.moe_res_bytes[il],
+                            self.moe_res_flops[il],
+                            1,
+                        );
+                        if self.has_moe_pci[il] {
+                            if self.has_moe_pci_split[il]
+                                && let (Some(ps), Some(ge), Some(ds), Some(pe)) = (
+                                    to_abs(&self.ev_moe_pci_start[il], &self.ev_anchor),
+                                    to_abs(&self.ev_moe_pci_gu_end[il], &self.ev_anchor),
+                                    to_abs(&self.ev_moe_pci_dn_start[il], &self.ev_anchor),
+                                    to_abs(&self.ev_moe_pci_end[il], &self.ev_anchor),
+                                )
+                            {
+                                let gu_b = self.moe_pci_gu_bytes[il];
+                                let gu_f = self.moe_pci_gu_flops[il];
+                                let dn_b = self.moe_pci_bytes[il].saturating_sub(gu_b);
+                                let dn_f = self.moe_pci_flops[il].saturating_sub(gu_f);
+                                airig_trace::record_span_abs_flops(
+                                    airig_trace::TraceLane::GpuCompute,
+                                    "moe_gpu_pcie_gu",
+                                    ps,
+                                    ge,
+                                    Some(il as u16),
+                                    gu_b,
+                                    gu_f,
+                                    1,
+                                );
+                                airig_trace::record_span_abs_flops(
+                                    airig_trace::TraceLane::GpuCompute,
+                                    "moe_gpu_pcie_dn",
+                                    ds,
+                                    pe,
+                                    Some(il as u16),
+                                    dn_b,
+                                    dn_f,
+                                    1,
+                                );
+                            } else if let (Some(ps), Some(pe)) = (
+                                to_abs(&self.ev_moe_pci_start[il], &self.ev_anchor),
+                                to_abs(&self.ev_moe_pci_end[il], &self.ev_anchor),
+                            ) {
+                                airig_trace::record_span_abs_flops(
+                                    airig_trace::TraceLane::GpuCompute,
+                                    "moe_gpu_pcie_compute",
+                                    ps,
+                                    pe,
+                                    Some(il as u16),
+                                    self.moe_pci_bytes[il],
+                                    self.moe_pci_flops[il],
+                                    1,
+                                );
+                            }
+                        }
+                    } else if self.moe_res_bytes[il] > 0 {
+                        airig_trace::record_span_abs_flops(
+                            airig_trace::TraceLane::GpuCompute,
+                            "moe_gpu_banks_shexp",
+                            ae,
+                            me,
+                            Some(il as u16),
+                            self.moe_res_bytes[il],
+                            self.moe_res_flops[il],
+                            1,
+                        );
+                    }
                     last_moe_end = me;
                 }
             }
@@ -5539,13 +5913,14 @@ impl Dsv41GpuTraceRing {
             && let Some(he) = to_abs(&self.ev_head_end, &self.ev_anchor)
             && he > last_moe_end
         {
-            airig_trace::record_span_abs(
+            airig_trace::record_span_abs_flops(
                 airig_trace::TraceLane::GpuCompute,
                 "lm_head_screen_rescore",
                 last_moe_end,
                 he,
                 None,
-                0,
+                self.head_bytes,
+                self.head_flops,
                 1,
             );
         }
@@ -5560,6 +5935,7 @@ pub struct DeepSeekV41Engine {
     pub tokenizer: BpeTokenizer,
     pub vocab_bytes: VocabBytes,
     pub cpu_pool: Arc<PinnedPool>,
+    stage_runner: AsyncStageRunner,
     pub hip: Arc<HipContext>,
     pub stream: HipStream,
     d2h_ev: HipEvent,
@@ -8428,6 +8804,7 @@ impl DeepSeekV41Engine {
         };
 
         let trace_ring = Dsv41GpuTraceRing::new(hp.n_layer)?;
+        let stage_runner = AsyncStageRunner::new(8);
         let identity_vocab = (0..vocab_size as u32).collect();
         Ok(Self {
             ple_gatherer,
@@ -8437,6 +8814,7 @@ impl DeepSeekV41Engine {
             tokenizer,
             vocab_bytes,
             cpu_pool,
+            stage_runner,
             hip,
             stream,
             d2h_ev,
@@ -8729,9 +9107,6 @@ impl DeepSeekV41Engine {
         let mut x_hc_norm_ready = false;
         for il in 0..self.hp.n_layer {
             airig_trace::set_current_step_and_layer(None, Some(il as u16));
-            if gpu_layer_trace && self.trace_ring.armed {
-                self.trace_ring.ev_layer_start[il].record(stream)?;
-            }
             let (freq_base, yarn_scale, orig_ctx, beta_fast, beta_slow) =
                 self.hp.layer_rope_params(il);
             let clamp_exp = *self.hp.swiglu_clamp_exp.get(il).unwrap_or(&10.0);
@@ -8742,6 +9117,11 @@ impl DeepSeekV41Engine {
                 let cols_dim = self.hp.ple_cols_per_layer() * self.hp.ple_head_dim;
                 let eng_slot = engram.ple_idx & 1;
                 {
+                    let _eg_sp = airig_trace::SpanGuard::enter(
+                        airig_trace::TraceLane::HostCore0,
+                        "engram_gather",
+                        Some(il as u16),
+                    );
                     let dst_all = &mut self.scratch.h_engram_in[eng_slot].as_mut_slice()[..nt * cols_dim];
                     for sl in slices {
                         let sess = self.state_pool.get_session(&sl.session_id).unwrap();
@@ -8750,6 +9130,9 @@ impl DeepSeekV41Engine {
                         let dst_sl = &mut dst_all[sl.row_off * cols_dim..(sl.row_off + sl.nt) * cols_dim];
                         ple.gather_token_engram_f32_into(&self.hp, engram.ple_idx, sub_toks, hist, &self.cpu_pool, dst_sl);
                     }
+                }
+                if gpu_layer_trace && self.trace_ring.armed {
+                    self.trace_ring.ev_layer_start[il].record(stream)?;
                 }
                 self.scratch.engram_in.copy_chunk_from_host(
                     0,
@@ -8781,6 +9164,8 @@ impl DeepSeekV41Engine {
                     nt_i,
                 )?;
                 x_hc_norm_ready = false;
+            } else if gpu_layer_trace && self.trace_ring.armed {
+                self.trace_ring.ev_layer_start[il].record(stream)?;
             }
 
             // DSpark target hidden-state taps on layers [37, 38, 39]
@@ -9663,6 +10048,28 @@ impl DeepSeekV41Engine {
                 let dual_write_h_cur = need_h_cur_d2h && nt <= 256;
                 if gpu_layer_trace && self.trace_ring.armed {
                     self.trace_ring.ev_attn_end[il].record(stream)?;
+                    let mut kv_bytes = 0u64;
+                    let mut attn_qk_flops = 0u64;
+                    let n_h = self.hp.n_head as u64;
+                    let cd = COMP_DIM as u64;
+                    for sl in slices {
+                        let ctx_len = (sl.start_pos + sl.nt) as u64;
+                        let swa_k = ctx_len.min(SWA_WINDOW as u64);
+                        let mla_k = ctx_len.min(self.hp.index_top_k as u64);
+                        kv_bytes += swa_k * cd * 2 + mla_k * (cd + 4);
+                        attn_qk_flops += 4 * (sl.nt as u64) * n_h * (swa_k + mla_k) * cd;
+                    }
+                    self.trace_ring.attn_bytes[il] = self.layers[il].attn_dense_bytes() + kv_bytes;
+                    let n_e = N_EMBD as u64;
+                    let qr = self.hp.q_lora_rank as u64;
+                    let oa_r = (self.hp.attn_out_groups * self.hp.attn_out_lora_rank) as u64;
+                    let dense_f = 2
+                        * (nt as u64)
+                        * (n_e * (qr + cd)
+                            + qr * n_h * cd
+                            + (n_h * cd) * (self.hp.attn_out_lora_rank as u64)
+                            + oa_r * n_e);
+                    self.trace_ring.attn_flops[il] = dense_f + attn_qk_flops;
                 }
                 {
                     let layer = &self.layers[il];
@@ -9716,17 +10123,21 @@ impl DeepSeekV41Engine {
 
                 let active_lora = self.lora.active_arc();
                 let layer_lora = active_lora.as_deref().and_then(|a| a.layers.get(il));
+                let mut trace_ring_opt = (gpu_layer_trace && self.trace_ring.armed)
+                    .then_some(&mut self.trace_ring);
                 Self::run_hybrid_moe_layer(
                     k,
                     stream,
                     &self.d2h_ev,
                     probe_active.then_some(&self.probe_ev),
+                    trace_ring_opt.as_deref_mut(),
                     il,
                     &mut self.layers[il],
                     &mut self.cold_moe,
                     &mut self.staging,
                     &mut self.scratch,
                     &self.cpu_pool,
+                    &self.stage_runner,
                     &self.all_cpu_e2s,
                     &self.hp,
                     nt,
@@ -9823,12 +10234,14 @@ impl DeepSeekV41Engine {
         stream: &HipStream,
         d2h_ev: &HipEvent,
         probe_ev: Option<&HipEvent>,
+        mut trace_ring: Option<&mut Dsv41GpuTraceRing>,
         il: usize,
         layer: &mut Dsv41TrunkLayer,
         cold_moe: &mut Dsv41ColdMoeGpu,
         staging: &mut PinnedHostBuffer<u8>,
         scratch: &mut Dsv41Scratch,
         cpu_pool: &PinnedPool,
+        stage_runner: &AsyncStageRunner,
         all_cpu_e2s: &[i32],
         hp: &DeepSeekV41HyperParams,
         nt: usize,
@@ -9914,6 +10327,11 @@ impl DeepSeekV41Engine {
         }
 
         let hot_slots = layer.gpu_moe_hot.as_ref().map_or(0, |h| h.n_slots);
+        let shexp_router_bytes = layer.shexp_and_router_bytes();
+        let hot_exp_bytes = layer
+            .gpu_moe_hot
+            .as_ref()
+            .map_or(0u64, |h| (h.gate_exp_stride + h.up_exp_stride + h.down_exp_stride) as u64);
         if let Some(gm) = layer.gpu_moe.as_mut() {
             gm.wait_promo_on(stream)?;
             let max_buckets = gm.slot_to_exp.len().min(topk_len).max(1) as u32;
@@ -10226,10 +10644,31 @@ impl DeepSeekV41Engine {
                     clamp_sh,
                     layer_lora.and_then(|s| s.ffn_down.as_ref()),
                 )?;
+                let gm_exp_bytes = (gm.gate_exp_stride + gm.up_exp_stride + gm.down_exp_stride) as u64;
+                if let Some(tr) = trace_ring.as_deref_mut()
+                    && il < tr.ev_moe_res_end.len()
+                {
+                    tr.ev_moe_res_end[il].record(stream)?;
+                    tr.has_moe_res[il] = true;
+                    // Baseline dense router + shared expert work; resident MoE experts added below
+                    tr.moe_res_bytes[il] = shexp_router_bytes;
+                    tr.moe_res_flops[il] = 2
+                        * (nt as u64)
+                        * ((N_EMBD as u64) * (hp.n_expert as u64)
+                            + 3 * (N_EMBD as u64) * (hp.n_ff_exp as u64));
+                }
 
                 if all_gpu {
                     *stat_lookups += topk_len as u64;
                     *stat_hits += topk_len as u64;
+                    if let Some(tr) = trace_ring.as_deref_mut()
+                        && il < tr.moe_res_bytes.len()
+                    {
+                        let est_uniq = topk_len.min(hp.n_expert) as u64;
+                        tr.moe_res_bytes[il] += est_uniq * gm_exp_bytes;
+                        tr.moe_res_flops[il] +=
+                            2 * (topk_len as u64) * 3 * (N_EMBD as u64) * (hp.n_ff_exp as u64);
+                    }
                 } else {
                     let mut prestaged_io = if let Some(pev) = probe_ev {
                         pev.synchronize()?;
@@ -10441,6 +10880,25 @@ impl DeepSeekV41Engine {
 
                         *stat_lookups += topk_len as u64;
                         *stat_hits += topk_len.saturating_sub(true_miss_count) as u64;
+                        if let Some(tr) = trace_ring.as_deref_mut()
+                            && il < tr.moe_res_bytes.len()
+                        {
+                            let mut uniq_bank_a = 0u64;
+                            let mut uniq_bank_b = 0u64;
+                            for &ex in &unique_active[..n_unique_active] {
+                                let comb = gm.combined_e2s_host[ex];
+                                if comb == i32::MAX {
+                                    uniq_bank_a += 1;
+                                } else if comb >= 0 {
+                                    uniq_bank_b += 1;
+                                }
+                            }
+                            let res_hits = bank_a_hits + bank_b_hits;
+                            tr.moe_res_bytes[il] +=
+                                uniq_bank_a * hot_exp_bytes + uniq_bank_b * gm_exp_bytes;
+                            tr.moe_res_flops[il] +=
+                                2 * res_hits * 3 * (N_EMBD as u64) * (hp.n_ff_exp as u64);
+                        }
                         airig_trace::with_active_collector(|c| {
                             if il < c.layers.len() {
                                 c.layers[il].vram_bank_a_hits += bank_a_hits;
@@ -10452,12 +10910,14 @@ impl DeepSeekV41Engine {
                             run_regime_b_dual_engine_missed(
                                 k,
                                 stream,
+                                trace_ring.as_deref_mut(),
                                 il,
                                 gm,
                                 cold_moe,
                                 &cpu_moe,
                                 scratch,
                                 cpu_pool,
+                                stage_runner,
                                 hp,
                                 &unique_misses[..n_unique_misses],
                                 &tok_hits,
@@ -13962,12 +14422,24 @@ impl DeepSeekV41Engine {
         st.dspark_inj_len = st.tokens.len();
 
         let n_out = n_out.clamp(1, nt).min(self.scratch.max_out_logits);
-        if let Some(hm) = head_mode {
+        let out = if let Some(hm) = head_mode {
             let tail_ptr = unsafe { self.scratch.work0.as_ptr().add((nt - n_out) * N_EMBD) };
-            self.eval_output_head(tail_ptr, n_out, hm, &[])
+            let ids = self.eval_output_head(tail_ptr, n_out, hm, &[])?;
+            if self.trace_ring.armed && airig_trace::layer_trace_enabled() {
+                self.trace_ring.ev_head_end.record(&self.stream)?;
+                self.trace_ring.has_head = true;
+                self.stream.synchronize()?;
+                self.trace_ring.harvest();
+            }
+            ids
         } else {
-            Ok(Vec::new())
-        }
+            if self.trace_ring.armed && airig_trace::layer_trace_enabled() {
+                self.stream.synchronize()?;
+                self.trace_ring.harvest();
+            }
+            Vec::new()
+        };
+        Ok(out)
     }
 
     pub fn prefill_session(
@@ -14726,6 +15198,10 @@ impl DeepSeekV41Engine {
                 if gpu_layer_trace && self.trace_ring.armed && !self.trace_ring.has_dspark {
                     self.trace_ring.ev_dspark_end.record(&self.stream)?;
                     self.trace_ring.has_dspark = true;
+                    let (db, df) =
+                        dspark.estimate_draft_work(drafted.0.len().max(1), self.vocab_size);
+                    self.trace_ring.dspark_bytes = db;
+                    self.trace_ring.dspark_flops = df;
                 }
                 drafted
             } else {
@@ -14785,6 +15261,20 @@ impl DeepSeekV41Engine {
         if gpu_layer_trace && self.trace_ring.armed {
             self.trace_ring.ev_head_end.record(&self.stream)?;
             self.trace_ring.has_head = true;
+            let (hb, hf) = if self.screened_head.is_some() {
+                let row_b = self.output.qt.row_bytes(N_EMBD);
+                (
+                    ((self.vocab_size * N_EMBD) / 4 + 512 * row_b) as u64,
+                    2 * (total_w as u64) * ((self.vocab_size as u64) + 512) * (N_EMBD as u64),
+                )
+            } else {
+                (
+                    self.output.byte_len() as u64,
+                    2 * (total_w as u64) * (self.vocab_size as u64) * (N_EMBD as u64),
+                )
+            };
+            self.trace_ring.head_bytes = hb;
+            self.trace_ring.head_flops = hf;
         }
 
         let mut outputs = Vec::with_capacity(b_cnt);
@@ -16732,6 +17222,497 @@ fn sort_and_start_cold_read_batch(
     sort_and_start_cold_read_batch_slices(direct_io, &mut q0_jobs, &mut q1_jobs)
 }
 
+struct PciStageCtx<'a> {
+    bufs: &'a mut Vec<DeviceBuffer<u8>>,
+    staging_aligned_base: usize,
+    slot_cap_bytes: usize,
+    hdr_bytes: usize,
+    h2d_stream: &'a HipStream,
+    h2d_gu_ev: &'a [HipEvent],
+    h2d_ev: &'a [HipEvent],
+    comp_ev: &'a [HipEvent],
+    promo_war_ev: &'a [HipEvent],
+    slot_used: &'a mut [bool; COLD_MOE_SLOTS],
+    hslot_h2d_ev: &'a [HipEvent],
+    hslot_used: &'a mut [bool; COLD_HOST_SLOTS],
+    rb_e2s_host: &'a mut PinnedHostBuffer<i32>,
+    rb_gm_e2s_host: &'a mut PinnedHostBuffer<i32>,
+    rb_comb_e2s_host: &'a mut PinnedHostBuffer<i32>,
+    rb_hdr_ev: &'a [HipEvent; REGIME_B_HDR_RING],
+    rb_gm_ev: &'a [HipEvent; REGIME_B_HDR_RING],
+    rb_hdr_used: &'a mut [bool; REGIME_B_HDR_RING],
+    rb_gm_used: &'a mut [bool; REGIME_B_HDR_RING],
+    rb_ring_cursor: &'a mut usize,
+    tail_layer_base_addr: usize,
+    tail_layer_stride: usize,
+}
+
+struct PciGpuScratch<'a> {
+    top_idx: &'a DeviceBuffer<i32>,
+    top_wts: &'a DeviceBuffer<f32>,
+    cur_norm: &'a DeviceBuffer<f32>,
+    act_slots: &'a mut DeviceBuffer<i32>,
+    bkt_offs: &'a mut DeviceBuffer<i32>,
+    bkt_assigns: &'a mut DeviceBuffer<i32>,
+    d_n_act: &'a mut DeviceBuffer<i32>,
+    d_miss: &'a mut DeviceBuffer<i32>,
+    work0: &'a mut DeviceBuffer<f32>,
+    work1: &'a mut DeviceBuffer<f32>,
+    moe_out_tmp: &'a mut DeviceBuffer<f32>,
+    sub_out: &'a mut DeviceBuffer<f32>,
+}
+
+/// Pipelined 2-stage Regime B PCIe H2D + GPU MoE compute + async `h2d_stream` ClassLRU promotion.
+/// Stage 1 copies zero-copy `gate+up` + NT-stages DDR5 `gate+up`, records `h2d_gu_ev`, and
+/// IMMEDIATELY launches GPU `moe_build_buckets` + `moe_gate_up_bucketed_clamped` BEFORE a single
+/// byte of `down` is staged. Stage 2 then pipelines `down` H2D + GPU `moe_down` + async promotion.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_regime_b_pci_and_compute_pipelined(
+    k: &HipKernels,
+    stream: &HipStream,
+    mut trace_ring: Option<&mut Dsv41GpuTraceRing>,
+    il: usize,
+    gm: &mut Dsv41GpuMoeWeights,
+    pci: &mut PciStageCtx<'_>,
+    cpu_moe: &Dsv41CpuMoeRef,
+    stage_pool: &PinnedPool,
+    stage_tiles: usize,
+    gpu_sc: &mut PciGpuScratch<'_>,
+    hp: &DeepSeekV41HyperParams,
+    gpu_pci_exps: &[(usize, Option<usize>, bool, Option<usize>)],
+    tok_hits: &[u8; 512],
+    nt: usize,
+    stamp: u32,
+    clamp_exp: f32,
+) -> Result<(u64, u64), ModelError> {
+    let pci_t0 = airig_trace::mono_now_ns();
+    let b = gpu_pci_exps.len();
+    let g_eb = gm.gate_exp_stride;
+    let u_eb = gm.up_exp_stride;
+    let d_eb = gm.down_exp_stride;
+    let gu_stride = g_eb + u_eb;
+    let raw_eb = gu_stride + d_eb;
+    let gslot = il % COLD_MOE_SLOTS;
+    let hdr_bytes = pci.hdr_bytes;
+    let gu_plane_bytes = b * gu_stride;
+    let d_off_base = hdr_bytes + gu_plane_bytes;
+    let topk_len = nt * hp.n_expert_used;
+    let cur_len = nt * N_EMBD;
+    debug_assert!(d_off_base + b * d_eb <= pci.slot_cap_bytes);
+
+    let ring = *pci.rb_ring_cursor % REGIME_B_HDR_RING;
+    *pci.rb_ring_cursor = pci.rb_ring_cursor.wrapping_add(1);
+    if pci.rb_hdr_used[ring] {
+        pci.rb_hdr_ev[ring].synchronize()?;
+        pci.rb_hdr_used[ring] = false;
+    }
+    let ring_stride = hp.n_expert.max(512);
+    {
+        let e2s_h = &mut pci.rb_e2s_host.as_mut_slice()
+            [ring * ring_stride..ring * ring_stride + hp.n_expert];
+        e2s_h.fill(-1);
+        for (slot_i, &(ex, _, _, _)) in gpu_pci_exps.iter().enumerate() {
+            if ex < e2s_h.len() {
+                e2s_h[ex] = slot_i as i32;
+            }
+        }
+    }
+
+    let g_slice = cpu_moe.gate_slice();
+    let u_slice = cpu_moe.up_slice();
+    let d_slice = cpu_moe.down_slice();
+
+    let need_staging = gpu_pci_exps.iter().any(|x| !x.2);
+    let hslot = il % COLD_HOST_SLOTS;
+    let hslot_base = pci.staging_aligned_base + hslot * pci.slot_cap_bytes;
+
+    if pci.slot_used[gslot] {
+        pci.h2d_stream.wait_event(&pci.comp_ev[gslot])?;
+    }
+    let dev_base = pci.bufs[gslot].as_mut_ptr();
+    {
+        let e2s_bytes = unsafe {
+            std::slice::from_raw_parts(
+                pci.rb_e2s_host.as_slice()[ring * ring_stride..].as_ptr() as *const u8,
+                hp.n_expert * std::mem::size_of::<i32>(),
+            )
+        };
+        unsafe {
+            pci.h2d_stream.copy_htod_raw(dev_base, e2s_bytes)?;
+        }
+    }
+
+    // Stage 1a: Enqueue all zero-copy `gate+up` copies onto `h2d_stream` at t=0.
+    for (slot_i, &(ex, ts, is_zc, _)) in gpu_pci_exps.iter().enumerate() {
+        if !is_zc {
+            continue;
+        }
+        let dst_gu = unsafe { dev_base.add(hdr_bytes + slot_i * gu_stride) };
+        if let Some(tslot) = ts
+            && pci.tail_layer_base_addr != 0
+        {
+            let src_gu = unsafe {
+                std::slice::from_raw_parts(
+                    (pci.tail_layer_base_addr + tslot * pci.tail_layer_stride) as *const u8,
+                    gu_stride,
+                )
+            };
+            unsafe {
+                pci.h2d_stream.copy_htod_raw(dst_gu, src_gu)?;
+            }
+        } else {
+            unsafe {
+                pci.h2d_stream
+                    .copy_htod_raw(dst_gu, &g_slice[ex * g_eb..(ex + 1) * g_eb])?;
+                pci.h2d_stream
+                    .copy_htod_raw(dst_gu.add(g_eb), &u_slice[ex * u_eb..(ex + 1) * u_eb])?;
+            }
+        }
+    }
+
+    // Stage 1b: Pipeline per-expert AVX-512 NT staging for `gate+up` -> immediate `h2d_stream` kick.
+    if need_staging {
+        if pci.hslot_used[hslot] {
+            pci.hslot_h2d_ev[hslot].synchronize()?;
+            pci.hslot_used[hslot] = false;
+        }
+        let n_tiles = stage_tiles.max(1);
+        for (slot_i, &(ex, ts, is_zc, _)) in gpu_pci_exps.iter().enumerate() {
+            if is_zc {
+                continue;
+            }
+            let stg_exp_base = hslot_base + slot_i * raw_eb;
+            if let Some(tslot) = ts
+                && pci.tail_layer_base_addr != 0
+            {
+                let src_base = pci.tail_layer_base_addr + tslot * pci.tail_layer_stride;
+                if n_tiles == 1 {
+                    unsafe {
+                        copy_bytes_nt(src_base as *const u8, stg_exp_base as *mut u8, gu_stride);
+                    }
+                } else {
+                    let tile_b = gu_stride.div_ceil(n_tiles);
+                    stage_pool.dispatch(n_tiles, |ti| {
+                        let off = ti * tile_b;
+                        if off < gu_stride {
+                            let len = (gu_stride - off).min(tile_b);
+                            unsafe {
+                                copy_bytes_nt(
+                                    (src_base + off) as *const u8,
+                                    (stg_exp_base + off) as *mut u8,
+                                    len,
+                                );
+                            }
+                        }
+                    });
+                }
+            } else {
+                let g_src = g_slice.as_ptr() as usize + ex * g_eb;
+                let u_src = u_slice.as_ptr() as usize + ex * u_eb;
+                if n_tiles == 1 {
+                    unsafe {
+                        copy_bytes_nt(g_src as *const u8, stg_exp_base as *mut u8, g_eb);
+                        copy_bytes_nt(
+                            u_src as *const u8,
+                            (stg_exp_base + g_eb) as *mut u8,
+                            u_eb,
+                        );
+                    }
+                } else {
+                    let g_tile = g_eb.div_ceil(n_tiles);
+                    let u_tile = u_eb.div_ceil(n_tiles);
+                    stage_pool.dispatch(n_tiles, |ti| {
+                        let g_off = ti * g_tile;
+                        if g_off < g_eb {
+                            let len = (g_eb - g_off).min(g_tile);
+                            unsafe {
+                                copy_bytes_nt(
+                                    (g_src + g_off) as *const u8,
+                                    (stg_exp_base + g_off) as *mut u8,
+                                    len,
+                                );
+                            }
+                        }
+                        let u_off = ti * u_tile;
+                        if u_off < u_eb {
+                            let len = (u_eb - u_off).min(u_tile);
+                            unsafe {
+                                copy_bytes_nt(
+                                    (u_src + u_off) as *const u8,
+                                    (stg_exp_base + g_eb + u_off) as *mut u8,
+                                    len,
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+            let dst_gu = unsafe { dev_base.add(hdr_bytes + slot_i * gu_stride) };
+            let src_gu = unsafe { std::slice::from_raw_parts(stg_exp_base as *const u8, gu_stride) };
+            unsafe {
+                pci.h2d_stream.copy_htod_raw(dst_gu, src_gu)?;
+            }
+        }
+    }
+    pci.h2d_gu_ev[gslot].record(pci.h2d_stream)?;
+
+    // Stage 1c: IMMEDIATELY launch GPU `moe_build_buckets` + `moe_gate_up_bucketed_clamped`
+    //           BEFORE staging a single byte of `down`!
+    let e2s_dev = dev_base as *const i32;
+    let g_dev = unsafe { dev_base.add(hdr_bytes) as *const u8 };
+    let u_dev = unsafe { g_dev.add(g_eb) };
+    let d_dev = unsafe { dev_base.add(d_off_base) as *const u8 };
+    let shexp_o = unsafe { gpu_sc.work1.as_mut_ptr().add(2 * nt * hp.n_ff_exp) };
+    let has_promo = gpu_pci_exps.iter().any(|x| x.3.is_some());
+    if has_promo {
+        pci.promo_war_ev[gslot].record(stream)?;
+    }
+
+    stream.wait_event(&pci.h2d_gu_ev[gslot])?;
+    if let Some(tr) = trace_ring.as_deref_mut()
+        && il < tr.ev_moe_pci_start.len()
+    {
+        tr.ev_moe_pci_start[il].record(stream)?;
+    }
+    k.moe_build_buckets(
+        stream,
+        gpu_sc.top_idx.as_ptr(),
+        e2s_dev,
+        gpu_sc.act_slots.as_mut_ptr(),
+        gpu_sc.bkt_offs.as_mut_ptr(),
+        gpu_sc.bkt_assigns.as_mut_ptr(),
+        gpu_sc.d_n_act.as_mut_ptr(),
+        gpu_sc.d_miss.as_mut_ptr(),
+        topk_len as i32,
+        hp.n_expert as i32,
+    )?;
+    k.moe_gate_up_bucketed_clamped(
+        stream,
+        g_dev,
+        gu_stride,
+        u_dev,
+        gu_stride,
+        gpu_sc.act_slots.as_ptr(),
+        gpu_sc.bkt_offs.as_ptr(),
+        gpu_sc.bkt_assigns.as_ptr(),
+        gpu_sc.d_n_act.as_ptr(),
+        gpu_sc.cur_norm.as_ptr(),
+        gpu_sc.work0.as_mut_ptr(),
+        N_EMBD as i32,
+        hp.n_ff_exp as i32,
+        hp.n_expert_used as i32,
+        cpu_moe.qt_gate,
+        cpu_moe.qt_up,
+        b as u32,
+        i32::MAX,
+        clamp_exp,
+    )?;
+    if let Some(tr) = trace_ring.as_deref_mut()
+        && il < tr.ev_moe_pci_gu_end.len()
+    {
+        tr.ev_moe_pci_gu_end[il].record(stream)?;
+    }
+
+    // Stage 2a: Enqueue zero-copy `down` + pipeline staged `down` NT copies while GPU computes `gate+up`.
+    for (slot_i, &(ex, ts, is_zc, _)) in gpu_pci_exps.iter().enumerate() {
+        if !is_zc {
+            continue;
+        }
+        let dst_d = unsafe { dev_base.add(d_off_base + slot_i * d_eb) };
+        if let Some(tslot) = ts
+            && pci.tail_layer_base_addr != 0
+        {
+            let src_d = unsafe {
+                std::slice::from_raw_parts(
+                    (pci.tail_layer_base_addr + tslot * pci.tail_layer_stride + gu_stride)
+                        as *const u8,
+                    d_eb,
+                )
+            };
+            unsafe {
+                pci.h2d_stream.copy_htod_raw(dst_d, src_d)?;
+            }
+        } else {
+            unsafe {
+                pci.h2d_stream
+                    .copy_htod_raw(dst_d, &d_slice[ex * d_eb..(ex + 1) * d_eb])?;
+            }
+        }
+    }
+    if need_staging {
+        let n_tiles = stage_tiles.max(1);
+        for (slot_i, &(ex, ts, is_zc, _)) in gpu_pci_exps.iter().enumerate() {
+            if is_zc {
+                continue;
+            }
+            let stg_d_base = hslot_base + slot_i * raw_eb + gu_stride;
+            let d_src = if let Some(tslot) = ts
+                && pci.tail_layer_base_addr != 0
+            {
+                pci.tail_layer_base_addr + tslot * pci.tail_layer_stride + gu_stride
+            } else {
+                d_slice.as_ptr() as usize + ex * d_eb
+            };
+            if n_tiles == 1 {
+                unsafe {
+                    copy_bytes_nt(d_src as *const u8, stg_d_base as *mut u8, d_eb);
+                }
+            } else {
+                let d_tile = d_eb.div_ceil(n_tiles);
+                stage_pool.dispatch(n_tiles, |ti| {
+                    let d_off = ti * d_tile;
+                    if d_off < d_eb {
+                        let len = (d_eb - d_off).min(d_tile);
+                        unsafe {
+                            copy_bytes_nt(
+                                (d_src + d_off) as *const u8,
+                                (stg_d_base + d_off) as *mut u8,
+                                len,
+                            );
+                        }
+                    }
+                });
+            }
+            let dst_d = unsafe { dev_base.add(d_off_base + slot_i * d_eb) };
+            let src_d = unsafe { std::slice::from_raw_parts(stg_d_base as *const u8, d_eb) };
+            unsafe {
+                pci.h2d_stream.copy_htod_raw(dst_d, src_d)?;
+            }
+        }
+    }
+    pci.h2d_ev[gslot].record(pci.h2d_stream)?;
+    pci.rb_hdr_ev[ring].record(pci.h2d_stream)?;
+    pci.rb_hdr_used[ring] = true;
+    if need_staging {
+        pci.hslot_h2d_ev[hslot].record(pci.h2d_stream)?;
+        pci.hslot_used[hslot] = true;
+    }
+    pci.slot_used[gslot] = true;
+    let enq_ns = airig_trace::mono_now_ns().saturating_sub(pci_t0);
+
+    // Stage 2b: GPU `moe_down_bucketed_write` + `moe_reduce_topk` + `k.add` + async `h2d_stream` promotion.
+    stream.wait_event(&pci.h2d_ev[gslot])?;
+    if let Some(tr) = trace_ring.as_deref_mut()
+        && il < tr.ev_moe_pci_dn_start.len()
+    {
+        tr.ev_moe_pci_dn_start[il].record(stream)?;
+    }
+    k.moe_down_bucketed_write(
+        stream,
+        d_dev,
+        d_eb,
+        gpu_sc.act_slots.as_ptr(),
+        gpu_sc.bkt_offs.as_ptr(),
+        gpu_sc.bkt_assigns.as_ptr(),
+        gpu_sc.d_n_act.as_ptr(),
+        gpu_sc.top_wts.as_ptr(),
+        gpu_sc.work0.as_ptr(),
+        gpu_sc.moe_out_tmp.as_mut_ptr(),
+        N_EMBD as i32,
+        hp.n_ff_exp as i32,
+        cpu_moe.qt_down,
+        b as u32,
+    )?;
+    k.moe_reduce_topk(
+        stream,
+        gpu_sc.moe_out_tmp.as_ptr(),
+        gpu_sc.top_idx.as_ptr(),
+        e2s_dev,
+        shexp_o,
+        N_EMBD as i32,
+        hp.n_expert_used as i32,
+        nt as u32,
+    )?;
+    k.add(
+        stream,
+        gpu_sc.sub_out.as_ptr(),
+        shexp_o,
+        gpu_sc.sub_out.as_mut_ptr(),
+        cur_len as i32,
+    )?;
+    if let Some(tr) = trace_ring.as_deref_mut()
+        && il < tr.ev_moe_pci_end.len()
+    {
+        tr.ev_moe_pci_end[il].record(stream)?;
+        tr.has_moe_pci[il] = true;
+        tr.has_moe_pci_split[il] = true;
+        let pci_hits: u64 = gpu_pci_exps
+            .iter()
+            .map(|&(ex, _, _, _)| tok_hits.get(ex).copied().unwrap_or(1).max(1) as u64)
+            .sum();
+        tr.moe_pci_gu_bytes[il] = (b * gu_stride) as u64;
+        tr.moe_pci_gu_flops[il] = 2 * pci_hits * 2 * (N_EMBD as u64) * (hp.n_ff_exp as u64);
+        tr.moe_pci_bytes[il] = (b * raw_eb) as u64;
+        tr.moe_pci_flops[il] = 2 * pci_hits * 3 * (N_EMBD as u64) * (hp.n_ff_exp as u64);
+    }
+
+    if has_promo {
+        if pci.rb_gm_used[ring] {
+            pci.rb_gm_ev[ring].synchronize()?;
+            pci.rb_gm_used[ring] = false;
+        }
+        let promo_stream = pci.h2d_stream;
+        promo_stream.wait_event(&pci.promo_war_ev[gslot])?;
+        for (slot_i, &(ex, _, _, opt_vic)) in gpu_pci_exps.iter().enumerate() {
+            let Some(victim) = opt_vic else {
+                continue;
+            };
+            let old_ex = gm.slot_to_exp[victim] as usize;
+            if old_ex < gm.exp_to_slot_host.len() {
+                gm.exp_to_slot_host[old_ex] = -1;
+                if gm.combined_e2s_host[old_ex] != i32::MAX {
+                    gm.combined_e2s_host[old_ex] = -1;
+                }
+            }
+            gm.exp_to_slot_host[ex] = victim as i32;
+            gm.combined_e2s_host[ex] = victim as i32;
+            gm.slot_to_exp[victim] = ex as u16;
+            gm.slot_stamp[victim] = stamp;
+
+            gm.gate.buf.copy_slice_from_device(
+                victim * g_eb,
+                &pci.bufs[gslot],
+                hdr_bytes + slot_i * gu_stride,
+                g_eb,
+                promo_stream,
+            )?;
+            gm.up.buf.copy_slice_from_device(
+                victim * u_eb,
+                &pci.bufs[gslot],
+                hdr_bytes + slot_i * gu_stride + g_eb,
+                u_eb,
+                promo_stream,
+            )?;
+            gm.down.buf.copy_slice_from_device(
+                victim * d_eb,
+                &pci.bufs[gslot],
+                d_off_base + slot_i * d_eb,
+                d_eb,
+                promo_stream,
+            )?;
+        }
+        let gm_pinned = &mut pci.rb_gm_e2s_host.as_mut_slice()
+            [ring * ring_stride..ring * ring_stride + hp.n_expert];
+        gm_pinned.copy_from_slice(&gm.exp_to_slot_host[..hp.n_expert]);
+        gm.exp_to_slot
+            .copy_chunk_from_host(0, gm_pinned, promo_stream)?;
+        let comb_pinned = &mut pci.rb_comb_e2s_host.as_mut_slice()
+            [ring * ring_stride..ring * ring_stride + hp.n_expert];
+        comb_pinned.copy_from_slice(&gm.combined_e2s_host[..hp.n_expert]);
+        gm.combined_e2s
+            .copy_chunk_from_host(0, comb_pinned, promo_stream)?;
+        pci.rb_gm_ev[ring].record(promo_stream)?;
+        pci.rb_gm_used[ring] = true;
+        if let Some(ref ev) = gm.promo_done_ev {
+            ev.record(promo_stream)?;
+            gm.promo_pending.store(true, Ordering::Release);
+        }
+    }
+
+    pci.comp_ev[gslot].record(stream)?;
+    Ok((pci_t0, enq_ns))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn enqueue_regime_b_pci_h2d(
     il: usize,
@@ -16979,6 +17960,7 @@ fn enqueue_regime_b_pci_h2d(
 fn enqueue_regime_b_split_join_compute_and_promo(
     k: &HipKernels,
     stream: &HipStream,
+    mut trace_ring: Option<&mut Dsv41GpuTraceRing>,
     il: usize,
     gm: &mut Dsv41GpuMoeWeights,
     cold_moe: &mut Dsv41ColdMoeGpu,
@@ -16986,6 +17968,7 @@ fn enqueue_regime_b_split_join_compute_and_promo(
     scratch: &mut Dsv41Scratch,
     hp: &DeepSeekV41HyperParams,
     gpu_pci_exps: &[(usize, Option<usize>, bool, Option<usize>)],
+    tok_hits: &[u8; 512],
     ring: usize,
     nt: usize,
     stamp: u32,
@@ -17018,6 +18001,11 @@ fn enqueue_regime_b_split_join_compute_and_promo(
     }
 
     stream.wait_event(&cold_moe.h2d_gu_ev[gslot])?;
+    if let Some(tr) = trace_ring.as_deref_mut()
+        && il < tr.ev_moe_pci_start.len()
+    {
+        tr.ev_moe_pci_start[il].record(stream)?;
+    }
     k.moe_build_buckets(
         stream,
         scratch.top_idx.as_ptr(),
@@ -17086,6 +18074,18 @@ fn enqueue_regime_b_split_join_compute_and_promo(
         scratch.sub_out.as_mut_ptr(),
         cur_len as i32,
     )?;
+    if let Some(tr) = trace_ring.as_deref_mut()
+        && il < tr.ev_moe_pci_end.len()
+    {
+        tr.ev_moe_pci_end[il].record(stream)?;
+        tr.has_moe_pci[il] = true;
+        let pci_hits: u64 = gpu_pci_exps
+            .iter()
+            .map(|&(ex, _, _, _)| tok_hits.get(ex).copied().unwrap_or(1).max(1) as u64)
+            .sum();
+        tr.moe_pci_bytes[il] = (b * (gu_stride + d_eb)) as u64;
+        tr.moe_pci_flops[il] = 2 * pci_hits * 3 * (N_EMBD as u64) * (hp.n_ff_exp as u64);
+    }
 
     if has_promo {
         if cold_moe.rb_gm_used[ring] {
@@ -17522,12 +18522,14 @@ fn start_prestaged_regime_b(
 fn run_regime_b_dual_engine_missed(
     k: &HipKernels,
     stream: &HipStream,
+    mut trace_ring: Option<&mut Dsv41GpuTraceRing>,
     il: usize,
     gm: &mut Dsv41GpuMoeWeights,
     cold_moe: &mut Dsv41ColdMoeGpu,
     cpu_moe: &Dsv41CpuMoeRef,
     scratch: &mut Dsv41Scratch,
     cpu_pool: &PinnedPool,
+    stage_runner: &AsyncStageRunner,
     hp: &DeepSeekV41HyperParams,
     unique_misses: &[usize],
     tok_hits: &[u8; 512],
@@ -17889,6 +18891,7 @@ fn run_regime_b_dual_engine_missed(
         enqueue_regime_b_split_join_compute_and_promo(
             k,
             stream,
+            trace_ring.as_deref_mut(),
             il,
             gm,
             cold_moe,
@@ -17896,6 +18899,7 @@ fn run_regime_b_dual_engine_missed(
             scratch,
             hp,
             &gpu_pci_exps,
+            tok_hits,
             pio.pci_ring,
             nt,
             stamp,
@@ -18080,6 +19084,11 @@ fn run_regime_b_dual_engine_missed(
             }
         }
 
+        let any_cpu_miss_now = unique_misses
+            .iter()
+            .any(|&ex| ex >= e2s_len || cpu_e2s[ex] < 0);
+        let need_staging = gpu_pci_slice.iter().any(|x| !x.2);
+
         if !gpu_pci_slice.is_empty() {
             if airig_trace::trace_enabled() {
                 let mut gtt_p = 0u64;
@@ -18105,26 +19114,357 @@ fn run_regime_b_dual_engine_missed(
                 });
             }
             let p_bytes_total = (gpu_pci_slice.len() * raw_eb) as u64;
-            let pci_t0 = airig_trace::mono_now_ns();
-            let mut pci_plain = [(0usize, None::<usize>, false); REGIME_B_MAX_PCI_EXPS];
-            for (dst, &(ex, ts, zc, _)) in pci_plain[..n_gpu_pci].iter_mut().zip(gpu_pci_slice) {
-                *dst = (ex, ts, zc);
+
+            // CONCURRENT OVERLAP PATH: When DDR5 staging (`need_staging`) AND CPU MoE misses
+            // (`any_cpu_miss_now`) both exist, overlap NT staging + `h2d_stream` + pipelined GPU
+            // `gate+up`/`down` launch on `stage_runner` (SMT Core 8 + `packer_pool`) simultaneously
+            // with 8-core Zen 4 AVX-512 MoE + `io_uring` cold NVMe on Core 0 + Cores 1..=7!
+            if need_staging && any_cpu_miss_now && dsv41_stage_overlap_enabled() {
+                if airig_trace::trace_enabled() {
+                    let mut gtt_c = 0u64;
+                    let mut ddr_c = 0u64;
+                    let mut nvme_c = 0u64;
+                    for &ex in unique_misses {
+                        if ex < e2s_len && cpu_e2s[ex] >= 0 {
+                            continue;
+                        }
+                        let hits = tok_hits.get(ex).copied().unwrap_or(1).max(1) as u64;
+                        let is_fetching =
+                            ex < 512 && ((fetching_mask[ex >> 6] >> (ex & 63)) & 1) != 0;
+                        if is_fetching {
+                            nvme_c += hits;
+                        } else if cold_moe
+                            .tail_cache
+                            .as_ref()
+                            .and_then(|tc| tc.peek_slot(il, ex))
+                            .is_some()
+                        {
+                            gtt_c += hits;
+                        } else {
+                            ddr_c += hits;
+                        }
+                    }
+                    airig_trace::with_active_collector(|c| {
+                        if il < c.layers.len() {
+                            c.layers[il].gtt_tail_cpu_hits += gtt_c;
+                            c.layers[il].ddr5_cpu_hits += ddr_c;
+                            c.layers[il].nvme_cold_misses += nvme_c;
+                        }
+                    });
+                }
+
+                let stage_tiles = dsv41_stage_threads();
+                let mut pci_res: Result<(u64, u64), ModelError> = Ok((0, 0));
+                let mut io_res: Result<(), ModelError> = Ok(());
+
+                let Dsv41ColdMoeGpu {
+                    bufs,
+                    staging_aligned_base,
+                    slot_cap_bytes,
+                    hdr_bytes,
+                    h2d_stream,
+                    h2d_gu_ev,
+                    h2d_ev,
+                    comp_ev,
+                    promo_war_ev,
+                    slot_used,
+                    hslot_h2d_ev,
+                    hslot_used,
+                    rb_e2s_host,
+                    rb_gm_e2s_host,
+                    rb_comb_e2s_host,
+                    rb_hdr_ev,
+                    rb_gm_ev,
+                    rb_hdr_used,
+                    rb_gm_used,
+                    rb_ring_cursor,
+                    packer_pool,
+                    direct_io,
+                    tail_cache,
+                    ..
+                } = cold_moe;
+
+                let mut pci_ctx = PciStageCtx {
+                    bufs,
+                    staging_aligned_base: *staging_aligned_base,
+                    slot_cap_bytes: *slot_cap_bytes,
+                    hdr_bytes: *hdr_bytes,
+                    h2d_stream,
+                    h2d_gu_ev,
+                    h2d_ev,
+                    comp_ev,
+                    promo_war_ev,
+                    slot_used,
+                    hslot_h2d_ev,
+                    hslot_used,
+                    rb_e2s_host,
+                    rb_gm_e2s_host,
+                    rb_comb_e2s_host,
+                    rb_hdr_ev,
+                    rb_gm_ev,
+                    rb_hdr_used,
+                    rb_gm_used,
+                    rb_ring_cursor,
+                    tail_layer_base_addr: tail_cache.as_ref().map_or(0, |tc| tc.slot_addr(il, 0)),
+                    tail_layer_stride: tail_cache.as_ref().map_or(0, |tc| tc.layer_stride[il]),
+                };
+                let mut gpu_sc = PciGpuScratch {
+                    top_idx: &scratch.top_idx,
+                    top_wts: &scratch.top_wts,
+                    cur_norm: &scratch.cur_norm,
+                    act_slots: &mut scratch.act_slots,
+                    bkt_offs: &mut scratch.bkt_offs,
+                    bkt_assigns: &mut scratch.bkt_assigns,
+                    d_n_act: &mut scratch.d_n_act,
+                    d_miss: &mut scratch.d_miss,
+                    work0: &mut scratch.work0,
+                    work1: &mut scratch.work1,
+                    moe_out_tmp: &mut scratch.moe_out_tmp,
+                    sub_out: &mut scratch.sub_out,
+                };
+
+                let h_cur = &scratch.h_cur.as_slice()[..cur_len];
+                let h_u32 = scratch.h_moe_xfer.as_slice();
+                let h_top_idx = unsafe {
+                    std::slice::from_raw_parts(h_u32[1..].as_ptr() as *const i32, topk_len)
+                };
+                let h_top_wts = unsafe {
+                    std::slice::from_raw_parts(
+                        h_u32[1 + topk_len..].as_ptr() as *const f32,
+                        topk_len,
+                    )
+                };
+                let out_buf = &mut scratch.h_cpu_moe[il & 1].as_mut_slice()[..cur_len];
+                let cpu_e2s_slice = &cpu_e2s[..e2s_len];
+                let tc_ref = tail_cache.as_ref();
+
+                let n_eval = stage_runner.run_scoped(
+                    || {
+                        pci_res = enqueue_regime_b_pci_and_compute_pipelined(
+                            k,
+                            stream,
+                            trace_ring.as_deref_mut(),
+                            il,
+                            gm,
+                            &mut pci_ctx,
+                            cpu_moe,
+                            packer_pool,
+                            stage_tiles,
+                            &mut gpu_sc,
+                            hp,
+                            gpu_pci_slice,
+                            tok_hits,
+                            nt,
+                            stamp,
+                            clamp_exp,
+                        );
+                    },
+                    || {
+                        if let Some(tc) = tc_ref {
+                            if has_io {
+                                let mut waited = false;
+                                let res = moe_ffn_cpu_missed_aos_clamped_async_cold(
+                                    h_cur,
+                                    h_top_idx,
+                                    h_top_wts,
+                                    cpu_e2s_slice,
+                                    nt,
+                                    hp.n_expert_used,
+                                    cpu_moe.qt_gate,
+                                    g_slice,
+                                    cpu_moe.qt_up,
+                                    u_slice,
+                                    cpu_moe.qt_down,
+                                    d_slice,
+                                    N_EMBD,
+                                    hp.n_ff_exp,
+                                    cpu_pool,
+                                    out_buf,
+                                    None,
+                                    Some(ColdExpertAosRef {
+                                        packed: tc.layer_slice(il),
+                                        slot_stride: tc.layer_stride[il],
+                                        exp_to_cold: &tc.exp_to_cold[..n_exp_u],
+                                    }),
+                                    clamp_exp,
+                                    Some(&fetching_mask),
+                                    || {
+                                        if !waited {
+                                            waited = true;
+                                            io_res = direct_io.wait_batch();
+                                        }
+                                    },
+                                );
+                                if !waited {
+                                    io_res = direct_io.wait_batch();
+                                }
+                                res
+                            } else {
+                                moe_ffn_cpu_missed_aos_clamped(
+                                    h_cur,
+                                    h_top_idx,
+                                    h_top_wts,
+                                    cpu_e2s_slice,
+                                    nt,
+                                    hp.n_expert_used,
+                                    cpu_moe.qt_gate,
+                                    g_slice,
+                                    cpu_moe.qt_up,
+                                    u_slice,
+                                    cpu_moe.qt_down,
+                                    d_slice,
+                                    N_EMBD,
+                                    hp.n_ff_exp,
+                                    cpu_pool,
+                                    out_buf,
+                                    None,
+                                    Some(ColdExpertAosRef {
+                                        packed: tc.layer_slice(il),
+                                        slot_stride: tc.layer_stride[il],
+                                        exp_to_cold: &tc.exp_to_cold[..n_exp_u],
+                                    }),
+                                    clamp_exp,
+                                )
+                            }
+                        } else {
+                            moe_ffn_cpu_missed_ext_clamped(
+                                h_cur,
+                                h_top_idx,
+                                h_top_wts,
+                                cpu_e2s_slice,
+                                nt,
+                                hp.n_expert_used,
+                                cpu_moe.qt_gate,
+                                g_slice,
+                                cpu_moe.qt_up,
+                                u_slice,
+                                cpu_moe.qt_down,
+                                d_slice,
+                                N_EMBD,
+                                hp.n_ff_exp,
+                                cpu_pool,
+                                out_buf,
+                                None,
+                                None,
+                                clamp_exp,
+                            )
+                        }
+                    },
+                );
+
+                let (pci_t0, enq_ns) = pci_res?;
+                io_res?;
+                if airig_trace::trace_enabled() {
+                    let est_dma_ns = enq_ns.max(((p_bytes_total as f64) / 24.7) as u64);
+                    airig_trace::with_active_collector(|c| {
+                        c.push_span_abs(
+                            airig_trace::TraceLane::PcieSdma,
+                            "regime_b_pcie_h2d",
+                            pci_t0,
+                            pci_t0 + est_dma_ns,
+                            Some(il as u16),
+                            p_bytes_total,
+                            gpu_pci_slice.len() as u32,
+                        );
+                    });
+                }
+                if n_eval > 0 {
+                    k.add(
+                        stream,
+                        scratch.sub_out.as_ptr(),
+                        scratch.h_cpu_moe[il & 1].as_ptr(),
+                        scratch.sub_out.as_mut_ptr(),
+                        cur_len as i32,
+                    )?;
+                }
+                return Ok(());
             }
-            let ring = enqueue_regime_b_pci_h2d(
-                il,
-                cold_moe,
-                cpu_moe,
-                cpu_pool,
-                hp,
-                &pci_plain[..n_gpu_pci],
-                g_eb,
-                u_eb,
-                d_eb,
-                false,
-            )?;
+
+            // Non-overlapped pipelined path (zero-copy only, no CPU misses, or overlap disabled):
+            // still launches GPU `moe_gate_up` immediately after `h2d_gu_ev` before staging `down`.
+            let (pci_t0, enq_ns) = {
+                let Dsv41ColdMoeGpu {
+                    bufs,
+                    staging_aligned_base,
+                    slot_cap_bytes,
+                    hdr_bytes,
+                    h2d_stream,
+                    h2d_gu_ev,
+                    h2d_ev,
+                    comp_ev,
+                    promo_war_ev,
+                    slot_used,
+                    hslot_h2d_ev,
+                    hslot_used,
+                    rb_e2s_host,
+                    rb_gm_e2s_host,
+                    rb_comb_e2s_host,
+                    rb_hdr_ev,
+                    rb_gm_ev,
+                    rb_hdr_used,
+                    rb_gm_used,
+                    rb_ring_cursor,
+                    tail_cache,
+                    ..
+                } = cold_moe;
+                let mut pci_ctx = PciStageCtx {
+                    bufs,
+                    staging_aligned_base: *staging_aligned_base,
+                    slot_cap_bytes: *slot_cap_bytes,
+                    hdr_bytes: *hdr_bytes,
+                    h2d_stream,
+                    h2d_gu_ev,
+                    h2d_ev,
+                    comp_ev,
+                    promo_war_ev,
+                    slot_used,
+                    hslot_h2d_ev,
+                    hslot_used,
+                    rb_e2s_host,
+                    rb_gm_e2s_host,
+                    rb_comb_e2s_host,
+                    rb_hdr_ev,
+                    rb_gm_ev,
+                    rb_hdr_used,
+                    rb_gm_used,
+                    rb_ring_cursor,
+                    tail_layer_base_addr: tail_cache.as_ref().map_or(0, |tc| tc.slot_addr(il, 0)),
+                    tail_layer_stride: tail_cache.as_ref().map_or(0, |tc| tc.layer_stride[il]),
+                };
+                let mut gpu_sc = PciGpuScratch {
+                    top_idx: &scratch.top_idx,
+                    top_wts: &scratch.top_wts,
+                    cur_norm: &scratch.cur_norm,
+                    act_slots: &mut scratch.act_slots,
+                    bkt_offs: &mut scratch.bkt_offs,
+                    bkt_assigns: &mut scratch.bkt_assigns,
+                    d_n_act: &mut scratch.d_n_act,
+                    d_miss: &mut scratch.d_miss,
+                    work0: &mut scratch.work0,
+                    work1: &mut scratch.work1,
+                    moe_out_tmp: &mut scratch.moe_out_tmp,
+                    sub_out: &mut scratch.sub_out,
+                };
+                enqueue_regime_b_pci_and_compute_pipelined(
+                    k,
+                    stream,
+                    trace_ring.as_deref_mut(),
+                    il,
+                    gm,
+                    &mut pci_ctx,
+                    cpu_moe,
+                    cpu_pool,
+                    8,
+                    &mut gpu_sc,
+                    hp,
+                    gpu_pci_slice,
+                    tok_hits,
+                    nt,
+                    stamp,
+                    clamp_exp,
+                )?
+            };
             if airig_trace::trace_enabled() {
-                let enq_ns = airig_trace::mono_now_ns().saturating_sub(pci_t0);
-                // Async h2d_stream PCIe 4.0 x16 DMA window (~24.7 GB/s measured pinned H2D on R9700)
                 let est_dma_ns = enq_ns.max(((p_bytes_total as f64) / 24.7) as u64);
                 airig_trace::with_active_collector(|c| {
                     c.push_span_abs(
@@ -18138,21 +19478,6 @@ fn run_regime_b_dual_engine_missed(
                     );
                 });
             }
-            enqueue_regime_b_split_join_compute_and_promo(
-                k,
-                stream,
-                il,
-                gm,
-                cold_moe,
-                cpu_moe,
-                scratch,
-                hp,
-                gpu_pci_slice,
-                ring,
-                nt,
-                stamp,
-                clamp_exp,
-            )?;
         }
     }
 

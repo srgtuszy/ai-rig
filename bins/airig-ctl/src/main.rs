@@ -606,6 +606,66 @@ fn run_bench(addr: &str, bench_args: &[String]) -> Result<(), String> {
     println!("| 4-Agent Concurrent Swarm | `>= 95.0` agg tok/s | **`{swarm_agg_tok_s:.2}` agg tok/s** (`{swarm_gen}` toks in `{swarm_wall_ms:.0}` ms) | PASS |");
     println!("| Constrained JSON Grammar | Valid `SchemaDfa` JSON | **`compact_grammar` valid JSON object** (`SchemaDfa`) | PASS |");
     println!("| Live SSE Streaming & Cleanup | `>= 4` chunks & `0` leaks | **`{sse_chunks}` SSE chunks**, `release --all` -> `0` sessions / `0` pages | PASS |");
+    if profile && !solo_traj_id.is_empty()
+        && let Ok(traj) = http_json(addr, "GET", &format!("/v1/trajectories/{solo_traj_id}"), None)
+    {
+        let sum = &traj["summary"];
+        let hw = &traj["hw_summary"];
+        println!(
+            "\n### Rig Efficiency & Hardware Telemetry (`{solo_traj_id}`, hw_samples={})\n",
+            hw["sample_count"].as_u64().unwrap_or(0)
+        );
+        println!(
+            "- **Rig Concurrency**: `{:.1}%` overall (`{:.2}` lanes) | **`{:.1}%` decode** (`{:.2}` active lanes / 4.0) | **Critical Lane**: `{}` | **Top Bottleneck**: `{}`",
+            sum["rig_concurrency_pct"].as_f64().unwrap_or(0.0),
+            sum["mean_active_lanes"].as_f64().unwrap_or(0.0),
+            sum["decode_concurrency_pct"].as_f64().unwrap_or(0.0),
+            sum["decode_mean_active_lanes"].as_f64().unwrap_or(0.0),
+            sum["critical_lane"].as_str().unwrap_or("unknown"),
+            sum["top_bottleneck"].as_str().unwrap_or("none"),
+        );
+        println!(
+            "- **GPU Silicon (True Kernel Spans)**: `{:.1}%` duty cycle | **`{:.1} GB/s`** GDDR6 (`{:.1}%` SOL vs `640 GB/s`) | **`{:.2} TFLOP/s`**",
+            sum["gpu_true_busy_pct"].as_f64().unwrap_or(0.0),
+            sum["gpu_gddr_gb_s"].as_f64().unwrap_or(0.0),
+            sum["gpu_gddr_sol_pct"].as_f64().unwrap_or(0.0),
+            sum["gpu_tflops"].as_f64().unwrap_or(0.0),
+        );
+        println!(
+            "- **Live Sysfs Hardware**: GPU busy `{:.1}%` (peak `{}%`), `{:.0} W` (peak `{:.0} W`), `{:.0} MHz` SCLK, `{:.1}°C` edge / `{:.1}°C` VRAM | CPU workers `{:.1}%` | NVMe `{:.0} MB/s` avg (peak `{:.0} MB/s`)",
+            hw["avg_gpu_busy_pct"].as_f64().unwrap_or(0.0),
+            hw["peak_gpu_busy_pct"].as_u64().unwrap_or(0),
+            hw["avg_gpu_power_w"].as_f64().unwrap_or(0.0),
+            hw["peak_gpu_power_w"].as_f64().unwrap_or(0.0),
+            hw["avg_gpu_sclk_mhz"].as_f64().unwrap_or(0.0),
+            hw["avg_gpu_edge_temp_c"].as_f64().unwrap_or(0.0),
+            hw["avg_gpu_vram_temp_c"].as_f64().unwrap_or(0.0),
+            hw["avg_cpu_worker_busy_pct"].as_f64().unwrap_or(0.0),
+            hw["avg_nvme_read_mb_s"].as_f64().unwrap_or(0.0),
+            hw["peak_nvme_read_mb_s"].as_f64().unwrap_or(0.0),
+        );
+        if let Some(comps) = traj["components"].as_array() {
+            println!("\n| Lane | Active (ms) | Duty % | Overlapped (ms) | Exposed (ms) | Eff GB/s | TFLOP/s | SOL % |");
+            println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+            for c in comps {
+                let lane = c["lane"].as_str().unwrap_or("?");
+                let act = c["active_ms"].as_f64().unwrap_or(0.0);
+                if act <= 0.01 {
+                    continue;
+                }
+                println!(
+                    "| `{lane}` | {act:.1} | {:.1}% | {:.1} | {:.1} ({:.1}%) | {:.1} | {:.2} | {:.1}% |",
+                    c["utilization_pct"].as_f64().unwrap_or(0.0),
+                    c["overlapped_ms"].as_f64().unwrap_or(0.0),
+                    c["exposed_critical_ms"].as_f64().unwrap_or(0.0),
+                    c["exposed_critical_pct"].as_f64().unwrap_or(0.0),
+                    c["effective_gb_s"].as_f64().unwrap_or(0.0),
+                    c["effective_tflops"].as_f64().unwrap_or(0.0),
+                    c["sol_pct"].as_f64().unwrap_or(0.0),
+                );
+            }
+        }
+    }
     if let Some(prev_lv) = prev_trace_level {
         let _ = http_json(
             addr,

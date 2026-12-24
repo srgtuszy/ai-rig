@@ -1,7 +1,8 @@
 use airig_trace::{
-    ActiveTrajectoryGuard, CoreUtilization, QuantIntegrityAttestation, SysfsSampler, TraceLane,
-    TraceLevel, TrajectoryCollector, TrajectoryStore, compare_trajectories, mono_now_ns,
-    record_span_abs, set_current_step_and_layer, set_trace_level, to_perfetto_json,
+    ActiveTrajectoryGuard, CoreSample, CoreUtilization, GpuSample, HardwareSample, MemSample,
+    NvmeSample, QuantIntegrityAttestation, SysfsSampler, TraceLane, TraceLevel,
+    TrajectoryCollector, TrajectoryStore, compare_trajectories, mono_now_ns, record_span_abs,
+    record_span_abs_flops, set_current_step_and_layer, set_trace_level, to_perfetto_json,
     with_active_collector,
 };
 use std::time::Instant;
@@ -40,14 +41,15 @@ fn test_trajectory_critical_path_bottlenecks_diff_and_perfetto() {
 
     let guard = ActiveTrajectoryGuard::start(base_col);
     set_current_step_and_layer(Some(0), Some(0));
-    // GPU runs 0..4ms while CPU runs 0..10ms and blocks on NVMe 10..25ms -> NVMe + CPU dominate critical path
-    record_span_abs(
+    // GPU runs 0..4ms reading 2.0 GiB & doing 40 GFLOPs while CPU runs 0..10ms and blocks on NVMe 10..25ms
+    record_span_abs_flops(
         TraceLane::GpuCompute,
-        "moe_gpu_bank_b",
+        "moe_gpu_resident_shexp",
         t0,
         t0 + 4_000_000,
         Some(0),
-        0,
+        2_000_000_000,
+        40_000_000_000,
         8,
     );
     record_span_abs(
@@ -87,6 +89,78 @@ fn test_trajectory_critical_path_bottlenecks_diff_and_perfetto() {
                 ..CoreUtilization::default()
             },
         ];
+        c.hw_samples = vec![
+            HardwareSample {
+                timestamp_ms: c.timestamp_ms,
+                gpu: GpuSample {
+                    card_name: "AMD Radeon AI PRO R9700".to_owned(),
+                    busy_pct: 60,
+                    sclk_mhz: 2800,
+                    mclk_mhz: 1250,
+                    power_w: 185.0,
+                    edge_temp_c: 52.0,
+                    vram_temp_c: 64.0,
+                    ..GpuSample::default()
+                },
+                cores: vec![
+                    CoreSample {
+                        core_id: 0,
+                        busy_pct: 50.0,
+                        ..CoreSample::default()
+                    },
+                    CoreSample {
+                        core_id: 1,
+                        busy_pct: 40.0,
+                        ..CoreSample::default()
+                    },
+                ],
+                mem: MemSample {
+                    mem_total_mb: 65536,
+                    proc_swap_kb: 0,
+                    ..MemSample::default()
+                },
+                nvme: vec![NvmeSample {
+                    dev: "nvme0n1".to_owned(),
+                    read_mb_s: 3200.0,
+                    ..NvmeSample::default()
+                }],
+            },
+            HardwareSample {
+                timestamp_ms: c.timestamp_ms + 100,
+                gpu: GpuSample {
+                    card_name: "AMD Radeon AI PRO R9700".to_owned(),
+                    busy_pct: 80,
+                    sclk_mhz: 3000,
+                    mclk_mhz: 1250,
+                    power_w: 225.0,
+                    edge_temp_c: 54.0,
+                    vram_temp_c: 66.0,
+                    ..GpuSample::default()
+                },
+                cores: vec![
+                    CoreSample {
+                        core_id: 0,
+                        busy_pct: 70.0,
+                        ..CoreSample::default()
+                    },
+                    CoreSample {
+                        core_id: 1,
+                        busy_pct: 60.0,
+                        ..CoreSample::default()
+                    },
+                ],
+                mem: MemSample {
+                    mem_total_mb: 65536,
+                    proc_swap_kb: 0,
+                    ..MemSample::default()
+                },
+                nvme: vec![NvmeSample {
+                    dev: "nvme0n1".to_owned(),
+                    read_mb_s: 4800.0,
+                    ..NvmeSample::default()
+                }],
+            },
+        ];
     });
     // Ensure wall clock advances past synthetic spans
     std::thread::sleep(std::time::Duration::from_millis(28));
@@ -94,6 +168,24 @@ fn test_trajectory_critical_path_bottlenecks_diff_and_perfetto() {
 
     assert!(base_rec.summary.quant_ok);
     assert_eq!(base_rec.spans.len(), 3);
+    assert_eq!(base_rec.hw_samples.len(), 2);
+    assert_eq!(base_rec.hw_summary.sample_count, 2);
+    assert!((base_rec.hw_summary.avg_gpu_busy_pct - 70.0).abs() < 1e-6);
+    assert!((base_rec.hw_summary.avg_gpu_power_w - 205.0).abs() < 1e-6);
+    assert!((base_rec.hw_summary.avg_cpu_worker_busy_pct - 50.0).abs() < 1e-6);
+    assert!((base_rec.hw_summary.avg_nvme_read_mb_s - 4000.0).abs() < 1e-6);
+    assert!(base_rec.summary.rig_concurrency_pct > 5.0);
+    assert!(base_rec.summary.mean_active_lanes > 0.5);
+    assert!(
+        (base_rec.summary.gpu_gddr_gb_s - 500.0).abs() < 1.0,
+        "Expected ~500 GB/s GDDR6, got {}",
+        base_rec.summary.gpu_gddr_gb_s
+    );
+    assert!(
+        (base_rec.summary.gpu_tflops - 10.0).abs() < 0.1,
+        "Expected ~10 TFLOP/s, got {}",
+        base_rec.summary.gpu_tflops
+    );
     assert!(
         base_rec
             .bottlenecks
