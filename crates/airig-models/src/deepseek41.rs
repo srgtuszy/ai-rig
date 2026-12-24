@@ -9022,38 +9022,20 @@ impl DeepSeekV41Engine {
                     nt_i,
                 )?;
 
-                k.rmsnorm_grouped(
+                k.dsv41_rmsnorm_rope_store_kv_fp16(
                     stream,
                     self.scratch.kv_buf.as_ptr(),
                     layer.kv_a_norm.as_f32_ptr(),
-                    self.scratch.kv_norm.as_mut_ptr(),
-                    nt_u,
-                    COMP_DIM as i32,
-                    1,
-                    self.hp.rms_norm_eps,
-                )?;
-                k.dsv41_rope_tail(
-                    stream,
-                    self.scratch.kv_norm.as_mut_ptr(),
                     self.scratch.pos_ids.as_ptr(),
-                    1,
-                    COMP_DIM as i32,
+                    self.scratch.kv_norm.as_mut_ptr(),
+                    self.scratch.raw_kv_batch.as_mut_ptr(),
                     self.hp.rope_dim as i32,
                     freq_base,
                     yarn_scale,
                     orig_ctx,
                     beta_fast,
                     beta_slow,
-                    false,
-                    nt_i,
-                )?;
-                k.dsv41_store_kv_fp16(
-                    stream,
-                    self.scratch.kv_norm.as_ptr(),
-                    self.scratch.raw_kv_batch.as_mut_ptr(),
-                    0,
-                    COMP_DIM as i32,
-                    0,
+                    self.hp.rms_norm_eps,
                     nt_i,
                 )?;
 
@@ -9475,6 +9457,12 @@ impl DeepSeekV41Engine {
                     .iter()
                     .position(|&l| l == kv_src_layer)
                     .unwrap_or(0);
+                static USE_MLA_SPLITK: OnceLock<bool> = OnceLock::new();
+                let allow_splitk = *USE_MLA_SPLITK.get_or_init(|| {
+                    std::env::var("AIRIG_DISABLE_MLA_SPLITK")
+                        .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(true)
+                });
                 for sl in slices {
                     let slot = &mut self.state_pool.slots[sl.recr_slot];
                     let n_comp = if layer_ratio > 0 {
@@ -9496,36 +9484,110 @@ impl DeepSeekV41Engine {
                     } else {
                         (std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, 0)
                     };
-                    k.dsv41_mla_attn_512_fp8(
-                        stream,
-                        unsafe {
-                            self.scratch
-                                .q_buf
-                                .as_ptr()
-                                .add(sl.row_off * self.hp.n_head * COMP_DIM)
-                        },
-                        slot.raw_kv[il].as_ptr(),
-                        unsafe { self.scratch.raw_kv_batch.as_ptr().add(sl.row_off * COMP_DIM) },
-                        comp_kv_ptr,
-                        comp_sc_ptr,
-                        sel_ptr,
-                        layer.sinks.as_f32_ptr(),
-                        unsafe {
-                            self.scratch
-                                .attn_raw
-                                .as_mut_ptr()
-                                .add(sl.row_off * self.hp.n_head * COMP_DIM)
-                        },
-                        self.hp.n_head as i32,
-                        SWA_RING_CAP as i32,
-                        sl.start_pos as i32,
-                        SWA_WINDOW as i32,
-                        max_sel,
-                        comp_cap,
-                        kq_scale,
-                        false,
-                        sl.nt as i32,
-                    )?;
+                    let n_splits: usize = if allow_splitk
+                        && self.hp.n_head >= 16
+                        && sl.nt <= 8
+                        && (use_comp || sl.start_pos >= 64)
+                    {
+                        match sl.nt {
+                            1 => 8,
+                            2..=5 => 4,
+                            _ => 2,
+                        }
+                    } else {
+                        0
+                    };
+                    let need_part_o = n_splits * sl.nt * self.hp.n_head * COMP_DIM;
+                    let need_part_ml = n_splits * sl.nt * self.hp.n_head * 2;
+                    let sl_attn_raw = unsafe {
+                        self.scratch
+                            .attn_raw
+                            .as_mut_ptr()
+                            .add(sl.row_off * self.hp.n_head * COMP_DIM)
+                    };
+                    let sl_pos_ids = unsafe { self.scratch.pos_ids.as_ptr().add(sl.row_off) };
+                    if n_splits >= 2
+                        && need_part_o + need_part_ml <= self.scratch.moe_out_tmp.len()
+                    {
+                        let part_o_ptr = self.scratch.moe_out_tmp.as_mut_ptr();
+                        let part_ml_ptr = unsafe { part_o_ptr.add(need_part_o) };
+                        k.dsv41_mla_attn_512_fp8_splitk(
+                            stream,
+                            unsafe {
+                                self.scratch
+                                    .q_buf
+                                    .as_ptr()
+                                    .add(sl.row_off * self.hp.n_head * COMP_DIM)
+                            },
+                            slot.raw_kv[il].as_ptr(),
+                            unsafe { self.scratch.raw_kv_batch.as_ptr().add(sl.row_off * COMP_DIM) },
+                            comp_kv_ptr,
+                            comp_sc_ptr,
+                            sel_ptr,
+                            layer.sinks.as_f32_ptr(),
+                            part_o_ptr,
+                            part_ml_ptr,
+                            sl_attn_raw,
+                            self.hp.n_head as i32,
+                            SWA_RING_CAP as i32,
+                            sl.start_pos as i32,
+                            SWA_WINDOW as i32,
+                            max_sel,
+                            comp_cap,
+                            kq_scale,
+                            false,
+                            sl.nt as i32,
+                            n_splits as i32,
+                            sl_pos_ids,
+                            self.hp.rope_dim as i32,
+                            freq_base,
+                            yarn_scale,
+                            orig_ctx,
+                            beta_fast,
+                            beta_slow,
+                        )?;
+                    } else {
+                        k.dsv41_mla_attn_512_fp8(
+                            stream,
+                            unsafe {
+                                self.scratch
+                                    .q_buf
+                                    .as_ptr()
+                                    .add(sl.row_off * self.hp.n_head * COMP_DIM)
+                            },
+                            slot.raw_kv[il].as_ptr(),
+                            unsafe { self.scratch.raw_kv_batch.as_ptr().add(sl.row_off * COMP_DIM) },
+                            comp_kv_ptr,
+                            comp_sc_ptr,
+                            sel_ptr,
+                            layer.sinks.as_f32_ptr(),
+                            sl_attn_raw,
+                            self.hp.n_head as i32,
+                            SWA_RING_CAP as i32,
+                            sl.start_pos as i32,
+                            SWA_WINDOW as i32,
+                            max_sel,
+                            comp_cap,
+                            kq_scale,
+                            false,
+                            sl.nt as i32,
+                        )?;
+                        k.dsv41_rope_tail(
+                            stream,
+                            sl_attn_raw,
+                            sl_pos_ids,
+                            self.hp.n_head as i32,
+                            COMP_DIM as i32,
+                            self.hp.rope_dim as i32,
+                            freq_base,
+                            yarn_scale,
+                            orig_ctx,
+                            beta_fast,
+                            beta_slow,
+                            true,
+                            sl.nt as i32,
+                        )?;
+                    }
                     k.dsv41_store_kv_fp16(
                         stream,
                         unsafe { self.scratch.kv_norm.as_ptr().add(sl.row_off * COMP_DIM) },
@@ -9536,23 +9598,6 @@ impl DeepSeekV41Engine {
                         sl.nt as i32,
                     )?;
                 }
-
-                // Inverse tail-64 RoPE (attn_derope) -> grouped O-proj -> mHC post-combine
-                k.dsv41_rope_tail(
-                    stream,
-                    self.scratch.attn_raw.as_mut_ptr(),
-                    self.scratch.pos_ids.as_ptr(),
-                    self.hp.n_head as i32,
-                    COMP_DIM as i32,
-                    self.hp.rope_dim as i32,
-                    freq_base,
-                    yarn_scale,
-                    orig_ctx,
-                    beta_fast,
-                    beta_slow,
-                    true,
-                    nt_i,
-                )?;
                 let oa_in_dim = (self.hp.n_head / self.hp.attn_out_groups) * COMP_DIM;
                 let rb_oa = layer.output_a.qt.row_bytes(oa_in_dim);
                 let hs_oa = self.hp.attn_out_lora_rank * rb_oa;

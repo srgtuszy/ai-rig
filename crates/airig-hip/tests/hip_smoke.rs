@@ -6914,3 +6914,206 @@ fn test_phase5_gemm_wmma_128x128_parity() {
         println!("  Phase 5 gemm_wmma_128x128 {qt:?}: rel_l2={err:.2e}");
     }
 }
+
+#[test]
+fn test_lemon_squeeze_kernels_parity_and_bench() {
+    use airig_hip::HipEvent;
+    let ctx = HipContext::init(0).expect("init GPU 0");
+    let stream = HipStream::new_non_blocking().unwrap();
+    let k = HipKernels::load(ctx).unwrap();
+
+    // 1. Fused `dsv41_rmsnorm_rope_store_kv_fp16` exact parity
+    {
+        let nt = 5usize;
+        let dim = 512usize;
+        let rope_dim = 64i32;
+        let kv_in: Vec<f32> = (0..nt * dim).map(|i| ((i as f32) * 0.031).sin() * 1.7).collect();
+        let w: Vec<f32> = (0..dim).map(|i| 0.5 + ((i as f32) * 0.07).cos() * 0.25).collect();
+        let pos: Vec<i32> = (1024..1024 + nt as i32).collect();
+        let d_in = DeviceBuffer::from_slice(&kv_in, &stream).unwrap();
+        let d_w = DeviceBuffer::from_slice(&w, &stream).unwrap();
+        let d_pos = DeviceBuffer::from_slice(&pos, &stream).unwrap();
+        let mut d_ref_f32 = DeviceBuffer::<f32>::alloc(nt * dim).unwrap();
+        let mut d_ref_f16 = DeviceBuffer::<u16>::alloc(nt * dim).unwrap();
+        let mut d_fus_f32 = DeviceBuffer::<f32>::alloc(nt * dim).unwrap();
+        let mut d_fus_f16 = DeviceBuffer::<u16>::alloc(nt * dim).unwrap();
+
+        k.rmsnorm_grouped(&stream, d_in.as_ptr(), d_w.as_ptr(), d_ref_f32.as_mut_ptr(), nt as u32, dim as i32, 1, 1e-6).unwrap();
+        k.dsv41_rope_tail(&stream, d_ref_f32.as_mut_ptr(), d_pos.as_ptr(), 1, dim as i32, rope_dim, 10000.0, 1.0, 4096, 32.0, 1.0, false, nt as i32).unwrap();
+        k.dsv41_store_kv_fp16(&stream, d_ref_f32.as_ptr(), d_ref_f16.as_mut_ptr(), 0, dim as i32, 0, nt as i32).unwrap();
+
+        k.dsv41_rmsnorm_rope_store_kv_fp16(&stream, d_in.as_ptr(), d_w.as_ptr(), d_pos.as_ptr(), d_fus_f32.as_mut_ptr(), d_fus_f16.as_mut_ptr(), rope_dim, 10000.0, 1.0, 4096, 32.0, 1.0, 1e-6, nt as i32).unwrap();
+        let mut h_rf32 = vec![0.0f32; nt * dim];
+        let mut h_ff32 = vec![0.0f32; nt * dim];
+        let mut h_rf16 = vec![0u16; nt * dim];
+        let mut h_ff16 = vec![0u16; nt * dim];
+        d_ref_f32.copy_to_host(&mut h_rf32, &stream).unwrap();
+        d_fus_f32.copy_to_host(&mut h_ff32, &stream).unwrap();
+        d_ref_f16.copy_to_host(&mut h_rf16, &stream).unwrap();
+        d_fus_f16.copy_to_host(&mut h_ff16, &stream).unwrap();
+        stream.synchronize().unwrap();
+        let err = rel_l2(&h_rf32, &h_ff32);
+        let f16_diffs = h_rf16.iter().zip(&h_ff16).filter(|(a, b)| a != b).count();
+        assert!(err < 1e-6, "fused rmsnorm+rope+store rel_l2={err}");
+        assert_eq!(f16_diffs, 0, "fused rmsnorm+rope+store fp16 diffs={f16_diffs}");
+        println!("[1] dsv41_rmsnorm_rope_store_kv_fp16: rel_l2={err:.2e}, fp16_diffs=0 PASS");
+    }
+
+    // 2. Compile-time Q8_0 `batched_head_gemm_q8_0_mt*` parity + benchmark (`output_a` shape)
+    {
+        let n_head = 16usize;
+        let out_dim = 512usize;
+        let in_dim = 4096usize;
+        let rb = QuantType::Q8_0.row_bytes(in_dim);
+        let hs = out_dim * rb;
+        let mut w_bytes = vec![0u8; n_head * hs];
+        for (i, b) in w_bytes.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) ^ (i >> 5)) & 0xff) as u8;
+        }
+        // Set clean valid FP16 scales (0x3800 = 0.5) on every 34-byte Q8_0 block
+        for blk in 0..(w_bytes.len() / 34) {
+            w_bytes[blk * 34] = 0x00;
+            w_bytes[blk * 34 + 1] = 0x38;
+        }
+        let d_w = DeviceBuffer::from_slice(&w_bytes, &stream).unwrap();
+        for &nt in &[1usize, 4, 5] {
+            let x: Vec<f32> = (0..nt * n_head * in_dim).map(|i| ((i as f32) * 0.013).sin()).collect();
+            let d_x = DeviceBuffer::from_slice(&x, &stream).unwrap();
+            let mut d_y_old = DeviceBuffer::<f32>::alloc(nt * n_head * out_dim).unwrap();
+            let mut d_y_new = DeviceBuffer::<f32>::alloc(nt * n_head * out_dim).unwrap();
+
+            // Old generic kernel direct launch
+            let q_code = QuantType::Q8_0 as i32;
+            let nh_i = n_head as i32;
+            let od_i = out_dim as i32;
+            let id_i = in_dim as i32;
+            let nt_i = nt as i32;
+            let wp = d_w.as_ptr();
+            let xp = d_x.as_ptr();
+            let yop = d_y_old.as_mut_ptr();
+            let run_old = || {
+                if nt == 1 {
+                    let mut args: [*mut libc::c_void; 9] = [
+                        &wp as *const _ as *mut libc::c_void, &xp as *const _ as *mut libc::c_void, &yop as *const _ as *mut libc::c_void,
+                        &nh_i as *const _ as *mut libc::c_void, &od_i as *const _ as *mut libc::c_void, &id_i as *const _ as *mut libc::c_void,
+                        &hs as *const _ as *mut libc::c_void, &rb as *const _ as *mut libc::c_void, &q_code as *const _ as *mut libc::c_void,
+                    ];
+                    unsafe { k.batched_head_gemm_quant_f32.launch(((out_dim as u32).div_ceil(4), n_head as u32, 1), (128, 1, 1), 0, &stream, &mut args).unwrap(); }
+                } else {
+                    let mut args: [*mut libc::c_void; 10] = [
+                        &wp as *const _ as *mut libc::c_void, &xp as *const _ as *mut libc::c_void, &yop as *const _ as *mut libc::c_void,
+                        &nh_i as *const _ as *mut libc::c_void, &od_i as *const _ as *mut libc::c_void, &id_i as *const _ as *mut libc::c_void,
+                        &hs as *const _ as *mut libc::c_void, &rb as *const _ as *mut libc::c_void, &q_code as *const _ as *mut libc::c_void,
+                        &nt_i as *const _ as *mut libc::c_void,
+                    ];
+                    unsafe { k.batched_head_gemm_quant_mt5_f32.launch(((out_dim as u32).div_ceil(4), n_head as u32, 1), (128, 1, 1), 0, &stream, &mut args).unwrap(); }
+                }
+            };
+            run_old();
+            k.batched_head_gemm_quant(&stream, d_w.as_ptr(), d_x.as_ptr(), d_y_new.as_mut_ptr(), nt as i32, n_head as i32, out_dim as i32, in_dim as i32, hs, rb, QuantType::Q8_0).unwrap();
+            let mut h_old = vec![0.0f32; nt * n_head * out_dim];
+            let mut h_new = vec![0.0f32; nt * n_head * out_dim];
+            d_y_old.copy_to_host(&mut h_old, &stream).unwrap();
+            d_y_new.copy_to_host(&mut h_new, &stream).unwrap();
+            stream.synchronize().unwrap();
+            let err = rel_l2(&h_old, &h_new);
+            assert!(err < 1e-5, "batched_head_gemm_q8_0 nt={nt} rel_l2={err}");
+
+            let ev0 = HipEvent::new().unwrap();
+            let ev1 = HipEvent::new().unwrap();
+            let iters = 50;
+            for _ in 0..5 { run_old(); }
+            ev0.record(&stream).unwrap();
+            for _ in 0..iters { run_old(); }
+            ev1.record(&stream).unwrap();
+            ev1.synchronize().unwrap();
+            let old_us = HipEvent::elapsed_ms(&ev0, &ev1).unwrap() * 1000.0 / iters as f32;
+
+            for _ in 0..5 {
+                k.batched_head_gemm_quant(&stream, d_w.as_ptr(), d_x.as_ptr(), d_y_new.as_mut_ptr(), nt as i32, n_head as i32, out_dim as i32, in_dim as i32, hs, rb, QuantType::Q8_0).unwrap();
+            }
+            ev0.record(&stream).unwrap();
+            for _ in 0..iters {
+                k.batched_head_gemm_quant(&stream, d_w.as_ptr(), d_x.as_ptr(), d_y_new.as_mut_ptr(), nt as i32, n_head as i32, out_dim as i32, in_dim as i32, hs, rb, QuantType::Q8_0).unwrap();
+            }
+            ev1.record(&stream).unwrap();
+            ev1.synchronize().unwrap();
+            let new_us = HipEvent::elapsed_ms(&ev0, &ev1).unwrap() * 1000.0 / iters as f32;
+            println!("[2] batched_head_gemm Q8_0 nt={nt}: old={old_us:.1}us -> new={new_us:.1}us ({:.2}x), rel_l2={err:.2e}", old_us / new_us);
+        }
+    }
+
+    // 3. Split-K FlashDecoding MLA + fused inverse RoPE parity + benchmark (`n_head=128, max_sel=512, swa=128`)
+    {
+        let n_head = 128usize;
+        let ring_cap = 256usize;
+        let comp_cap = 1024usize;
+        let max_sel = 512usize;
+        let start_pos = 1024i32;
+        let raw_ring: Vec<u16> = (0..ring_cap * 512).map(|i| 0x3400u16 ^ ((i as u16) & 0x03ff)).collect();
+        let comp_fp8: Vec<u8> = (0..comp_cap * 512).map(|i| ((i.wrapping_mul(29) & 0x3f) | 0x20) as u8).collect();
+        let comp_sc: Vec<f32> = (0..comp_cap).map(|i| 0.05 + ((i % 17) as f32) * 0.01).collect();
+        let sinks: Vec<f32> = (0..n_head).map(|i| -2.0 + (i as f32) * 0.01).collect();
+        let d_ring = DeviceBuffer::from_slice(&raw_ring, &stream).unwrap();
+        let d_comp = DeviceBuffer::from_slice(&comp_fp8, &stream).unwrap();
+        let d_csc = DeviceBuffer::from_slice(&comp_sc, &stream).unwrap();
+        let d_sinks = DeviceBuffer::from_slice(&sinks, &stream).unwrap();
+        let mut d_part_o = DeviceBuffer::<f32>::alloc(8 * 5 * n_head * 512).unwrap();
+        let mut d_part_ml = DeviceBuffer::<f32>::alloc(8 * 5 * n_head * 2).unwrap();
+
+        for &(nt, n_splits) in &[(1usize, 8i32), (4, 4), (5, 4)] {
+            let q: Vec<f32> = (0..nt * n_head * 512).map(|i| ((i as f32) * 0.019).sin() * 0.5).collect();
+            let raw_b: Vec<u16> = (0..nt * 512).map(|i| 0x3400u16 ^ ((i as u16) & 0x03ff)).collect();
+            let sel: Vec<i32> = (0..nt * max_sel).map(|i| ((i * 7) % comp_cap) as i32).collect();
+            let pos: Vec<i32> = (start_pos..start_pos + nt as i32).collect();
+            let d_q = DeviceBuffer::from_slice(&q, &stream).unwrap();
+            let d_rb = DeviceBuffer::from_slice(&raw_b, &stream).unwrap();
+            let d_sel = DeviceBuffer::from_slice(&sel, &stream).unwrap();
+            let d_pos = DeviceBuffer::from_slice(&pos, &stream).unwrap();
+            let mut d_out_ref = DeviceBuffer::<f32>::alloc(nt * n_head * 512).unwrap();
+            let mut d_out_sk = DeviceBuffer::<f32>::alloc(nt * n_head * 512).unwrap();
+            let kq_scale = 1.0f32 / (512.0f32).sqrt();
+
+            k.dsv41_mla_attn_512_fp8(&stream, d_q.as_ptr(), d_ring.as_ptr(), d_rb.as_ptr(), d_comp.as_ptr(), d_csc.as_ptr(), d_sel.as_ptr(), d_sinks.as_ptr(), d_out_ref.as_mut_ptr(), n_head as i32, ring_cap as i32, start_pos, 128, max_sel as i32, comp_cap as i32, kq_scale, false, nt as i32).unwrap();
+            k.dsv41_rope_tail(&stream, d_out_ref.as_mut_ptr(), d_pos.as_ptr(), n_head as i32, 512, 64, 10000.0, 1.0, 4096, 32.0, 1.0, true, nt as i32).unwrap();
+
+            k.dsv41_mla_attn_512_fp8_splitk(&stream, d_q.as_ptr(), d_ring.as_ptr(), d_rb.as_ptr(), d_comp.as_ptr(), d_csc.as_ptr(), d_sel.as_ptr(), d_sinks.as_ptr(), d_part_o.as_mut_ptr(), d_part_ml.as_mut_ptr(), d_out_sk.as_mut_ptr(), n_head as i32, ring_cap as i32, start_pos, 128, max_sel as i32, comp_cap as i32, kq_scale, false, nt as i32, n_splits, d_pos.as_ptr(), 64, 10000.0, 1.0, 4096, 32.0, 1.0).unwrap();
+
+            let mut h_ref = vec![0.0f32; nt * n_head * 512];
+            let mut h_sk = vec![0.0f32; nt * n_head * 512];
+            d_out_ref.copy_to_host(&mut h_ref, &stream).unwrap();
+            d_out_sk.copy_to_host(&mut h_sk, &stream).unwrap();
+            stream.synchronize().unwrap();
+            let err = rel_l2(&h_ref, &h_sk);
+            assert!(err < 5e-4, "dsv41_mla_splitk nt={nt} splits={n_splits} rel_l2={err}");
+
+            let ev0 = HipEvent::new().unwrap();
+            let ev1 = HipEvent::new().unwrap();
+            let iters = 40;
+            for _ in 0..5 {
+                k.dsv41_mla_attn_512_fp8(&stream, d_q.as_ptr(), d_ring.as_ptr(), d_rb.as_ptr(), d_comp.as_ptr(), d_csc.as_ptr(), d_sel.as_ptr(), d_sinks.as_ptr(), d_out_ref.as_mut_ptr(), n_head as i32, ring_cap as i32, start_pos, 128, max_sel as i32, comp_cap as i32, kq_scale, false, nt as i32).unwrap();
+                k.dsv41_rope_tail(&stream, d_out_ref.as_mut_ptr(), d_pos.as_ptr(), n_head as i32, 512, 64, 10000.0, 1.0, 4096, 32.0, 1.0, true, nt as i32).unwrap();
+            }
+            ev0.record(&stream).unwrap();
+            for _ in 0..iters {
+                k.dsv41_mla_attn_512_fp8(&stream, d_q.as_ptr(), d_ring.as_ptr(), d_rb.as_ptr(), d_comp.as_ptr(), d_csc.as_ptr(), d_sel.as_ptr(), d_sinks.as_ptr(), d_out_ref.as_mut_ptr(), n_head as i32, ring_cap as i32, start_pos, 128, max_sel as i32, comp_cap as i32, kq_scale, false, nt as i32).unwrap();
+                k.dsv41_rope_tail(&stream, d_out_ref.as_mut_ptr(), d_pos.as_ptr(), n_head as i32, 512, 64, 10000.0, 1.0, 4096, 32.0, 1.0, true, nt as i32).unwrap();
+            }
+            ev1.record(&stream).unwrap();
+            ev1.synchronize().unwrap();
+            let ref_us = HipEvent::elapsed_ms(&ev0, &ev1).unwrap() * 1000.0 / iters as f32;
+
+            for _ in 0..5 {
+                k.dsv41_mla_attn_512_fp8_splitk(&stream, d_q.as_ptr(), d_ring.as_ptr(), d_rb.as_ptr(), d_comp.as_ptr(), d_csc.as_ptr(), d_sel.as_ptr(), d_sinks.as_ptr(), d_part_o.as_mut_ptr(), d_part_ml.as_mut_ptr(), d_out_sk.as_mut_ptr(), n_head as i32, ring_cap as i32, start_pos, 128, max_sel as i32, comp_cap as i32, kq_scale, false, nt as i32, n_splits, d_pos.as_ptr(), 64, 10000.0, 1.0, 4096, 32.0, 1.0).unwrap();
+            }
+            ev0.record(&stream).unwrap();
+            for _ in 0..iters {
+                k.dsv41_mla_attn_512_fp8_splitk(&stream, d_q.as_ptr(), d_ring.as_ptr(), d_rb.as_ptr(), d_comp.as_ptr(), d_csc.as_ptr(), d_sel.as_ptr(), d_sinks.as_ptr(), d_part_o.as_mut_ptr(), d_part_ml.as_mut_ptr(), d_out_sk.as_mut_ptr(), n_head as i32, ring_cap as i32, start_pos, 128, max_sel as i32, comp_cap as i32, kq_scale, false, nt as i32, n_splits, d_pos.as_ptr(), 64, 10000.0, 1.0, 4096, 32.0, 1.0).unwrap();
+            }
+            ev1.record(&stream).unwrap();
+            ev1.synchronize().unwrap();
+            let sk_us = HipEvent::elapsed_ms(&ev0, &ev1).unwrap() * 1000.0 / iters as f32;
+            println!("[3] MLA Split-K (nt={nt}, splits={n_splits}): ref+derope={ref_us:.1}us -> splitk={sk_us:.1}us ({:.2}x), rel_l2={err:.2e}", ref_us / sk_us);
+        }
+    }
+}

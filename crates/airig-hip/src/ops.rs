@@ -349,6 +349,14 @@ pub struct HipKernels {
     pub dsv41_mla_attn_512_f32: HipFunction,
     pub dsv41_mla_attn_512_fp8_f32: HipFunction,
     pub dsv41_mla_attn_512_fp8_wmma_gfx12: HipFunction,
+    pub dsv41_mla_attn_512_fp8_wmma_splitk_gfx12: HipFunction,
+    pub dsv41_mla_splitk_reduce_f32: HipFunction,
+    pub dsv41_rmsnorm_rope_store_kv_fp16_f32: HipFunction,
+    pub batched_head_gemm_q8_0_mt1_f32: HipFunction,
+    pub batched_head_gemm_q8_0_mt2_f32: HipFunction,
+    pub batched_head_gemm_q8_0_mt4_f32: HipFunction,
+    pub batched_head_gemm_q8_0_mt5_f32: HipFunction,
+    pub batched_head_gemm_q8_0_mt8_f32: HipFunction,
     pub cvt_f32_to_bf16_vec: HipFunction,
     pub cvt_bf16_to_f32_vec: HipFunction,
     pub dsv41_markov_add_bf16_f32: HipFunction,
@@ -686,6 +694,16 @@ impl HipKernels {
             dsv41_mla_attn_512_f32: ctx.function("dsv41_mla_attn_512_f32")?,
             dsv41_mla_attn_512_fp8_f32: ctx.function("dsv41_mla_attn_512_fp8_f32")?,
             dsv41_mla_attn_512_fp8_wmma_gfx12: ctx.function("dsv41_mla_attn_512_fp8_wmma_gfx12")?,
+            dsv41_mla_attn_512_fp8_wmma_splitk_gfx12: ctx
+                .function("dsv41_mla_attn_512_fp8_wmma_splitk_gfx12")?,
+            dsv41_mla_splitk_reduce_f32: ctx.function("dsv41_mla_splitk_reduce_f32")?,
+            dsv41_rmsnorm_rope_store_kv_fp16_f32: ctx
+                .function("dsv41_rmsnorm_rope_store_kv_fp16_f32")?,
+            batched_head_gemm_q8_0_mt1_f32: ctx.function("batched_head_gemm_q8_0_mt1_f32")?,
+            batched_head_gemm_q8_0_mt2_f32: ctx.function("batched_head_gemm_q8_0_mt2_f32")?,
+            batched_head_gemm_q8_0_mt4_f32: ctx.function("batched_head_gemm_q8_0_mt4_f32")?,
+            batched_head_gemm_q8_0_mt5_f32: ctx.function("batched_head_gemm_q8_0_mt5_f32")?,
+            batched_head_gemm_q8_0_mt8_f32: ctx.function("batched_head_gemm_q8_0_mt8_f32")?,
             cvt_f32_to_bf16_vec: ctx.function("cvt_f32_to_bf16_vec")?,
             cvt_bf16_to_f32_vec: ctx.function("cvt_bf16_to_f32_vec")?,
             dsv41_markov_add_bf16_f32: ctx.function("dsv41_markov_add_bf16_f32")?,
@@ -4163,6 +4181,46 @@ impl HipKernels {
                 )
             };
         }
+        if qt == QuantType::Q8_0 && (1..=32).contains(&nt) && (in_dim & 7) == 0 {
+            let blocks_x = (out_dim as u32).div_ceil(8);
+            let nt_u = nt as usize;
+            let mut t0 = 0usize;
+            while t0 < nt_u {
+                let chunk = (nt_u - t0).min(8);
+                let chunk_i = chunk as i32;
+                let x_c = unsafe { x.add(t0 * (n_head as usize) * (in_dim as usize)) };
+                let y_c = unsafe { y.add(t0 * (n_head as usize) * (out_dim as usize)) };
+                let func = match chunk {
+                    1 => &self.batched_head_gemm_q8_0_mt1_f32,
+                    2 => &self.batched_head_gemm_q8_0_mt2_f32,
+                    3 | 4 => &self.batched_head_gemm_q8_0_mt4_f32,
+                    5 => &self.batched_head_gemm_q8_0_mt5_f32,
+                    _ => &self.batched_head_gemm_q8_0_mt8_f32,
+                };
+                let mut args: [*mut c_void; 9] = [
+                    &w as *const _ as *mut c_void,
+                    &x_c as *const _ as *mut c_void,
+                    &y_c as *const _ as *mut c_void,
+                    &n_head as *const _ as *mut c_void,
+                    &out_dim as *const _ as *mut c_void,
+                    &in_dim as *const _ as *mut c_void,
+                    &head_stride_bytes as *const _ as *mut c_void,
+                    &row_bytes as *const _ as *mut c_void,
+                    &chunk_i as *const _ as *mut c_void,
+                ];
+                unsafe {
+                    func.launch(
+                        (blocks_x, n_head as u32, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        &mut args,
+                    )?;
+                }
+                t0 += chunk;
+            }
+            return Ok(());
+        }
         if (2..=32).contains(&nt) && (in_dim & 7) == 0 {
             let blocks_x = (out_dim as u32).div_ceil(4);
             let nt_u = nt as usize;
@@ -6355,6 +6413,152 @@ impl HipKernels {
         unsafe {
             self.dsv41_mla_attn_512_fp8_f32
                 .launch((blocks_x, nt as u32, 1), (128, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Fused RMSNorm(512) + forward YaRN tail RoPE + FP16 batch KV store (`3 -> 1` launches/layer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_rmsnorm_rope_store_kv_fp16(
+        &self,
+        stream: &HipStream,
+        kv_in: *const f32,
+        weight: *const f32,
+        pos_ids: *const i32,
+        kv_norm_out: *mut f32,
+        raw_kv_batch: *mut u16,
+        rope_dim: i32,
+        freq_base: f32,
+        yarn_scale: f32,
+        orig_ctx: i32,
+        beta_fast: f32,
+        beta_slow: f32,
+        eps: f32,
+        nt: i32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 {
+            return Ok(());
+        }
+        assert!(rope_dim <= 64, "dsv41_rmsnorm_rope_store_kv_fp16 expects rope_dim <= 64");
+        let mut args: [*mut c_void; 13] = [
+            &kv_in as *const _ as *mut c_void,
+            &weight as *const _ as *mut c_void,
+            &pos_ids as *const _ as *mut c_void,
+            &kv_norm_out as *const _ as *mut c_void,
+            &raw_kv_batch as *const _ as *mut c_void,
+            &rope_dim as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+            &yarn_scale as *const _ as *mut c_void,
+            &orig_ctx as *const _ as *mut c_void,
+            &beta_fast as *const _ as *mut c_void,
+            &beta_slow as *const _ as *mut c_void,
+            &eps as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.dsv41_rmsnorm_rope_store_kv_fp16_f32.launch(
+                (nt as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    /// Split-K FlashDecoding FP16-WMMA MLA (`D=512`) + exact log-sum-exp combine (with optional
+    /// fused inverse tail RoPE when `pos_ids` is non-null). Reuses caller's scratch (`part_o` +
+    /// `part_ml`) for zero extra permanent VRAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_mla_attn_512_fp8_splitk(
+        &self,
+        stream: &HipStream,
+        q: *const f32,
+        raw_kv_ring: *const u16,
+        raw_kv_batch: *const u16,
+        comp_kv_fp8: *const u8,
+        comp_kv_scale: *const f32,
+        sel_idx: *const i32,
+        attn_sinks: *const f32,
+        part_o: *mut f32,
+        part_ml: *mut f32,
+        out: *mut f32,
+        n_head: i32,
+        ring_cap: i32,
+        start_pos: i32,
+        sliding_window: i32,
+        max_sel: i32,
+        comp_cap: i32,
+        kq_scale: f32,
+        bidir_batch: bool,
+        nt: i32,
+        n_splits: i32,
+        derope_pos_ids: *const i32,
+        rope_dim: i32,
+        freq_base: f32,
+        yarn_scale: f32,
+        orig_ctx: i32,
+        beta_fast: f32,
+        beta_slow: f32,
+    ) -> Result<(), HipError> {
+        if nt <= 0 || n_head <= 0 {
+            return Ok(());
+        }
+        let n_splits = n_splits.clamp(1, 8);
+        let bidir_i: i32 = if bidir_batch { 1 } else { 0 };
+        let mut s_args: [*mut c_void; 18] = [
+            &q as *const _ as *mut c_void,
+            &raw_kv_ring as *const _ as *mut c_void,
+            &raw_kv_batch as *const _ as *mut c_void,
+            &comp_kv_fp8 as *const _ as *mut c_void,
+            &comp_kv_scale as *const _ as *mut c_void,
+            &sel_idx as *const _ as *mut c_void,
+            &part_o as *const _ as *mut c_void,
+            &part_ml as *const _ as *mut c_void,
+            &n_head as *const _ as *mut c_void,
+            &ring_cap as *const _ as *mut c_void,
+            &start_pos as *const _ as *mut c_void,
+            &sliding_window as *const _ as *mut c_void,
+            &max_sel as *const _ as *mut c_void,
+            &comp_cap as *const _ as *mut c_void,
+            &kq_scale as *const _ as *mut c_void,
+            &bidir_i as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+            &n_splits as *const _ as *mut c_void,
+        ];
+        let blocks_x = (n_head as u32).div_ceil(16);
+        unsafe {
+            self.dsv41_mla_attn_512_fp8_wmma_splitk_gfx12.launch(
+                (blocks_x, nt as u32, n_splits as u32),
+                (128, 1, 1),
+                0,
+                stream,
+                &mut s_args,
+            )?;
+        }
+        let mut r_args: [*mut c_void; 14] = [
+            &part_o as *const _ as *mut c_void,
+            &part_ml as *const _ as *mut c_void,
+            &attn_sinks as *const _ as *mut c_void,
+            &derope_pos_ids as *const _ as *mut c_void,
+            &out as *const _ as *mut c_void,
+            &n_head as *const _ as *mut c_void,
+            &nt as *const _ as *mut c_void,
+            &n_splits as *const _ as *mut c_void,
+            &rope_dim as *const _ as *mut c_void,
+            &freq_base as *const _ as *mut c_void,
+            &yarn_scale as *const _ as *mut c_void,
+            &orig_ctx as *const _ as *mut c_void,
+            &beta_fast as *const _ as *mut c_void,
+            &beta_slow as *const _ as *mut c_void,
+        ];
+        unsafe {
+            self.dsv41_mla_splitk_reduce_f32.launch(
+                (n_head as u32, nt as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut r_args,
+            )
         }
     }
 
