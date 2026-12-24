@@ -225,6 +225,10 @@ pub struct HipKernels {
     pub moe_gate_up_bkt_q4k: HipFunction,
     pub moe_gate_up_bkt_q5k: HipFunction,
     pub moe_gate_up_bkt_q6k: HipFunction,
+    pub moe_gate_up_bkt_mb_mxfp4: HipFunction,
+    pub moe_gate_up_bkt_mb_iq2xxs: HipFunction,
+    pub moe_gate_up_bkt_mb_iq2s: HipFunction,
+    pub moe_gate_up_bkt_mb_iq3s: HipFunction,
     pub moe_wmma_gate_up_bucketed_gfx12: HipFunction,
     pub moe_wmma_gu_iq3xxs: HipFunction,
     pub moe_wmma_gu_iq2s: HipFunction,
@@ -250,6 +254,10 @@ pub struct HipKernels {
     pub moe_down_bkt_w_q4k: HipFunction,
     pub moe_down_bkt_w_q5k: HipFunction,
     pub moe_down_bkt_w_q6k: HipFunction,
+    pub moe_down_bkt_w_mb_mxfp4: HipFunction,
+    pub moe_down_bkt_w_mb_iq2xxs: HipFunction,
+    pub moe_down_bkt_w_mb_iq2s: HipFunction,
+    pub moe_down_bkt_w_mb_iq3s: HipFunction,
     pub moe_down_bkt_bf16_mxfp4: HipFunction,
     pub moe_down_bkt_bf16_q4k: HipFunction,
     pub moe_down_bkt_bf16_q5k: HipFunction,
@@ -559,6 +567,10 @@ impl HipKernels {
             moe_gate_up_bkt_q4k: ctx.function("moe_gate_up_bkt_q4k")?,
             moe_gate_up_bkt_q5k: ctx.function("moe_gate_up_bkt_q5k")?,
             moe_gate_up_bkt_q6k: ctx.function("moe_gate_up_bkt_q6k")?,
+            moe_gate_up_bkt_mb_mxfp4: ctx.function("moe_gate_up_bkt_mb_mxfp4")?,
+            moe_gate_up_bkt_mb_iq2xxs: ctx.function("moe_gate_up_bkt_mb_iq2xxs")?,
+            moe_gate_up_bkt_mb_iq2s: ctx.function("moe_gate_up_bkt_mb_iq2s")?,
+            moe_gate_up_bkt_mb_iq3s: ctx.function("moe_gate_up_bkt_mb_iq3s")?,
             moe_wmma_gate_up_bucketed_gfx12: ctx.function("moe_wmma_gate_up_bucketed_gfx12")?,
             moe_wmma_gu_iq3xxs: ctx.function("moe_wmma_gu_iq3xxs")?,
             moe_wmma_gu_iq2s: ctx.function("moe_wmma_gu_iq2s")?,
@@ -584,6 +596,10 @@ impl HipKernels {
             moe_down_bkt_w_q4k: ctx.function("moe_down_bkt_w_q4k")?,
             moe_down_bkt_w_q5k: ctx.function("moe_down_bkt_w_q5k")?,
             moe_down_bkt_w_q6k: ctx.function("moe_down_bkt_w_q6k")?,
+            moe_down_bkt_w_mb_mxfp4: ctx.function("moe_down_bkt_w_mb_mxfp4")?,
+            moe_down_bkt_w_mb_iq2xxs: ctx.function("moe_down_bkt_w_mb_iq2xxs")?,
+            moe_down_bkt_w_mb_iq2s: ctx.function("moe_down_bkt_w_mb_iq2s")?,
+            moe_down_bkt_w_mb_iq3s: ctx.function("moe_down_bkt_w_mb_iq3s")?,
             moe_down_bkt_bf16_mxfp4: ctx.function("moe_down_bkt_bf16_mxfp4")?,
             moe_down_bkt_bf16_q4k: ctx.function("moe_down_bkt_bf16_q4k")?,
             moe_down_bkt_bf16_q5k: ctx.function("moe_down_bkt_bf16_q5k")?,
@@ -3024,6 +3040,90 @@ impl HipKernels {
         }
     }
 
+    pub fn supports_moe_multibank_gu(qt_gate: QuantType, qt_up: QuantType, qt_hot_gate: QuantType, qt_hot_up: QuantType, n_embd: i32) -> bool {
+        qt_gate == qt_up
+            && qt_hot_gate == QuantType::MXFP4
+            && qt_hot_up == QuantType::MXFP4
+            && (n_embd % 8 == 0)
+            && matches!(qt_gate, QuantType::MXFP4 | QuantType::IQ2_XXS | QuantType::IQ2_S | QuantType::IQ3_S)
+    }
+
+    pub fn supports_moe_multibank_down(qt_down: QuantType, qt_hot_down: QuantType, n_ff: i32) -> bool {
+        qt_hot_down == QuantType::MXFP4
+            && (n_ff % 128 == 0)
+            && matches!(qt_down, QuantType::MXFP4 | QuantType::IQ2_XXS | QuantType::IQ2_S | QuantType::IQ3_S)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gate_up_bucketed_multibank_clamped(
+        &self,
+        stream: &HipStream,
+        wg_b: *const u8,
+        gs_b: usize,
+        wu_b: *const u8,
+        us_b: usize,
+        qt_b: QuantType,
+        wg_hot: *const u8,
+        gs_hot: usize,
+        wu_hot: *const u8,
+        us_hot: usize,
+        wg_lent: *const u8,
+        wu_lent: *const u8,
+        active_slots: *const i32,
+        bucket_offsets: *const i32,
+        bucket_assigns: *const i32,
+        d_n_active: *const i32,
+        x: *const f32,
+        hidden_buf: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        top_k: i32,
+        max_buckets: u32,
+        max_m: i32,
+        swiglu_limit: f32,
+    ) -> Result<(), HipError> {
+        let func = match qt_b {
+            QuantType::MXFP4 => &self.moe_gate_up_bkt_mb_mxfp4,
+            QuantType::IQ2_XXS => &self.moe_gate_up_bkt_mb_iq2xxs,
+            QuantType::IQ2_S => &self.moe_gate_up_bkt_mb_iq2s,
+            QuantType::IQ3_S => &self.moe_gate_up_bkt_mb_iq3s,
+            _ => return Err(HipError::InvalidName(format!("unsupported multibank gate_up quant {qt_b:?}"))),
+        };
+        let rbg_b = qt_b.row_bytes(n_embd as usize);
+        let rbu_b = rbg_b;
+        let rbg_hot = QuantType::MXFP4.row_bytes(n_embd as usize);
+        let rbu_hot = rbg_hot;
+        let spec_bx = (n_ff as u32).div_ceil(8);
+        let mut args: [*mut c_void; 25] = [
+            &wg_b as *const _ as *mut c_void,
+            &gs_b as *const _ as *mut c_void,
+            &wu_b as *const _ as *mut c_void,
+            &us_b as *const _ as *mut c_void,
+            &rbg_b as *const _ as *mut c_void,
+            &rbu_b as *const _ as *mut c_void,
+            &wg_hot as *const _ as *mut c_void,
+            &gs_hot as *const _ as *mut c_void,
+            &wu_hot as *const _ as *mut c_void,
+            &us_hot as *const _ as *mut c_void,
+            &rbg_hot as *const _ as *mut c_void,
+            &rbu_hot as *const _ as *mut c_void,
+            &wg_lent as *const _ as *mut c_void,
+            &wu_lent as *const _ as *mut c_void,
+            &active_slots as *const _ as *mut c_void,
+            &bucket_offsets as *const _ as *mut c_void,
+            &bucket_assigns as *const _ as *mut c_void,
+            &d_n_active as *const _ as *mut c_void,
+            &x as *const _ as *mut c_void,
+            &hidden_buf as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_ff as *const _ as *mut c_void,
+            &top_k as *const _ as *mut c_void,
+            &max_m as *const _ as *mut c_void,
+            &swiglu_limit as *const _ as *mut c_void,
+        ];
+        unsafe { func.launch((spec_bx, max_buckets, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn moe_wmma_gate_up_bucketed(
         &self,
@@ -3247,6 +3347,58 @@ impl HipKernels {
             self.moe_down_bucketed_write_f32
                 .launch((blocks_x, max_buckets, 1), (128, 1, 1), 0, stream, &mut args)
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_bucketed_write_multibank(
+        &self,
+        stream: &HipStream,
+        wd_b: *const u8,
+        ds_b: usize,
+        qt_b: QuantType,
+        wd_hot: *const u8,
+        ds_hot: usize,
+        wd_lent: *const u8,
+        active_slots: *const i32,
+        bucket_offsets: *const i32,
+        bucket_assigns: *const i32,
+        d_n_active: *const i32,
+        top_wts: *const f32,
+        hidden_buf: *const f32,
+        out_tmp: *mut f32,
+        n_embd: i32,
+        n_ff: i32,
+        max_buckets: u32,
+    ) -> Result<(), HipError> {
+        let func = match qt_b {
+            QuantType::MXFP4 => &self.moe_down_bkt_w_mb_mxfp4,
+            QuantType::IQ2_XXS => &self.moe_down_bkt_w_mb_iq2xxs,
+            QuantType::IQ2_S => &self.moe_down_bkt_w_mb_iq2s,
+            QuantType::IQ3_S => &self.moe_down_bkt_w_mb_iq3s,
+            _ => return Err(HipError::InvalidName(format!("unsupported multibank down quant {qt_b:?}"))),
+        };
+        let rbd_b = qt_b.row_bytes(n_ff as usize);
+        let rbd_hot = QuantType::MXFP4.row_bytes(n_ff as usize);
+        let spec_bx = (n_embd as u32).div_ceil(16);
+        let mut args: [*mut c_void; 16] = [
+            &wd_b as *const _ as *mut c_void,
+            &ds_b as *const _ as *mut c_void,
+            &rbd_b as *const _ as *mut c_void,
+            &wd_hot as *const _ as *mut c_void,
+            &ds_hot as *const _ as *mut c_void,
+            &rbd_hot as *const _ as *mut c_void,
+            &wd_lent as *const _ as *mut c_void,
+            &active_slots as *const _ as *mut c_void,
+            &bucket_offsets as *const _ as *mut c_void,
+            &bucket_assigns as *const _ as *mut c_void,
+            &d_n_active as *const _ as *mut c_void,
+            &top_wts as *const _ as *mut c_void,
+            &hidden_buf as *const _ as *mut c_void,
+            &out_tmp as *const _ as *mut c_void,
+            &n_embd as *const _ as *mut c_void,
+            &n_ff as *const _ as *mut c_void,
+        ];
+        unsafe { func.launch((spec_bx, max_buckets, 1), (128, 1, 1), 0, stream, &mut args) }
     }
 
     pub fn moe_reduce_topk(
