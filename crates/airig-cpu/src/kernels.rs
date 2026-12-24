@@ -3570,7 +3570,7 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
             let (p_start, _) = unsafe { *(range_addr as *const (usize, usize)).add(gi_start) };
             let (_, p_end) = unsafe { *(range_addr as *const (usize, usize)).add(gi_end - 1) };
             let count = p_end.saturating_sub(p_start);
-            if count >= 16 {
+            if count >= 4 {
                 pool.dispatch(count, |idx| {
                     let p = p_start + idx;
                     let hs = unsafe {

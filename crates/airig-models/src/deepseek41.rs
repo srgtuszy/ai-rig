@@ -19026,21 +19026,36 @@ fn run_regime_b_dual_engine_missed(
                 .map(|&(_, ts, _)| if ts.is_some() { gtt_cpu_us } else { ddr_cpu_us })
                 .sum();
 
+            let overlap_on = dsv41_stage_overlap_enabled();
             let makespan = |b: usize, staged: usize, cpu_ready_us: usize| -> usize {
                 let stage_us = staged * stage_per_exp_us;
-                let pci_fin = if b == 0 {
-                    0
+                if overlap_on && staged > 0 && (cpu_ready_us > 0 || cold_fetch_count > 0) {
+                    // SMT Core 8 pipelines NT staging concurrently with 8-core Zen 4 VNNI from t=0:
+                    // PCIe pays single-thread pipelined stage + DMA cost while CPU starts at t=0
+                    // with ~8% shared-DDR5 bus contention.
+                    let pci_fin = b * pci_dma_us + (staged * stage_per_exp_us * 5) / 4 + 35;
+                    let cpu_eff = (cpu_ready_us * 27) / 25;
+                    let cpu_nvme_fin = if cold_fetch_count == 0 {
+                        cpu_eff
+                    } else {
+                        cpu_eff.max(nvme_us) + cold_cpu_us
+                    };
+                    pci_fin.max(cpu_nvme_fin)
                 } else {
-                    stage_us + b * pci_dma_us + 35
-                };
-                let cpu_nvme_fin = if cpu_ready_us == 0 && cold_fetch_count == 0 {
-                    stage_us
-                } else if cold_fetch_count == 0 {
-                    stage_us + cpu_ready_us
-                } else {
-                    (stage_us + cpu_ready_us).max(nvme_us) + cold_cpu_us
-                };
-                pci_fin.max(cpu_nvme_fin)
+                    let pci_fin = if b == 0 {
+                        0
+                    } else {
+                        stage_us + b * pci_dma_us + 35
+                    };
+                    let cpu_nvme_fin = if cpu_ready_us == 0 && cold_fetch_count == 0 {
+                        stage_us
+                    } else if cold_fetch_count == 0 {
+                        stage_us + cpu_ready_us
+                    } else {
+                        (stage_us + cpu_ready_us).max(nvme_us) + cold_cpu_us
+                    };
+                    pci_fin.max(cpu_nvme_fin)
+                }
             };
 
             for &(ex, ts, is_zc) in &rem_ready[..n_rem] {
