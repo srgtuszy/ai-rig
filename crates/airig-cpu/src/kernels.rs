@@ -4665,3 +4665,76 @@ unsafe fn eval_pair_outs_down_chunk<const P: usize>(
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn copy_bytes_nt_avx512(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::{__m512i, _mm_sfence, _mm512_loadu_si512, _mm512_stream_si512};
+
+    let align_rem = (64usize.wrapping_sub(dst as usize & 63)) & 63;
+    let mut s = src;
+    let mut d = dst;
+    let mut rem = len;
+    if align_rem > 0 {
+        let head = align_rem.min(rem);
+        unsafe {
+            std::ptr::copy_nonoverlapping(s, d, head);
+            s = s.add(head);
+            d = d.add(head);
+        }
+        rem -= head;
+    }
+    while rem >= 256 {
+        unsafe {
+            let v0 = _mm512_loadu_si512(s as *const __m512i);
+            let v1 = _mm512_loadu_si512(s.add(64) as *const __m512i);
+            let v2 = _mm512_loadu_si512(s.add(128) as *const __m512i);
+            let v3 = _mm512_loadu_si512(s.add(192) as *const __m512i);
+            _mm512_stream_si512(d as *mut __m512i, v0);
+            _mm512_stream_si512(d.add(64) as *mut __m512i, v1);
+            _mm512_stream_si512(d.add(128) as *mut __m512i, v2);
+            _mm512_stream_si512(d.add(192) as *mut __m512i, v3);
+            s = s.add(256);
+            d = d.add(256);
+        }
+        rem -= 256;
+    }
+    while rem >= 64 {
+        unsafe {
+            let v = _mm512_loadu_si512(s as *const __m512i);
+            _mm512_stream_si512(d as *mut __m512i, v);
+            s = s.add(64);
+            d = d.add(64);
+        }
+        rem -= 64;
+    }
+    if rem > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(s, d, rem);
+        }
+    }
+    _mm_sfence();
+}
+
+/// Non-temporal streaming byte copy (`_mm512_stream_si512` + `_mm_sfence()` on AVX-512 hosts)
+/// for write-only PCIe staging buffers: avoids RFO destination cache-line fills and preserves L3.
+///
+/// # Safety
+/// `src` and `dst` must be valid, non-overlapping regions of at least `len` bytes.
+#[inline]
+pub unsafe fn copy_bytes_nt(src: *const u8, dst: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 4096 && has_avx512_vnni_bmi2() {
+        unsafe {
+            copy_bytes_nt_avx512(src, dst, len);
+        }
+        return;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, len);
+    }
+}
