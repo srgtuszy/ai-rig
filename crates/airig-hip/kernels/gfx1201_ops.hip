@@ -15909,6 +15909,7 @@ extern "C" __global__ void head_topk_512_f32(
 
     __shared__ float sh_v[8];
     __shared__ int32_t sh_c[8];
+    __shared__ int32_t sh_win_c;
 
     for (int s = 0; s < top_k; ++s) {
         float lv = v0;
@@ -15944,18 +15945,18 @@ extern "C" __global__ void head_topk_512_f32(
                 }
             }
             if (lane == 0) {
-                sh_v[0] = gv;
-                sh_c[0] = gc;
+                sh_win_c = gc;
                 out_ids[(size_t)t * (size_t)top_k + (size_t)s] = gc;
                 out_vals[(size_t)t * (size_t)top_k + (size_t)s] = gv;
             }
         }
         barrier_lds();
-        int win_c = sh_c[0];
+        int win_c = sh_win_c;
         if (win_c >= 0) {
             if (c0 == win_c) { v0 = -1e35f; c0 = -1; }
             if (c1 == win_c) { v1 = -1e35f; c1 = -1; }
         }
+        barrier_lds();
     }
 }
 

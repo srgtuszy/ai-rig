@@ -1571,14 +1571,51 @@ async function runAssistantTurn(conv) {
       rafScheduled = false;
       const container = $('messages-container');
       const existing = container.children[asstIndex];
+      const prevThinkBody = existing?.querySelector('.think-body') || null;
+      const prevThinkAtBottom = prevThinkBody
+        ? prevThinkBody.scrollHeight - prevThinkBody.scrollTop - prevThinkBody.clientHeight < 36
+        : true;
+      const prevThinkScrollTop = prevThinkBody ? prevThinkBody.scrollTop : 0;
+
+      // Fast in-place update while streaming pure thinking so scrollbar drags/wheel never drop capture.
+      if (
+        existing &&
+        state.streaming &&
+        prevThinkBody &&
+        asstMsg.reasoning &&
+        !asstMsg.content &&
+        !(asstMsg.tool_calls?.length) &&
+        !(asstMsg.tool_steps?.length)
+      ) {
+        const thinkLabel = asstMsg.think_ms
+          ? `Thinking… (${(asstMsg.think_ms / 1000).toFixed(1)}s)`
+          : 'Thinking…';
+        const lblEl = existing.querySelector('.think-box > summary > span:last-child');
+        if (lblEl) lblEl.textContent = thinkLabel;
+        prevThinkBody.textContent = asstMsg.reasoning.trim();
+        prevThinkBody.scrollTop = prevThinkAtBottom
+          ? prevThinkBody.scrollHeight
+          : prevThinkScrollTop;
+        scrollChatToBottom(false);
+        return;
+      }
+
       const fresh = buildMessageElement(asstMsg, asstIndex, state.streaming);
       if (existing) {
         const prevDetails = existing.querySelector('.think-box');
         const nextDetails = fresh.querySelector('.think-box');
-        if (prevDetails && nextDetails && asstMsg.content) {
-          nextDetails.open = prevDetails.open;
+        if (prevDetails && nextDetails) {
+          if (asstMsg.content || !state.streaming) {
+            nextDetails.open = prevDetails.open;
+          }
         }
         container.replaceChild(fresh, existing);
+        const nextThinkBody = fresh.querySelector('.think-body');
+        if (nextThinkBody && prevThinkBody) {
+          nextThinkBody.scrollTop = prevThinkAtBottom
+            ? nextThinkBody.scrollHeight
+            : prevThinkScrollTop;
+        }
       } else {
         container.appendChild(fresh);
       }

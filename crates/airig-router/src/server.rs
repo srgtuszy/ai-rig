@@ -3268,19 +3268,21 @@ fn engine_worker_loop(
                                 false
                             }));
                     let think_looped = !slot.closed_think && detect_thinking_loop(&slot.generated);
+                    let premature_think_eos = stopped_by_eos && !slot.closed_think;
                     let active_close_ids = if slot.last_think_byte == Some(b'\n') {
                         &close_think_ids
                     } else {
                         &close_think_ids_nl
                     };
-                    if !done
-                        && (budget_hit || think_looped)
+                    if ((!done && (budget_hit || think_looped)) || premature_think_eos)
                         && !is_request_cancelled(&slot.cancel, &slot.event_tx)
                         && slot.generated.len() + active_close_ids.len() + 1
                             < slot.sampling.max_tokens
                     {
                         let mut force_seq = Vec::with_capacity(1 + active_close_ids.len());
-                        force_seq.push(slot.anchor_tok);
+                        if !premature_think_eos {
+                            force_seq.push(slot.anchor_tok);
+                        }
                         force_seq.extend_from_slice(active_close_ids);
                         for &ct in active_close_ids {
                             slot.penalty_tracker.push(ct);
@@ -3305,6 +3307,8 @@ fn engine_worker_loop(
                                 done = true;
                                 stopped_by_eos = true;
                             } else {
+                                done = false;
+                                stopped_by_eos = false;
                                 slot.generated.push(after_think_tok);
                                 slot.penalty_tracker.push(after_think_tok);
                                 if slot.generated.len() >= slot.sampling.max_tokens {
