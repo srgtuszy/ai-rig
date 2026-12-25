@@ -10,7 +10,7 @@ set -euo pipefail
 MODE="${1:---check}"
 IRQ_TARGET_CPU="${AIRIG_GPU_IRQ_CPU:-8}" # SMT sibling of Core 0 (keeps physical cores 1-7 clean)
 TTM_MIN_PAGES="${AIRIG_TTM_MIN_PAGES:-13000000}" # ~50 GiB threshold (target: 14155776 = 54 GiB)
-GPU_DPM_MODE="${AIRIG_GPU_DPM_MODE:-high}" # RDNA4 boost lock: high (default) | profile_peak | manual
+GPU_DPM_MODE="${AIRIG_GPU_DPM_MODE:-auto}" # RDNA4 boost: auto (default, unlocks 3.1-3.27 GHz SMU boost & ~10W idle) | high | profile_peak | manual
 
 usage() {
     echo "Usage: $0 [--check | --dry-run | --apply]" >&2
@@ -152,12 +152,12 @@ handle_gpus() {
             mclk_cur="$(awk '/\*/{print $1, $2}' "$card_dir/pp_dpm_mclk" 2>/dev/null | head -n 1 | tr -d ':' || echo 'N/A')"
             mclk_max_idx="$(awk '/^[0-9]+:/{gsub(":", "", $1); idx=$1} END{print idx}' "$card_dir/pp_dpm_mclk" 2>/dev/null || true)"
             mclk_cur_idx="$(awk '/\*/{gsub(":", "", $1); print $1}' "$card_dir/pp_dpm_mclk" 2>/dev/null | head -n 1 || true)"
-            if [[ "$pm_ctrl" == "on" && ("$dpm" == "high" || "$dpm" == "profile_peak") ]]; then
+            if [[ "$pm_ctrl" == "on" && ("$dpm" == "auto" || "$dpm" == "high" || "$dpm" == "profile_peak") ]]; then
                 report_status "PASS" "3.${idx} GPU ${bdf} (${dev_id})" "pm=${pm_ctrl}/${pm_state}, dpm=${dpm}, profile=${active_prof}, sclk=${sclk_cur}, mclk=${mclk_cur}"
             elif [[ "$pm_ctrl" == "on" && "$dpm" == "manual" && "$active_prof" == *"COMPUTE"* && -n "$mclk_max_idx" && "$mclk_cur_idx" == "$mclk_max_idx" ]]; then
                 report_status "PASS" "3.${idx} GPU ${bdf} (${dev_id})" "pm=${pm_ctrl}/${pm_state}, dpm=${dpm}, profile=${active_prof}, sclk=${sclk_cur}, mclk=${mclk_cur}"
             else
-                report_status "WARN" "3.${idx} GPU ${bdf} (${dev_id})" "pm=${pm_ctrl}/${pm_state}, dpm=${dpm}, profile=${active_prof}, sclk=${sclk_cur}, mclk=${mclk_cur} (target: pm=on, dpm=high to lock RDNA4 boost clocks)"
+                report_status "WARN" "3.${idx} GPU ${bdf} (${dev_id})" "pm=${pm_ctrl}/${pm_state}, dpm=${dpm}, profile=${active_prof}, sclk=${sclk_cur}, mclk=${mclk_cur} (target: pm=on, dpm=auto for full RDNA4 dynamic 3.1+ GHz SMU boost)"
             fi
             idx=$((idx + 1))
         done
@@ -176,7 +176,13 @@ handle_gpus() {
             if [[ "$MODE" == "--apply" ]]; then
                 sleep 0.2
             fi
-            if [[ "$GPU_DPM_MODE" == "high" || "$GPU_DPM_MODE" == "profile_peak" ]]; then
+            if [[ "$GPU_DPM_MODE" == "auto" ]]; then
+                # On RDNA4 (gfx1201), `high` and `profile_peak` clamp MAX_CLK to the P-state table
+                # ceiling (2,350 MHz) and burn ~138 W at idle. Leaving `auto` with `power/control=on`
+                # blocks D3 runtime suspend while allowing full SMU dynamic boost to 3,100-3,272 MHz
+                # up to the 300 W PPT cap (and ~10 W idle).
+                write_sysfs "$card_dir/power_dpm_force_performance_level" "auto"
+            elif [[ "$GPU_DPM_MODE" == "high" || "$GPU_DPM_MODE" == "profile_peak" ]]; then
                 # On RDNA4 (gfx1201), `manual` + `pp_power_profile_mode=5` still lets SMU SCLK idle
                 # around 1.6-1.8 GHz for 4-6 s before boosting. Setting `COMPUTE` and then locking
                 # `power_dpm_force_performance_level=high` (or `profile_peak`) pins full boost clocks.
