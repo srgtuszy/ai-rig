@@ -1,4 +1,4 @@
-const CACHE_NAME = 'airig-chat-shell-v4';
+const CACHE_NAME = 'airig-chat-shell-v5';
 const SHELL_ASSETS = [
   '/',
   '/index.html',

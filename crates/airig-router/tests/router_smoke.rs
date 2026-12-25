@@ -1210,6 +1210,36 @@ fn test_pwa_web_ui_assets_and_manifest() {
     }
     assert!(resolve_web_asset("/v1/status").is_none());
 
+    // Local custom theme overlay: always serves /custom/theme.css cleanly and blocks path traversal.
+    {
+        use airig_router::web_ui::resolve_custom_web_asset_from_dir;
+        let empty_css = resolve_custom_web_asset_from_dir("/custom/theme.css", None)
+            .expect("empty theme.css fallback");
+        assert_eq!(empty_css.content_type, "text/css; charset=utf-8");
+        assert!(empty_css.body.is_empty());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "airig_theme_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        std::fs::write(tmp.join("custom.css"), b":root { --accent: #ff0080; }").unwrap();
+        std::fs::write(tmp.join("bg.jpg"), b"\xff\xd8\xff\xe0").unwrap();
+        std::fs::write(tmp.join(".hidden"), b"secret").unwrap();
+
+        let css = resolve_custom_web_asset_from_dir("/custom/theme.css", Some(&tmp)).unwrap();
+        assert_eq!(&css.body[..], b":root { --accent: #ff0080; }");
+        let img = resolve_custom_web_asset_from_dir("/custom/bg.jpg", Some(&tmp)).unwrap();
+        assert_eq!(img.content_type, "image/jpeg");
+        assert!(resolve_custom_web_asset_from_dir("/custom/.hidden", Some(&tmp)).is_none());
+        assert!(resolve_custom_web_asset_from_dir("/custom/../etc/passwd", Some(&tmp)).is_none());
+        assert!(resolve_custom_web_asset_from_dir("/custom/sub/a.css", Some(&tmp)).is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     // Validate PWA manifest JSON
     let manifest_asset = resolve_web_asset("/manifest.webmanifest").unwrap();
     let manifest: serde_json::Value =

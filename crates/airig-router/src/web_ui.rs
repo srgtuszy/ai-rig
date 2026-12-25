@@ -36,7 +36,103 @@ fn asset_bytes(rel_name: &str, embedded: &'static [u8]) -> Cow<'static, [u8]> {
     }
 }
 
+const MAX_CUSTOM_CSS_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CUSTOM_ASSET_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn resolve_custom_theme_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("AIRIG_THEME_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("ai-rig").join("theme"));
+        }
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("ai-rig").join("theme"))
+}
+
+fn load_custom_theme_file(dir: &std::path::Path, rel_name: &str, max_bytes: u64) -> Option<Vec<u8>> {
+    if rel_name.is_empty()
+        || rel_name.starts_with('.')
+        || rel_name.contains('/')
+        || rel_name.contains('\\')
+        || rel_name.contains("..")
+        || rel_name.contains('\0')
+    {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
+    let candidate = canon_dir.join(rel_name);
+    let canon_file = std::fs::canonicalize(&candidate).ok()?;
+    if !canon_file.starts_with(&canon_dir) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canon_file).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    std::fs::read(&canon_file).ok()
+}
+
+fn custom_asset_mime(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "css" => "text/css; charset=utf-8",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "ico" => "image/x-icon",
+        _ => infer_mime_type(None, filename),
+    }
+}
+
+pub fn resolve_custom_web_asset_from_dir(
+    route_path: &str,
+    theme_dir: Option<&std::path::Path>,
+) -> Option<WebAsset> {
+    if route_path == "/custom/theme.css" {
+        let body: Cow<'static, [u8]> = theme_dir
+            .and_then(|d| load_custom_theme_file(d, "custom.css", MAX_CUSTOM_CSS_BYTES))
+            .map(Cow::Owned)
+            .unwrap_or(Cow::Borrowed(&[]));
+        return Some(WebAsset {
+            content_type: "text/css; charset=utf-8",
+            cache_control: "no-cache",
+            extra_headers: "",
+            body,
+        });
+    }
+    let rel_name = route_path.strip_prefix("/custom/")?;
+    let dir = theme_dir?;
+    let bytes = load_custom_theme_file(dir, rel_name, MAX_CUSTOM_ASSET_BYTES)?;
+    let content_type = custom_asset_mime(rel_name);
+    let cache_control = if rel_name.to_ascii_lowercase().ends_with(".css") {
+        "no-cache"
+    } else {
+        "public, max-age=3600"
+    };
+    Some(WebAsset {
+        content_type,
+        cache_control,
+        extra_headers: "",
+        body: Cow::Owned(bytes),
+    })
+}
+
 pub fn resolve_web_asset(route_path: &str) -> Option<WebAsset> {
+    if route_path.starts_with("/custom/") {
+        let dir = resolve_custom_theme_dir();
+        return resolve_custom_web_asset_from_dir(route_path, dir.as_deref());
+    }
     match route_path {
         "/" | "/index.html" | "/chat" | "/chat/" => Some(WebAsset {
             content_type: "text/html; charset=utf-8",
