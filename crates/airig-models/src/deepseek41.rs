@@ -5798,13 +5798,22 @@ impl Dsv41GpuTraceRing {
     }
 
     fn harvest(&mut self) {
+        self.harvest_with_anchor(None, 0);
+    }
+
+    fn harvest_with_anchor(&mut self, ext_anchor: Option<&HipEvent>, ext_base_ns: u64) {
         if !self.armed {
             return;
         }
         self.armed = false;
-        let base_ns = self.cpu_anchor_ns;
-        let to_abs = |ev: &HipEvent, anchor: &HipEvent| -> Option<u64> {
-            let ms = HipEvent::elapsed_ms(anchor, ev).ok()?;
+        let anchor_ev = ext_anchor.unwrap_or(&self.ev_anchor);
+        let base_ns = if ext_anchor.is_some() {
+            ext_base_ns
+        } else {
+            self.cpu_anchor_ns
+        };
+        let to_abs = |ev: &HipEvent| -> Option<u64> {
+            let ms = HipEvent::elapsed_ms(anchor_ev, ev).ok()?;
             if ms.is_finite() && ms >= 0.0 {
                 Some(base_ns.saturating_add((ms as f64 * 1_000_000.0) as u64))
             } else {
@@ -5814,8 +5823,8 @@ impl Dsv41GpuTraceRing {
 
         if self.has_dspark
             && let (Some(s), Some(e)) = (
-                to_abs(&self.ev_dspark_start, &self.ev_anchor),
-                to_abs(&self.ev_dspark_end, &self.ev_anchor),
+                to_abs(&self.ev_dspark_start),
+                to_abs(&self.ev_dspark_end),
             )
         {
             airig_trace::record_span_abs_flops(
@@ -5834,9 +5843,9 @@ impl Dsv41GpuTraceRing {
         if self.has_layers {
             for il in 0..self.ev_layer_start.len() {
                 if let (Some(ls), Some(ae), Some(me)) = (
-                    to_abs(&self.ev_layer_start[il], &self.ev_anchor),
-                    to_abs(&self.ev_attn_end[il], &self.ev_anchor),
-                    to_abs(&self.ev_moe_gpu_end[il], &self.ev_anchor),
+                    to_abs(&self.ev_layer_start[il]),
+                    to_abs(&self.ev_attn_end[il]),
+                    to_abs(&self.ev_moe_gpu_end[il]),
                 ) {
                     airig_trace::record_span_abs_flops(
                         airig_trace::TraceLane::GpuCompute,
@@ -5849,7 +5858,7 @@ impl Dsv41GpuTraceRing {
                         1,
                     );
                     if self.has_moe_res[il]
-                        && let Some(re) = to_abs(&self.ev_moe_res_end[il], &self.ev_anchor)
+                        && let Some(re) = to_abs(&self.ev_moe_res_end[il])
                     {
                         airig_trace::record_span_abs_flops(
                             airig_trace::TraceLane::GpuCompute,
@@ -5864,10 +5873,10 @@ impl Dsv41GpuTraceRing {
                         if self.has_moe_pci[il] {
                             if self.has_moe_pci_split[il]
                                 && let (Some(ps), Some(ge), Some(ds), Some(pe)) = (
-                                    to_abs(&self.ev_moe_pci_start[il], &self.ev_anchor),
-                                    to_abs(&self.ev_moe_pci_gu_end[il], &self.ev_anchor),
-                                    to_abs(&self.ev_moe_pci_dn_start[il], &self.ev_anchor),
-                                    to_abs(&self.ev_moe_pci_end[il], &self.ev_anchor),
+                                    to_abs(&self.ev_moe_pci_start[il]),
+                                    to_abs(&self.ev_moe_pci_gu_end[il]),
+                                    to_abs(&self.ev_moe_pci_dn_start[il]),
+                                    to_abs(&self.ev_moe_pci_end[il]),
                                 )
                             {
                                 let gu_b = self.moe_pci_gu_bytes[il];
@@ -5895,8 +5904,8 @@ impl Dsv41GpuTraceRing {
                                     1,
                                 );
                             } else if let (Some(ps), Some(pe)) = (
-                                to_abs(&self.ev_moe_pci_start[il], &self.ev_anchor),
-                                to_abs(&self.ev_moe_pci_end[il], &self.ev_anchor),
+                                to_abs(&self.ev_moe_pci_start[il]),
+                                to_abs(&self.ev_moe_pci_end[il]),
                             ) {
                                 airig_trace::record_span_abs_flops(
                                     airig_trace::TraceLane::GpuCompute,
@@ -5928,7 +5937,7 @@ impl Dsv41GpuTraceRing {
         }
 
         if self.has_head
-            && let Some(he) = to_abs(&self.ev_head_end, &self.ev_anchor)
+            && let Some(he) = to_abs(&self.ev_head_end)
             && he > last_moe_end
         {
             airig_trace::record_span_abs_flops(
@@ -5959,6 +5968,7 @@ pub struct DeepSeekV41Engine {
     d2h_ev: HipEvent,
     probe_ev: HipEvent,
     trace_ring: Dsv41GpuTraceRing,
+    trace_ring_b: Dsv41GpuTraceRing,
     router_prefetch_enabled: bool,
     psr_cfg: Dsv41PsrConfig,
     kernels: HipKernels,
@@ -8828,6 +8838,7 @@ impl DeepSeekV41Engine {
         };
 
         let trace_ring = Dsv41GpuTraceRing::new(hp.n_layer)?;
+        let trace_ring_b = Dsv41GpuTraceRing::new(hp.n_layer)?;
         let stage_runner = AsyncStageRunner::new(8);
         let identity_vocab = (0..vocab_size as u32).collect();
         Ok(Self {
@@ -8844,6 +8855,7 @@ impl DeepSeekV41Engine {
             d2h_ev,
             probe_ev,
             trace_ring,
+            trace_ring_b,
             router_prefetch_enabled,
             psr_cfg,
             kernels,
@@ -9027,6 +9039,20 @@ impl DeepSeekV41Engine {
             .unwrap_or(0);
         self.ensure_kv_lending_for_len(max_end_pos)?;
         assert!(nt <= self.scratch.max_t);
+        if is_decode
+            && slices.len() == 2
+            && self.calib_stats.is_none()
+            && self.hp.n_expert <= 512
+            && self.hp.n_expert_used <= 16
+            && slices[0].nt <= 8
+            && slices[1].nt <= 8
+            && nt <= REGIME_B_MAX_T
+            && self.scratch.use_coherent_mailbox
+            && dsv41_pingpong_enabled()
+            && self.layers.iter().all(|l| l.gpu_moe.is_some())
+        {
+            return self.forward_trunk_pingpong_2(slices, all_tokens, all_pos, snap_rem_verify);
+        }
         let nt_i = nt as i32;
         let nt_u = nt as u32;
         let n_embd_i = N_EMBD as i32;
@@ -10261,6 +10287,2290 @@ impl DeepSeekV41Engine {
             nt_i,
         )?;
         self.cold_moe.drain_lookahead()?;
+        Ok(())
+    }
+
+    /// True staggered `A/B` half-layer ping-pong trunk for 2 concurrent decode requests.
+    ///
+    /// Overlaps GPU Attention + Resident MoE + ShExp of microbatch `B` with 8-core Zen 4 AVX-512
+    /// + `io_uring` NVMe miss evaluation of microbatch `A` (and vice versa), achieving up to
+    /// `~2.0 ms` of GPU overlap window per microbatch with zero extra VRAM allocation.
+    fn forward_trunk_pingpong_2(
+        &mut self,
+        slices: &[BatchSlice],
+        all_tokens: &[u32],
+        all_pos: &[i32],
+        snap_rem_verify: bool,
+    ) -> Result<(), ModelError> {
+        struct PingPongBgJob {
+            il: usize,
+            mb: usize,
+            nt: usize,
+            row_off: usize,
+            n_topk: usize,
+            top_idx: [i32; 128],
+            top_wts: [f32; 128],
+            e2s: [i32; 512],
+            clamp_exp: f32,
+        }
+        struct PingPongRouteOut {
+            bg_job: Option<PingPongBgJob>,
+            pci_exps: [(usize, Option<usize>, bool, Option<usize>); REGIME_B_MAX_PCI_EXPS],
+            n_pci: usize,
+            tok_hits: [u8; 512],
+            stamp: u32,
+            clamp_exp: f32,
+        }
+
+        let nt = all_tokens.len();
+        let nt_i = nt as i32;
+        let n_embd_i = N_EMBD as i32;
+        let n_ff_i = self.hp.n_ff_exp as i32;
+        let n_exp_i = self.hp.n_expert as i32;
+        let n_exp_u = self.hp.n_expert.min(512);
+        let top_k_u = self.hp.n_expert_used;
+        let top_k_i = top_k_u as i32;
+        let n_layer = self.hp.n_layer;
+        let kq_scale = (COMP_DIM as f32).sqrt().recip();
+        let cand_top_k = self.hp.index_cand_top_k_blocks;
+        let top_k_idx = self.hp.index_top_k;
+        let has_dspark = self.dspark.is_some();
+        let dspark_target_layers: Vec<usize> = self
+            .dspark
+            .as_ref()
+            .map(|d| d.dhp.target_layers.clone())
+            .unwrap_or_default();
+
+        self.cold_moe.drain_lookahead()?;
+
+        // Upload token & position IDs + embed + repeat_hc for both slices together.
+        {
+            let h_tok = &mut self.scratch.h_token_ids.as_mut_slice()[..nt];
+            for (dst, &t) in h_tok.iter_mut().zip(all_tokens.iter()) {
+                *dst = t as i32;
+            }
+            let h_pos = &mut self.scratch.h_pos_ids.as_mut_slice()[..nt];
+            h_pos.copy_from_slice(all_pos);
+        }
+        self.scratch.token_ids.copy_chunk_from_host(
+            0,
+            &self.scratch.h_token_ids.as_slice()[..nt],
+            &self.stream,
+        )?;
+        self.scratch.pos_ids.copy_chunk_from_host(
+            0,
+            &self.scratch.h_pos_ids.as_slice()[..nt],
+            &self.stream,
+        )?;
+        self.kernels.embed_gather(
+            &self.stream,
+            self.tok_embd.as_u8_ptr(),
+            self.scratch.token_ids.as_ptr(),
+            self.scratch.cur_norm.as_mut_ptr(),
+            n_embd_i,
+            self.tok_embd.qt,
+            nt_i,
+        )?;
+        self.kernels.repeat_hc(
+            &self.stream,
+            self.scratch.cur_norm.as_ptr(),
+            self.scratch.x_hc_a.as_mut_ptr(),
+            n_embd_i,
+            HC_COUNT as i32,
+            nt_i,
+        )?;
+
+        // Pre-gather Engram rows for both PLE layers BEFORE spawning the background worker so
+        // `cpu_pool` is uncontended during Engram gather and during the staggered pipeline.
+        let has_ple = self.ple_gatherer.is_some();
+        let ple_cols_dim = self.hp.ple_cols_per_layer() * self.hp.ple_head_dim;
+        if let Some(ref ple) = self.ple_gatherer {
+            for il in 0..n_layer {
+                if let Some(ref engram) = self.layers[il].engram {
+                    let eng_slot = engram.ple_idx & 1;
+                    let _eg_sp = airig_trace::SpanGuard::enter(
+                        airig_trace::TraceLane::HostCore0,
+                        "engram_gather",
+                        Some(il as u16),
+                    );
+                    let dst_all =
+                        &mut self.scratch.h_engram_in[eng_slot].as_mut_slice()[..nt * ple_cols_dim];
+                    for sl in slices {
+                        let sess = self.state_pool.get_session(&sl.session_id).unwrap();
+                        let sub_toks = &all_tokens[sl.row_off..sl.row_off + sl.nt];
+                        let hist = &sess.tokens[..sl.start_pos];
+                        let dst_sl = &mut dst_all
+                            [sl.row_off * ple_cols_dim..(sl.row_off + sl.nt) * ple_cols_dim];
+                        ple.gather_token_engram_f32_into(
+                            &self.hp,
+                            engram.ple_idx,
+                            sub_toks,
+                            hist,
+                            &self.cpu_pool,
+                            dst_sl,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Snapshot tail-cache residency bits (for PSR) and `Dsv41CpuMoeRef` (`Copy`) per layer
+        // before handing exclusive `&mut self.cold_moe` to the scoped background worker thread.
+        let tail_res_bits_snap: Vec<[u64; 8]> = (0..n_layer)
+            .map(|il| {
+                self.cold_moe
+                    .tail_cache
+                    .as_ref()
+                    .and_then(|tc| tc.res_bits.get(il).copied())
+                    .unwrap_or([0u64; 8])
+            })
+            .collect();
+        let cpu_moes_snap: Vec<Dsv41CpuMoeRef> = self.layers.iter().map(|l| l.cpu_moe).collect();
+
+        let gpu_layer_trace = airig_trace::layer_trace_enabled();
+        if gpu_layer_trace {
+            if !self.trace_ring.armed {
+                self.trace_ring.arm(&self.stream)?;
+            }
+            self.trace_ring_b.arm(&self.stream)?;
+        }
+
+        static USE_MLA_SPLITK: OnceLock<bool> = OnceLock::new();
+        let allow_splitk = *USE_MLA_SPLITK.get_or_init(|| {
+            std::env::var("AIRIG_DISABLE_MLA_SPLITK")
+                .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+                .unwrap_or(true)
+        });
+
+        let cand_bs = self.hp.index_cand_block_size.max(1);
+        let cand_src_ratio = self
+            .hp
+            .index_cand_source_layer
+            .and_then(|c| self.hp.compress_ratios.get(c).copied())
+            .unwrap_or(1)
+            .max(1);
+        let n_cand_blocks_0 = ((slices[0].start_pos + slices[0].nt) / cand_src_ratio)
+            .div_ceil(cand_bs)
+            .max(1);
+        let slice_cand_bases: [usize; 2] = [0, slices[0].nt * n_cand_blocks_0];
+
+        let h_cur_ptr_addr = self.scratch.h_cur.as_ptr() as usize;
+        let h_cpu_moe_addrs: [usize; 2] = [
+            self.scratch.h_cpu_moe[0].as_mut_ptr() as usize,
+            self.scratch.h_cpu_moe[1].as_mut_ptr() as usize,
+        ];
+        let active_lora = self.lora.active_arc();
+
+        // Split borrows cleanly so the scoped background thread owns `&mut cold_moe` + `&cpu_pool`
+        // while the main thread drives GPU submission & router waits with zero mutex overhead.
+        let k = &self.kernels;
+        let stream = &self.stream;
+        let d2h_ev = &self.d2h_ev;
+        let hp = &self.hp;
+        let psr_cfg = &self.psr_cfg;
+        let layers = &mut self.layers;
+        let state_pool = &mut self.state_pool;
+        let scratch = &mut self.scratch;
+        let Dsv41ColdMoeGpu {
+            bufs: pci_bufs,
+            staging_aligned_base: pci_staging_aligned_base,
+            slot_cap_bytes: pci_slot_cap_bytes,
+            hdr_bytes: pci_hdr_bytes,
+            h2d_stream: pci_h2d_stream,
+            h2d_gu_ev: pci_h2d_gu_ev,
+            h2d_ev: pci_h2d_ev,
+            comp_ev: pci_comp_ev,
+            promo_war_ev: pci_promo_war_ev,
+            slot_used: pci_slot_used,
+            hslot_h2d_ev: pci_hslot_h2d_ev,
+            hslot_used: pci_hslot_used,
+            rb_e2s_host: pci_rb_e2s_host,
+            rb_gm_e2s_host: pci_rb_gm_e2s_host,
+            rb_comb_e2s_host: pci_rb_comb_e2s_host,
+            rb_hdr_ev: pci_rb_hdr_ev,
+            rb_gm_ev: pci_rb_gm_ev,
+            rb_hdr_used: pci_rb_hdr_used,
+            rb_gm_used: pci_rb_gm_used,
+            rb_ring_cursor: pci_rb_ring_cursor,
+            packer_pool: pci_packer_pool,
+            direct_io: bg_direct_io,
+            sidecar: bg_sidecar,
+            tail_cache: bg_tail_cache,
+            ..
+        } = &mut self.cold_moe;
+        let pci_slot_cap_val = *pci_slot_cap_bytes;
+        let pci_hdr_bytes_val = *pci_hdr_bytes;
+        let mut pci_ctx = PciStageCtx {
+            bufs: pci_bufs,
+            staging_aligned_base: *pci_staging_aligned_base,
+            slot_cap_bytes: pci_slot_cap_val,
+            hdr_bytes: pci_hdr_bytes_val,
+            h2d_stream: pci_h2d_stream,
+            h2d_gu_ev: pci_h2d_gu_ev,
+            h2d_ev: pci_h2d_ev,
+            comp_ev: pci_comp_ev,
+            promo_war_ev: pci_promo_war_ev,
+            slot_used: pci_slot_used,
+            hslot_h2d_ev: pci_hslot_h2d_ev,
+            hslot_used: pci_hslot_used,
+            rb_e2s_host: pci_rb_e2s_host,
+            rb_gm_e2s_host: pci_rb_gm_e2s_host,
+            rb_comb_e2s_host: pci_rb_comb_e2s_host,
+            rb_hdr_ev: pci_rb_hdr_ev,
+            rb_gm_ev: pci_rb_gm_ev,
+            rb_hdr_used: pci_rb_hdr_used,
+            rb_gm_used: pci_rb_gm_used,
+            rb_ring_cursor: pci_rb_ring_cursor,
+            tail_layer_base_addr: 0,
+            tail_layer_stride: 0,
+            slot_idx: 0,
+        };
+        let cpu_pool = &self.cpu_pool;
+        let trace_ring_a = &mut self.trace_ring;
+        let trace_ring_b = &mut self.trace_ring_b;
+        let stat_lookups = &mut self.stats.moe_lookups;
+        let stat_hits = &mut self.stats.moe_hits;
+
+        let mut use_a = [true, true];
+        let mut has_prev = [false, false];
+        let mut x_hc_norm_ready = [false, false];
+
+        let record_bg_spans = |il: usize, res: &PingPongBgEvalResult| {
+            if !gpu_layer_trace {
+                return;
+            }
+            if res.nvme_t1 > res.nvme_t0 && res.nvme_bytes > 0 {
+                airig_trace::record_span_abs(
+                    airig_trace::TraceLane::NvmeIo,
+                    "nvme_io_uring_cold_read",
+                    res.nvme_t0,
+                    res.nvme_t1,
+                    Some(il as u16),
+                    res.nvme_bytes,
+                    res.n_eval as u32,
+                );
+            }
+            if res.cpu_t1 > res.cpu_t0 && res.n_eval > 0 {
+                let cpu_flops =
+                    2 * (res.n_eval as u64) * 3 * (N_EMBD as u64) * (hp.n_ff_exp as u64);
+                airig_trace::record_span_abs_flops(
+                    airig_trace::TraceLane::CpuAvx512,
+                    "cpu_moe_pingpong_bg",
+                    res.cpu_t0,
+                    res.cpu_t1,
+                    Some(il as u16),
+                    res.cpu_bytes,
+                    cpu_flops,
+                    res.n_eval as u32,
+                );
+            }
+        };
+
+        // Enqueues Attention + Pre-FFN + Router + Resident Multi-Bank MoE + ShExp for one microbatch,
+        // waits on its coherent `h_moe_seq` router completion, updates CRF/stats, selects PCIe
+        // DDR5-warm offloads + ClassLRU promotions, and returns `PingPongRouteOut`.
+        let enqueue_and_route_mb = |il: usize,
+                                    mb: usize,
+                                    layers: &mut [Dsv41TrunkLayer],
+                                    state_pool: &mut Dsv41SessionPool,
+                                    scratch: &mut Dsv41Scratch,
+                                    tr: &mut Dsv41GpuTraceRing,
+                                    stat_lookups: &mut u64,
+                                    stat_hits: &mut u64,
+                                    use_a: &mut [bool; 2],
+                                    has_prev: &[bool; 2],
+                                    x_hc_norm_ready: &mut [bool; 2]|
+         -> Result<PingPongRouteOut, ModelError> {
+            let sl = &slices[mb];
+            let nt_mb = sl.nt;
+            let nt_mb_i = nt_mb as i32;
+            let nt_mb_u = nt_mb as u32;
+            let row_off = sl.row_off;
+            let topk_len = nt_mb * top_k_u;
+            let (freq_base, yarn_scale, orig_ctx, beta_fast, beta_slow) = hp.layer_rope_params(il);
+            let clamp_exp = *hp.swiglu_clamp_exp.get(il).unwrap_or(&10.0);
+            let clamp_sh = *hp.swiglu_clamp_shexp.get(il).unwrap_or(&10.0);
+            let layer_lora = active_lora.as_deref().and_then(|a| a.layers.get(il));
+
+            if gpu_layer_trace && tr.armed {
+                tr.ev_layer_start[il].record(stream)?;
+            }
+
+            // Engram injection (host rows already pre-gathered before scope)
+            if has_ple && let Some(ref engram) = layers[il].engram {
+                let eng_slot = engram.ple_idx & 1;
+                let src_base = row_off * ple_cols_dim;
+                scratch.engram_in.copy_chunk_from_host(
+                    0,
+                    &scratch.h_engram_in[eng_slot].as_slice()
+                        [src_base..src_base + nt_mb * ple_cols_dim],
+                    stream,
+                )?;
+                k.gemm_quant(
+                    stream,
+                    engram.kv.as_u8_ptr(),
+                    scratch.engram_in.as_ptr(),
+                    scratch.engram_proj.as_mut_ptr(),
+                    ((HC_COUNT + 1) * N_EMBD) as i32,
+                    ple_cols_dim as i32,
+                    engram.kv.qt,
+                    nt_mb_u,
+                )?;
+                let cur_hc_mut = unsafe {
+                    if use_a[mb] {
+                        scratch.x_hc_a.as_mut_ptr().add(row_off * HC_FLAT_DIM)
+                    } else {
+                        scratch.x_hc_b.as_mut_ptr().add(row_off * HC_FLAT_DIM)
+                    }
+                };
+                k.dsv41_engram_inject(
+                    stream,
+                    cur_hc_mut,
+                    scratch.engram_proj.as_ptr(),
+                    engram.gate.as_f32_ptr(),
+                    n_embd_i,
+                    hp.rms_norm_eps,
+                    nt_mb_i,
+                )?;
+                x_hc_norm_ready[mb] = false;
+            }
+
+            // DSpark target hidden-state taps on layers [37, 38, 39]
+            if has_dspark
+                && let Some(tap_idx) = dspark_target_layers.iter().position(|&tl| tl == il)
+                && tap_idx < DSPARK_TARGET_TAPS
+            {
+                let cur_hc = unsafe {
+                    if use_a[mb] {
+                        scratch.x_hc_a.as_ptr().add(row_off * HC_FLAT_DIM)
+                    } else {
+                        scratch.x_hc_b.as_ptr().add(row_off * HC_FLAT_DIM)
+                    }
+                };
+                k.mhc_mean_4(
+                    stream,
+                    cur_hc,
+                    unsafe { scratch.dspark_tap[tap_idx].as_mut_ptr().add(row_off * N_EMBD) },
+                    n_embd_i,
+                    nt_mb_i,
+                )?;
+            }
+
+            let pos_ids_mb = unsafe { scratch.pos_ids.as_ptr().add(row_off) };
+            let x_hc_norm_mb = unsafe { scratch.x_hc_norm.as_mut_ptr().add(row_off * HC_FLAT_DIM) };
+            let hc_pre_attn_mb = unsafe { scratch.hc_pre_attn.as_mut_ptr().add(row_off * HC_COUNT) };
+            let hc_pre_ffn_mb = unsafe { scratch.hc_pre_ffn.as_mut_ptr().add(row_off * HC_COUNT) };
+            let hc_post_mb = unsafe { scratch.hc_post.as_mut_ptr().add(row_off * HC_COUNT) };
+            let hc_comb_mb = unsafe { scratch.hc_comb.as_mut_ptr().add(row_off * 16) };
+            let sub_out_mb = unsafe { scratch.sub_out.as_mut_ptr().add(row_off * N_EMBD) };
+
+            // Lagged mHC Pre-Attn + MLA-512 Attention
+            {
+                let (cur_hc, next_hc) = unsafe {
+                    if use_a[mb] {
+                        (
+                            scratch.x_hc_a.as_ptr().add(row_off * HC_FLAT_DIM),
+                            scratch.x_hc_b.as_mut_ptr().add(row_off * HC_FLAT_DIM),
+                        )
+                    } else {
+                        (
+                            scratch.x_hc_b.as_ptr().add(row_off * HC_FLAT_DIM),
+                            scratch.x_hc_a.as_mut_ptr().add(row_off * HC_FLAT_DIM),
+                        )
+                    }
+                };
+                let layer = &layers[il];
+                if !x_hc_norm_ready[mb] {
+                    k.rmsnorm_noweight(
+                        stream,
+                        cur_hc,
+                        x_hc_norm_mb,
+                        nt_mb_i,
+                        HC_FLAT_DIM as i32,
+                        hp.rms_norm_eps,
+                    )?;
+                }
+                gemm_f32_exact(
+                    k,
+                    stream,
+                    &layer.hc_attn_fn,
+                    x_hc_norm_mb as *const f32,
+                    scratch.hc_mixes.as_mut_ptr(),
+                    24,
+                    HC_FLAT_DIM as i32,
+                    nt_mb_u,
+                )?;
+                k.dsv41_hc_sinkhorn(
+                    stream,
+                    scratch.hc_mixes.as_ptr(),
+                    layer.hc_attn_scale.as_f32_ptr(),
+                    layer.hc_attn_base.as_f32_ptr(),
+                    hc_pre_attn_mb,
+                    hc_post_mb,
+                    hc_comb_mb,
+                    hp.hc_eps,
+                    hp.hc_sinkhorn_iters as i32,
+                    nt_mb_i,
+                )?;
+                let pre_prev = if has_prev[mb] {
+                    hc_pre_ffn_mb as *const f32
+                } else {
+                    std::ptr::null()
+                };
+                k.dsv41_hc_apply_pre(
+                    stream,
+                    cur_hc,
+                    pre_prev,
+                    layer.attn_norm.as_f32_ptr(),
+                    scratch.cur_norm.as_mut_ptr(),
+                    n_embd_i,
+                    hp.rms_norm_eps,
+                    nt_mb_i,
+                )?;
+
+                if layer.q_a.qt == layer.kv.qt {
+                    k.gemm_quant_dual(
+                        stream,
+                        layer.q_a.as_u8_ptr(),
+                        scratch.q_a_buf.as_mut_ptr(),
+                        hp.q_lora_rank as i32,
+                        layer.q_a.qt,
+                        layer.kv.as_u8_ptr(),
+                        scratch.kv_buf.as_mut_ptr(),
+                        COMP_DIM as i32,
+                        layer.kv.qt,
+                        scratch.cur_norm.as_ptr(),
+                        n_embd_i,
+                        nt_mb_u,
+                    )?;
+                } else {
+                    k.gemm_quant(
+                        stream,
+                        layer.q_a.as_u8_ptr(),
+                        scratch.cur_norm.as_ptr(),
+                        scratch.q_a_buf.as_mut_ptr(),
+                        hp.q_lora_rank as i32,
+                        n_embd_i,
+                        layer.q_a.qt,
+                        nt_mb_u,
+                    )?;
+                    k.gemm_quant(
+                        stream,
+                        layer.kv.as_u8_ptr(),
+                        scratch.cur_norm.as_ptr(),
+                        scratch.kv_buf.as_mut_ptr(),
+                        COMP_DIM as i32,
+                        n_embd_i,
+                        layer.kv.qt,
+                        nt_mb_u,
+                    )?;
+                }
+                k.rmsnorm_grouped(
+                    stream,
+                    scratch.q_a_buf.as_ptr(),
+                    layer.q_a_norm.as_f32_ptr(),
+                    scratch.q_a_norm.as_mut_ptr(),
+                    nt_mb_u,
+                    hp.q_lora_rank as i32,
+                    1,
+                    hp.rms_norm_eps,
+                )?;
+                k.gemm_quant(
+                    stream,
+                    layer.q_b.as_u8_ptr(),
+                    scratch.q_a_norm.as_ptr(),
+                    scratch.q_buf.as_mut_ptr(),
+                    (hp.n_head * COMP_DIM) as i32,
+                    hp.q_lora_rank as i32,
+                    layer.q_b.qt,
+                    nt_mb_u,
+                )?;
+                k.dsv41_rope_tail(
+                    stream,
+                    scratch.q_buf.as_mut_ptr(),
+                    pos_ids_mb,
+                    hp.n_head as i32,
+                    COMP_DIM as i32,
+                    hp.rope_dim as i32,
+                    freq_base,
+                    yarn_scale,
+                    orig_ctx,
+                    beta_fast,
+                    beta_slow,
+                    false,
+                    nt_mb_i,
+                )?;
+                k.dsv41_rmsnorm_rope_store_kv_fp16(
+                    stream,
+                    scratch.kv_buf.as_ptr(),
+                    layer.kv_a_norm.as_f32_ptr(),
+                    pos_ids_mb,
+                    scratch.kv_norm.as_mut_ptr(),
+                    scratch.raw_kv_batch.as_mut_ptr(),
+                    hp.rope_dim as i32,
+                    freq_base,
+                    yarn_scale,
+                    orig_ctx,
+                    beta_fast,
+                    beta_slow,
+                    hp.rms_norm_eps,
+                    nt_mb_i,
+                )?;
+
+                if let Some(ref kv_prod) = layer.kv_prod {
+                    k.gemm_quant(
+                        stream,
+                        kv_prod.comp_kv.as_u8_ptr(),
+                        scratch.cur_norm.as_ptr(),
+                        scratch.ckv_buf.as_mut_ptr(),
+                        COMP_DIM as i32,
+                        n_embd_i,
+                        kv_prod.comp_kv.qt,
+                        nt_mb_u,
+                    )?;
+                    if let Some(ref cgate) = kv_prod.comp_gate {
+                        k.gemm_quant(
+                            stream,
+                            cgate.as_u8_ptr(),
+                            scratch.cur_norm.as_ptr(),
+                            scratch.cgate_buf.as_mut_ptr(),
+                            COMP_DIM as i32,
+                            n_embd_i,
+                            cgate.qt,
+                            nt_mb_u,
+                        )?;
+                    }
+                    let rslot = sl.recr_slot;
+                    let slot = &mut state_pool.slots[rslot];
+                    let kv_idx = kv_prod.kv_idx;
+                    let new_end = sl.start_pos + nt_mb;
+                    if kv_prod.ratio == 2 {
+                        if snap_rem_verify && kv_idx < COMP_REM_COUNT {
+                            let stride_b = (MAX_SPEC_K + 2) * COMP_DIM;
+                            unsafe {
+                                hip_copy_d2d_f32(
+                                    state_pool.verify_rem_ckv_snap[rslot]
+                                        .as_mut_ptr()
+                                        .add(kv_idx * stride_b),
+                                    slot.comp_rem_ckv[kv_idx].as_ptr(),
+                                    COMP_DIM,
+                                    stream,
+                                )?;
+                                hip_copy_d2d_f32(
+                                    state_pool.verify_rem_cgate_snap[rslot]
+                                        .as_mut_ptr()
+                                        .add(kv_idx * stride_b),
+                                    slot.comp_rem_cgate[kv_idx].as_ptr(),
+                                    COMP_DIM,
+                                    stream,
+                                )?;
+                                let save_rows = nt_mb.min(MAX_SPEC_K + 1);
+                                hip_copy_d2d_f32(
+                                    state_pool.verify_rem_ckv_snap[rslot]
+                                        .as_mut_ptr()
+                                        .add(kv_idx * stride_b + COMP_DIM),
+                                    scratch.ckv_buf.as_ptr(),
+                                    save_rows * COMP_DIM,
+                                    stream,
+                                )?;
+                                hip_copy_d2d_f32(
+                                    state_pool.verify_rem_cgate_snap[rslot]
+                                        .as_mut_ptr()
+                                        .add(kv_idx * stride_b + COMP_DIM),
+                                    scratch.cgate_buf.as_ptr(),
+                                    save_rows * COMP_DIM,
+                                    stream,
+                                )?;
+                            }
+                        }
+                        let old_blocks = sl.start_pos / 2;
+                        let new_total = new_end / 2;
+                        let n_new_blocks = new_total.saturating_sub(old_blocks);
+                        if n_new_blocks > 0 {
+                            k.dsv41_compressor_pool_r2_fp8(
+                                stream,
+                                scratch.ckv_buf.as_ptr(),
+                                scratch.cgate_buf.as_ptr(),
+                                kv_prod.comp_norm.as_f32_ptr(),
+                                slot.comp_rem_ckv[kv_idx].as_ptr(),
+                                slot.comp_rem_cgate[kv_idx].as_ptr(),
+                                scratch.comp_latent.as_mut_ptr(),
+                                slot.comp_kv_fp8[kv_idx].as_mut_ptr(),
+                                slot.comp_kv_scale[kv_idx].as_mut_ptr(),
+                                COMP_DIM as i32,
+                                sl.start_pos as i32,
+                                hp.rope_dim as i32,
+                                freq_base,
+                                yarn_scale,
+                                orig_ctx,
+                                beta_fast,
+                                beta_slow,
+                                hp.rms_norm_eps,
+                                n_new_blocks as i32,
+                            )?;
+                            let pos_base = kv_idx * scratch.max_t + row_off;
+                            {
+                                let h_blk = &mut scratch.h_idx_pos_tmp.as_mut_slice()
+                                    [pos_base..pos_base + n_new_blocks];
+                                for (j, dst) in h_blk.iter_mut().enumerate() {
+                                    *dst = ((old_blocks + j) * 2) as i32;
+                                }
+                            }
+                            scratch.idx_pos_tmp.copy_chunk_from_host(
+                                0,
+                                &scratch.h_idx_pos_tmp.as_slice()
+                                    [pos_base..pos_base + n_new_blocks],
+                                stream,
+                            )?;
+                            k.gemm_quant(
+                                stream,
+                                kv_prod.idx_attn_k.as_u8_ptr(),
+                                scratch.comp_latent.as_ptr(),
+                                scratch.idx_k_tmp.as_mut_ptr(),
+                                IDX_DIM as i32,
+                                COMP_DIM as i32,
+                                kv_prod.idx_attn_k.qt,
+                                n_new_blocks as u32,
+                            )?;
+                            k.rmsnorm_grouped(
+                                stream,
+                                scratch.idx_k_tmp.as_ptr(),
+                                kv_prod.idx_k_norm.as_f32_ptr(),
+                                scratch.idx_k_tmp.as_mut_ptr(),
+                                n_new_blocks as u32,
+                                IDX_DIM as i32,
+                                1,
+                                hp.rms_norm_eps,
+                            )?;
+                            k.dsv41_rope_tail(
+                                stream,
+                                scratch.idx_k_tmp.as_mut_ptr(),
+                                scratch.idx_pos_tmp.as_ptr(),
+                                1,
+                                IDX_DIM as i32,
+                                hp.rope_dim as i32,
+                                freq_base,
+                                yarn_scale,
+                                orig_ctx,
+                                beta_fast,
+                                beta_slow,
+                                false,
+                                n_new_blocks as i32,
+                            )?;
+                            k.dsv41_store_kv_fp8(
+                                stream,
+                                scratch.idx_k_tmp.as_ptr(),
+                                slot.idx_k_fp8[kv_idx].as_mut_ptr(),
+                                slot.idx_k_scale[kv_idx].as_mut_ptr(),
+                                old_blocks as i32,
+                                IDX_DIM as i32,
+                                n_new_blocks as i32,
+                            )?;
+                        }
+                        if (new_end & 1) == 1 {
+                            unsafe {
+                                hip_copy_d2d_f32(
+                                    slot.comp_rem_ckv[kv_idx].as_mut_ptr(),
+                                    scratch.ckv_buf.as_ptr().add((nt_mb - 1) * COMP_DIM),
+                                    COMP_DIM,
+                                    stream,
+                                )?;
+                                hip_copy_d2d_f32(
+                                    slot.comp_rem_cgate[kv_idx].as_mut_ptr(),
+                                    scratch.cgate_buf.as_ptr().add((nt_mb - 1) * COMP_DIM),
+                                    COMP_DIM,
+                                    stream,
+                                )?;
+                            }
+                        }
+                    } else {
+                        k.rmsnorm_grouped(
+                            stream,
+                            scratch.ckv_buf.as_ptr(),
+                            kv_prod.comp_norm.as_f32_ptr(),
+                            scratch.comp_latent.as_mut_ptr(),
+                            nt_mb_u,
+                            COMP_DIM as i32,
+                            1,
+                            hp.rms_norm_eps,
+                        )?;
+                        k.gemm_quant(
+                            stream,
+                            kv_prod.idx_attn_k.as_u8_ptr(),
+                            scratch.comp_latent.as_ptr(),
+                            scratch.idx_k_tmp.as_mut_ptr(),
+                            IDX_DIM as i32,
+                            COMP_DIM as i32,
+                            kv_prod.idx_attn_k.qt,
+                            nt_mb_u,
+                        )?;
+                        k.rmsnorm_grouped(
+                            stream,
+                            scratch.idx_k_tmp.as_ptr(),
+                            kv_prod.idx_k_norm.as_f32_ptr(),
+                            scratch.idx_k_tmp.as_mut_ptr(),
+                            nt_mb_u,
+                            IDX_DIM as i32,
+                            1,
+                            hp.rms_norm_eps,
+                        )?;
+                        k.dsv41_rope_tail(
+                            stream,
+                            scratch.idx_k_tmp.as_mut_ptr(),
+                            pos_ids_mb,
+                            1,
+                            IDX_DIM as i32,
+                            hp.rope_dim as i32,
+                            freq_base,
+                            yarn_scale,
+                            orig_ctx,
+                            beta_fast,
+                            beta_slow,
+                            false,
+                            nt_mb_i,
+                        )?;
+                        k.dsv41_store_kv_fp8(
+                            stream,
+                            scratch.idx_k_tmp.as_ptr(),
+                            slot.idx_k_fp8[kv_idx].as_mut_ptr(),
+                            slot.idx_k_scale[kv_idx].as_mut_ptr(),
+                            sl.start_pos as i32,
+                            IDX_DIM as i32,
+                            nt_mb_i,
+                        )?;
+                        k.dsv41_rope_tail(
+                            stream,
+                            scratch.comp_latent.as_mut_ptr(),
+                            pos_ids_mb,
+                            1,
+                            COMP_DIM as i32,
+                            hp.rope_dim as i32,
+                            freq_base,
+                            yarn_scale,
+                            orig_ctx,
+                            beta_fast,
+                            beta_slow,
+                            false,
+                            nt_mb_i,
+                        )?;
+                        k.dsv41_store_kv_fp8(
+                            stream,
+                            scratch.comp_latent.as_ptr(),
+                            slot.comp_kv_fp8[kv_idx].as_mut_ptr(),
+                            slot.comp_kv_scale[kv_idx].as_mut_ptr(),
+                            sl.start_pos as i32,
+                            COMP_DIM as i32,
+                            nt_mb_i,
+                        )?;
+                    }
+                }
+
+                // Lightning Indexer query + scoring + top-k for this slice
+                let layer_ratio = hp.compress_ratios[il];
+                let n_comp = if layer_ratio > 0 {
+                    (sl.start_pos + nt_mb) / layer_ratio
+                } else {
+                    0
+                };
+                if let Some(ref idx_q) = layer.idx_query
+                    && layer_ratio > 0
+                    && (sl.start_pos + nt_mb) > SWA_WINDOW
+                    && n_comp > 0
+                {
+                    k.gemm_quant(
+                        stream,
+                        idx_q.attn_q_b.as_u8_ptr(),
+                        scratch.q_a_norm.as_ptr(),
+                        scratch.idx_q_buf.as_mut_ptr(),
+                        (IDX_HEADS * IDX_DIM) as i32,
+                        hp.q_lora_rank as i32,
+                        idx_q.attn_q_b.qt,
+                        nt_mb_u,
+                    )?;
+                    k.dsv41_rope_tail(
+                        stream,
+                        scratch.idx_q_buf.as_mut_ptr(),
+                        pos_ids_mb,
+                        IDX_HEADS as i32,
+                        IDX_DIM as i32,
+                        hp.rope_dim as i32,
+                        freq_base,
+                        yarn_scale,
+                        orig_ctx,
+                        beta_fast,
+                        beta_slow,
+                        false,
+                        nt_mb_i,
+                    )?;
+                    k.gemm_quant(
+                        stream,
+                        idx_q.proj.as_u8_ptr(),
+                        scratch.cur_norm.as_ptr(),
+                        scratch.idx_w_buf.as_mut_ptr(),
+                        IDX_HEADS as i32,
+                        n_embd_i,
+                        idx_q.proj.qt,
+                        nt_mb_u,
+                    )?;
+                    let kv_src_layer = hp.kv_src_of_layer[il];
+                    let kv_idx = hp
+                        .kv_source_layers
+                        .iter()
+                        .position(|&l| l == kv_src_layer)
+                        .unwrap_or(0);
+                    let is_cand_src = hp.index_cand_source_layer == Some(il);
+                    let use_cand_mask = hp.index_cand_source_layer.is_some_and(|c| il > c);
+                    let w_scale = ((IDX_HEADS * IDX_DIM) as f32).sqrt().recip();
+                    let slot = &state_pool.slots[sl.recr_slot];
+                    let n_comp_cand_src = (sl.start_pos + nt_mb) / cand_src_ratio;
+                    let n_cand_blocks = n_comp_cand_src.div_ceil(cand_bs).max(1);
+                    let slice_cand_base = slice_cand_bases[mb];
+                    let scores_ptr = scratch.idx_scores.as_mut_ptr();
+                    let cand_mask_ptr = if use_cand_mask && n_cand_blocks > cand_top_k {
+                        unsafe { scratch.idx_cand_mask.as_ptr().add(slice_cand_base) }
+                    } else {
+                        std::ptr::null()
+                    };
+                    k.dsv41_indexer_score_fp8(
+                        stream,
+                        scratch.idx_q_buf.as_ptr(),
+                        scratch.idx_w_buf.as_ptr(),
+                        slot.idx_k_fp8[kv_idx].as_ptr(),
+                        slot.idx_k_scale[kv_idx].as_ptr(),
+                        cand_mask_ptr,
+                        pos_ids_mb,
+                        scores_ptr,
+                        scratch.idx_score_stride as i32,
+                        n_comp as i32,
+                        IDX_HEADS as i32,
+                        layer_ratio as i32,
+                        SWA_WINDOW as i32,
+                        cand_bs as i32,
+                        n_cand_blocks as i32,
+                        w_scale,
+                        nt_mb_i,
+                    )?;
+                    if is_cand_src && n_cand_blocks > cand_top_k {
+                        let cand_scores_ptr = scratch.idx_cand_scores.as_mut_ptr();
+                        let cand_mask_mut =
+                            unsafe { scratch.idx_cand_mask.as_mut_ptr().add(slice_cand_base) };
+                        k.dsv41_indexer_cand_pool(
+                            stream,
+                            scores_ptr,
+                            cand_scores_ptr,
+                            scratch.idx_score_stride as i32,
+                            n_comp as i32,
+                            n_cand_blocks as i32,
+                            cand_bs as i32,
+                            nt_mb_i,
+                        )?;
+                        k.dsv41_radix_topk(
+                            stream,
+                            cand_scores_ptr,
+                            std::ptr::null_mut(),
+                            cand_mask_mut,
+                            n_cand_blocks as i32,
+                            n_cand_blocks as i32,
+                            cand_top_k as i32,
+                            nt_mb_i,
+                            -1e20,
+                        )?;
+                    }
+                    k.dsv41_radix_topk(
+                        stream,
+                        scores_ptr,
+                        unsafe { scratch.idx_sel.as_mut_ptr().add(row_off * IDX_TOP_K) },
+                        std::ptr::null_mut(),
+                        scratch.idx_score_stride as i32,
+                        n_comp as i32,
+                        top_k_idx as i32,
+                        nt_mb_i,
+                        -1e20,
+                    )?;
+                }
+
+                // MLA-512 attention + raw KV ring commit
+                let kv_src_layer = hp.kv_src_of_layer[il];
+                let kv_src_idx = hp
+                    .kv_source_layers
+                    .iter()
+                    .position(|&l| l == kv_src_layer)
+                    .unwrap_or(0);
+                let slot = &mut state_pool.slots[sl.recr_slot];
+                let use_comp = layer_ratio > 0 && (sl.start_pos + nt_mb) > SWA_WINDOW && n_comp > 0;
+                let (comp_kv_ptr, comp_sc_ptr, sel_ptr, max_sel, comp_cap) = if use_comp {
+                    (
+                        slot.comp_kv_fp8[kv_src_idx].as_ptr(),
+                        slot.comp_kv_scale[kv_src_idx].as_ptr(),
+                        unsafe { scratch.idx_sel.as_ptr().add(row_off * IDX_TOP_K) },
+                        top_k_idx as i32,
+                        n_comp as i32,
+                    )
+                } else {
+                    (std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, 0)
+                };
+                let n_splits: usize =
+                    if allow_splitk && hp.n_head >= 16 && (use_comp || sl.start_pos >= 64) {
+                        match nt_mb {
+                            1 => 8,
+                            2..=5 => 4,
+                            _ => 2,
+                        }
+                    } else {
+                        0
+                    };
+                let need_part_o = n_splits * nt_mb * hp.n_head * COMP_DIM;
+                let need_part_ml = n_splits * nt_mb * hp.n_head * 2;
+                if n_splits >= 2 && need_part_o + need_part_ml <= scratch.moe_out_tmp.len() {
+                    let part_o_ptr = scratch.moe_out_tmp.as_mut_ptr();
+                    let part_ml_ptr = unsafe { part_o_ptr.add(need_part_o) };
+                    k.dsv41_mla_attn_512_fp8_splitk(
+                        stream,
+                        scratch.q_buf.as_ptr(),
+                        slot.raw_kv[il].as_ptr(),
+                        scratch.raw_kv_batch.as_ptr(),
+                        comp_kv_ptr,
+                        comp_sc_ptr,
+                        sel_ptr,
+                        layer.sinks.as_f32_ptr(),
+                        part_o_ptr,
+                        part_ml_ptr,
+                        scratch.attn_raw.as_mut_ptr(),
+                        hp.n_head as i32,
+                        SWA_RING_CAP as i32,
+                        sl.start_pos as i32,
+                        SWA_WINDOW as i32,
+                        max_sel,
+                        comp_cap,
+                        kq_scale,
+                        false,
+                        nt_mb_i,
+                        n_splits as i32,
+                        pos_ids_mb,
+                        hp.rope_dim as i32,
+                        freq_base,
+                        yarn_scale,
+                        orig_ctx,
+                        beta_fast,
+                        beta_slow,
+                    )?;
+                } else {
+                    k.dsv41_mla_attn_512_fp8(
+                        stream,
+                        scratch.q_buf.as_ptr(),
+                        slot.raw_kv[il].as_ptr(),
+                        scratch.raw_kv_batch.as_ptr(),
+                        comp_kv_ptr,
+                        comp_sc_ptr,
+                        sel_ptr,
+                        layer.sinks.as_f32_ptr(),
+                        scratch.attn_raw.as_mut_ptr(),
+                        hp.n_head as i32,
+                        SWA_RING_CAP as i32,
+                        sl.start_pos as i32,
+                        SWA_WINDOW as i32,
+                        max_sel,
+                        comp_cap,
+                        kq_scale,
+                        false,
+                        nt_mb_i,
+                    )?;
+                    k.dsv41_rope_tail(
+                        stream,
+                        scratch.attn_raw.as_mut_ptr(),
+                        pos_ids_mb,
+                        hp.n_head as i32,
+                        COMP_DIM as i32,
+                        hp.rope_dim as i32,
+                        freq_base,
+                        yarn_scale,
+                        orig_ctx,
+                        beta_fast,
+                        beta_slow,
+                        true,
+                        nt_mb_i,
+                    )?;
+                }
+                k.dsv41_store_kv_fp16(
+                    stream,
+                    scratch.kv_norm.as_ptr(),
+                    slot.raw_kv[il].as_mut_ptr(),
+                    sl.start_pos as i32,
+                    COMP_DIM as i32,
+                    SWA_RING_MASK,
+                    nt_mb_i,
+                )?;
+
+                let oa_in_dim = (hp.n_head / hp.attn_out_groups) * COMP_DIM;
+                let rb_oa = layer.output_a.qt.row_bytes(oa_in_dim);
+                let hs_oa = hp.attn_out_lora_rank * rb_oa;
+                k.batched_head_gemm_quant(
+                    stream,
+                    layer.output_a.as_u8_ptr(),
+                    scratch.attn_raw.as_ptr(),
+                    scratch.attn_mid.as_mut_ptr(),
+                    nt_mb_i,
+                    hp.attn_out_groups as i32,
+                    hp.attn_out_lora_rank as i32,
+                    oa_in_dim as i32,
+                    hs_oa,
+                    rb_oa,
+                    layer.output_a.qt,
+                )?;
+                k.gemm_quant(
+                    stream,
+                    layer.output_b.as_u8_ptr(),
+                    scratch.attn_mid.as_ptr(),
+                    sub_out_mb,
+                    n_embd_i,
+                    (hp.attn_out_groups * hp.attn_out_lora_rank) as i32,
+                    layer.output_b.qt,
+                    nt_mb_u,
+                )?;
+                if let Some(lp) = layer_lora.and_then(|s| s.attn_out.as_ref()) {
+                    lp.apply(k, stream, scratch.attn_mid.as_ptr(), sub_out_mb, nt_mb_i)?;
+                }
+                k.mhc_post_combine_rmsnorm_noweight(
+                    stream,
+                    sub_out_mb as *const f32,
+                    cur_hc,
+                    hc_post_mb as *const f32,
+                    hc_comb_mb as *const f32,
+                    next_hc,
+                    x_hc_norm_mb,
+                    n_embd_i,
+                    hp.rms_norm_eps,
+                    nt_mb_i,
+                )?;
+            }
+            use_a[mb] = !use_a[mb];
+
+            // Record Attention end telemetry
+            if gpu_layer_trace && tr.armed {
+                tr.ev_attn_end[il].record(stream)?;
+                let n_h = hp.n_head as u64;
+                let cd = COMP_DIM as u64;
+                let ctx_len = (sl.start_pos + nt_mb) as u64;
+                let swa_k = ctx_len.min(SWA_WINDOW as u64);
+                let mla_k = ctx_len.min(hp.index_top_k as u64);
+                let kv_bytes = swa_k * cd * 2 + mla_k * (cd + 4);
+                let attn_qk_flops = 4 * (nt_mb as u64) * n_h * (swa_k + mla_k) * cd;
+                tr.attn_bytes[il] = layers[il].attn_dense_bytes() + kv_bytes;
+                let n_e = N_EMBD as u64;
+                let qr = hp.q_lora_rank as u64;
+                let oa_r = (hp.attn_out_groups * hp.attn_out_lora_rank) as u64;
+                let dense_f = 2
+                    * (nt_mb as u64)
+                    * (n_e * (qr + cd)
+                        + qr * n_h * cd
+                        + (n_h * cd) * (hp.attn_out_lora_rank as u64)
+                        + oa_r * n_e);
+                tr.attn_flops[il] = dense_f + attn_qk_flops;
+            }
+
+            // Lagged mHC Pre-FFN + dual-write `cur_norm` -> `h_cur[row_off]`
+            {
+                let cur_hc = unsafe {
+                    if use_a[mb] {
+                        scratch.x_hc_a.as_ptr().add(row_off * HC_FLAT_DIM)
+                    } else {
+                        scratch.x_hc_b.as_ptr().add(row_off * HC_FLAT_DIM)
+                    }
+                };
+                let layer = &layers[il];
+                gemm_f32_exact(
+                    k,
+                    stream,
+                    &layer.hc_ffn_fn,
+                    x_hc_norm_mb as *const f32,
+                    scratch.hc_mixes.as_mut_ptr(),
+                    24,
+                    HC_FLAT_DIM as i32,
+                    nt_mb_u,
+                )?;
+                k.dsv41_hc_sinkhorn(
+                    stream,
+                    scratch.hc_mixes.as_ptr(),
+                    layer.hc_ffn_scale.as_f32_ptr(),
+                    layer.hc_ffn_base.as_f32_ptr(),
+                    hc_pre_ffn_mb,
+                    hc_post_mb,
+                    hc_comb_mb,
+                    hp.hc_eps,
+                    hp.hc_sinkhorn_iters as i32,
+                    nt_mb_i,
+                )?;
+                k.dsv41_hc_apply_pre_dual(
+                    stream,
+                    cur_hc,
+                    hc_pre_attn_mb as *const f32,
+                    layer.ffn_norm.as_f32_ptr(),
+                    scratch.cur_norm.as_mut_ptr(),
+                    unsafe { scratch.h_cur.as_mut_ptr().add(row_off * N_EMBD) },
+                    n_embd_i,
+                    hp.rms_norm_eps,
+                    nt_mb_i,
+                )?;
+            }
+
+            // Router + PSR/Top-K + coherent `h_moe_seq` signal + Resident Multi-Bank MoE + ShExp
+            let layer = &mut layers[il];
+            let cpu_moe_il = layer.cpu_moe;
+            let shexp_router_bytes = layer.shexp_and_router_bytes();
+            let hot_slots = layer.gpu_moe_hot.as_ref().map_or(0, |h| h.n_slots);
+            let hot_exp_bytes = layer
+                .gpu_moe_hot
+                .as_ref()
+                .map_or(0u64, |h| (h.gate_exp_stride + h.up_exp_stride + h.down_exp_stride) as u64);
+            let lent_slots = layer
+                .gpu_moe_lent
+                .as_ref()
+                .filter(|l| l.active)
+                .map_or(0, |l| l.n_slots);
+            let hot_qt_ok = layer.gpu_moe_hot.as_ref().is_none_or(|hb| {
+                hb.n_slots == 0
+                    || (hb.gate.qt == QuantType::MXFP4
+                        && hb.up.qt == QuantType::MXFP4
+                        && hb.down.qt == QuantType::MXFP4)
+            });
+
+            gemm_f32_exact(
+                k,
+                stream,
+                &layer.gate_inp,
+                scratch.cur_norm.as_ptr(),
+                scratch.router_logits.as_mut_ptr(),
+                n_exp_i,
+                n_embd_i,
+                nt_mb_u,
+            )?;
+            if let Some(lp) = layer_lora.and_then(|s| s.router.as_ref()) {
+                lp.apply(
+                    k,
+                    stream,
+                    scratch.cur_norm.as_ptr(),
+                    scratch.router_logits.as_mut_ptr(),
+                    nt_mb_i,
+                )?;
+            }
+
+            let gm = layer.gpu_moe.as_mut().unwrap();
+            gm.wait_promo_on(stream)?;
+            let all_gpu = (hot_slots + gm.slot_to_exp.len()) >= hp.n_expert;
+            let use_psr = psr_cfg.enabled && !all_gpu;
+            let lent_qt_ok = layer.gpu_moe_lent.as_ref().is_none_or(|lb| {
+                !lb.active
+                    || lb.n_slots == 0
+                    || (lb.qt_gate == gm.gate.qt
+                        && lb.qt_up == gm.up.qt
+                        && lb.qt_down == gm.down.qt
+                        && lb.gate_exp_stride == gm.gate_exp_stride
+                        && lb.up_exp_stride == gm.up_exp_stride
+                        && lb.down_exp_stride == gm.down_exp_stride)
+            });
+            let use_multibank = (hot_slots > 0 || lent_slots > 0)
+                && hot_qt_ok
+                && lent_qt_ok
+                && HipKernels::supports_moe_multibank_gu(
+                    gm.gate.qt,
+                    gm.up.qt,
+                    QuantType::MXFP4,
+                    QuantType::MXFP4,
+                    n_embd_i,
+                )
+                && HipKernels::supports_moe_multibank_down(gm.down.qt, QuantType::MXFP4, n_ff_i);
+            let bkt_e2s_ptr = if use_multibank {
+                gm.combined_e2s.as_ptr()
+            } else {
+                gm.exp_to_slot.as_ptr()
+            };
+
+            scratch.moe_seq_counter = scratch.moe_seq_counter.wrapping_add(1).max(1);
+            let exp_seq = scratch.moe_seq_counter;
+            if use_psr && gm.host_res_bits_dev.len() >= 8 {
+                let mut host_bits = cpu_moe_il.ddr_warm_bits;
+                for (dst, &src) in host_bits.iter_mut().zip(tail_res_bits_snap[il].iter()) {
+                    *dst |= src;
+                }
+                if host_bits != gm.host_res_bits_cached {
+                    gm.host_res_bits_dev
+                        .copy_chunk_from_host(0, &host_bits, stream)?;
+                    gm.host_res_bits_cached = host_bits;
+                }
+                k.moe_topk_sqrtsoftplus_psr_buckets_pack_seq(
+                    stream,
+                    scratch.router_logits.as_ptr(),
+                    layer.exp_probs_b.as_f32_ptr(),
+                    bkt_e2s_ptr,
+                    gm.combined_e2s.as_ptr(),
+                    gm.host_res_bits_dev.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    scratch.top_idx.as_mut_ptr(),
+                    scratch.top_wts.as_mut_ptr(),
+                    scratch.act_slots.as_mut_ptr(),
+                    scratch.bkt_offs.as_mut_ptr(),
+                    scratch.bkt_assigns.as_mut_ptr(),
+                    scratch.d_n_act.as_mut_ptr(),
+                    scratch.d_miss.as_mut_ptr(),
+                    scratch.h_moe_xfer.as_mut_ptr(),
+                    scratch.h_moe_seq.as_mut_ptr(),
+                    exp_seq,
+                    n_exp_i,
+                    top_k_i,
+                    hp.expert_weights_norm,
+                    hp.expert_weights_scale,
+                    nt_mb_i,
+                    psr_cfg.lambda_host,
+                    psr_cfg.lambda_vram,
+                    psr_cfg.draft_slope,
+                    psr_cfg.cold_min_p_ratio,
+                    psr_cfg.cold_skip_w,
+                    psr_cfg.nvme_budget as i32,
+                    psr_cfg.pci_budget as i32,
+                    psr_cfg.protect_top_j as i32,
+                    psr_cfg.protect_rows as i32,
+                    0u64,
+                )?;
+            } else {
+                k.moe_topk_sqrtsoftplus_buckets_pack_seq(
+                    stream,
+                    scratch.router_logits.as_ptr(),
+                    layer.exp_probs_b.as_f32_ptr(),
+                    bkt_e2s_ptr,
+                    scratch.top_idx.as_mut_ptr(),
+                    scratch.top_wts.as_mut_ptr(),
+                    scratch.act_slots.as_mut_ptr(),
+                    scratch.bkt_offs.as_mut_ptr(),
+                    scratch.bkt_assigns.as_mut_ptr(),
+                    scratch.d_n_act.as_mut_ptr(),
+                    scratch.d_miss.as_mut_ptr(),
+                    scratch.h_moe_xfer.as_mut_ptr(),
+                    scratch.h_moe_seq.as_mut_ptr(),
+                    exp_seq,
+                    n_exp_i,
+                    top_k_i,
+                    hp.expert_weights_norm,
+                    hp.expert_weights_scale,
+                    nt_mb_i,
+                )?;
+            }
+            d2h_ev.record(stream)?;
+
+            if use_multibank {
+                let mb_max_buckets = (gm.slot_to_exp.len() + hot_slots + lent_slots)
+                    .min(topk_len)
+                    .max(1) as u32;
+                let (wg_hot, gs_hot, wu_hot, us_hot, wd_hot, ds_hot) =
+                    if let Some(ref hb) = layer.gpu_moe_hot
+                        && hb.n_slots > 0
+                    {
+                        (
+                            hb.gate.as_u8_ptr(),
+                            hb.gate_exp_stride,
+                            hb.up.as_u8_ptr(),
+                            hb.up_exp_stride,
+                            hb.down.as_u8_ptr(),
+                            hb.down_exp_stride,
+                        )
+                    } else {
+                        (std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), 0)
+                    };
+                let (wg_lent, wu_lent, wd_lent) =
+                    if let Some(ref lb) = layer.gpu_moe_lent
+                        && lb.active
+                        && lb.n_slots > 0
+                    {
+                        (
+                            lb.gate_ptr as *const u8,
+                            lb.up_ptr as *const u8,
+                            lb.down_ptr as *const u8,
+                        )
+                    } else {
+                        (std::ptr::null(), std::ptr::null(), std::ptr::null())
+                    };
+                k.moe_gate_up_bucketed_multibank_clamped(
+                    stream,
+                    gm.gate.as_u8_ptr(),
+                    gm.gate_exp_stride,
+                    gm.up.as_u8_ptr(),
+                    gm.up_exp_stride,
+                    gm.gate.qt,
+                    wg_hot,
+                    gs_hot,
+                    wu_hot,
+                    us_hot,
+                    wg_lent,
+                    wu_lent,
+                    scratch.act_slots.as_ptr(),
+                    scratch.bkt_offs.as_ptr(),
+                    scratch.bkt_assigns.as_ptr(),
+                    scratch.d_n_act.as_ptr(),
+                    scratch.cur_norm.as_ptr(),
+                    scratch.work0.as_mut_ptr(),
+                    n_embd_i,
+                    n_ff_i,
+                    top_k_i,
+                    mb_max_buckets,
+                    i32::MAX,
+                    clamp_exp,
+                )?;
+                k.moe_down_bucketed_write_multibank(
+                    stream,
+                    gm.down.as_u8_ptr(),
+                    gm.down_exp_stride,
+                    gm.down.qt,
+                    wd_hot,
+                    ds_hot,
+                    wd_lent,
+                    scratch.act_slots.as_ptr(),
+                    scratch.bkt_offs.as_ptr(),
+                    scratch.bkt_assigns.as_ptr(),
+                    scratch.d_n_act.as_ptr(),
+                    scratch.top_wts.as_ptr(),
+                    scratch.work0.as_ptr(),
+                    scratch.moe_out_tmp.as_mut_ptr(),
+                    n_embd_i,
+                    n_ff_i,
+                    mb_max_buckets,
+                )?;
+            } else {
+                let max_buckets = gm.slot_to_exp.len().min(topk_len).max(1) as u32;
+                if !gm.slot_to_exp.is_empty() {
+                    k.moe_gate_up_bucketed_clamped(
+                        stream,
+                        gm.gate.as_u8_ptr(),
+                        gm.gate_exp_stride,
+                        gm.up.as_u8_ptr(),
+                        gm.up_exp_stride,
+                        scratch.act_slots.as_ptr(),
+                        scratch.bkt_offs.as_ptr(),
+                        scratch.bkt_assigns.as_ptr(),
+                        scratch.d_n_act.as_ptr(),
+                        scratch.cur_norm.as_ptr(),
+                        scratch.work0.as_mut_ptr(),
+                        n_embd_i,
+                        n_ff_i,
+                        top_k_i,
+                        gm.gate.qt,
+                        gm.up.qt,
+                        max_buckets,
+                        i32::MAX,
+                        clamp_exp,
+                    )?;
+                    k.moe_down_bucketed_write(
+                        stream,
+                        gm.down.as_u8_ptr(),
+                        gm.down_exp_stride,
+                        scratch.act_slots.as_ptr(),
+                        scratch.bkt_offs.as_ptr(),
+                        scratch.bkt_assigns.as_ptr(),
+                        scratch.d_n_act.as_ptr(),
+                        scratch.top_wts.as_ptr(),
+                        scratch.work0.as_ptr(),
+                        scratch.moe_out_tmp.as_mut_ptr(),
+                        n_embd_i,
+                        n_ff_i,
+                        gm.down.qt,
+                        max_buckets,
+                    )?;
+                }
+                if let Some(ref hb) = layer.gpu_moe_hot
+                    && hb.n_slots > 0
+                {
+                    let hot_max_bkt = hb.n_slots.min(topk_len).max(1) as u32;
+                    k.moe_build_buckets(
+                        stream,
+                        scratch.top_idx.as_ptr(),
+                        hb.exp_to_slot.as_ptr(),
+                        scratch.act_slots.as_mut_ptr(),
+                        scratch.bkt_offs.as_mut_ptr(),
+                        scratch.bkt_assigns.as_mut_ptr(),
+                        scratch.d_n_act.as_mut_ptr(),
+                        scratch.d_miss.as_mut_ptr(),
+                        topk_len as i32,
+                        n_exp_i,
+                    )?;
+                    k.moe_gate_up_bucketed_clamped(
+                        stream,
+                        hb.gate.as_u8_ptr(),
+                        hb.gate_exp_stride,
+                        hb.up.as_u8_ptr(),
+                        hb.up_exp_stride,
+                        scratch.act_slots.as_ptr(),
+                        scratch.bkt_offs.as_ptr(),
+                        scratch.bkt_assigns.as_ptr(),
+                        scratch.d_n_act.as_ptr(),
+                        scratch.cur_norm.as_ptr(),
+                        scratch.work0.as_mut_ptr(),
+                        n_embd_i,
+                        n_ff_i,
+                        top_k_i,
+                        hb.gate.qt,
+                        hb.up.qt,
+                        hot_max_bkt,
+                        i32::MAX,
+                        clamp_exp,
+                    )?;
+                    k.moe_down_bucketed_write(
+                        stream,
+                        hb.down.as_u8_ptr(),
+                        hb.down_exp_stride,
+                        scratch.act_slots.as_ptr(),
+                        scratch.bkt_offs.as_ptr(),
+                        scratch.bkt_assigns.as_ptr(),
+                        scratch.d_n_act.as_ptr(),
+                        scratch.top_wts.as_ptr(),
+                        scratch.work0.as_ptr(),
+                        scratch.moe_out_tmp.as_mut_ptr(),
+                        n_embd_i,
+                        n_ff_i,
+                        hb.down.qt,
+                        hot_max_bkt,
+                    )?;
+                }
+                if let Some(ref lb) = layer.gpu_moe_lent
+                    && lb.active
+                    && lb.n_slots > 0
+                {
+                    let lent_max_bkt = lb.n_slots.min(topk_len).max(1) as u32;
+                    k.moe_build_buckets(
+                        stream,
+                        scratch.top_idx.as_ptr(),
+                        lb.exp_to_slot.as_ptr(),
+                        scratch.act_slots.as_mut_ptr(),
+                        scratch.bkt_offs.as_mut_ptr(),
+                        scratch.bkt_assigns.as_mut_ptr(),
+                        scratch.d_n_act.as_mut_ptr(),
+                        scratch.d_miss.as_mut_ptr(),
+                        topk_len as i32,
+                        n_exp_i,
+                    )?;
+                    k.moe_gate_up_bucketed_clamped(
+                        stream,
+                        lb.gate_ptr as *const u8,
+                        lb.gate_exp_stride,
+                        lb.up_ptr as *const u8,
+                        lb.up_exp_stride,
+                        scratch.act_slots.as_ptr(),
+                        scratch.bkt_offs.as_ptr(),
+                        scratch.bkt_assigns.as_ptr(),
+                        scratch.d_n_act.as_ptr(),
+                        scratch.cur_norm.as_ptr(),
+                        scratch.work0.as_mut_ptr(),
+                        n_embd_i,
+                        n_ff_i,
+                        top_k_i,
+                        lb.qt_gate,
+                        lb.qt_up,
+                        lent_max_bkt,
+                        i32::MAX,
+                        clamp_exp,
+                    )?;
+                    k.moe_down_bucketed_write(
+                        stream,
+                        lb.down_ptr as *const u8,
+                        lb.down_exp_stride,
+                        scratch.act_slots.as_ptr(),
+                        scratch.bkt_offs.as_ptr(),
+                        scratch.bkt_assigns.as_ptr(),
+                        scratch.d_n_act.as_ptr(),
+                        scratch.top_wts.as_ptr(),
+                        scratch.work0.as_ptr(),
+                        scratch.moe_out_tmp.as_mut_ptr(),
+                        n_embd_i,
+                        n_ff_i,
+                        lb.qt_down,
+                        lent_max_bkt,
+                    )?;
+                }
+            }
+
+            k.moe_reduce_topk(
+                stream,
+                scratch.moe_out_tmp.as_ptr(),
+                scratch.top_idx.as_ptr(),
+                gm.combined_e2s.as_ptr(),
+                sub_out_mb,
+                n_embd_i,
+                top_k_i,
+                nt_mb_u,
+            )?;
+
+            let shexp_g = scratch.work1.as_mut_ptr();
+            let shexp_u = unsafe { shexp_g.add(nt_mb * hp.n_ff_exp) };
+            let shexp_o = unsafe { shexp_u.add(nt_mb * hp.n_ff_exp) };
+            run_clamped_shexp_add(
+                k,
+                stream,
+                &layer.gate_shexp,
+                &layer.up_shexp,
+                &layer.down_shexp,
+                &scratch.cur_norm,
+                shexp_g,
+                shexp_u,
+                shexp_o,
+                sub_out_mb,
+                n_embd_i,
+                nt_mb_i,
+                clamp_sh,
+                layer_lora.and_then(|s| s.ffn_down.as_ref()),
+            )?;
+            if let Some(lp) = layer_lora.and_then(|s| s.ffn_res.as_ref()) {
+                lp.apply(k, stream, scratch.cur_norm.as_ptr(), sub_out_mb, nt_mb_i)?;
+            }
+
+            let gm_exp_bytes =
+                (gm.gate_exp_stride + gm.up_exp_stride + gm.down_exp_stride) as u64;
+            if gpu_layer_trace && tr.armed {
+                tr.ev_moe_res_end[il].record(stream)?;
+                tr.has_moe_res[il] = true;
+                tr.moe_res_bytes[il] = shexp_router_bytes;
+                tr.moe_res_flops[il] = 2
+                    * (nt_mb as u64)
+                    * ((N_EMBD as u64) * (hp.n_expert as u64)
+                        + 3 * (N_EMBD as u64) * (hp.n_ff_exp as u64));
+            }
+
+            // Wait for coherent router `h_moe_seq` while GPU continues executing `ResMoE + ShExp`!
+            {
+                let _sync_sp = airig_trace::SpanGuard::enter(
+                    airig_trace::TraceLane::HostCore0,
+                    "d2h_sync_stall",
+                    Some(il as u16),
+                );
+                scratch.wait_moe_xfer_ready(exp_seq, d2h_ev)?;
+            }
+
+            gm.cur_stamp += 1;
+            let stamp = gm.cur_stamp;
+            gm.advance_crf_clock();
+            let mut tok_hits = [0u8; 512];
+            let mut unique_active = [0usize; 512];
+            let mut n_unique_active = 0usize;
+            let mut true_miss_count = 0usize;
+            let mut bank_a_hits = 0u64;
+            let mut bank_b_hits = 0u64;
+            let mut job_top_idx = [0i32; 128];
+            let mut job_top_wts = [0.0f32; 128];
+            {
+                let h_u32 = scratch.h_moe_xfer.as_slice();
+                let h_top_idx = unsafe {
+                    std::slice::from_raw_parts(h_u32[1..].as_ptr() as *const i32, topk_len)
+                };
+                let h_top_wts = unsafe {
+                    std::slice::from_raw_parts(
+                        h_u32[1 + topk_len..].as_ptr() as *const f32,
+                        topk_len,
+                    )
+                };
+                job_top_idx[..topk_len].copy_from_slice(h_top_idx);
+                job_top_wts[..topk_len].copy_from_slice(h_top_wts);
+                for &ex_i in h_top_idx {
+                    if ex_i >= 0 && (ex_i as usize) < n_exp_u {
+                        let ex = ex_i as usize;
+                        let comb_slot = gm.combined_e2s_host[ex];
+                        if comb_slot < 0 {
+                            true_miss_count += 1;
+                        } else if dsv41_comb_is_hot(comb_slot) {
+                            bank_a_hits += 1;
+                        } else {
+                            bank_b_hits += 1;
+                        }
+                        if tok_hits[ex] == 0 && n_unique_active < unique_active.len() {
+                            unique_active[n_unique_active] = ex;
+                            n_unique_active += 1;
+                        }
+                        tok_hits[ex] = tok_hits[ex].saturating_add(1);
+                    }
+                }
+            }
+            for &ex in &unique_active[..n_unique_active] {
+                let comb = gm.combined_e2s_host[ex];
+                if !dsv41_comb_is_hot(comb) && !dsv41_comb_is_lent(comb) {
+                    gm.touch_crf(ex, tok_hits[ex]);
+                }
+                let slot = gm.exp_to_slot_host[ex];
+                if slot >= 0 {
+                    gm.slot_stamp[slot as usize] = stamp;
+                }
+            }
+            *stat_lookups += topk_len as u64;
+            *stat_hits += topk_len.saturating_sub(true_miss_count) as u64;
+
+            if gpu_layer_trace && tr.armed {
+                let mut uniq_bank_a = 0u64;
+                let mut uniq_bank_b = 0u64;
+                for &ex in &unique_active[..n_unique_active] {
+                    let comb = gm.combined_e2s_host[ex];
+                    if dsv41_comb_is_hot(comb) {
+                        uniq_bank_a += 1;
+                    } else if comb >= 0 {
+                        uniq_bank_b += 1;
+                    }
+                }
+                let res_hits = bank_a_hits + bank_b_hits;
+                tr.moe_res_bytes[il] += uniq_bank_a * hot_exp_bytes + uniq_bank_b * gm_exp_bytes;
+                tr.moe_res_flops[il] +=
+                    2 * res_hits * 3 * (N_EMBD as u64) * (hp.n_ff_exp as u64);
+            }
+            airig_trace::with_active_collector(|c| {
+                if il < c.layers.len() {
+                    c.layers[il].vram_bank_a_hits += bank_a_hits;
+                    c.layers[il].vram_bank_b_hits += bank_b_hits;
+                }
+            });
+
+            let mut pci_exps =
+                [(0usize, None::<usize>, false, None::<usize>); REGIME_B_MAX_PCI_EXPS];
+            let mut n_pci = 0usize;
+            let bg_job = if true_miss_count > 0 {
+                let mut e2s_copy = [-1i32; 512];
+                e2s_copy[..n_exp_u].copy_from_slice(&gm.combined_e2s_host[..n_exp_u]);
+
+                // Partition missed experts between main-thread PCIe Gen5 H2D offload (+ ClassLRU
+                // Bank B promotion) and background 8-core Zen 4 AVX-512 + `io_uring` NVMe.
+                let g_eb = gm.gate_exp_stride;
+                let u_eb = gm.up_exp_stride;
+                let d_eb = gm.down_exp_stride;
+                let raw_eb = g_eb + u_eb + d_eb;
+                let g_slice = cpu_moe_il.gate_slice();
+                let u_slice = cpu_moe_il.up_slice();
+                let d_slice = cpu_moe_il.down_slice();
+                let mut ddr_cands = [(0usize, false); 512];
+                let mut n_ddr = 0usize;
+                let mut n_other_miss = 0usize;
+                for &ex in &unique_active[..n_unique_active] {
+                    if gm.combined_e2s_host[ex] >= 0 {
+                        continue;
+                    }
+                    if cpu_moe_il.is_ddr_warm(ex)
+                        && is_expert_slices_resident(g_slice, u_slice, d_slice, ex, g_eb, u_eb, d_eb)
+                    {
+                        if n_ddr < ddr_cands.len() {
+                            let zc = cpu_moe_il.is_expert_host_registered(ex, g_eb, u_eb, d_eb);
+                            ddr_cands[n_ddr] = (ex, zc);
+                            n_ddr += 1;
+                        }
+                    } else {
+                        n_other_miss += 1;
+                    }
+                }
+
+                let max_fit = if dsv41_pingpong_pci_enabled() {
+                    (pci_slot_cap_val.saturating_sub(pci_hdr_bytes_val) / raw_eb.max(1))
+                        .min(REGIME_B_MAX_PCI_EXPS)
+                } else {
+                    0
+                };
+                let mut picked_mask = [0u64; 8];
+
+                if gm.slot_to_exp.len() >= 8 && n_ddr > 0 && max_fit > 0 {
+                    gm.decode_steps += 1;
+                    let warmup = gm.decode_steps <= 64;
+                    let min_crf: f32 = if warmup { 1.15 } else { 1.55 };
+                    let max_promo: usize = if warmup || n_ddr >= 3 { 2 } else { 1 }.min(max_fit);
+                    let mut promo_cands = [(0.0f32, 0usize, false); 512];
+                    let mut n_promo = 0usize;
+                    for &(ex, zc) in &ddr_cands[..n_ddr] {
+                        let crf = gm.exp_crf[ex];
+                        if crf >= min_crf && n_promo < promo_cands.len() {
+                            promo_cands[n_promo] = (crf, ex, zc);
+                            n_promo += 1;
+                        }
+                    }
+                    if n_promo > 0 {
+                        promo_cands[..n_promo].sort_unstable_by(|a, b| {
+                            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                        });
+                        let victims = gm.peek_victims_crf(max_promo.min(n_promo), Some(stamp));
+                        for (&(cand_crf, ex, zc), (victim_slot, victim_crf)) in
+                            promo_cands[..n_promo].iter().zip(victims.into_iter())
+                        {
+                            if cand_crf > victim_crf * 1.03 && n_pci < max_fit {
+                                picked_mask[ex >> 6] |= 1u64 << (ex & 63);
+                                pci_exps[n_pci] = (ex, None, zc, Some(victim_slot));
+                                n_pci += 1;
+                            }
+                        }
+                    }
+                }
+
+                if n_ddr > n_pci && n_pci < max_fit {
+                    let mut rem_ddr = [(0usize, false); 512];
+                    let mut n_rem = 0usize;
+                    for &(ex, zc) in &ddr_cands[..n_ddr] {
+                        if ((picked_mask[ex >> 6] >> (ex & 63)) & 1) == 0 {
+                            rem_ddr[n_rem] = (ex, zc);
+                            n_rem += 1;
+                        }
+                    }
+                    rem_ddr[..n_rem].sort_unstable_by(|a, b| {
+                        b.1.cmp(&a.1)
+                            .then_with(|| tok_hits[b.0].cmp(&tok_hits[a.0]))
+                            .then_with(|| gm.exp_crf[b.0].total_cmp(&gm.exp_crf[a.0]))
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                    let raw_kb = (raw_eb >> 10).max(1);
+                    let nt_eff = nt_mb.clamp(1, 6);
+                    let ddr_cpu_us = (raw_kb * (36 + 2 * nt_eff)) / 1024;
+                    let other_cpu_us = n_other_miss * ((raw_kb * 70) / 1024);
+                    let pci_dma_us = (raw_kb * 41) / 1024;
+                    let stage_us = (raw_kb * 16) / 1024;
+                    let mut cur_staged = pci_exps[..n_pci].iter().filter(|x| !x.2).count();
+                    let mut rem_count = n_rem;
+                    let half_makespan = |b: usize, staged: usize, r_ddr: usize| -> usize {
+                        let t_gpu = 1360
+                            + (b * pci_dma_us + (staged * stage_us) / 2).saturating_sub(780)
+                            + b * 85;
+                        let t_cpu = r_ddr * ddr_cpu_us + other_cpu_us;
+                        t_gpu.max(t_cpu)
+                    };
+                    for &(ex, zc) in &rem_ddr[..n_rem] {
+                        if n_pci >= max_fit {
+                            break;
+                        }
+                        let cur_m = half_makespan(n_pci, cur_staged, rem_count);
+                        let next_staged = cur_staged + usize::from(!zc);
+                        let next_m = half_makespan(n_pci + 1, next_staged, rem_count - 1);
+                        if next_m + 20 < cur_m {
+                            picked_mask[ex >> 6] |= 1u64 << (ex & 63);
+                            pci_exps[n_pci] = (ex, None, zc, None);
+                            n_pci += 1;
+                            cur_staged = next_staged;
+                            rem_count -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                for &(ex, _, _, _) in &pci_exps[..n_pci] {
+                    if ex < n_exp_u {
+                        e2s_copy[ex] = 0;
+                    }
+                }
+                let rem_cpu_misses = (n_ddr - n_pci) + n_other_miss;
+                if rem_cpu_misses > 0 {
+                    Some(PingPongBgJob {
+                        il,
+                        mb,
+                        nt: nt_mb,
+                        row_off,
+                        n_topk: topk_len,
+                        top_idx: job_top_idx,
+                        top_wts: job_top_wts,
+                        e2s: e2s_copy,
+                        clamp_exp,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            Ok(PingPongRouteOut {
+                bg_job,
+                pci_exps,
+                n_pci,
+                tok_hits,
+                stamp,
+                clamp_exp,
+            })
+        };
+
+        let run_pci_offload = |il: usize,
+                               mb: usize,
+                               route: &PingPongRouteOut,
+                               layers: &mut [Dsv41TrunkLayer],
+                               scratch: &mut Dsv41Scratch,
+                               pci_ctx: &mut PciStageCtx<'_>,
+                               tr: &mut Dsv41GpuTraceRing|
+         -> Result<(), ModelError> {
+            if route.n_pci == 0 {
+                return Ok(());
+            }
+            let sl = &slices[mb];
+            let layer = &mut layers[il];
+            let cpu_moe_il = layer.cpu_moe;
+            let gm = layer.gpu_moe.as_mut().unwrap();
+            let raw_eb = gm.gate_exp_stride + gm.up_exp_stride + gm.down_exp_stride;
+            let pci_slice = &route.pci_exps[..route.n_pci];
+            if airig_trace::trace_enabled() {
+                let mut ddr_p = 0u64;
+                let mut promos = 0u64;
+                for &(ex, _, _, vic) in pci_slice {
+                    ddr_p += route.tok_hits.get(ex).copied().unwrap_or(1).max(1) as u64;
+                    if vic.is_some() {
+                        promos += 1;
+                    }
+                }
+                airig_trace::with_active_collector(|c| {
+                    if il < c.layers.len() {
+                        c.layers[il].ddr5_pcie_hits += ddr_p;
+                        c.layers[il].classlru_promotions += promos;
+                    }
+                });
+            }
+            pci_ctx.slot_idx = il * 2 + mb;
+            let mut gpu_sc = PciGpuScratch {
+                top_idx: &scratch.top_idx,
+                top_wts: &scratch.top_wts,
+                cur_norm: &scratch.cur_norm,
+                act_slots: &mut scratch.act_slots,
+                bkt_offs: &mut scratch.bkt_offs,
+                bkt_assigns: &mut scratch.bkt_assigns,
+                d_n_act: &mut scratch.d_n_act,
+                d_miss: &mut scratch.d_miss,
+                work0: &mut scratch.work0,
+                work1: &mut scratch.work1,
+                moe_out_tmp: &mut scratch.moe_out_tmp,
+                sub_out: &mut scratch.sub_out,
+                sub_out_off: sl.row_off * N_EMBD,
+            };
+            let tr_opt = (gpu_layer_trace && tr.armed).then_some(tr);
+            let (pci_t0, enq_ns) = enqueue_regime_b_pci_and_compute_pipelined(
+                k,
+                stream,
+                tr_opt,
+                il,
+                gm,
+                pci_ctx,
+                &cpu_moe_il,
+                pci_packer_pool,
+                1,
+                &mut gpu_sc,
+                hp,
+                pci_slice,
+                &route.tok_hits,
+                sl.nt,
+                route.stamp,
+                route.clamp_exp,
+            )?;
+            if airig_trace::trace_enabled() {
+                let p_bytes_total = (route.n_pci * raw_eb) as u64;
+                let est_dma_ns = enq_ns.max(((p_bytes_total as f64) / 24.7) as u64);
+                airig_trace::record_span_abs(
+                    airig_trace::TraceLane::PcieSdma,
+                    "regime_b_pcie_h2d",
+                    pci_t0,
+                    pci_t0.saturating_add(est_dma_ns),
+                    Some(il as u16),
+                    p_bytes_total,
+                    route.n_pci as u32,
+                );
+            }
+            Ok(())
+        };
+
+        let enqueue_finish_mb = |il: usize,
+                                 mb: usize,
+                                 n_eval: usize,
+                                 scratch: &mut Dsv41Scratch,
+                                 layers: &[Dsv41TrunkLayer],
+                                 tr: &mut Dsv41GpuTraceRing,
+                                 use_a: &mut [bool; 2],
+                                 has_prev: &mut [bool; 2],
+                                 x_hc_norm_ready: &mut [bool; 2]|
+         -> Result<(), ModelError> {
+            let sl = &slices[mb];
+            let nt_mb = sl.nt;
+            let nt_mb_i = nt_mb as i32;
+            let row_off = sl.row_off;
+            let cur_len = nt_mb * N_EMBD;
+            let sub_out_mb = unsafe { scratch.sub_out.as_mut_ptr().add(row_off * N_EMBD) };
+            let hc_post_mb = unsafe { scratch.hc_post.as_ptr().add(row_off * HC_COUNT) };
+            let hc_comb_mb = unsafe { scratch.hc_comb.as_ptr().add(row_off * 16) };
+            let x_hc_norm_mb =
+                unsafe { scratch.x_hc_norm.as_mut_ptr().add(row_off * HC_FLAT_DIM) };
+            let (cur_hc, next_hc) = unsafe {
+                if use_a[mb] {
+                    (
+                        scratch.x_hc_a.as_ptr().add(row_off * HC_FLAT_DIM),
+                        scratch.x_hc_b.as_mut_ptr().add(row_off * HC_FLAT_DIM),
+                    )
+                } else {
+                    (
+                        scratch.x_hc_b.as_ptr().add(row_off * HC_FLAT_DIM),
+                        scratch.x_hc_a.as_mut_ptr().add(row_off * HC_FLAT_DIM),
+                    )
+                }
+            };
+            if n_eval > 0 {
+                k.add(
+                    stream,
+                    sub_out_mb as *const f32,
+                    scratch.h_cpu_moe[mb].as_ptr(),
+                    sub_out_mb,
+                    cur_len as i32,
+                )?;
+            }
+            if gpu_layer_trace && tr.armed {
+                tr.ev_moe_gpu_end[il].record(stream)?;
+            }
+            let next_needs_norm =
+                il + 1 < n_layer && !(layers[il + 1].engram.is_some() && has_ple);
+            if next_needs_norm {
+                k.mhc_post_combine_rmsnorm_noweight(
+                    stream,
+                    sub_out_mb as *const f32,
+                    cur_hc,
+                    hc_post_mb,
+                    hc_comb_mb,
+                    next_hc,
+                    x_hc_norm_mb,
+                    n_embd_i,
+                    hp.rms_norm_eps,
+                    nt_mb_i,
+                )?;
+                x_hc_norm_ready[mb] = true;
+            } else {
+                k.mhc_post_combine(
+                    stream,
+                    sub_out_mb as *const f32,
+                    cur_hc,
+                    hc_post_mb,
+                    hc_comb_mb,
+                    next_hc,
+                    n_embd_i,
+                    nt_mb_i,
+                )?;
+                x_hc_norm_ready[mb] = false;
+            }
+            use_a[mb] = !use_a[mb];
+            has_prev[mb] = true;
+            Ok(())
+        };
+
+        let pipe_res: Result<(), ModelError> = std::thread::scope(|scope| {
+            let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<PingPongBgJob>(1);
+            let (res_tx, res_rx) =
+                std::sync::mpsc::sync_channel::<Result<PingPongBgEvalResult, ModelError>>(1);
+            let cpu_moes_ref = &cpu_moes_snap;
+
+            let sidecar_ref = bg_sidecar.as_ref();
+            scope.spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    let cur_len = job.nt * N_EMBD;
+                    let h_cur_slice = unsafe {
+                        std::slice::from_raw_parts(
+                            (h_cur_ptr_addr as *const f32).add(job.row_off * N_EMBD),
+                            cur_len,
+                        )
+                    };
+                    let out_slice = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            h_cpu_moe_addrs[job.mb] as *mut f32,
+                            cur_len,
+                        )
+                    };
+                    let res = eval_regime_b_missed_with_tail_cache_traced(
+                        job.il,
+                        bg_tail_cache,
+                        bg_direct_io,
+                        sidecar_ref,
+                        &cpu_moes_ref[job.il],
+                        cpu_pool,
+                        hp,
+                        h_cur_slice,
+                        &job.top_idx[..job.n_topk],
+                        &job.top_wts[..job.n_topk],
+                        &job.e2s[..n_exp_u],
+                        job.nt,
+                        out_slice,
+                        job.clamp_exp,
+                    );
+                    if res_tx.send(res).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            // Prologue: Enqueue A.L0, dispatch bg(A, 0) FIRST (0 us CPU delay), then run A.L0 PCIe offload.
+            airig_trace::set_current_step_and_layer(None, Some(0));
+            let mut a0_route = enqueue_and_route_mb(
+                0,
+                0,
+                layers,
+                state_pool,
+                scratch,
+                trace_ring_a,
+                stat_lookups,
+                stat_hits,
+                &mut use_a,
+                &has_prev,
+                &mut x_hc_norm_ready,
+            )?;
+            let mut pending_a = if let Some(job) = a0_route.bg_job.take() {
+                let _ = job_tx.send(job);
+                true
+            } else {
+                false
+            };
+            run_pci_offload(0, 0, &a0_route, layers, scratch, &mut pci_ctx, trace_ring_a)?;
+
+            for il in 0..n_layer {
+                airig_trace::set_current_step_and_layer(None, Some(il as u16));
+                // 1. GPU runs B.L{il} while CPU+NVMe run bg(A, il).
+                let mut b_route = enqueue_and_route_mb(
+                    il,
+                    1,
+                    layers,
+                    state_pool,
+                    scratch,
+                    trace_ring_b,
+                    stat_lookups,
+                    stat_hits,
+                    &mut use_a,
+                    &has_prev,
+                    &mut x_hc_norm_ready,
+                )?;
+
+                // 2. Zero-delay dispatch: if bg(A, il) is already done, send bg(B, il) BEFORE
+                //    running B.L{il} PCIe offload; otherwise run B.L{il} PCIe offload concurrently
+                //    with the tail of bg(A, il) and then join bg(A, il) + send bg(B, il).
+                let (a_n_eval, pending_b) = if !pending_a {
+                    let pb = if let Some(job) = b_route.bg_job.take() {
+                        let _ = job_tx.send(job);
+                        true
+                    } else {
+                        false
+                    };
+                    run_pci_offload(
+                        il,
+                        1,
+                        &b_route,
+                        layers,
+                        scratch,
+                        &mut pci_ctx,
+                        trace_ring_b,
+                    )?;
+                    (0, pb)
+                } else {
+                    match res_rx.try_recv() {
+                        Ok(res_r) => {
+                            let res = res_r?;
+                            record_bg_spans(il, &res);
+                            let pb = if let Some(job) = b_route.bg_job.take() {
+                                let _ = job_tx.send(job);
+                                true
+                            } else {
+                                false
+                            };
+                            run_pci_offload(
+                                il,
+                                1,
+                                &b_route,
+                                layers,
+                                scratch,
+                                &mut pci_ctx,
+                                trace_ring_b,
+                            )?;
+                            (res.n_eval, pb)
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            run_pci_offload(
+                                il,
+                                1,
+                                &b_route,
+                                layers,
+                                scratch,
+                                &mut pci_ctx,
+                                trace_ring_b,
+                            )?;
+                            let res = res_rx.recv().map_err(|_| {
+                                ModelError::Format("pingpong bg thread dropped".into())
+                            })??;
+                            record_bg_spans(il, &res);
+                            let pb = if let Some(job) = b_route.bg_job.take() {
+                                let _ = job_tx.send(job);
+                                true
+                            } else {
+                                false
+                            };
+                            (res.n_eval, pb)
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            return Err(ModelError::Format("pingpong bg thread dropped".into()));
+                        }
+                    }
+                };
+
+                // 3. Finish A.L{il} on GPU.
+                enqueue_finish_mb(
+                    il,
+                    0,
+                    a_n_eval,
+                    scratch,
+                    layers,
+                    trace_ring_a,
+                    &mut use_a,
+                    &mut has_prev,
+                    &mut x_hc_norm_ready,
+                )?;
+
+                if il + 1 < n_layer {
+                    airig_trace::set_current_step_and_layer(None, Some((il + 1) as u16));
+                    // 4. GPU runs A.L{il+1} while CPU+NVMe run bg(B, il).
+                    let mut a_next_route = enqueue_and_route_mb(
+                        il + 1,
+                        0,
+                        layers,
+                        state_pool,
+                        scratch,
+                        trace_ring_a,
+                        stat_lookups,
+                        stat_hits,
+                        &mut use_a,
+                        &has_prev,
+                        &mut x_hc_norm_ready,
+                    )?;
+
+                    // 5. Zero-delay dispatch for bg(A, il+1) + A.L{il+1} PCIe offload.
+                    let b_n_eval = if !pending_b {
+                        pending_a = if let Some(job) = a_next_route.bg_job.take() {
+                            let _ = job_tx.send(job);
+                            true
+                        } else {
+                            false
+                        };
+                        run_pci_offload(
+                            il + 1,
+                            0,
+                            &a_next_route,
+                            layers,
+                            scratch,
+                            &mut pci_ctx,
+                            trace_ring_a,
+                        )?;
+                        0
+                    } else {
+                        match res_rx.try_recv() {
+                            Ok(res_r) => {
+                                let res = res_r?;
+                                record_bg_spans(il, &res);
+                                pending_a = if let Some(job) = a_next_route.bg_job.take() {
+                                    let _ = job_tx.send(job);
+                                    true
+                                } else {
+                                    false
+                                };
+                                run_pci_offload(
+                                    il + 1,
+                                    0,
+                                    &a_next_route,
+                                    layers,
+                                    scratch,
+                                    &mut pci_ctx,
+                                    trace_ring_a,
+                                )?;
+                                res.n_eval
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                run_pci_offload(
+                                    il + 1,
+                                    0,
+                                    &a_next_route,
+                                    layers,
+                                    scratch,
+                                    &mut pci_ctx,
+                                    trace_ring_a,
+                                )?;
+                                let res = res_rx.recv().map_err(|_| {
+                                    ModelError::Format("pingpong bg thread dropped".into())
+                                })??;
+                                record_bg_spans(il, &res);
+                                pending_a = if let Some(job) = a_next_route.bg_job.take() {
+                                    let _ = job_tx.send(job);
+                                    true
+                                } else {
+                                    false
+                                };
+                                res.n_eval
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                return Err(ModelError::Format("pingpong bg thread dropped".into()));
+                            }
+                        }
+                    };
+
+                    // 6. Finish B.L{il} on GPU.
+                    enqueue_finish_mb(
+                        il,
+                        1,
+                        b_n_eval,
+                        scratch,
+                        layers,
+                        trace_ring_b,
+                        &mut use_a,
+                        &mut has_prev,
+                        &mut x_hc_norm_ready,
+                    )?;
+                } else {
+                    // Final layer: join bg(B, n_layer-1) and finish B.L{n_layer-1}.
+                    let b_n_eval = if pending_b {
+                        let res = res_rx
+                            .recv()
+                            .map_err(|_| ModelError::Format("pingpong bg thread dropped".into()))??;
+                        record_bg_spans(il, &res);
+                        res.n_eval
+                    } else {
+                        0
+                    };
+                    enqueue_finish_mb(
+                        il,
+                        1,
+                        b_n_eval,
+                        scratch,
+                        layers,
+                        trace_ring_b,
+                        &mut use_a,
+                        &mut has_prev,
+                        &mut x_hc_norm_ready,
+                    )?;
+                }
+            }
+
+            drop(job_tx);
+            Ok(())
+        });
+        pipe_res?;
+
+        if gpu_layer_trace {
+            if self.trace_ring.armed {
+                self.trace_ring.has_layers = true;
+            }
+            if self.trace_ring_b.armed {
+                self.trace_ring_b.has_layers = true;
+            }
+        }
+        airig_trace::set_current_step_and_layer(None, None);
+
+        // Both microbatches finish with `use_a = true` and `has_prev = true`; collapse both together.
+        let final_hc = if use_a[0] {
+            self.scratch.x_hc_a.as_ptr()
+        } else {
+            self.scratch.x_hc_b.as_ptr()
+        };
+        let pre_fin = if has_prev[0] {
+            self.scratch.hc_pre_ffn.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        self.kernels.dsv41_hc_apply_pre(
+            &self.stream,
+            final_hc,
+            pre_fin,
+            self.output_norm.as_f32_ptr(),
+            self.scratch.work0.as_mut_ptr(),
+            n_embd_i,
+            self.hp.rms_norm_eps,
+            nt_i,
+        )?;
+        if gpu_layer_trace && self.trace_ring.armed && n_layer > 0 {
+            self.trace_ring.ev_moe_gpu_end[n_layer - 1].record(&self.stream)?;
+        }
         Ok(())
     }
 
@@ -15737,7 +18047,10 @@ impl DeepSeekV41Engine {
             self.stream.synchronize()?;
         }
         if gpu_layer_trace {
+            let anchor_base = self.trace_ring.cpu_anchor_ns;
             self.trace_ring.harvest();
+            self.trace_ring_b
+                .harvest_with_anchor(Some(&self.trace_ring.ev_anchor), anchor_base);
         }
         Ok(outputs)
     }
@@ -17405,6 +19718,7 @@ struct PciStageCtx<'a> {
     rb_ring_cursor: &'a mut usize,
     tail_layer_base_addr: usize,
     tail_layer_stride: usize,
+    slot_idx: usize,
 }
 
 struct PciGpuScratch<'a> {
@@ -17420,6 +19734,7 @@ struct PciGpuScratch<'a> {
     work1: &'a mut DeviceBuffer<f32>,
     moe_out_tmp: &'a mut DeviceBuffer<f32>,
     sub_out: &'a mut DeviceBuffer<f32>,
+    sub_out_off: usize,
 }
 
 /// Pipelined 2-stage Regime B PCIe H2D + GPU MoE compute + async `h2d_stream` ClassLRU promotion.
@@ -17452,7 +19767,7 @@ fn enqueue_regime_b_pci_and_compute_pipelined(
     let d_eb = gm.down_exp_stride;
     let gu_stride = g_eb + u_eb;
     let raw_eb = gu_stride + d_eb;
-    let gslot = il % COLD_MOE_SLOTS;
+    let gslot = pci.slot_idx % COLD_MOE_SLOTS;
     let hdr_bytes = pci.hdr_bytes;
     let gu_plane_bytes = b * gu_stride;
     let d_off_base = hdr_bytes + gu_plane_bytes;
@@ -17483,7 +19798,7 @@ fn enqueue_regime_b_pci_and_compute_pipelined(
     let d_slice = cpu_moe.down_slice();
 
     let need_staging = gpu_pci_exps.iter().any(|x| !x.2);
-    let hslot = il % COLD_HOST_SLOTS;
+    let hslot = pci.slot_idx % COLD_HOST_SLOTS;
     let hslot_base = pci.staging_aligned_base + hslot * pci.slot_cap_bytes;
 
     if pci.slot_used[gslot] {
@@ -17783,11 +20098,12 @@ fn enqueue_regime_b_pci_and_compute_pipelined(
         hp.n_expert_used as i32,
         nt as u32,
     )?;
+    let sub_out_ptr = unsafe { gpu_sc.sub_out.as_mut_ptr().add(gpu_sc.sub_out_off) };
     k.add(
         stream,
-        gpu_sc.sub_out.as_ptr(),
+        sub_out_ptr as *const f32,
         shexp_o,
-        gpu_sc.sub_out.as_mut_ptr(),
+        sub_out_ptr,
         cur_len as i32,
     )?;
     if let Some(tr) = trace_ring.as_deref_mut()
@@ -19382,6 +21698,7 @@ fn run_regime_b_dual_engine_missed(
                     rb_ring_cursor,
                     tail_layer_base_addr: tail_cache.as_ref().map_or(0, |tc| tc.slot_addr(il, 0)),
                     tail_layer_stride: tail_cache.as_ref().map_or(0, |tc| tc.layer_stride[il]),
+                    slot_idx: il,
                 };
                 let mut gpu_sc = PciGpuScratch {
                     top_idx: &scratch.top_idx,
@@ -19396,6 +21713,7 @@ fn run_regime_b_dual_engine_missed(
                     work1: &mut scratch.work1,
                     moe_out_tmp: &mut scratch.moe_out_tmp,
                     sub_out: &mut scratch.sub_out,
+                    sub_out_off: 0,
                 };
 
                 let h_cur = &scratch.h_cur.as_slice()[..cur_len];
@@ -19605,6 +21923,7 @@ fn run_regime_b_dual_engine_missed(
                     rb_ring_cursor,
                     tail_layer_base_addr: tail_cache.as_ref().map_or(0, |tc| tc.slot_addr(il, 0)),
                     tail_layer_stride: tail_cache.as_ref().map_or(0, |tc| tc.layer_stride[il]),
+                    slot_idx: il,
                 };
                 let mut gpu_sc = PciGpuScratch {
                     top_idx: &scratch.top_idx,
@@ -19619,6 +21938,7 @@ fn run_regime_b_dual_engine_missed(
                     work1: &mut scratch.work1,
                     moe_out_tmp: &mut scratch.moe_out_tmp,
                     sub_out: &mut scratch.sub_out,
+                    sub_out_off: 0,
                 };
                 enqueue_regime_b_pci_and_compute_pipelined(
                     k,
@@ -19810,6 +22130,321 @@ fn run_regime_b_dual_engine_missed(
         )?;
     }
     Ok(())
+}
+
+struct PingPongBgEvalResult {
+    n_eval: usize,
+    cpu_t0: u64,
+    cpu_t1: u64,
+    cpu_bytes: u64,
+    nvme_t0: u64,
+    nvme_t1: u64,
+    nvme_bytes: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_regime_b_missed_with_tail_cache_traced(
+    il: usize,
+    tail_cache: &mut Option<Dsv41DecodeTailCache>,
+    direct_io: &mut Dsv41DirectIoPool,
+    sidecar: Option<&Dsv41ColdSidecar>,
+    cpu_moe: &Dsv41CpuMoeRef,
+    cpu_pool: &PinnedPool,
+    hp: &DeepSeekV41HyperParams,
+    h_cur: &[f32],
+    h_top_idx: &[i32],
+    h_top_wts: &[f32],
+    exp_to_gpu_slot: &[i32],
+    nt: usize,
+    out_buf: &mut [f32],
+    clamp_exp: f32,
+) -> Result<PingPongBgEvalResult, ModelError> {
+    let trace_on = airig_trace::layer_trace_enabled();
+    let n_exp_u = hp.n_expert.min(512);
+    let grb = cpu_moe.qt_gate.row_bytes(N_EMBD);
+    let urb = cpu_moe.qt_up.row_bytes(N_EMBD);
+    let drb = cpu_moe.qt_down.row_bytes(hp.n_ff_exp);
+    let g_eb = hp.n_ff_exp * grb;
+    let u_eb = hp.n_ff_exp * urb;
+    let d_eb = N_EMBD * drb;
+    let raw_eb = g_eb + u_eb + d_eb;
+    let exp_bytes_4k = raw_eb.max(4096).next_multiple_of(4096);
+
+    if tail_cache.is_none() {
+        let cpu_t0 = if trace_on { airig_trace::mono_now_ns() } else { 0 };
+        let n_eval = moe_ffn_cpu_missed_ext_clamped(
+            h_cur,
+            h_top_idx,
+            h_top_wts,
+            exp_to_gpu_slot,
+            nt,
+            hp.n_expert_used,
+            cpu_moe.qt_gate,
+            cpu_moe.gate_slice(),
+            cpu_moe.qt_up,
+            cpu_moe.up_slice(),
+            cpu_moe.qt_down,
+            cpu_moe.down_slice(),
+            N_EMBD,
+            hp.n_ff_exp,
+            cpu_pool,
+            out_buf,
+            None,
+            None,
+            clamp_exp,
+        );
+        let cpu_t1 = if trace_on { airig_trace::mono_now_ns() } else { 0 };
+        return Ok(PingPongBgEvalResult {
+            n_eval,
+            cpu_t0,
+            cpu_t1,
+            cpu_bytes: (n_eval as u64) * (raw_eb as u64),
+            nvme_t0: 0,
+            nvme_t1: 0,
+            nvme_bytes: 0,
+        });
+    }
+
+    let mut q0_jobs: Vec<DirectReadJob> = Vec::new();
+    let mut q1_jobs: Vec<DirectReadJob> = Vec::new();
+    let mut fetching_mask = [0u64; 8];
+    let mut uniq_missed = 0u64;
+    let mut fetched_exps = 0u64;
+    {
+        let tc = tail_cache.as_mut().unwrap();
+        let stamp = tc.next_stamp(il);
+        tc.exp_to_cold[..n_exp_u].fill(-1);
+        let top_k_u = hp.n_expert_used.max(1);
+        let mut tok_hits = [0u8; 512];
+        let mut anchor_mask = [0u64; 8];
+        for (idx, &ex_i) in h_top_idx.iter().enumerate() {
+            if ex_i >= 0 && (ex_i as usize) < n_exp_u {
+                let ex = ex_i as usize;
+                if exp_to_gpu_slot[ex] < 0 {
+                    tok_hits[ex] = tok_hits[ex].saturating_add(1);
+                    if idx < top_k_u {
+                        anchor_mask[ex >> 6] |= 1u64 << (ex & 63);
+                    }
+                }
+            }
+        }
+        let mut seen = [0u64; 8];
+        let mut to_fetch: Vec<(usize, bool)> = Vec::new();
+        for &ex_i in h_top_idx {
+            if ex_i >= 0 && (ex_i as usize) < n_exp_u {
+                let ex = ex_i as usize;
+                if exp_to_gpu_slot[ex] >= 0 {
+                    continue;
+                }
+                let w = ex >> 6;
+                let bit = 1u64 << (ex & 63);
+                if (seen[w] & bit) != 0 {
+                    continue;
+                }
+                seen[w] |= bit;
+                uniq_missed += 1;
+                if cpu_moe.is_ddr_warm(ex) {
+                    continue;
+                }
+                let high_val = nt == 1 || tok_hits[ex] >= 2 || (anchor_mask[w] & bit) != 0;
+                if let Some(s) = tc.lookup_and_touch(il, ex, stamp, high_val) {
+                    tc.exp_to_cold[ex] = s as i32;
+                } else {
+                    to_fetch.push((ex, high_val));
+                }
+            }
+        }
+        if !to_fetch.is_empty() {
+            to_fetch.sort_unstable_by_key(|&(ex, _)| ex);
+            fetched_exps = to_fetch.len() as u64;
+            for &(ex, high_val) in &to_fetch {
+                let slot = tc.alloc_victim(il, stamp);
+                let dst_ptr = tc.slot_addr(il, slot);
+                let used_sidecar = if let Some(sc) = sidecar {
+                    let ent = sc.get(il, ex);
+                    if ent.is_present() && (ent.len_4k as usize) * 4096 == exp_bytes_4k {
+                        let job = DirectReadJob {
+                            source: DirectReadSource::SidecarStripe(ent.stripe),
+                            abs_off: ent.abs_off_bytes(),
+                            dst_addr: dst_ptr,
+                            len: exp_bytes_4k,
+                        };
+                        if ent.stripe == 1 {
+                            q1_jobs.push(job);
+                        } else {
+                            q0_jobs.push(job);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !used_sidecar {
+                    q0_jobs.push(DirectReadJob {
+                        source: DirectReadSource::GgufShard(cpu_moe.gate_shard as usize),
+                        abs_off: cpu_moe.gate_abs_off + ex * g_eb,
+                        dst_addr: dst_ptr,
+                        len: g_eb,
+                    });
+                    q0_jobs.push(DirectReadJob {
+                        source: DirectReadSource::GgufShard(cpu_moe.up_shard as usize),
+                        abs_off: cpu_moe.up_abs_off + ex * u_eb,
+                        dst_addr: dst_ptr + g_eb,
+                        len: u_eb,
+                    });
+                    q0_jobs.push(DirectReadJob {
+                        source: DirectReadSource::GgufShard(cpu_moe.down_shard as usize),
+                        abs_off: cpu_moe.down_abs_off + ex * d_eb,
+                        dst_addr: dst_ptr + g_eb + u_eb,
+                        len: d_eb,
+                    });
+                }
+                tc.commit_slot(il, slot, ex, stamp, high_val);
+                tc.exp_to_cold[ex] = slot as i32;
+                let w = ex >> 6;
+                if w < fetching_mask.len() {
+                    fetching_mask[w] |= 1u64 << (ex & 63);
+                }
+            }
+        }
+    }
+
+    let has_io = !q0_jobs.is_empty() || !q1_jobs.is_empty();
+    let mut nvme_t0 = 0u64;
+    let mut nvme_t1 = 0u64;
+    if has_io {
+        q0_jobs.sort_unstable_by_key(|j| (match j.source {
+            DirectReadSource::GgufShard(s) => s,
+            DirectReadSource::SidecarStripe(_) => usize::MAX,
+        }, j.abs_off));
+        q1_jobs.sort_unstable_by_key(|j| j.abs_off);
+        direct_io.start_batch(q0_jobs, q1_jobs)?;
+    }
+
+    let cpu_t0 = if trace_on { airig_trace::mono_now_ns() } else { 0 };
+    let n_eval = if has_io {
+        let mut waited = false;
+        let mut io_res: Result<(), ModelError> = Ok(());
+        let tc = tail_cache.as_ref().unwrap();
+        let dio = direct_io;
+        let res = moe_ffn_cpu_missed_aos_clamped_async_cold(
+            h_cur,
+            h_top_idx,
+            h_top_wts,
+            exp_to_gpu_slot,
+            nt,
+            hp.n_expert_used,
+            cpu_moe.qt_gate,
+            cpu_moe.gate_slice(),
+            cpu_moe.qt_up,
+            cpu_moe.up_slice(),
+            cpu_moe.qt_down,
+            cpu_moe.down_slice(),
+            N_EMBD,
+            hp.n_ff_exp,
+            cpu_pool,
+            out_buf,
+            None,
+            Some(ColdExpertAosRef {
+                packed: tc.layer_slice(il),
+                slot_stride: tc.layer_stride[il],
+                exp_to_cold: &tc.exp_to_cold[..n_exp_u],
+            }),
+            clamp_exp,
+            Some(&fetching_mask),
+            || {
+                if !waited {
+                    waited = true;
+                    if trace_on {
+                        nvme_t0 = airig_trace::mono_now_ns();
+                    }
+                    io_res = dio.wait_batch();
+                    if trace_on {
+                        nvme_t1 = airig_trace::mono_now_ns();
+                    }
+                }
+            },
+        );
+        if !waited {
+            if trace_on {
+                nvme_t0 = airig_trace::mono_now_ns();
+            }
+            io_res = dio.wait_batch();
+            if trace_on {
+                nvme_t1 = airig_trace::mono_now_ns();
+            }
+        }
+        io_res?;
+        res
+    } else {
+        let tc = tail_cache.as_ref().unwrap();
+        moe_ffn_cpu_missed_aos_clamped(
+            h_cur,
+            h_top_idx,
+            h_top_wts,
+            exp_to_gpu_slot,
+            nt,
+            hp.n_expert_used,
+            cpu_moe.qt_gate,
+            cpu_moe.gate_slice(),
+            cpu_moe.qt_up,
+            cpu_moe.up_slice(),
+            cpu_moe.qt_down,
+            cpu_moe.down_slice(),
+            N_EMBD,
+            hp.n_ff_exp,
+            cpu_pool,
+            out_buf,
+            None,
+            Some(ColdExpertAosRef {
+                packed: tc.layer_slice(il),
+                slot_stride: tc.layer_stride[il],
+                exp_to_cold: &tc.exp_to_cold[..n_exp_u],
+            }),
+            clamp_exp,
+        )
+    };
+    let cpu_t1 = if trace_on { airig_trace::mono_now_ns() } else { 0 };
+    Ok(PingPongBgEvalResult {
+        n_eval,
+        cpu_t0,
+        cpu_t1,
+        cpu_bytes: uniq_missed * (raw_eb as u64),
+        nvme_t0,
+        nvme_t1,
+        nvme_bytes: fetched_exps * (exp_bytes_4k as u64),
+    })
+}
+
+fn dsv41_pingpong_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("AIRIG_DSV41_PINGPONG")
+            .ok()
+            .map(|v| {
+                let l = v.trim().to_ascii_lowercase();
+                !(l == "0" || l == "false" || l == "off" || l == "no")
+            })
+            .unwrap_or(true)
+    })
+}
+
+/// Opt-in PCIe DDR5-warm offload inside `forward_trunk_pingpong_2`.
+/// Defaults to `false` because concurrent PCIe NT staging + H2D (`~18 GB/s`) contends with the
+/// background 8-core Zen 4 AVX-512 worker (`~30 GB/s`) on the shared 2-channel `48 GB/s` DDR5 bus.
+fn dsv41_pingpong_pci_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("AIRIG_DSV41_PINGPONG_PCI")
+            .ok()
+            .map(|v| {
+                let l = v.trim().to_ascii_lowercase();
+                l == "1" || l == "true" || l == "on" || l == "yes"
+            })
+            .unwrap_or(false)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
