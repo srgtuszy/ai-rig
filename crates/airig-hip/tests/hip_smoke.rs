@@ -7407,3 +7407,163 @@ fn test_mt12_and_f32_decode_gemm_parity() {
     println!("  gemm_dual_q8_0_mt12 (384x2048, nt=10): max_abs={max_dual:.2e}");
     assert!(max_dual < 1e-4, "gemm_dual_q8_0_mt12 parity failed: {max_dual}");
 }
+
+#[test]
+fn test_dsv41_radix_topk_512_and_mla_subnormal_p_amax() {
+    let ctx = HipContext::init(0).expect("HIP init");
+    let stream = HipStream::new_non_blocking().expect("stream");
+    let k = HipKernels::load(ctx).expect("load kernels");
+
+    // 1. Multi-wave `dsv41_radix_topk` with n_items=2048 > top_k=512 (exercises LDS sort without global L0 race)
+    let nt_r = 4usize;
+    let n_items = 2048usize;
+    let top_k = 512usize;
+    let mut scores = vec![-1e30f32; nt_r * n_items];
+    for t in 0..nt_r {
+        for p in 0..n_items {
+            // Mix unique scores across all 32 warps plus ties at the boundary
+            let v = if p % 4 == 0 {
+                ((p * 37 + t * 131) % 997) as f32 * 0.01
+            } else {
+                ((p * 17 + t * 53) % 1500) as f32 * 0.01
+            };
+            scores[t * n_items + p] = v;
+        }
+    }
+    let d_scores = DeviceBuffer::from_slice(&scores, &stream).unwrap();
+    let mut d_sel = DeviceBuffer::<i32>::alloc(nt_r * top_k).unwrap();
+    // Pre-poison `d_sel` with garbage to catch any stale global read
+    let poison = vec![-999_999i32; nt_r * top_k];
+    d_sel.copy_from_host(&poison, &stream).unwrap();
+    k.dsv41_radix_topk(
+        &stream,
+        d_scores.as_ptr(),
+        d_sel.as_mut_ptr(),
+        std::ptr::null_mut(),
+        n_items as i32,
+        n_items as i32,
+        top_k as i32,
+        nt_r as i32,
+        -1e20,
+    )
+    .unwrap();
+    let mut got_sel = vec![0i32; nt_r * top_k];
+    d_sel.copy_to_host(&mut got_sel, &stream).unwrap();
+    stream.synchronize().unwrap();
+    for t in 0..nt_r {
+        let mut ranked: Vec<(f32, i32)> = (0..n_items)
+            .map(|p| (scores[t * n_items + p], p as i32))
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut expected: Vec<i32> = ranked[..top_k].iter().map(|x| x.1).collect();
+        expected.sort_unstable();
+        let row = &got_sel[t * top_k..(t + 1) * top_k];
+        assert_eq!(row, expected.as_slice(), "dsv41_radix_topk_512 mismatch at t={t}");
+    }
+
+    // 2. Sharp MLA attention scores causing subnormal `p_amax ~ 1e-39` (`16.0f / p_amax` overflow guard)
+    let n_head = 16usize;
+    let ring_cap = 128usize;
+    let start_pos = 128i32;
+    let nt = 2usize;
+    let mut q = vec![0.0f32; nt * n_head * 512];
+    for t in 0..nt {
+        for h in 0..n_head {
+            q[(t * n_head + h) * 512] = 100.0; // Huge dot product on dim 0
+            q[(t * n_head + h) * 512 + 1] = 1.0;
+        }
+    }
+    // Tile 0 (kp=1..8): key 1 has huge score (+1000 -> m_run = +1000).
+    // Tile 1 (kp=9..16): key 9 has score +912.7 (delta = -87.3 -> exp(-87.3) = 1.2e-38 subnormal!),
+    // other keys in tile 1 have score 0 (delta = -1000 -> exp = 0.0 -> 0.0 * Inf = NaN if unguarded!).
+    let mut ring_f32 = vec![0.0f32; ring_cap * 512];
+    ring_f32[1 * 512] = 10.0 * (512.0f32).sqrt();
+    ring_f32[1 * 512 + 1] = 1.0;
+    ring_f32[9 * 512] = 9.127 * (512.0f32).sqrt();
+    ring_f32[9 * 512 + 1] = 2.0;
+    let batch_f32 = vec![0.0f32; nt * 512];
+    let d_rr_f32 = DeviceBuffer::from_slice(&ring_f32, &stream).unwrap();
+    let d_rb_f32 = DeviceBuffer::from_slice(&batch_f32, &stream).unwrap();
+    let mut d_ring = DeviceBuffer::<u16>::alloc(ring_cap * 512).unwrap();
+    let mut d_rb = DeviceBuffer::<u16>::alloc(nt * 512).unwrap();
+    k.dsv41_store_kv_fp16(&stream, d_rr_f32.as_ptr(), d_ring.as_mut_ptr(), 0, 512, 127, ring_cap as i32)
+        .unwrap();
+    k.dsv41_store_kv_fp16(&stream, d_rb_f32.as_ptr(), d_rb.as_mut_ptr(), 0, 512, 0, nt as i32)
+        .unwrap();
+    let sinks = vec![-2.0f32; n_head];
+    let pos_ids: Vec<i32> = (0..nt).map(|t| start_pos + t as i32).collect();
+    let d_q = DeviceBuffer::from_slice(&q, &stream).unwrap();
+    let d_sinks = DeviceBuffer::from_slice(&sinks, &stream).unwrap();
+    let d_pos = DeviceBuffer::from_slice(&pos_ids, &stream).unwrap();
+    let mut d_out_wmma = DeviceBuffer::<f32>::alloc(nt * n_head * 512).unwrap();
+    let mut d_out_sk = DeviceBuffer::<f32>::alloc(nt * n_head * 512).unwrap();
+    let n_splits = 4i32;
+    let mut d_part_o = DeviceBuffer::<f32>::alloc(n_splits as usize * nt * n_head * 512).unwrap();
+    let mut d_part_ml = DeviceBuffer::<f32>::alloc(n_splits as usize * nt * n_head * 2).unwrap();
+    let kq_scale = 1.0 / (512.0f32).sqrt();
+    k.dsv41_mla_attn_512_fp8(
+        &stream,
+        d_q.as_ptr(),
+        d_ring.as_ptr(),
+        d_rb.as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        d_sinks.as_ptr(),
+        d_out_wmma.as_mut_ptr(),
+        n_head as i32,
+        ring_cap as i32,
+        start_pos,
+        128,
+        0,
+        0,
+        kq_scale,
+        false,
+        nt as i32,
+    )
+    .unwrap();
+    k.dsv41_mla_attn_512_fp8_splitk(
+        &stream,
+        d_q.as_ptr(),
+        d_ring.as_ptr(),
+        d_rb.as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        d_sinks.as_ptr(),
+        d_part_o.as_mut_ptr(),
+        d_part_ml.as_mut_ptr(),
+        d_out_sk.as_mut_ptr(),
+        n_head as i32,
+        ring_cap as i32,
+        start_pos,
+        128,
+        0,
+        0,
+        kq_scale,
+        false,
+        nt as i32,
+        n_splits,
+        d_pos.as_ptr(),
+        64,
+        10000.0,
+        1.0,
+        4096,
+        32.0,
+        1.0,
+    )
+    .unwrap();
+    let mut out_wmma = vec![0.0f32; nt * n_head * 512];
+    let mut out_sk = vec![0.0f32; nt * n_head * 512];
+    d_out_wmma.copy_to_host(&mut out_wmma, &stream).unwrap();
+    d_out_sk.copy_to_host(&mut out_sk, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert!(
+        out_wmma.iter().all(|v| v.is_finite()),
+        "dsv41_mla_attn_512_fp8 produced NaN/Inf on subnormal p_amax!"
+    );
+    assert!(
+        out_sk.iter().all(|v| v.is_finite()),
+        "dsv41_mla_attn_512_fp8_splitk produced NaN/Inf on subnormal p_amax!"
+    );
+}

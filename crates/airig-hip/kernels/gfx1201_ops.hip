@@ -7102,8 +7102,8 @@ __device__ __forceinline__ int2_v quant_act32_sub8_fp8(const float* xp, float wt
     );
     amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
     amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
-    float inv = (amax > 0.0f) ? (240.0f / amax) : 0.0f;
-    if (sub8 == 0) out_scale = (amax * (1.0f / 240.0f)) * wt;
+    float inv = (amax > 1e-30f) ? (240.0f / amax) : 0.0f;
+    if (sub8 == 0) out_scale = (amax > 1e-30f) ? ((amax * (1.0f / 240.0f)) * wt) : 0.0f;
     uint32_t lo = __builtin_amdgcn_cvt_pk_fp8_f32(x0.x * inv, x0.y * inv, 0u, false);
     lo = __builtin_amdgcn_cvt_pk_fp8_f32(x0.z * inv, x0.w * inv, lo, true);
     uint32_t hi = __builtin_amdgcn_cvt_pk_fp8_f32(x1.x * inv, x1.y * inv, 0u, false);
@@ -7121,8 +7121,8 @@ __device__ __forceinline__ int2_v unpack_quant_8_fp8_ct(const uint8_t* w_row, in
     );
     amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
     amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
-    float inv = (amax > 0.0f) ? (240.0f / amax) : 0.0f;
-    if (sub8 == 0) out_scale = amax * (1.0f / 240.0f);
+    float inv = (amax > 1e-30f) ? (240.0f / amax) : 0.0f;
+    if (sub8 == 0) out_scale = (amax > 1e-30f) ? (amax * (1.0f / 240.0f)) : 0.0f;
     uint32_t lo = __builtin_amdgcn_cvt_pk_fp8_f32(w8[0] * inv, w8[1] * inv, 0u, false);
     lo = __builtin_amdgcn_cvt_pk_fp8_f32(w8[2] * inv, w8[3] * inv, lo, true);
     uint32_t hi = __builtin_amdgcn_cvt_pk_fp8_f32(w8[4] * inv, w8[5] * inv, 0u, false);
@@ -7342,8 +7342,8 @@ __device__ __forceinline__ int2_v quant_act16_sub8_i8(const float* xp, float wt,
         fmaxf(fmaxf(fabsf(x1.x), fabsf(x1.y)), fmaxf(fabsf(x1.z), fabsf(x1.w)))
     );
     amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
-    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    if ((sub8 & 1) == 0) out_scale = (amax * (1.0f / 127.0f)) * wt;
+    float inv = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+    if ((sub8 & 1) == 0) out_scale = (amax > 1e-30f) ? ((amax * (1.0f / 127.0f)) * wt) : 0.0f;
     auto q8 = [inv](float v) -> uint32_t {
         int q = __float2int_rn(v * inv);
         q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
@@ -14414,6 +14414,14 @@ extern "C" __global__ void dsv41_radix_topk_i32(
         barrier_lds();
     }
 
+    bool sort_in_lds = (dst != nullptr && top_k > 1 && top_k <= 512);
+    if (sort_in_lds && tid < 512) {
+        sh_sort[tid] = 0x7fffffff;
+    }
+    if (sort_in_lds) {
+        barrier_lds();
+    }
+
     uint32_t thresh = sh_prefix;
     for (int p = tid; p < n_items; p += 1024) {
         float v = sc[p];
@@ -14422,7 +14430,11 @@ extern "C" __global__ void dsv41_radix_topk_i32(
             if (key > thresh) {
                 int slot = atomicAdd(&sh_out_cnt, 1);
                 if (slot < top_k) {
-                    if (dst != nullptr) dst[slot] = p;
+                    if (sort_in_lds) {
+                        sh_sort[slot] = p;
+                    } else if (dst != nullptr) {
+                        dst[slot] = p;
+                    }
                     if (mdst != nullptr) mdst[p] = 1u;
                 }
             }
@@ -14454,7 +14466,11 @@ extern "C" __global__ void dsv41_radix_topk_i32(
         barrier_lds();
         int global_rank = cur_cnt + sh_warp_cnt[wid] + w_rank;
         if (hit && global_rank < top_k) {
-            if (dst != nullptr) dst[global_rank] = p;
+            if (sort_in_lds) {
+                sh_sort[global_rank] = p;
+            } else if (dst != nullptr) {
+                dst[global_rank] = p;
+            }
             if (mdst != nullptr) mdst[p] = 1u;
         }
         if (wid == 31 && lane == 0) {
@@ -14463,12 +14479,8 @@ extern "C" __global__ void dsv41_radix_topk_i32(
         barrier_lds();
     }
 
-    if (dst != nullptr && top_k > 1 && top_k <= 512) {
+    if (sort_in_lds) {
         int out_cnt = min(sh_out_cnt, top_k);
-        if (tid < 512) {
-            sh_sort[tid] = (tid < out_cnt) ? dst[tid] : 0x7fffffff;
-        }
-        barrier_lds();
         for (int k = 2; k <= 512; k <<= 1) {
             for (int j = k >> 1; j > 0; j >>= 1) {
                 if (tid < 512) {
@@ -14486,8 +14498,8 @@ extern "C" __global__ void dsv41_radix_topk_i32(
                 barrier_lds();
             }
         }
-        if (tid < out_cnt) {
-            dst[tid] = sh_sort[tid];
+        if (tid < top_k) {
+            dst[tid] = (tid < out_cnt) ? sh_sort[tid] : -1;
         }
     }
 }
@@ -14898,8 +14910,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_mla_attn_512_fp8_wmma
             amax = fmaxf(amax, fmaxf(m0, m1));
         }
         amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
-        float q_inv = (amax > 0.0f) ? (16.0f / amax) : 0.0f;
-        q_sc = (amax * (1.0f / 16.0f)) * kq_scale;
+        float q_inv = (amax > 1e-30f) ? (16.0f / amax) : 0.0f;
+        q_sc = (amax > 1e-30f) ? ((amax * (1.0f / 16.0f)) * kq_scale) : 0.0f;
         #pragma unroll
         for (int dt = 0; dt < 8; ++dt) {
             const float* qd = qp + dt * 16;
@@ -15029,8 +15041,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_mla_attn_512_fp8_wmma
         m_run = m_new;
 
         p_amax = fmaxf(p_amax, __shfl_xor(p_amax, 16, 32));
-        float p_inv = (p_amax > 0.0f) ? (16.0f / p_amax) : 0.0f;
-        float p_sc = p_amax * (1.0f / 16.0f);
+        float p_inv = (p_amax > 1e-30f) ? (16.0f / p_amax) : 0.0f;
+        float p_sc = (p_amax > 1e-30f) ? (p_amax * (1.0f / 16.0f)) : 0.0f;
         if (wid == 0) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) sh_p[mn][k_off + i] = __float2half_rn(pv_w[i] * p_inv);
@@ -15161,8 +15173,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_mla_attn_512_fp8_wmma
             m_run = m_new;
 
             p_amax = fmaxf(p_amax, __shfl_xor(p_amax, 16, 32));
-            float p_inv = (p_amax > 0.0f) ? (16.0f / p_amax) : 0.0f;
-            float p_sc = p_amax * (1.0f / 16.0f);
+            float p_inv = (p_amax > 1e-30f) ? (16.0f / p_amax) : 0.0f;
+            float p_sc = (p_amax > 1e-30f) ? (p_amax * (1.0f / 16.0f)) : 0.0f;
             if (wid == 0) {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) sh_p[mn][k_off + i] = __float2half_rn(pv_w[i] * p_inv);
@@ -15443,8 +15455,8 @@ extern "C" __global__ void quant_q8_1_screen_f32(
     float v = (col < n_cols) ? x[(size_t)t * (size_t)n_cols + (size_t)col] : 0.0f;
     float sum_v = warp_reduce_sum(v);
     float amax = warp_reduce_max(fabsf(v));
-    float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
-    float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    float d = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
+    float id = (d > 1e-30f) ? (1.0f / d) : 0.0f;
     int q = (id > 0.0f) ? __float2int_rn(v * id) : 0;
     q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
 
@@ -16365,8 +16377,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_mla_attn_512_fp8_wmma
             amax = fmaxf(amax, fmaxf(m0, m1));
         }
         amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
-        float q_inv = (amax > 0.0f) ? (16.0f / amax) : 0.0f;
-        q_sc = (amax * (1.0f / 16.0f)) * kq_scale;
+        float q_inv = (amax > 1e-30f) ? (16.0f / amax) : 0.0f;
+        q_sc = (amax > 1e-30f) ? ((amax * (1.0f / 16.0f)) * kq_scale) : 0.0f;
         #pragma unroll
         for (int dt = 0; dt < 8; ++dt) {
             const float* qd = qp + dt * 16;
@@ -16500,8 +16512,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_mla_attn_512_fp8_wmma
         m_run = m_new;
 
         p_amax = fmaxf(p_amax, __shfl_xor(p_amax, 16, 32));
-        float p_inv = (p_amax > 0.0f) ? (16.0f / p_amax) : 0.0f;
-        float p_sc = p_amax * (1.0f / 16.0f);
+        float p_inv = (p_amax > 1e-30f) ? (16.0f / p_amax) : 0.0f;
+        float p_sc = (p_amax > 1e-30f) ? (p_amax * (1.0f / 16.0f)) : 0.0f;
         if (wid == 0) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) sh_p[mn][k_off + i] = __float2half_rn(pv_w[i] * p_inv);
@@ -16636,8 +16648,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_mla_attn_512_fp8_wmma
             m_run = m_new;
 
             p_amax = fmaxf(p_amax, __shfl_xor(p_amax, 16, 32));
-            float p_inv = (p_amax > 0.0f) ? (16.0f / p_amax) : 0.0f;
-            float p_sc = p_amax * (1.0f / 16.0f);
+            float p_inv = (p_amax > 1e-30f) ? (16.0f / p_amax) : 0.0f;
+            float p_sc = (p_amax > 1e-30f) ? (p_amax * (1.0f / 16.0f)) : 0.0f;
             if (wid == 0) {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) sh_p[mn][k_off + i] = __float2half_rn(pv_w[i] * p_inv);
