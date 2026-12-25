@@ -624,6 +624,7 @@ fn run_bench(addr: &str, bench_args: &[String]) -> Result<(), String> {
         let mut s_gen = 0u64;
         let mut per_worker_toks = Vec::with_capacity(2);
         let mut sw_tid = String::new();
+        let mut sw_tids: Vec<String> = Vec::new();
         for (wi, h) in handles.into_iter().enumerate() {
             let (tok_cnt, dt, tid) = h
                 .join()
@@ -631,11 +632,29 @@ fn run_bench(addr: &str, bench_args: &[String]) -> Result<(), String> {
             if tok_cnt < 32 {
                 return Err(format!("2-way swarm worker {wi} generated too few tokens: {tok_cnt}"));
             }
-            if wi == 0 && !tid.is_empty() {
-                sw_tid = tid;
+            if !tid.is_empty() {
+                sw_tids.push(tid);
             }
             s_gen += tok_cnt;
             per_worker_toks.push((tok_cnt, dt));
+        }
+        // In a 2-way concurrent batch, whichever worker enters `active_slots[0]` first owns the
+        // shared GPU/CPU/NVMe step trajectory; pick the trajectory with the highest GPU duty %.
+        let mut best_duty = -1.0f64;
+        for tid in &sw_tids {
+            let duty = http_json(addr, "GET", &format!("/v1/trajectories/{tid}"), None)
+                .ok()
+                .and_then(|v| v["summary"]["gpu_true_busy_pct"].as_f64())
+                .unwrap_or(0.0);
+            if duty > best_duty {
+                best_duty = duty;
+                sw_tid = tid.clone();
+            }
+        }
+        if sw_tid.is_empty()
+            && let Some(first) = sw_tids.into_iter().next()
+        {
+            sw_tid = first;
         }
         let s_wall_ms = t_swarm.elapsed().as_secs_f64() * 1000.0;
         let s_agg = (s_gen as f64) / (s_wall_ms / 1000.0);
