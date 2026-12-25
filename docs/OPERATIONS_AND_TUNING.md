@@ -18,7 +18,7 @@ sudo ./sys/install-root.sh    # Install 54 GiB TTM, sysctl, limits & ai-rig-tune
 Key tuned domains:
 1. **TTM `pages_limit`**: `14,155,776` pages (`54 GiB`) via GRUB `ttm.pages_limit` / `ttm.page_pool_size`.
 2. **CPU `amd-pstate-epp` & Boost**: `performance` governor/EPP, `boost = 1`.
-3. **Discrete AMD GPU Compute Profile**: `power/control = on`, `pp_power_profile_mode = 5` (`COMPUTE`), highest DPM state.
+3. **Discrete AMD GPU Boost Lock (`AIRIG_GPU_DPM_MODE`)**: `power/control = on`, `pp_power_profile_mode = 5` (`COMPUTE`), and `power_dpm_force_performance_level = high` (default — eliminates RDNA4 `gfx1201`'s 4–6 s `1.6–1.8 GHz` SMU warmup dip; override with `AIRIG_GPU_DPM_MODE=profile_peak|manual`). `./sys/rig-tune.sh --check` audits live `pp_dpm_sclk` and `pp_dpm_mclk` levels to catch unpinned clocks.
 4. **GPU IRQ Isolation**: Pins `amdgpu` PCI interrupts to `CPU 8` (SMT sibling of Core 0) so physical cores `1..=7` stay dedicated to AVX-512 MoE workers.
 5. **THP & VM Sysctls** (`sys/99-ai-rig.sysctl.conf`): `vm.nr_hugepages=0`, `transparent_hugepage=madvise` (`defrag=defer`), `vm.swappiness=1`, `vm.compaction_proactiveness=0`, `vm.vfs_cache_pressure=50`, `vm.min_free_kbytes=65536`.
 6. **RLIMITs** (`sys/99-ai-rig.limits.conf`): `memlock unlimited`, `rtprio 90`, `nice -20` for `@render` / `@video`.
@@ -47,7 +47,7 @@ Recalibrate on a model via `airig-serve --calibrate-experts <OUT>`, blend/permut
 
 | Model ID | Aliases | `kv_pages` | `recr_slots` | `spec_k` | Context |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| `deepseek-v4.1-flash-1214-harex-h100-v1` | `deepseek-v4.1-harex-v1`, `dsv41-harex-v1` | `16384` | `1` | `4` (`min_p=0.0` `OASD-5`) | `256K` All-VRAM Self-Contained `190.3 GiB` Forged `H-AREX` + `DSpark-36E-V2-TrueMass-MXFP4` (`17.46–18.39 tok/s` `76.5–78.9%` accept live `bench`, `13.16–16.52 tok/s` `<think>` Rust, `485.3 tok/s` cold `20.7K` prefill, `18.09+ tok/s` 6-pillar avg, `34.01 tok/s` Oracle, `2.537` PPL) |
+| `deepseek-v4.1-flash-1214-harex-h100-v1` | `deepseek-v4.1-harex-v1`, `dsv41-harex-v1` | `16384` | `2` (`1` for All-VRAM KV) | `4` (`min_p=0.0` `OASD-5`) | `2 × 256K` Concurrent Pinned-UVA (`1,790` GPU experts, `526 MiB` free, `824 µs` CoW fork, `31.29 agg tok/s` wall / `40.42 agg decode tok/s` 2-way swarm @ `1,855 MHz` unboosted; `1 × 256K` All-VRAM `1,794` GPU experts, `38–45.4 tok/s` warm `PSR=balanced`, `485.3 tok/s` cold `20.7K` prefill, `2.537` PPL) |
 | `deepseek-v4.1-flash-1214-harex-q8` | `deepseek-v4.1-harex`, `dsv41-harex` | `16384` | `1` | `4` (`min_p=0.0` `OASD-5`) | `256K` All-VRAM `100% Q8_0` Dense + `H-AREX` Dual-Bank (`22.98–28.98 tok/s`, `3.51–3.84` PPL) |
 | `deepseek-v4.1-flash-1214-arex-iq2` | `deepseek-v4.1-flash`, `dsv41` | `16384` | `1` | `4` (`min_p=0.30`) | `256K` All-VRAM (`27.90–30.32 tok/s`; `--kv-pages 65536` for `1M` Pinned-UVA) |
 | `qwen4-35b-a3b-abliterated-q5_k_xl` | `qwen4-35b-a3b`, `qwen4` | `14336` | `8` | `4` | `229K` (`100%` VRAM, `10,240/10,240` experts) |

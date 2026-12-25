@@ -12722,7 +12722,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_topk_sqrtsoftplus_psr_b
     int psr_nvme_budget,
     int psr_pci_budget,
     int psr_protect_top_j,
-    int psr_protect_rows
+    int psr_protect_rows,
+    uint64_t row_local_pos_packed
 ) {
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
@@ -12936,7 +12937,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_topk_sqrtsoftplus_psr_b
         }
         float p_mean = local_p_sum / (float)n_experts;
         float delta = fmaxf(local_p_max - p_mean, 1e-6f);
-        float pos_scale = 1.0f + psr_draft_slope * (float)t;
+        int local_t = t;
+        if (row_local_pos_packed != 0ull && t < 16) {
+            uint32_t nib = (uint32_t)((row_local_pos_packed >> (t * 4)) & 0xFu);
+            if (nib > 0u) local_t = (int)(nib - 1u);
+        }
+        float pos_scale = 1.0f + psr_draft_slope * (float)local_t;
         float b_host = psr_lambda_host * pos_scale * delta;
         float b_vram = psr_lambda_vram * pos_scale * delta;
         float b_pci =
@@ -12944,7 +12950,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_topk_sqrtsoftplus_psr_b
             * pos_scale
             * delta;
         float p_cold_floor = psr_cold_min_p_ratio * local_p_max;
-        int j_eff = (t < psr_protect_rows) ? psr_protect_top_j : 0;
+        int j_eff = (local_t < psr_protect_rows) ? psr_protect_top_j : 0;
         if (j_eff < 0) j_eff = 0;
 
         int my_idx = 0;

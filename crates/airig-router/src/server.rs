@@ -1261,15 +1261,20 @@ fn build_prompt_ids_and_cache(
                         }
                     }
                 }
-                if did_fork && messages.len() == 1 {
+                let non_sys_msgs: Vec<Value> = messages
+                    .iter()
+                    .filter(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+                    .cloned()
+                    .collect();
+                if did_fork && non_sys_msgs.len() == 1 {
                     let mut formatted = if is_qwen4 {
-                        format_qwen4_fork_delta(messages, opts, add_gen)
+                        format_qwen4_fork_delta(&non_sys_msgs, opts, add_gen)
                     } else {
                         let tail_opts = QwenPromptOptions {
                             tools: Vec::new(),
                             ..opts.clone()
                         };
-                        format_qwen38_prompt(messages, &tail_opts, add_gen)
+                        format_qwen38_prompt(&non_sys_msgs, &tail_opts, add_gen)
                     };
                     if session_open_turn(sess_tokens) {
                         formatted = format!("<|im_end|>\n{formatted}");
@@ -1345,8 +1350,13 @@ fn build_prompt_ids_and_cache(
                         return (delta, alt_ids.len(), cached, false);
                     }
                 }
-                if did_fork && messages.len() == 1 {
-                    let formatted = format_glm5_fork_delta(messages, opts, add_gen);
+                let non_sys_msgs: Vec<Value> = messages
+                    .iter()
+                    .filter(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+                    .cloned()
+                    .collect();
+                if did_fork && non_sys_msgs.len() == 1 {
+                    let formatted = format_glm5_fork_delta(&non_sys_msgs, opts, add_gen);
                     let delta = tok.encode(&formatted, true);
                     let delta_len = delta.len();
                     let cached = sess_tokens.len();
@@ -1408,8 +1418,13 @@ fn build_prompt_ids_and_cache(
                         return (delta, alt_ids.len(), cached, false);
                     }
                 }
-                if did_fork && messages.len() == 1 {
-                    let mut formatted = format_dsv41_fork_delta(messages, opts, add_gen);
+                let non_sys_msgs: Vec<Value> = messages
+                    .iter()
+                    .filter(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+                    .cloned()
+                    .collect();
+                if did_fork && non_sys_msgs.len() == 1 {
+                    let mut formatted = format_dsv41_fork_delta(&non_sys_msgs, opts, add_gen);
                     if session_open_turn_dsv41(sess_tokens) {
                         formatted = format!("<｜end▁of▁sentence｜>{formatted}");
                     }
@@ -3090,7 +3105,19 @@ fn engine_worker_loop(
         let d = eng.default_spec_k();
         let batch_spec_k = match active_slots.len() {
             1 => d,
-            2 => d.min(2),
+            2 => {
+                if let Some(ov) = std::env::var("AIRIG_BATCH2_SPEC_K")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                {
+                    ov.min(d)
+                } else if eng.is_deepseek41() {
+                    // 2 requests x (1 + 3) = 8 tokens: fits every specialized `mt8` kernel and Regime B.
+                    d.min(3)
+                } else {
+                    d.min(2)
+                }
+            }
             _ => d.min(1),
         };
 

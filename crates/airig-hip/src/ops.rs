@@ -5823,6 +5823,7 @@ impl HipKernels {
             psr_pci_budget,
             psr_protect_top_j,
             psr_protect_rows,
+            0u64,
         )
     }
 
@@ -5861,12 +5862,13 @@ impl HipKernels {
         psr_pci_budget: i32,
         psr_protect_top_j: i32,
         psr_protect_rows: i32,
+        row_local_pos_packed: u64,
     ) -> Result<(), HipError> {
         if nt <= 0 || n_experts <= 0 || top_k <= 0 {
             return Ok(());
         }
         let norm_i = i32::from(norm_weights);
-        let mut args: [*mut c_void; 31] = [
+        let mut args: [*mut c_void; 32] = [
             &logits as *const _ as *mut c_void,
             &bias as *const _ as *mut c_void,
             &exp_to_slot as *const _ as *mut c_void,
@@ -5898,6 +5900,7 @@ impl HipKernels {
             &psr_pci_budget as *const _ as *mut c_void,
             &psr_protect_top_j as *const _ as *mut c_void,
             &psr_protect_rows as *const _ as *mut c_void,
+            &row_local_pos_packed as *const _ as *mut c_void,
         ];
         unsafe {
             self.moe_topk_sqrtsoftplus_psr_buckets_pack_f32.launch(

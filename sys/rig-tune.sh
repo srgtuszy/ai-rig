@@ -10,6 +10,7 @@ set -euo pipefail
 MODE="${1:---check}"
 IRQ_TARGET_CPU="${AIRIG_GPU_IRQ_CPU:-8}" # SMT sibling of Core 0 (keeps physical cores 1-7 clean)
 TTM_MIN_PAGES="${AIRIG_TTM_MIN_PAGES:-13000000}" # ~50 GiB threshold (target: 14155776 = 54 GiB)
+GPU_DPM_MODE="${AIRIG_GPU_DPM_MODE:-high}" # RDNA4 boost lock: high (default) | profile_peak | manual
 
 usage() {
     echo "Usage: $0 [--check | --dry-run | --apply]" >&2
@@ -147,10 +148,16 @@ handle_gpus() {
             dpm="$(tr -d '[:space:]' < "$card_dir/power_dpm_force_performance_level" 2>/dev/null || echo 'suspended')"
             active_prof="$(awk '/\*/{print $1, $2}' "$card_dir/pp_power_profile_mode" 2>/dev/null | tr -d '*:\n' | xargs || echo 'suspended')"
             [[ -n "$active_prof" ]] || active_prof="unknown"
-            if [[ "$pm_ctrl" == "on" && ("$dpm" == "high" || ("$dpm" == "manual" && "$active_prof" == *"COMPUTE"*)) ]]; then
-                report_status "PASS" "3.${idx} GPU ${bdf} (${dev_id})" "pm=${pm_ctrl}/${pm_state}, dpm=${dpm}, profile=${active_prof}"
+            sclk_cur="$(awk '/\*/{print $2}' "$card_dir/pp_dpm_sclk" 2>/dev/null | head -n 1 || echo 'N/A')"
+            mclk_cur="$(awk '/\*/{print $1, $2}' "$card_dir/pp_dpm_mclk" 2>/dev/null | head -n 1 | tr -d ':' || echo 'N/A')"
+            mclk_max_idx="$(awk '/^[0-9]+:/{gsub(":", "", $1); idx=$1} END{print idx}' "$card_dir/pp_dpm_mclk" 2>/dev/null || true)"
+            mclk_cur_idx="$(awk '/\*/{gsub(":", "", $1); print $1}' "$card_dir/pp_dpm_mclk" 2>/dev/null | head -n 1 || true)"
+            if [[ "$pm_ctrl" == "on" && ("$dpm" == "high" || "$dpm" == "profile_peak") ]]; then
+                report_status "PASS" "3.${idx} GPU ${bdf} (${dev_id})" "pm=${pm_ctrl}/${pm_state}, dpm=${dpm}, profile=${active_prof}, sclk=${sclk_cur}, mclk=${mclk_cur}"
+            elif [[ "$pm_ctrl" == "on" && "$dpm" == "manual" && "$active_prof" == *"COMPUTE"* && -n "$mclk_max_idx" && "$mclk_cur_idx" == "$mclk_max_idx" ]]; then
+                report_status "PASS" "3.${idx} GPU ${bdf} (${dev_id})" "pm=${pm_ctrl}/${pm_state}, dpm=${dpm}, profile=${active_prof}, sclk=${sclk_cur}, mclk=${mclk_cur}"
             else
-                report_status "WARN" "3.${idx} GPU ${bdf} (${dev_id})" "pm=${pm_ctrl}/${pm_state}, dpm=${dpm}, profile=${active_prof} (target: pm=on, manual + 5 COMPUTE)"
+                report_status "WARN" "3.${idx} GPU ${bdf} (${dev_id})" "pm=${pm_ctrl}/${pm_state}, dpm=${dpm}, profile=${active_prof}, sclk=${sclk_cur}, mclk=${mclk_cur} (target: pm=on, dpm=high to lock RDNA4 boost clocks)"
             fi
             idx=$((idx + 1))
         done
@@ -160,7 +167,7 @@ handle_gpus() {
             report_status "WARN" "4. Telemetry tool (amd-smi)" "amd-smi not found in PATH"
         fi
     else
-        echo "=== Discrete AMD GPU Compute Profiles (${#entries[@]} card(s)) ==="
+        echo "=== Discrete AMD GPU Compute Profiles (${#entries[@]} card(s), dpm=${GPU_DPM_MODE}) ==="
         for entry in "${entries[@]}"; do
             IFS='|' read -r card_dir dev_id bdf <<< "$entry"
             echo "Configuring GPU ${bdf} (${dev_id}) at ${card_dir}..."
@@ -169,14 +176,25 @@ handle_gpus() {
             if [[ "$MODE" == "--apply" ]]; then
                 sleep 0.2
             fi
-            if [[ -e "$card_dir/pp_power_profile_mode" ]]; then
+            if [[ "$GPU_DPM_MODE" == "high" || "$GPU_DPM_MODE" == "profile_peak" ]]; then
+                # On RDNA4 (gfx1201), `manual` + `pp_power_profile_mode=5` still lets SMU SCLK idle
+                # around 1.6-1.8 GHz for 4-6 s before boosting. Setting `COMPUTE` and then locking
+                # `power_dpm_force_performance_level=high` (or `profile_peak`) pins full boost clocks.
+                if [[ -e "$card_dir/pp_power_profile_mode" ]]; then
+                    write_sysfs "$card_dir/power_dpm_force_performance_level" "manual"
+                    if [[ "$MODE" == "--dry-run" ]]; then
+                        write_sysfs "$card_dir/pp_power_profile_mode" "5"
+                    else
+                        printf '5' > "$card_dir/pp_power_profile_mode" 2>/dev/null || true
+                    fi
+                fi
+                write_sysfs "$card_dir/power_dpm_force_performance_level" "$GPU_DPM_MODE"
+            elif [[ -e "$card_dir/pp_power_profile_mode" ]]; then
                 write_sysfs "$card_dir/power_dpm_force_performance_level" "manual"
                 if [[ "$MODE" == "--dry-run" ]]; then
                     write_sysfs "$card_dir/pp_power_profile_mode" "5"
                 else
                     if printf '5' > "$card_dir/pp_power_profile_mode" 2>/dev/null; then
-                        # Pin highest DPM index across SCLK/MCLK/FCLK under manual mode;
-                        # fall back to `high` if RDNA4 SMU rejects manual pp_dpm writes.
                         for dpm_file in pp_dpm_sclk pp_dpm_mclk pp_dpm_fclk; do
                             if [[ -e "$card_dir/$dpm_file" ]]; then
                                 max_idx="$(awk '/^[0-9]+:/{gsub(":", "", $1); idx=$1} END{print idx}' "$card_dir/$dpm_file" 2>/dev/null || true)"
