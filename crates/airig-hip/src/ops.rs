@@ -93,15 +93,19 @@ pub struct HipKernels {
     pub shexp_gate_up_glu_q8_0_mt2_f32: HipFunction,
     pub shexp_gate_up_glu_q8_0_mt4_f32: HipFunction,
     pub shexp_gate_up_glu_q8_0_mt8_f32: HipFunction,
+    pub shexp_gate_up_glu_q8_0_mt12_f32: HipFunction,
     pub shexp_down_sigmoid_acc_q6k_mt1: HipFunction,
     pub shexp_down_sigmoid_acc_q6k_mt4: HipFunction,
     pub shexp_down_sigmoid_acc_q6k_mt8: HipFunction,
+    pub shexp_down_sigmoid_acc_q6k_mt12: HipFunction,
     pub shexp_down_sigmoid_acc_q8_0_mt1: HipFunction,
     pub shexp_down_sigmoid_acc_q8_0_mt4: HipFunction,
     pub shexp_down_sigmoid_acc_q8_0_mt8: HipFunction,
+    pub shexp_down_sigmoid_acc_q8_0_mt12: HipFunction,
     pub shexp_down_sigmoid_acc_bf16_mt1: HipFunction,
     pub shexp_down_sigmoid_acc_bf16_mt4: HipFunction,
     pub shexp_down_sigmoid_acc_bf16_mt8: HipFunction,
+    pub shexp_down_sigmoid_acc_bf16_mt12: HipFunction,
     pub hc_down_silu_inject_bf16_mt1: HipFunction,
     pub hc_down_silu_inject_bf16_mt2: HipFunction,
     pub hc_down_silu_inject_bf16_mt4: HipFunction,
@@ -142,56 +146,81 @@ pub struct HipKernels {
     pub gemm_q4k_mt2: HipFunction,
     pub gemm_q4k_mt4: HipFunction,
     pub gemm_q4k_mt8: HipFunction,
+    pub gemm_q4k_mt12: HipFunction,
     pub gemm_q5k_mt1: HipFunction,
     pub gemm_q5k_mt2: HipFunction,
     pub gemm_q5k_mt4: HipFunction,
     pub gemm_q5k_mt8: HipFunction,
+    pub gemm_q5k_mt12: HipFunction,
     pub gemm_q6k_mt1: HipFunction,
     pub gemm_q6k_mt2: HipFunction,
     pub gemm_q6k_mt4: HipFunction,
     pub gemm_q6k_mt8: HipFunction,
+    pub gemm_q6k_mt12: HipFunction,
     pub gemm_q8_0_mt1: HipFunction,
     pub gemm_q8_0_mt2: HipFunction,
     pub gemm_q8_0_mt4: HipFunction,
     pub gemm_q8_0_mt8: HipFunction,
+    pub gemm_q8_0_mt12: HipFunction,
     pub gemm_iq4xs_mt1: HipFunction,
     pub gemm_iq4xs_mt2: HipFunction,
     pub gemm_iq4xs_mt4: HipFunction,
     pub gemm_iq4xs_mt8: HipFunction,
+    pub gemm_iq4xs_mt12: HipFunction,
     pub gemm_bf16_mt1: HipFunction,
     pub gemm_bf16_mt2: HipFunction,
     pub gemm_bf16_mt4: HipFunction,
     pub gemm_bf16_mt8: HipFunction,
+    pub gemm_bf16_mt12: HipFunction,
+    pub gemm_f32_mt1: HipFunction,
+    pub gemm_f32_mt2: HipFunction,
+    pub gemm_f32_mt4: HipFunction,
+    pub gemm_f32_mt8: HipFunction,
+    pub gemm_f32_mt12: HipFunction,
     pub gemm_dual_q4k_mt1: HipFunction,
     pub gemm_dual_q4k_mt4: HipFunction,
     pub gemm_dual_q4k_mt8: HipFunction,
+    pub gemm_dual_q4k_mt12: HipFunction,
     pub gemm_dual_q5k_mt1: HipFunction,
     pub gemm_dual_q5k_mt4: HipFunction,
     pub gemm_dual_q5k_mt8: HipFunction,
+    pub gemm_dual_q5k_mt12: HipFunction,
     pub gemm_dual_q6k_mt1: HipFunction,
     pub gemm_dual_q6k_mt4: HipFunction,
     pub gemm_dual_q6k_mt8: HipFunction,
+    pub gemm_dual_q6k_mt12: HipFunction,
     pub gemm_dual_q8_0_mt1: HipFunction,
     pub gemm_dual_q8_0_mt4: HipFunction,
     pub gemm_dual_q8_0_mt8: HipFunction,
+    pub gemm_dual_q8_0_mt12: HipFunction,
     pub gemm_dual_iq4xs_mt1: HipFunction,
     pub gemm_dual_iq4xs_mt4: HipFunction,
     pub gemm_dual_iq4xs_mt8: HipFunction,
+    pub gemm_dual_iq4xs_mt12: HipFunction,
     pub gemm_dual_bf16_mt1: HipFunction,
     pub gemm_dual_bf16_mt4: HipFunction,
     pub gemm_dual_bf16_mt8: HipFunction,
+    pub gemm_dual_bf16_mt12: HipFunction,
     pub gemm_splitk_bf16_mt1: HipFunction,
     pub gemm_splitk_bf16_mt2: HipFunction,
     pub gemm_splitk_bf16_mt4: HipFunction,
     pub gemm_splitk_bf16_mt8: HipFunction,
+    pub gemm_splitk_bf16_mt12: HipFunction,
     pub gemm_splitk_q8_0_mt1: HipFunction,
     pub gemm_splitk_q8_0_mt2: HipFunction,
     pub gemm_splitk_q8_0_mt4: HipFunction,
     pub gemm_splitk_q8_0_mt8: HipFunction,
+    pub gemm_splitk_q8_0_mt12: HipFunction,
     pub gemm_splitk_q6k_mt1: HipFunction,
     pub gemm_splitk_q6k_mt2: HipFunction,
     pub gemm_splitk_q6k_mt4: HipFunction,
     pub gemm_splitk_q6k_mt8: HipFunction,
+    pub gemm_splitk_q6k_mt12: HipFunction,
+    pub gemm_splitk_f32_mt1: HipFunction,
+    pub gemm_splitk_f32_mt2: HipFunction,
+    pub gemm_splitk_f32_mt4: HipFunction,
+    pub gemm_splitk_f32_mt8: HipFunction,
+    pub gemm_splitk_f32_mt12: HipFunction,
     pub gemm_quant_wmma_32x32: HipFunction,
     pub gemm_wmma_32x32_q8_0: HipFunction,
     pub gemm_quant_wmma_64x64: HipFunction,
@@ -229,6 +258,10 @@ pub struct HipKernels {
     pub moe_gate_up_bkt_mb_iq2xxs: HipFunction,
     pub moe_gate_up_bkt_mb_iq2s: HipFunction,
     pub moe_gate_up_bkt_mb_iq3s: HipFunction,
+    pub moe_gate_up_bkt_mb10_mxfp4: HipFunction,
+    pub moe_gate_up_bkt_mb10_iq2xxs: HipFunction,
+    pub moe_gate_up_bkt_mb10_iq2s: HipFunction,
+    pub moe_gate_up_bkt_mb10_iq3s: HipFunction,
     pub moe_wmma_gate_up_bucketed_gfx12: HipFunction,
     pub moe_wmma_gu_iq3xxs: HipFunction,
     pub moe_wmma_gu_iq2s: HipFunction,
@@ -258,6 +291,10 @@ pub struct HipKernels {
     pub moe_down_bkt_w_mb_iq2xxs: HipFunction,
     pub moe_down_bkt_w_mb_iq2s: HipFunction,
     pub moe_down_bkt_w_mb_iq3s: HipFunction,
+    pub moe_down_bkt_w_mb10_mxfp4: HipFunction,
+    pub moe_down_bkt_w_mb10_iq2xxs: HipFunction,
+    pub moe_down_bkt_w_mb10_iq2s: HipFunction,
+    pub moe_down_bkt_w_mb10_iq3s: HipFunction,
     pub moe_down_bkt_bf16_mxfp4: HipFunction,
     pub moe_down_bkt_bf16_q4k: HipFunction,
     pub moe_down_bkt_bf16_q5k: HipFunction,
@@ -365,6 +402,7 @@ pub struct HipKernels {
     pub batched_head_gemm_q8_0_mt4_f32: HipFunction,
     pub batched_head_gemm_q8_0_mt5_f32: HipFunction,
     pub batched_head_gemm_q8_0_mt8_f32: HipFunction,
+    pub batched_head_gemm_q8_0_mt12_f32: HipFunction,
     pub cvt_f32_to_bf16_vec: HipFunction,
     pub cvt_bf16_to_f32_vec: HipFunction,
     pub dsv41_markov_add_bf16_f32: HipFunction,
@@ -427,15 +465,19 @@ impl HipKernels {
             shexp_gate_up_glu_q8_0_mt2_f32: ctx.function("shexp_gate_up_glu_q8_0_mt2_f32")?,
             shexp_gate_up_glu_q8_0_mt4_f32: ctx.function("shexp_gate_up_glu_q8_0_mt4_f32")?,
             shexp_gate_up_glu_q8_0_mt8_f32: ctx.function("shexp_gate_up_glu_q8_0_mt8_f32")?,
+            shexp_gate_up_glu_q8_0_mt12_f32: ctx.function("shexp_gate_up_glu_q8_0_mt12_f32")?,
             shexp_down_sigmoid_acc_q6k_mt1: ctx.function("shexp_down_sigmoid_acc_q6k_mt1")?,
             shexp_down_sigmoid_acc_q6k_mt4: ctx.function("shexp_down_sigmoid_acc_q6k_mt4")?,
             shexp_down_sigmoid_acc_q6k_mt8: ctx.function("shexp_down_sigmoid_acc_q6k_mt8")?,
+            shexp_down_sigmoid_acc_q6k_mt12: ctx.function("shexp_down_sigmoid_acc_q6k_mt12")?,
             shexp_down_sigmoid_acc_q8_0_mt1: ctx.function("shexp_down_sigmoid_acc_q8_0_mt1")?,
             shexp_down_sigmoid_acc_q8_0_mt4: ctx.function("shexp_down_sigmoid_acc_q8_0_mt4")?,
             shexp_down_sigmoid_acc_q8_0_mt8: ctx.function("shexp_down_sigmoid_acc_q8_0_mt8")?,
+            shexp_down_sigmoid_acc_q8_0_mt12: ctx.function("shexp_down_sigmoid_acc_q8_0_mt12")?,
             shexp_down_sigmoid_acc_bf16_mt1: ctx.function("shexp_down_sigmoid_acc_bf16_mt1")?,
             shexp_down_sigmoid_acc_bf16_mt4: ctx.function("shexp_down_sigmoid_acc_bf16_mt4")?,
             shexp_down_sigmoid_acc_bf16_mt8: ctx.function("shexp_down_sigmoid_acc_bf16_mt8")?,
+            shexp_down_sigmoid_acc_bf16_mt12: ctx.function("shexp_down_sigmoid_acc_bf16_mt12")?,
             hc_down_silu_inject_bf16_mt1: ctx.function("hc_down_silu_inject_bf16_mt1")?,
             hc_down_silu_inject_bf16_mt2: ctx.function("hc_down_silu_inject_bf16_mt2")?,
             hc_down_silu_inject_bf16_mt4: ctx.function("hc_down_silu_inject_bf16_mt4")?,
@@ -484,56 +526,81 @@ impl HipKernels {
             gemm_q4k_mt2: ctx.function("gemm_q4k_mt2")?,
             gemm_q4k_mt4: ctx.function("gemm_q4k_mt4")?,
             gemm_q4k_mt8: ctx.function("gemm_q4k_mt8")?,
+            gemm_q4k_mt12: ctx.function("gemm_q4k_mt12")?,
             gemm_q5k_mt1: ctx.function("gemm_q5k_mt1")?,
             gemm_q5k_mt2: ctx.function("gemm_q5k_mt2")?,
             gemm_q5k_mt4: ctx.function("gemm_q5k_mt4")?,
             gemm_q5k_mt8: ctx.function("gemm_q5k_mt8")?,
+            gemm_q5k_mt12: ctx.function("gemm_q5k_mt12")?,
             gemm_q6k_mt1: ctx.function("gemm_q6k_mt1")?,
             gemm_q6k_mt2: ctx.function("gemm_q6k_mt2")?,
             gemm_q6k_mt4: ctx.function("gemm_q6k_mt4")?,
             gemm_q6k_mt8: ctx.function("gemm_q6k_mt8")?,
+            gemm_q6k_mt12: ctx.function("gemm_q6k_mt12")?,
             gemm_q8_0_mt1: ctx.function("gemm_q8_0_mt1")?,
             gemm_q8_0_mt2: ctx.function("gemm_q8_0_mt2")?,
             gemm_q8_0_mt4: ctx.function("gemm_q8_0_mt4")?,
             gemm_q8_0_mt8: ctx.function("gemm_q8_0_mt8")?,
+            gemm_q8_0_mt12: ctx.function("gemm_q8_0_mt12")?,
             gemm_iq4xs_mt1: ctx.function("gemm_iq4xs_mt1")?,
             gemm_iq4xs_mt2: ctx.function("gemm_iq4xs_mt2")?,
             gemm_iq4xs_mt4: ctx.function("gemm_iq4xs_mt4")?,
             gemm_iq4xs_mt8: ctx.function("gemm_iq4xs_mt8")?,
+            gemm_iq4xs_mt12: ctx.function("gemm_iq4xs_mt12")?,
             gemm_bf16_mt1: ctx.function("gemm_bf16_mt1")?,
             gemm_bf16_mt2: ctx.function("gemm_bf16_mt2")?,
             gemm_bf16_mt4: ctx.function("gemm_bf16_mt4")?,
             gemm_bf16_mt8: ctx.function("gemm_bf16_mt8")?,
+            gemm_bf16_mt12: ctx.function("gemm_bf16_mt12")?,
+            gemm_f32_mt1: ctx.function("gemm_f32_mt1")?,
+            gemm_f32_mt2: ctx.function("gemm_f32_mt2")?,
+            gemm_f32_mt4: ctx.function("gemm_f32_mt4")?,
+            gemm_f32_mt8: ctx.function("gemm_f32_mt8")?,
+            gemm_f32_mt12: ctx.function("gemm_f32_mt12")?,
             gemm_dual_q4k_mt1: ctx.function("gemm_dual_q4k_mt1")?,
             gemm_dual_q4k_mt4: ctx.function("gemm_dual_q4k_mt4")?,
             gemm_dual_q4k_mt8: ctx.function("gemm_dual_q4k_mt8")?,
+            gemm_dual_q4k_mt12: ctx.function("gemm_dual_q4k_mt12")?,
             gemm_dual_q5k_mt1: ctx.function("gemm_dual_q5k_mt1")?,
             gemm_dual_q5k_mt4: ctx.function("gemm_dual_q5k_mt4")?,
             gemm_dual_q5k_mt8: ctx.function("gemm_dual_q5k_mt8")?,
+            gemm_dual_q5k_mt12: ctx.function("gemm_dual_q5k_mt12")?,
             gemm_dual_q6k_mt1: ctx.function("gemm_dual_q6k_mt1")?,
             gemm_dual_q6k_mt4: ctx.function("gemm_dual_q6k_mt4")?,
             gemm_dual_q6k_mt8: ctx.function("gemm_dual_q6k_mt8")?,
+            gemm_dual_q6k_mt12: ctx.function("gemm_dual_q6k_mt12")?,
             gemm_dual_q8_0_mt1: ctx.function("gemm_dual_q8_0_mt1")?,
             gemm_dual_q8_0_mt4: ctx.function("gemm_dual_q8_0_mt4")?,
             gemm_dual_q8_0_mt8: ctx.function("gemm_dual_q8_0_mt8")?,
+            gemm_dual_q8_0_mt12: ctx.function("gemm_dual_q8_0_mt12")?,
             gemm_dual_iq4xs_mt1: ctx.function("gemm_dual_iq4xs_mt1")?,
             gemm_dual_iq4xs_mt4: ctx.function("gemm_dual_iq4xs_mt4")?,
             gemm_dual_iq4xs_mt8: ctx.function("gemm_dual_iq4xs_mt8")?,
+            gemm_dual_iq4xs_mt12: ctx.function("gemm_dual_iq4xs_mt12")?,
             gemm_dual_bf16_mt1: ctx.function("gemm_dual_bf16_mt1")?,
             gemm_dual_bf16_mt4: ctx.function("gemm_dual_bf16_mt4")?,
             gemm_dual_bf16_mt8: ctx.function("gemm_dual_bf16_mt8")?,
+            gemm_dual_bf16_mt12: ctx.function("gemm_dual_bf16_mt12")?,
             gemm_splitk_bf16_mt1: ctx.function("gemm_splitk_bf16_mt1")?,
             gemm_splitk_bf16_mt2: ctx.function("gemm_splitk_bf16_mt2")?,
             gemm_splitk_bf16_mt4: ctx.function("gemm_splitk_bf16_mt4")?,
             gemm_splitk_bf16_mt8: ctx.function("gemm_splitk_bf16_mt8")?,
+            gemm_splitk_bf16_mt12: ctx.function("gemm_splitk_bf16_mt12")?,
             gemm_splitk_q8_0_mt1: ctx.function("gemm_splitk_q8_0_mt1")?,
             gemm_splitk_q8_0_mt2: ctx.function("gemm_splitk_q8_0_mt2")?,
             gemm_splitk_q8_0_mt4: ctx.function("gemm_splitk_q8_0_mt4")?,
             gemm_splitk_q8_0_mt8: ctx.function("gemm_splitk_q8_0_mt8")?,
+            gemm_splitk_q8_0_mt12: ctx.function("gemm_splitk_q8_0_mt12")?,
             gemm_splitk_q6k_mt1: ctx.function("gemm_splitk_q6k_mt1")?,
             gemm_splitk_q6k_mt2: ctx.function("gemm_splitk_q6k_mt2")?,
             gemm_splitk_q6k_mt4: ctx.function("gemm_splitk_q6k_mt4")?,
             gemm_splitk_q6k_mt8: ctx.function("gemm_splitk_q6k_mt8")?,
+            gemm_splitk_q6k_mt12: ctx.function("gemm_splitk_q6k_mt12")?,
+            gemm_splitk_f32_mt1: ctx.function("gemm_splitk_f32_mt1")?,
+            gemm_splitk_f32_mt2: ctx.function("gemm_splitk_f32_mt2")?,
+            gemm_splitk_f32_mt4: ctx.function("gemm_splitk_f32_mt4")?,
+            gemm_splitk_f32_mt8: ctx.function("gemm_splitk_f32_mt8")?,
+            gemm_splitk_f32_mt12: ctx.function("gemm_splitk_f32_mt12")?,
             gemm_quant_wmma_32x32: ctx.function("gemm_quant_wmma_32x32")?,
             gemm_wmma_32x32_q8_0: ctx.function("gemm_wmma_32x32_q8_0")?,
             gemm_quant_wmma_64x64: ctx.function("gemm_quant_wmma_64x64")?,
@@ -571,6 +638,10 @@ impl HipKernels {
             moe_gate_up_bkt_mb_iq2xxs: ctx.function("moe_gate_up_bkt_mb_iq2xxs")?,
             moe_gate_up_bkt_mb_iq2s: ctx.function("moe_gate_up_bkt_mb_iq2s")?,
             moe_gate_up_bkt_mb_iq3s: ctx.function("moe_gate_up_bkt_mb_iq3s")?,
+            moe_gate_up_bkt_mb10_mxfp4: ctx.function("moe_gate_up_bkt_mb10_mxfp4")?,
+            moe_gate_up_bkt_mb10_iq2xxs: ctx.function("moe_gate_up_bkt_mb10_iq2xxs")?,
+            moe_gate_up_bkt_mb10_iq2s: ctx.function("moe_gate_up_bkt_mb10_iq2s")?,
+            moe_gate_up_bkt_mb10_iq3s: ctx.function("moe_gate_up_bkt_mb10_iq3s")?,
             moe_wmma_gate_up_bucketed_gfx12: ctx.function("moe_wmma_gate_up_bucketed_gfx12")?,
             moe_wmma_gu_iq3xxs: ctx.function("moe_wmma_gu_iq3xxs")?,
             moe_wmma_gu_iq2s: ctx.function("moe_wmma_gu_iq2s")?,
@@ -600,6 +671,10 @@ impl HipKernels {
             moe_down_bkt_w_mb_iq2xxs: ctx.function("moe_down_bkt_w_mb_iq2xxs")?,
             moe_down_bkt_w_mb_iq2s: ctx.function("moe_down_bkt_w_mb_iq2s")?,
             moe_down_bkt_w_mb_iq3s: ctx.function("moe_down_bkt_w_mb_iq3s")?,
+            moe_down_bkt_w_mb10_mxfp4: ctx.function("moe_down_bkt_w_mb10_mxfp4")?,
+            moe_down_bkt_w_mb10_iq2xxs: ctx.function("moe_down_bkt_w_mb10_iq2xxs")?,
+            moe_down_bkt_w_mb10_iq2s: ctx.function("moe_down_bkt_w_mb10_iq2s")?,
+            moe_down_bkt_w_mb10_iq3s: ctx.function("moe_down_bkt_w_mb10_iq3s")?,
             moe_down_bkt_bf16_mxfp4: ctx.function("moe_down_bkt_bf16_mxfp4")?,
             moe_down_bkt_bf16_q4k: ctx.function("moe_down_bkt_bf16_q4k")?,
             moe_down_bkt_bf16_q5k: ctx.function("moe_down_bkt_bf16_q5k")?,
@@ -720,6 +795,7 @@ impl HipKernels {
             batched_head_gemm_q8_0_mt4_f32: ctx.function("batched_head_gemm_q8_0_mt4_f32")?,
             batched_head_gemm_q8_0_mt5_f32: ctx.function("batched_head_gemm_q8_0_mt5_f32")?,
             batched_head_gemm_q8_0_mt8_f32: ctx.function("batched_head_gemm_q8_0_mt8_f32")?,
+            batched_head_gemm_q8_0_mt12_f32: ctx.function("batched_head_gemm_q8_0_mt12_f32")?,
             cvt_f32_to_bf16_vec: ctx.function("cvt_f32_to_bf16_vec")?,
             cvt_bf16_to_f32_vec: ctx.function("cvt_bf16_to_f32_vec")?,
             dsv41_markov_add_bf16_f32: ctx.function("dsv41_markov_add_bf16_f32")?,
@@ -1334,15 +1410,17 @@ impl HipKernels {
             &shexp_gate_out as *const _ as *mut c_void,
             &swiglu_limit as *const _ as *mut c_void,
         ];
-        let func = if qt_g == QuantType::Q8_0 && qt_u == QuantType::Q8_0 && (n_embd % 32 == 0) && nt <= 8 {
+        let func = if qt_g == QuantType::Q8_0 && qt_u == QuantType::Q8_0 && (n_embd % 32 == 0) && nt <= 12 {
             if nt <= 1 {
                 &self.shexp_gate_up_glu_q8_0_mt1_f32
             } else if nt == 2 {
                 &self.shexp_gate_up_glu_q8_0_mt2_f32
             } else if nt <= 5 {
                 &self.shexp_gate_up_glu_q8_0_mt4_f32
-            } else {
+            } else if nt <= 8 {
                 &self.shexp_gate_up_glu_q8_0_mt8_f32
+            } else {
+                &self.shexp_gate_up_glu_q8_0_mt12_f32
             }
         } else if nt <= 1 {
             &self.shexp_gate_up_glu_mt1_f32
@@ -1384,13 +1462,16 @@ impl HipKernels {
         let func = match (qt, nt) {
             (QuantType::Q8_0, n) if n <= 1 => &self.shexp_down_sigmoid_acc_q8_0_mt1,
             (QuantType::Q8_0, n) if n <= 5 => &self.shexp_down_sigmoid_acc_q8_0_mt4,
-            (QuantType::Q8_0, _) => &self.shexp_down_sigmoid_acc_q8_0_mt8,
+            (QuantType::Q8_0, n) if n <= 8 => &self.shexp_down_sigmoid_acc_q8_0_mt8,
+            (QuantType::Q8_0, _) => &self.shexp_down_sigmoid_acc_q8_0_mt12,
             (QuantType::BF16, n) if n <= 1 => &self.shexp_down_sigmoid_acc_bf16_mt1,
             (QuantType::BF16, n) if n <= 5 => &self.shexp_down_sigmoid_acc_bf16_mt4,
-            (QuantType::BF16, _) => &self.shexp_down_sigmoid_acc_bf16_mt8,
+            (QuantType::BF16, n) if n <= 8 => &self.shexp_down_sigmoid_acc_bf16_mt8,
+            (QuantType::BF16, _) => &self.shexp_down_sigmoid_acc_bf16_mt12,
             (_, n) if n <= 1 => &self.shexp_down_sigmoid_acc_q6k_mt1,
             (_, n) if n <= 5 => &self.shexp_down_sigmoid_acc_q6k_mt4,
-            (_, _) => &self.shexp_down_sigmoid_acc_q6k_mt8,
+            (_, n) if n <= 8 => &self.shexp_down_sigmoid_acc_q6k_mt8,
+            (_, _) => &self.shexp_down_sigmoid_acc_q6k_mt12,
         };
         unsafe { func.launch((blocks, 1, 1), (128, 1, 1), 0, stream, &mut args) }
     }
@@ -2498,7 +2579,7 @@ impl HipKernels {
         if n_tokens == 0 || n_rows == 0 {
             return Ok(());
         }
-        if n_tokens <= 8 && n_rows <= 256 && n_cols >= 2048 && (n_cols % 8 == 0) {
+        if n_tokens <= 12 && n_rows <= 256 && n_cols >= 2048 && (n_cols % 8 == 0) {
             let row_bytes = qt.row_bytes(n_cols as usize);
             let nt_i = n_tokens as i32;
             let spec_func = match qt {
@@ -2506,19 +2587,29 @@ impl HipKernels {
                     1 => &self.gemm_splitk_bf16_mt1,
                     2 => &self.gemm_splitk_bf16_mt2,
                     3..=5 => &self.gemm_splitk_bf16_mt4,
-                    _ => &self.gemm_splitk_bf16_mt8,
+                    6..=8 => &self.gemm_splitk_bf16_mt8,
+                    _ => &self.gemm_splitk_bf16_mt12,
                 }),
                 QuantType::Q8_0 => Some(match n_tokens {
                     1 => &self.gemm_splitk_q8_0_mt1,
                     2 => &self.gemm_splitk_q8_0_mt2,
                     3..=5 => &self.gemm_splitk_q8_0_mt4,
-                    _ => &self.gemm_splitk_q8_0_mt8,
+                    6..=8 => &self.gemm_splitk_q8_0_mt8,
+                    _ => &self.gemm_splitk_q8_0_mt12,
                 }),
                 QuantType::Q6_K => Some(match n_tokens {
                     1 => &self.gemm_splitk_q6k_mt1,
                     2 => &self.gemm_splitk_q6k_mt2,
                     3..=5 => &self.gemm_splitk_q6k_mt4,
-                    _ => &self.gemm_splitk_q6k_mt8,
+                    6..=8 => &self.gemm_splitk_q6k_mt8,
+                    _ => &self.gemm_splitk_q6k_mt12,
+                }),
+                QuantType::F32 => Some(match n_tokens {
+                    1 => &self.gemm_splitk_f32_mt1,
+                    2 => &self.gemm_splitk_f32_mt2,
+                    3..=5 => &self.gemm_splitk_f32_mt4,
+                    6..=8 => &self.gemm_splitk_f32_mt8,
+                    _ => &self.gemm_splitk_f32_mt12,
                 }),
                 _ => None,
             };
@@ -2534,50 +2625,63 @@ impl HipKernels {
                 ];
                 return unsafe { func.launch((n_rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) };
             }
-            let q_code = qt as i32;
-            let mut args: [*mut c_void; 8] = [
-                &w as *const _ as *mut c_void,
-                &x as *const _ as *mut c_void,
-                &y as *const _ as *mut c_void,
-                &n_rows as *const _ as *mut c_void,
-                &n_cols as *const _ as *mut c_void,
-                &row_bytes as *const _ as *mut c_void,
-                &q_code as *const _ as *mut c_void,
-                &nt_i as *const _ as *mut c_void,
-            ];
-            let func = if n_tokens == 1 {
-                &self.gemm_quant_splitk_mt1_f32
-            } else {
-                &self.gemm_quant_splitk_mt8_f32
-            };
-            return unsafe { func.launch((n_rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) };
+            if n_tokens <= 8 {
+                let q_code = qt as i32;
+                let mut args: [*mut c_void; 8] = [
+                    &w as *const _ as *mut c_void,
+                    &x as *const _ as *mut c_void,
+                    &y as *const _ as *mut c_void,
+                    &n_rows as *const _ as *mut c_void,
+                    &n_cols as *const _ as *mut c_void,
+                    &row_bytes as *const _ as *mut c_void,
+                    &q_code as *const _ as *mut c_void,
+                    &nt_i as *const _ as *mut c_void,
+                ];
+                let func = if n_tokens == 1 {
+                    &self.gemm_quant_splitk_mt1_f32
+                } else {
+                    &self.gemm_quant_splitk_mt8_f32
+                };
+                return unsafe { func.launch((n_rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args) };
+            }
         }
-        if n_tokens <= 8 && n_rows > 256 && (n_cols % 8 == 0) {
+        if n_tokens <= 12 && n_rows > 256 && (n_cols % 8 == 0) {
             let spec_func = match (qt, n_tokens) {
                 (QuantType::Q4_K, 1) => Some(&self.gemm_q4k_mt1),
                 (QuantType::Q4_K, 2) => Some(&self.gemm_q4k_mt2),
                 (QuantType::Q4_K, 3..=5) => Some(&self.gemm_q4k_mt4),
                 (QuantType::Q4_K, 6..=8) => Some(&self.gemm_q4k_mt8),
+                (QuantType::Q4_K, 9..=12) => Some(&self.gemm_q4k_mt12),
                 (QuantType::Q5_K, 1) => Some(&self.gemm_q5k_mt1),
                 (QuantType::Q5_K, 2) => Some(&self.gemm_q5k_mt2),
                 (QuantType::Q5_K, 3..=5) => Some(&self.gemm_q5k_mt4),
                 (QuantType::Q5_K, 6..=8) => Some(&self.gemm_q5k_mt8),
+                (QuantType::Q5_K, 9..=12) => Some(&self.gemm_q5k_mt12),
                 (QuantType::Q6_K, 1) => Some(&self.gemm_q6k_mt1),
                 (QuantType::Q6_K, 2) => Some(&self.gemm_q6k_mt2),
                 (QuantType::Q6_K, 3..=5) => Some(&self.gemm_q6k_mt4),
                 (QuantType::Q6_K, 6..=8) => Some(&self.gemm_q6k_mt8),
+                (QuantType::Q6_K, 9..=12) => Some(&self.gemm_q6k_mt12),
                 (QuantType::Q8_0, 1) => Some(&self.gemm_q8_0_mt1),
                 (QuantType::Q8_0, 2) => Some(&self.gemm_q8_0_mt2),
                 (QuantType::Q8_0, 3..=5) => Some(&self.gemm_q8_0_mt4),
                 (QuantType::Q8_0, 6..=8) => Some(&self.gemm_q8_0_mt8),
+                (QuantType::Q8_0, 9..=12) => Some(&self.gemm_q8_0_mt12),
                 (QuantType::IQ4_XS, 1) => Some(&self.gemm_iq4xs_mt1),
                 (QuantType::IQ4_XS, 2) => Some(&self.gemm_iq4xs_mt2),
                 (QuantType::IQ4_XS, 3..=5) => Some(&self.gemm_iq4xs_mt4),
                 (QuantType::IQ4_XS, 6..=8) => Some(&self.gemm_iq4xs_mt8),
+                (QuantType::IQ4_XS, 9..=12) => Some(&self.gemm_iq4xs_mt12),
                 (QuantType::BF16, 1) => Some(&self.gemm_bf16_mt1),
                 (QuantType::BF16, 2) => Some(&self.gemm_bf16_mt2),
                 (QuantType::BF16, 3..=5) => Some(&self.gemm_bf16_mt4),
                 (QuantType::BF16, 6..=8) => Some(&self.gemm_bf16_mt8),
+                (QuantType::BF16, 9..=12) => Some(&self.gemm_bf16_mt12),
+                (QuantType::F32, 1) => Some(&self.gemm_f32_mt1),
+                (QuantType::F32, 2) => Some(&self.gemm_f32_mt2),
+                (QuantType::F32, 3..=5) => Some(&self.gemm_f32_mt4),
+                (QuantType::F32, 6..=8) => Some(&self.gemm_f32_mt8),
+                (QuantType::F32, 9..=12) => Some(&self.gemm_f32_mt12),
                 _ => None,
             };
             if let Some(func) = spec_func {
@@ -2650,26 +2754,32 @@ impl HipKernels {
         if n_tokens == 0 {
             return Ok(());
         }
-        if qt_a == qt_b && n_tokens <= 8 && rows_a > 256 && rows_b > 256 && (n_cols % 8 == 0) {
+        if qt_a == qt_b && n_tokens <= 12 && rows_a > 256 && rows_b > 256 && (n_cols % 8 == 0) {
             let func = match (qt_a, n_tokens) {
                 (QuantType::Q4_K, 1) => Some(&self.gemm_dual_q4k_mt1),
                 (QuantType::Q4_K, 2..=5) => Some(&self.gemm_dual_q4k_mt4),
                 (QuantType::Q4_K, 6..=8) => Some(&self.gemm_dual_q4k_mt8),
+                (QuantType::Q4_K, 9..=12) => Some(&self.gemm_dual_q4k_mt12),
                 (QuantType::Q5_K, 1) => Some(&self.gemm_dual_q5k_mt1),
                 (QuantType::Q5_K, 2..=5) => Some(&self.gemm_dual_q5k_mt4),
                 (QuantType::Q5_K, 6..=8) => Some(&self.gemm_dual_q5k_mt8),
+                (QuantType::Q5_K, 9..=12) => Some(&self.gemm_dual_q5k_mt12),
                 (QuantType::Q6_K, 1) => Some(&self.gemm_dual_q6k_mt1),
                 (QuantType::Q6_K, 2..=5) => Some(&self.gemm_dual_q6k_mt4),
                 (QuantType::Q6_K, 6..=8) => Some(&self.gemm_dual_q6k_mt8),
+                (QuantType::Q6_K, 9..=12) => Some(&self.gemm_dual_q6k_mt12),
                 (QuantType::Q8_0, 1) => Some(&self.gemm_dual_q8_0_mt1),
                 (QuantType::Q8_0, 2..=5) => Some(&self.gemm_dual_q8_0_mt4),
                 (QuantType::Q8_0, 6..=8) => Some(&self.gemm_dual_q8_0_mt8),
+                (QuantType::Q8_0, 9..=12) => Some(&self.gemm_dual_q8_0_mt12),
                 (QuantType::IQ4_XS, 1) => Some(&self.gemm_dual_iq4xs_mt1),
                 (QuantType::IQ4_XS, 2..=5) => Some(&self.gemm_dual_iq4xs_mt4),
                 (QuantType::IQ4_XS, 6..=8) => Some(&self.gemm_dual_iq4xs_mt8),
+                (QuantType::IQ4_XS, 9..=12) => Some(&self.gemm_dual_iq4xs_mt12),
                 (QuantType::BF16, 1) => Some(&self.gemm_dual_bf16_mt1),
                 (QuantType::BF16, 2..=5) => Some(&self.gemm_dual_bf16_mt4),
                 (QuantType::BF16, 6..=8) => Some(&self.gemm_dual_bf16_mt8),
+                (QuantType::BF16, 9..=12) => Some(&self.gemm_dual_bf16_mt12),
                 _ => None,
             };
             if let Some(f) = func {
@@ -3081,12 +3191,17 @@ impl HipKernels {
         max_buckets: u32,
         max_m: i32,
         swiglu_limit: f32,
+        wide_mc: bool,
     ) -> Result<(), HipError> {
-        let func = match qt_b {
-            QuantType::MXFP4 => &self.moe_gate_up_bkt_mb_mxfp4,
-            QuantType::IQ2_XXS => &self.moe_gate_up_bkt_mb_iq2xxs,
-            QuantType::IQ2_S => &self.moe_gate_up_bkt_mb_iq2s,
-            QuantType::IQ3_S => &self.moe_gate_up_bkt_mb_iq3s,
+        let func = match (qt_b, wide_mc) {
+            (QuantType::MXFP4, false) => &self.moe_gate_up_bkt_mb_mxfp4,
+            (QuantType::IQ2_XXS, false) => &self.moe_gate_up_bkt_mb_iq2xxs,
+            (QuantType::IQ2_S, false) => &self.moe_gate_up_bkt_mb_iq2s,
+            (QuantType::IQ3_S, false) => &self.moe_gate_up_bkt_mb_iq3s,
+            (QuantType::MXFP4, true) => &self.moe_gate_up_bkt_mb10_mxfp4,
+            (QuantType::IQ2_XXS, true) => &self.moe_gate_up_bkt_mb10_iq2xxs,
+            (QuantType::IQ2_S, true) => &self.moe_gate_up_bkt_mb10_iq2s,
+            (QuantType::IQ3_S, true) => &self.moe_gate_up_bkt_mb10_iq3s,
             _ => return Err(HipError::InvalidName(format!("unsupported multibank gate_up quant {qt_b:?}"))),
         };
         let rbg_b = qt_b.row_bytes(n_embd as usize);
@@ -3369,12 +3484,17 @@ impl HipKernels {
         n_embd: i32,
         n_ff: i32,
         max_buckets: u32,
+        wide_mc: bool,
     ) -> Result<(), HipError> {
-        let func = match qt_b {
-            QuantType::MXFP4 => &self.moe_down_bkt_w_mb_mxfp4,
-            QuantType::IQ2_XXS => &self.moe_down_bkt_w_mb_iq2xxs,
-            QuantType::IQ2_S => &self.moe_down_bkt_w_mb_iq2s,
-            QuantType::IQ3_S => &self.moe_down_bkt_w_mb_iq3s,
+        let func = match (qt_b, wide_mc) {
+            (QuantType::MXFP4, false) => &self.moe_down_bkt_w_mb_mxfp4,
+            (QuantType::IQ2_XXS, false) => &self.moe_down_bkt_w_mb_iq2xxs,
+            (QuantType::IQ2_S, false) => &self.moe_down_bkt_w_mb_iq2s,
+            (QuantType::IQ3_S, false) => &self.moe_down_bkt_w_mb_iq3s,
+            (QuantType::MXFP4, true) => &self.moe_down_bkt_w_mb10_mxfp4,
+            (QuantType::IQ2_XXS, true) => &self.moe_down_bkt_w_mb10_iq2xxs,
+            (QuantType::IQ2_S, true) => &self.moe_down_bkt_w_mb10_iq2s,
+            (QuantType::IQ3_S, true) => &self.moe_down_bkt_w_mb10_iq3s,
             _ => return Err(HipError::InvalidName(format!("unsupported multibank down quant {qt_b:?}"))),
         };
         let rbd_b = qt_b.row_bytes(n_ff as usize);
@@ -4338,7 +4458,7 @@ impl HipKernels {
             let nt_u = nt as usize;
             let mut t0 = 0usize;
             while t0 < nt_u {
-                let chunk = (nt_u - t0).min(8);
+                let chunk = (nt_u - t0).min(12);
                 let chunk_i = chunk as i32;
                 let x_c = unsafe { x.add(t0 * (n_head as usize) * (in_dim as usize)) };
                 let y_c = unsafe { y.add(t0 * (n_head as usize) * (out_dim as usize)) };
@@ -4347,7 +4467,8 @@ impl HipKernels {
                     2 => &self.batched_head_gemm_q8_0_mt2_f32,
                     3 | 4 => &self.batched_head_gemm_q8_0_mt4_f32,
                     5 => &self.batched_head_gemm_q8_0_mt5_f32,
-                    _ => &self.batched_head_gemm_q8_0_mt8_f32,
+                    6..=8 => &self.batched_head_gemm_q8_0_mt8_f32,
+                    _ => &self.batched_head_gemm_q8_0_mt12_f32,
                 };
                 let mut args: [*mut c_void; 9] = [
                     &w as *const _ as *mut c_void,
