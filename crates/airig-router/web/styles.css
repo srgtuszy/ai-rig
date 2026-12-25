@@ -2013,7 +2013,16 @@ input[type="range"] {
 }
 .tool-step-status.running { background: rgba(99, 102, 241, 0.16); color: var(--accent); animation: pulse 1.2s infinite; }
 .tool-step-status.ok { background: rgba(16, 185, 129, 0.16); color: var(--green); }
+.tool-step-status.skipped { background: rgba(245, 158, 11, 0.16); color: var(--amber, #f59e0b); }
 .tool-step-status.error { background: rgba(239, 68, 68, 0.16); color: var(--red); }
+.msg-act-btn.msg-act-resume {
+  color: var(--accent);
+  border-color: rgba(99, 102, 241, 0.35);
+  background: rgba(99, 102, 241, 0.1);
+}
+.msg-act-btn.msg-act-resume:hover {
+  background: rgba(99, 102, 241, 0.2);
+}
 .tool-step-body {
   border-top: 1px solid var(--border);
   padding: 9px 11px;

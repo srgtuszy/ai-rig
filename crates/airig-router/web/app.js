@@ -1083,9 +1083,11 @@ function renderToolStepsHtml(toolSteps) {
       const badgeText =
         st === 'running'
           ? 'Running…'
-          : st === 'error'
-            ? `Error${step.duration_ms ? ` · ${step.duration_ms}ms` : ''}`
-            : `Done${step.duration_ms ? ` · ${step.duration_ms}ms` : ''}`;
+          : st === 'skipped'
+            ? 'Skipped'
+            : st === 'error'
+              ? `Error${step.duration_ms ? ` · ${step.duration_ms}ms` : ''}`
+              : `Done${step.duration_ms ? ` · ${step.duration_ms}ms` : ''}`;
       const outputText = step.output || (st === 'running' ? 'Executing tool…' : '(empty output)');
       return `
         <details class="tool-step-card" ${st === 'running' ? 'open' : ''}>
@@ -1112,10 +1114,17 @@ function renderToolStepsHtml(toolSteps) {
     .join('')}</div>`;
 }
 
-function renderToolCallsHtml(toolCalls, toolSteps) {
-  if (toolSteps && toolSteps.length) return renderToolStepsHtml(toolSteps);
-  if (!toolCalls || !toolCalls.length) return '';
-  return `<div class="tool-calls-list">${toolCalls
+function getPendingToolCalls(toolCalls, toolSteps) {
+  if (!Array.isArray(toolCalls) || !toolCalls.length) return [];
+  const executedIds = new Set(
+    (Array.isArray(toolSteps) ? toolSteps : []).map((s) => s && s.id).filter(Boolean),
+  );
+  return toolCalls.filter((tc) => !tc?.id || !executedIds.has(tc.id));
+}
+
+function renderPendingToolCallsList(pendingCalls, label = '') {
+  if (!pendingCalls || !pendingCalls.length) return '';
+  return `<div class="tool-calls-list">${pendingCalls
     .map((tc) => {
       const name = tc.function?.name || tc.name || 'tool_call';
       let args = tc.function?.arguments ?? tc.arguments ?? '';
@@ -1132,13 +1141,33 @@ function renderToolCallsHtml(toolCalls, toolSteps) {
         <div class="tool-call-card">
           <div class="tool-call-hdr">
             <span>fn ${escapeHtml(name)}</span>
-            <span class="muted">${escapeHtml(tc.id || '')}</span>
+            <span class="muted">${escapeHtml(label ? `${label}${tc.id ? ` · ${tc.id}` : ''}` : tc.id || '')}</span>
           </div>
           <pre class="tool-call-args">${escapeHtml(args)}</pre>
         </div>
       `;
     })
     .join('')}</div>`;
+}
+
+function renderToolCallsHtml(toolCalls, toolSteps) {
+  const hasSteps = Array.isArray(toolSteps) && toolSteps.length > 0;
+  const stepsHtml = hasSteps ? renderToolStepsHtml(toolSteps) : '';
+  const pending = getPendingToolCalls(toolCalls, toolSteps);
+  const pendingHtml = pending.length
+    ? renderPendingToolCallsList(pending, hasSteps ? 'Not executed' : '')
+    : '';
+  return stepsHtml + pendingHtml;
+}
+
+function isAssistantResumable(msg, index) {
+  if (!msg || msg.role !== 'assistant') return false;
+  const msgs = state.activeConv?.messages || [];
+  if (index !== msgs.length - 1) return false;
+  if (msg.incomplete) return true;
+  const c = String(msg.content || '');
+  if (c.includes('**Error:**') || c.includes('*Generation stopped')) return true;
+  return getPendingToolCalls(msg.tool_calls, msg.tool_steps).length > 0;
 }
 
 function renderStatsHtml(msg) {
@@ -1229,6 +1258,7 @@ function buildMessageElement(msg, index, isStreamingThis = false) {
 
   const toolsHtml = renderToolCallsHtml(msg.tool_calls, msg.tool_steps);
   const statsHtml = renderStatsHtml(msg);
+  const showResume = !isStreamingThis && isAssistantResumable(msg, index);
 
   row.innerHTML = `
     <div class="msg-asst-card">
@@ -1242,6 +1272,7 @@ function buildMessageElement(msg, index, isStreamingThis = false) {
       <div class="msg-footer">
         <div class="msg-actions">
           <button type="button" class="msg-act-btn" data-msg-copy="${index}">Copy</button>
+          ${showResume ? `<button type="button" class="msg-act-btn msg-act-resume" data-msg-resume="${index}">Resume</button>` : ''}
           <button type="button" class="msg-act-btn" data-msg-regen="${index}">Regenerate</button>
           <button type="button" class="msg-act-btn" data-msg-fork="${index}">Fork</button>
         </div>
@@ -1286,13 +1317,14 @@ function scrollChatToBottom(force = false) {
 // Payload Building & Streaming Inference
 // ============================================================
 
-function buildApiMessages(conv) {
+function buildApiMessages(conv, limitCount = null) {
   const out = [];
   const sys = (conv.system_prompt || '').trim();
   if (sys) {
     out.push({ role: 'system', content: sys });
   }
-  for (const m of conv.messages) {
+  const sourceMsgs = limitCount == null ? conv.messages : conv.messages.slice(0, limitCount);
+  for (const m of sourceMsgs) {
     if (m.role === 'user') {
       if (m.attachments && m.attachments.length) {
         const parts = [];
@@ -1388,11 +1420,11 @@ function activeOpenAiTools(settings) {
   return merged;
 }
 
-function buildChatPayload(conv) {
+function buildChatPayload(conv, limitCount = null) {
   const s = getSettings();
   const payload = {
     model: conv.model || state.status?.model || 'default',
-    messages: buildApiMessages(conv),
+    messages: buildApiMessages(conv, limitCount),
     stream: Boolean(s.stream),
     temperature: Number(s.temperature),
     max_tokens: Number(s.max_tokens),
@@ -1529,31 +1561,154 @@ async function sendCurrentMessage() {
   await runAssistantTurn(conv);
 }
 
-async function runAssistantTurn(conv) {
+function canonicalToolCallSignature(name, parsedArgs) {
+  const canonicalArgs = JSON.stringify(
+    Object.keys(parsedArgs && typeof parsedArgs === 'object' ? parsedArgs : {})
+      .sort()
+      .reduce((acc, k) => {
+        acc[k] = parsedArgs[k];
+        return acc;
+      }, {}),
+  );
+  return `${name}:${canonicalArgs}`;
+}
+
+function isTransientNetworkError(err) {
+  if (!err || err.name === 'AbortError') return false;
+  if (err.transient === true) return true;
+  if (err instanceof TypeError) return true;
+  const msg = String(err.message || '');
+  return /network|failed to fetch|load failed|connection|econnreset|eof|stream interrupted/i.test(msg);
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function executeToolWithRetry(name, parsedArgs, signal) {
+  const maxAttempts = 2;
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const tRes = await fetch('/v1/tools/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, arguments: parsedArgs }),
+        signal,
+      });
+      if (tRes.status === 401) {
+        await refreshAuthStatus();
+        return {
+          ok: false,
+          output: `Tool error (${name}): Passkey session expired — please sign in again.`,
+          duration_ms: 0,
+          truncated: false,
+        };
+      }
+      return await tRes.json().catch(() => ({
+        ok: false,
+        output: `HTTP ${tRes.status} executing ${name}`,
+        duration_ms: 0,
+        truncated: false,
+      }));
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      lastErr = err;
+      if (attempt + 1 < maxAttempts && isTransientNetworkError(err)) {
+        await sleepAbortable(1000, signal);
+        continue;
+      }
+    }
+  }
+  return {
+    ok: false,
+    output: `Tool error (${name}): network error (${lastErr?.message || 'failed to reach /v1/tools/execute'})`,
+    duration_ms: 0,
+    truncated: false,
+  };
+}
+
+async function runAssistantTurn(conv, opts = {}) {
+  const isResume =
+    Number.isInteger(opts.resumeIndex) &&
+    opts.resumeIndex >= 0 &&
+    opts.resumeIndex < conv.messages.length &&
+    conv.messages[opts.resumeIndex]?.role === 'assistant';
+
   let basePayload;
   try {
-    basePayload = buildChatPayload(conv);
+    basePayload = buildChatPayload(conv, isResume ? opts.resumeIndex : null);
   } catch (err) {
     toast(err.message, 'error', 4500);
     return;
   }
 
-  const asstMsg = {
-    id: uid('msg'),
-    role: 'assistant',
-    model: state.status?.model || conv.model || 'AI-Rig',
-    content: '',
-    reasoning: '',
-    tool_calls: [],
-    tool_steps: [],
-    tool_rounds: [],
-    stats: null,
-    usage: null,
-    think_ms: 0,
-    created_at: Date.now(),
-  };
-  conv.messages.push(asstMsg);
-  const asstIndex = conv.messages.length - 1;
+  let asstMsg;
+  let asstIndex;
+  const seenToolCalls = new Set();
+  const liveMessages = [...basePayload.messages];
+
+  if (isResume) {
+    asstIndex = opts.resumeIndex;
+    asstMsg = conv.messages[asstIndex];
+    if (!Array.isArray(asstMsg.tool_steps)) asstMsg.tool_steps = [];
+    if (!Array.isArray(asstMsg.tool_rounds)) asstMsg.tool_rounds = [];
+    asstMsg.content = '';
+    asstMsg.tool_calls = [];
+    asstMsg.incomplete = false;
+    for (const r of asstMsg.tool_rounds) {
+      liveMessages.push({
+        role: 'assistant',
+        content: r.content || '',
+        tool_calls: r.tool_calls || [],
+      });
+      for (const tr of r.results || []) {
+        liveMessages.push({
+          role: 'tool',
+          tool_call_id: tr.tool_call_id,
+          name: tr.name,
+          content: tr.content,
+        });
+      }
+    }
+    for (const st of asstMsg.tool_steps) {
+      if (st && st.status === 'ok' && st.name) {
+        seenToolCalls.add(canonicalToolCallSignature(st.name, st.arguments || {}));
+      }
+    }
+  } else {
+    asstMsg = {
+      id: uid('msg'),
+      role: 'assistant',
+      model: state.status?.model || conv.model || 'AI-Rig',
+      content: '',
+      reasoning: '',
+      tool_calls: [],
+      tool_steps: [],
+      tool_rounds: [],
+      stats: null,
+      usage: null,
+      think_ms: 0,
+      incomplete: false,
+      created_at: Date.now(),
+    };
+    conv.messages.push(asstMsg);
+    asstIndex = conv.messages.length - 1;
+  }
 
   setStreamingUi(true);
   renderChatView(true);
@@ -1623,122 +1778,183 @@ async function runAssistantTurn(conv) {
     });
   };
 
-  const maxRounds = Math.max(1, Math.min(16, Number(state.toolsSettings?.max_tool_rounds) || 6));
-  const liveMessages = [...basePayload.messages];
+  const maxRounds = Math.max(1, Math.min(24, Number(state.toolsSettings?.max_tool_rounds) || 10));
+  const MAX_STREAM_RETRIES = 2;
   const registeredToolNames = new Set((state.tools || []).map((t) => t.name));
-  const seenToolCalls = new Set();
   let blockedDupRounds = 0;
+  let toolRoundsExecuted = 0;
+  let forceSynthesis = false;
+  let didForcedSynthesisFallback = false;
+  let lastCleanReasoning = asstMsg.reasoning || '';
 
   try {
-    for (let round = 0; round < maxRounds; round += 1) {
-      const payload = {
-        ...basePayload,
-        messages: liveMessages,
-      };
-      if (round > 0) {
-        delete payload.reset_session;
-      }
-
-      const res = await fetch('/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: ac.signal,
-      });
-
-      if (res.status === 401) {
-        await refreshAuthStatus();
-        throw new Error('Passkey session expired — please sign in again.');
-      }
-
-      if (!res.ok) {
-        let errMsg = `HTTP ${res.status}`;
-        try {
-          const errJson = await res.json();
-          errMsg = errJson.error?.message || errJson.error || errMsg;
-        } catch {
-          // ignore
-        }
-        throw new Error(errMsg);
-      }
-
-      state.resetKvNextTurn = false;
+    for (let round = 0; round <= maxRounds + 2; round += 1) {
       let roundContent = '';
       let roundToolCalls = [];
+      const reasoningSnap = asstMsg.reasoning || '';
+      const thinkMsSnap = asstMsg.think_ms || 0;
+      const thinkStartSnap = thinkStart.t;
 
-      if (!payload.stream) {
-        const data = await res.json();
-        const choice = data.choices?.[0]?.message || {};
-        roundContent = choice.content || '';
-        if (choice.reasoning_content) {
-          asstMsg.reasoning += (asstMsg.reasoning ? '\n\n' : '') + choice.reasoning_content;
+      for (let attempt = 0; attempt <= MAX_STREAM_RETRIES; attempt += 1) {
+        roundContent = '';
+        roundToolCalls = [];
+        let roundHasReasoning = false;
+        const payload = {
+          ...basePayload,
+          messages: liveMessages,
+        };
+        if (round > 0 || attempt > 0 || isResume) {
+          delete payload.reset_session;
         }
-        if (Array.isArray(choice.tool_calls)) roundToolCalls = choice.tool_calls;
-        asstMsg.content = roundContent;
-        asstMsg.usage = data.usage || null;
-        asstMsg.stats = data.airig_stats || null;
-        if (data.model) asstMsg.model = data.model;
-        scheduleUpdate();
-      } else {
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        const toolCallMap = new Map();
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split(/\r?\n/);
-          buffer = lines.pop() || '';
+        try {
+          const res = await fetch('/v1/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: ac.signal,
+          });
 
-          for (const rawLine of lines) {
-            const line = rawLine.trim();
-            if (!line.startsWith('data:')) continue;
-            const payloadStr = line.slice(5).trim();
-            if (!payloadStr || payloadStr === '[DONE]') continue;
-            let chunk;
-            try {
-              chunk = JSON.parse(payloadStr);
-            } catch {
-              continue;
-            }
-            if (chunk.model) asstMsg.model = chunk.model;
-            const delta = chunk.choices?.[0]?.delta;
-            if (delta) {
-              if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
-                if (thinkStart.t == null) thinkStart.t = performance.now();
-                asstMsg.reasoning += delta.reasoning_content;
-                asstMsg.think_ms = performance.now() - thinkStart.t;
-              }
-              if (typeof delta.content === 'string' && delta.content) {
-                if (thinkStart.t != null && asstMsg.think_ms === 0) {
-                  asstMsg.think_ms = performance.now() - thinkStart.t;
-                }
-                roundContent += delta.content;
-                asstMsg.content = roundContent;
-              }
-              if (Array.isArray(delta.tool_calls)) {
-                for (const tc of delta.tool_calls) {
-                  const key = tc.index ?? toolCallMap.size;
-                  const prev = toolCallMap.get(key) || {
-                    id: tc.id || uid('call'),
-                    type: tc.type || 'function',
-                    function: { name: '', arguments: '' },
-                  };
-                  if (tc.id) prev.id = tc.id;
-                  if (tc.function?.name) prev.function.name += tc.function.name;
-                  if (tc.function?.arguments) prev.function.arguments += tc.function.arguments;
-                  toolCallMap.set(key, prev);
-                }
-                roundToolCalls = Array.from(toolCallMap.values());
-                asstMsg.tool_calls = roundToolCalls;
-              }
-            }
-            if (chunk.usage) asstMsg.usage = chunk.usage;
-            if (chunk.airig_stats) asstMsg.stats = chunk.airig_stats;
-            scheduleUpdate();
+          if (res.status === 401) {
+            await refreshAuthStatus();
+            throw new Error('Passkey session expired — please sign in again.');
           }
+
+          if (!res.ok) {
+            let errMsg = `HTTP ${res.status}`;
+            try {
+              const errJson = await res.json();
+              errMsg = errJson.error?.message || errJson.error || errMsg;
+            } catch {
+              // ignore
+            }
+            const httpErr = new Error(errMsg);
+            if (res.status >= 502 && res.status <= 504) httpErr.transient = true;
+            throw httpErr;
+          }
+
+          state.resetKvNextTurn = false;
+
+          if (!payload.stream) {
+            const data = await res.json();
+            const choice = data.choices?.[0]?.message || {};
+            roundContent = choice.content || '';
+            if (choice.reasoning_content) {
+              asstMsg.reasoning += (asstMsg.reasoning ? '\n\n' : '') + choice.reasoning_content;
+            }
+            if (Array.isArray(choice.tool_calls)) roundToolCalls = choice.tool_calls;
+            asstMsg.content = roundContent;
+            asstMsg.tool_calls = roundToolCalls;
+            asstMsg.usage = data.usage || null;
+            asstMsg.stats = data.airig_stats || null;
+            if (data.model) asstMsg.model = data.model;
+            scheduleUpdate();
+          } else {
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            const toolCallMap = new Map();
+            let sawFinish = false;
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split(/\r?\n/);
+              buffer = lines.pop() || '';
+
+              for (const rawLine of lines) {
+                const line = rawLine.trim();
+                if (!line.startsWith('data:')) continue;
+                const payloadStr = line.slice(5).trim();
+                if (!payloadStr) continue;
+                if (payloadStr === '[DONE]') {
+                  sawFinish = true;
+                  continue;
+                }
+                let chunk;
+                try {
+                  chunk = JSON.parse(payloadStr);
+                } catch {
+                  continue;
+                }
+                if (chunk.model) asstMsg.model = chunk.model;
+                const choice0 = chunk.choices?.[0];
+                if (choice0?.finish_reason != null) {
+                  sawFinish = true;
+                }
+                const delta = choice0?.delta;
+                if (delta) {
+                  if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+                    if (thinkStart.t == null) thinkStart.t = performance.now();
+                    if (!roundHasReasoning && asstMsg.reasoning && !asstMsg.reasoning.endsWith('\n')) {
+                      asstMsg.reasoning += '\n\n';
+                    }
+                    roundHasReasoning = true;
+                    asstMsg.reasoning += delta.reasoning_content;
+                    asstMsg.think_ms = thinkMsSnap + (performance.now() - thinkStart.t);
+                  }
+                  if (typeof delta.content === 'string' && delta.content) {
+                    if (thinkStart.t != null && asstMsg.think_ms === thinkMsSnap) {
+                      asstMsg.think_ms = thinkMsSnap + (performance.now() - thinkStart.t);
+                    }
+                    roundContent += delta.content;
+                    asstMsg.content = roundContent;
+                  }
+                  if (Array.isArray(delta.tool_calls)) {
+                    for (const tc of delta.tool_calls) {
+                      const key = tc.index ?? toolCallMap.size;
+                      const prev = toolCallMap.get(key) || {
+                        id: tc.id || uid('call'),
+                        type: tc.type || 'function',
+                        function: { name: '', arguments: '' },
+                      };
+                      if (tc.id) prev.id = tc.id;
+                      if (tc.function?.name) prev.function.name += tc.function.name;
+                      if (tc.function?.arguments) prev.function.arguments += tc.function.arguments;
+                      toolCallMap.set(key, prev);
+                    }
+                    roundToolCalls = Array.from(toolCallMap.values());
+                    asstMsg.tool_calls = roundToolCalls;
+                  }
+                }
+                if (chunk.usage) asstMsg.usage = chunk.usage;
+                if (chunk.airig_stats) asstMsg.stats = chunk.airig_stats;
+                scheduleUpdate();
+              }
+            }
+
+            if (!sawFinish) {
+              const eofErr = new Error('SSE stream interrupted before completion');
+              eofErr.transient = true;
+              throw eofErr;
+            }
+          }
+          // Round completed cleanly — update clean checkpoint and exit retry loop.
+          lastCleanReasoning = asstMsg.reasoning || '';
+          thinkStart.t = null;
+          break;
+        } catch (roundErr) {
+          if (
+            attempt < MAX_STREAM_RETRIES &&
+            !ac.signal.aborted &&
+            isTransientNetworkError(roundErr)
+          ) {
+            asstMsg.reasoning = reasoningSnap;
+            asstMsg.think_ms = thinkMsSnap;
+            thinkStart.t = thinkStartSnap;
+            asstMsg.content = '';
+            asstMsg.tool_calls = [];
+            scheduleUpdate();
+            toast(
+              `Connection interrupted — retrying automatically (${attempt + 1}/${MAX_STREAM_RETRIES})…`,
+              'info',
+              3200,
+            );
+            await sleepAbortable(1500 * (attempt + 1), ac.signal);
+            continue;
+          }
+          throw roundErr;
         }
       }
 
@@ -1746,12 +1962,12 @@ async function runAssistantTurn(conv) {
       const executable = roundToolCalls.filter((tc) =>
         registeredToolNames.has(tc.function?.name || '')
       );
-      if (!executable.length || round + 1 >= maxRounds) {
+      if (!executable.length) {
+        asstMsg.tool_calls = [];
+        asstMsg.incomplete = false;
         break;
       }
 
-      // Execute each tool call via /v1/tools/execute and feed results back to the model
-      const roundResults = [];
       const normalizedCalls = roundToolCalls.map((tc) => ({
         id: tc.id || uid('call'),
         type: 'function',
@@ -1764,6 +1980,66 @@ async function runAssistantTurn(conv) {
         },
       }));
 
+      // If tool budget or duplicate-guard synthesis limit was reached, recover with a final synthesis pass.
+      if (forceSynthesis) {
+        if (!didForcedSynthesisFallback) {
+          didForcedSynthesisFallback = true;
+          const skipResults = [];
+          for (const tc of normalizedCalls) {
+            let parsedArgs = {};
+            try {
+              parsedArgs = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
+            } catch {
+              parsedArgs = { raw: tc.function.arguments };
+            }
+            const skipMsg = `[AI-RIG TOOL BUDGET REACHED] Skipped '${tc.function.name}' after reaching the ${maxRounds}-round limit. Do not invoke any more tools. Write your complete final answer now using the evidence already gathered, and clearly note any remaining gaps.`;
+            asstMsg.tool_steps.push({
+              id: tc.id,
+              name: tc.function.name,
+              arguments_raw: tc.function.arguments,
+              arguments: parsedArgs,
+              status: 'skipped',
+              output: skipMsg,
+              duration_ms: 0,
+              truncated: false,
+            });
+            skipResults.push({
+              tool_call_id: tc.id,
+              name: tc.function.name,
+              content: skipMsg,
+            });
+          }
+          asstMsg.tool_rounds.push({
+            content: roundContent,
+            tool_calls: normalizedCalls,
+            results: skipResults,
+          });
+          liveMessages.push({
+            role: 'assistant',
+            content: roundContent || '',
+            tool_calls: normalizedCalls,
+          });
+          for (const r of skipResults) {
+            liveMessages.push({
+              role: 'tool',
+              tool_call_id: r.tool_call_id,
+              name: r.name,
+              content: r.content,
+            });
+          }
+          asstMsg.content = '';
+          asstMsg.tool_calls = [];
+          toast(`Reached ${maxRounds} tool rounds — synthesizing final answer…`, 'info', 3500);
+          scheduleUpdate();
+          continue;
+        }
+        asstMsg.incomplete = true;
+        asstMsg.content += `${asstMsg.content ? '\n\n' : ''}*Reached the tool round limit (${maxRounds}). Click **Resume** to continue tool execution.*`;
+        break;
+      }
+
+      // Execute each tool call via /v1/tools/execute and feed results back to the model
+      const roundResults = [];
       let roundBlockedAll = normalizedCalls.length > 0;
       for (const tc of normalizedCalls) {
         let parsedArgs = {};
@@ -1772,15 +2048,7 @@ async function runAssistantTurn(conv) {
         } catch {
           parsedArgs = { raw: tc.function.arguments };
         }
-        const canonicalArgs = JSON.stringify(
-          Object.keys(parsedArgs && typeof parsedArgs === 'object' ? parsedArgs : {})
-            .sort()
-            .reduce((acc, k) => {
-              acc[k] = parsedArgs[k];
-              return acc;
-            }, {}),
-        );
-        const callSig = `${tc.function.name}:${canonicalArgs}`;
+        const callSig = canonicalToolCallSignature(tc.function.name, parsedArgs);
         const step = {
           id: tc.id,
           name: tc.function.name,
@@ -1800,23 +2068,16 @@ async function runAssistantTurn(conv) {
           step.output = `[AI-RIG WEB LOOP GUARD] Blocked duplicate '${tc.function.name}' call with identical arguments. Synthesize existing tool output instead of retrying.`;
           execOut = step.output;
         } else if (registeredToolNames.has(tc.function.name)) {
-          seenToolCalls.add(callSig);
           roundBlockedAll = false;
-          const tRes = await fetch('/v1/tools/execute', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: tc.function.name, arguments: parsedArgs }),
-            signal: ac.signal,
-          });
-          const tData = await tRes.json().catch(() => ({
-            ok: false,
-            output: `HTTP ${tRes.status} executing ${tc.function.name}`,
-          }));
+          const tData = await executeToolWithRetry(tc.function.name, parsedArgs, ac.signal);
           step.status = tData.ok ? 'ok' : 'error';
           step.output = tData.output || '';
           step.duration_ms = tData.duration_ms || 0;
           step.truncated = Boolean(tData.truncated);
           execOut = step.output;
+          if (tData.ok) {
+            seenToolCalls.add(callSig);
+          }
         } else {
           roundBlockedAll = false;
           step.status = 'error';
@@ -1831,10 +2092,21 @@ async function runAssistantTurn(conv) {
         });
       }
 
+      toolRoundsExecuted += 1;
       if (roundBlockedAll) {
         blockedDupRounds += 1;
       } else {
         blockedDupRounds = 0;
+      }
+
+      if (toolRoundsExecuted >= maxRounds && roundResults.length > 0) {
+        forceSynthesis = true;
+        roundResults[roundResults.length - 1].content +=
+          `\n\n[AI-RIG NOTICE: Final automatic tool round (${toolRoundsExecuted}/${maxRounds}) completed. Do not call more tools; write your complete final answer now using all gathered evidence.]`;
+      } else if (blockedDupRounds >= 2 && roundResults.length > 0) {
+        forceSynthesis = true;
+        roundResults[roundResults.length - 1].content +=
+          '\n\n[AI-RIG NOTICE: Repeated duplicate tool calls were blocked. Do not call more tools; write your final answer now using the existing tool output.]';
       }
 
       asstMsg.tool_rounds.push({
@@ -1855,17 +2127,19 @@ async function runAssistantTurn(conv) {
           content: r.content,
         });
       }
-      if (blockedDupRounds >= 2) {
-        break;
-      }
       // Clear intermediate content so the final answer renders cleanly beneath tool cards
       asstMsg.content = '';
+      asstMsg.tool_calls = [];
       scheduleUpdate();
     }
   } catch (err) {
+    asstMsg.reasoning = lastCleanReasoning;
+    asstMsg.incomplete = true;
     if (err.name === 'AbortError') {
       if (!asstMsg.content && !asstMsg.reasoning && !asstMsg.tool_steps.length) {
         asstMsg.content = '*Generation stopped.*';
+      } else if (!asstMsg.content && asstMsg.tool_steps.length) {
+        asstMsg.content = '*Generation stopped. Click **Resume** to continue from the completed tool steps.*';
       }
       toast('Generation stopped', 'info', 2000);
     } else {
@@ -1882,8 +2156,16 @@ async function runAssistantTurn(conv) {
 }
 
 // ============================================================
-// Message Actions: Regenerate, Edit, Fork (with CoW /v1/swarm/fork)
+// Message Actions: Resume, Regenerate, Edit, Fork (with CoW /v1/swarm/fork)
 // ============================================================
+
+async function resumeAssistantAt(index) {
+  if (state.streaming || !state.activeConv) return;
+  const conv = state.activeConv;
+  const msg = conv.messages[index];
+  if (!msg || msg.role !== 'assistant' || index !== conv.messages.length - 1) return;
+  await runAssistantTurn(conv, { resumeIndex: index });
+}
 
 async function regenerateAt(index) {
   if (state.streaming || !state.activeConv) return;
@@ -2366,6 +2648,11 @@ function setupEvents() {
     const editBtn = e.target.closest('[data-msg-edit]');
     if (editBtn) {
       editUserMessage(Number(editBtn.dataset.msgEdit));
+      return;
+    }
+    const resumeBtn = e.target.closest('[data-msg-resume]');
+    if (resumeBtn) {
+      await resumeAssistantAt(Number(resumeBtn.dataset.msgResume));
       return;
     }
     const regenBtn = e.target.closest('[data-msg-regen]');
@@ -3347,7 +3634,7 @@ function syncToolSettingsUi() {
   $('ts-key').placeholder = s.has_search_api_key
     ? '•••••••• (API key saved — leave blank to keep)'
     : 'API key for Brave or Tavily';
-  $('ts-max-rounds').value = String(s.max_tool_rounds || 6);
+  $('ts-max-rounds').value = String(s.max_tool_rounds || 10);
   $('ts-persist-profile').checked = Boolean(s.browser_persist_profile);
   $('ts-browser-status').innerHTML =
     `<strong>Chromium Renderer:</strong> ${s.chromium_available ? 'Detected (ready for <code>web_browse</code>)' : 'Not found (falls back to fast HTTP <code>web_fetch</code>)'}<br/>` +
@@ -3359,7 +3646,7 @@ async function saveToolSettingsFromForm() {
   const patch = {
     search_provider: $('ts-provider').value,
     search_url: $('ts-url').value.trim(),
-    max_tool_rounds: Math.max(1, Math.min(16, parseInt($('ts-max-rounds').value, 10) || 6)),
+    max_tool_rounds: Math.max(1, Math.min(24, parseInt($('ts-max-rounds').value, 10) || 10)),
     browser_persist_profile: $('ts-persist-profile').checked,
   };
   const keyVal = $('ts-key').value.trim();

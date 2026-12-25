@@ -1210,6 +1210,14 @@ fn test_pwa_web_ui_assets_and_manifest() {
     }
     assert!(resolve_web_asset("/v1/status").is_none());
 
+    let app_asset = resolve_web_asset("/app.js").unwrap();
+    let app_js = std::str::from_utf8(&app_asset.body).expect("app.js utf-8");
+    assert!(app_js.contains("isTransientNetworkError"));
+    assert!(app_js.contains("executeToolWithRetry"));
+    assert!(app_js.contains("resumeAssistantAt"));
+    assert!(app_js.contains("AI-RIG TOOL BUDGET REACHED"));
+    assert!(app_js.contains("getPendingToolCalls"));
+
     // Local custom theme overlay: always serves /custom/theme.css cleanly and blocks path traversal.
     {
         use airig_router::web_ui::resolve_custom_web_asset_from_dir;
@@ -1531,7 +1539,7 @@ fn test_tls_local_ca_and_leaf_generation() {
 async fn test_tools_registry_html_ssrf_and_custom_command() {
     use airig_router::tools::{
         CommandToolConfig, CustomToolDef, ToolKind, ToolRegistry, check_ip_ssrf,
-        detect_bot_challenge, html_to_markdown, parse_ddg_html_results,
+        detect_bot_challenge, detect_ddg_rate_limit, html_to_markdown, parse_ddg_html_results,
     };
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -1552,6 +1560,18 @@ async fn test_tools_registry_html_ssrf_and_custom_command() {
 
     assert!(detect_bot_challenge(403, "<html><div class=\"cf-turnstile\"></div></html>").is_some());
     assert!(detect_bot_challenge(200, html).is_none());
+
+    // DuckDuckGo rate-limit / anti-bot challenge detection
+    assert!(detect_ddg_rate_limit(202, "<html><body>challenge</body></html>").is_some());
+    assert!(detect_ddg_rate_limit(429, "").is_some());
+    assert!(
+        detect_ddg_rate_limit(
+            200,
+            "<html><script src=\"/anomaly.js\"></script><p>Unfortunately, bots use DuckDuckGo too.</p></html>"
+        )
+        .is_some()
+    );
+    assert!(detect_ddg_rate_limit(200, html).is_none());
 
     let ddg = r#"<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Frust-lang.org%2F&amp;rut=1">Rust Lang</a><a class="result__snippet">Systems programming</a>"#;
     let items = parse_ddg_html_results(ddg, 5);
@@ -1576,6 +1596,15 @@ async fn test_tools_registry_html_ssrf_and_custom_command() {
     assert!(base_tools.iter().any(|t| t.name == "web_search"));
     assert!(base_tools.iter().any(|t| t.name == "web_fetch"));
     assert!(base_tools.iter().any(|t| t.name == "web_browse"));
+    assert_eq!(reg.get_settings().max_tool_rounds, 10);
+    let updated = reg
+        .update_settings(&json!({"max_tool_rounds": 99}))
+        .expect("clamp max_tool_rounds");
+    assert_eq!(updated["max_tool_rounds"], 24);
+    let updated_low = reg
+        .update_settings(&json!({"max_tool_rounds": 0}))
+        .expect("clamp low max_tool_rounds");
+    assert_eq!(updated_low["max_tool_rounds"], 1);
 
     reg.upsert_custom_tool(CustomToolDef {
         name: "echo_env_tool".into(),

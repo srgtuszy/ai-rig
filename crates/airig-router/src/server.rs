@@ -5992,11 +5992,17 @@ async fn handle_chat_completions(
     tokio::pin!(disconnect);
 
     if is_stream {
+        const SSE_HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
         let mut headers_sent = false;
         let mut role_sent = false;
         let mut parser = rich_mode.then(|| {
             ActiveStreamParser::new(parser_kind, prompt_opens_think, &tools_for_parser, req_seq)
         });
+        let mut keepalive = tokio::time::interval_at(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(5),
+        );
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let write_sse_delta = |delta_obj: Value| -> String {
             let chunk = json!({
@@ -6019,6 +6025,15 @@ async fn handle_chat_completions(
                     Some(ev) => ev,
                     None => break,
                 },
+                _ = keepalive.tick() => {
+                    if !headers_sent {
+                        wr.write_all(SSE_HEADERS).await?;
+                        headers_sent = true;
+                    }
+                    wr.write_all(b": keepalive\n\n").await?;
+                    wr.flush().await?;
+                    continue;
+                }
             };
             match ev {
                 ChatStreamEvent::Delta(delta) => {
@@ -6026,8 +6041,7 @@ async fn handle_chat_completions(
                         let parsed = p.push(&delta);
                         for item in parsed {
                             if !headers_sent {
-                                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-                                wr.write_all(hdr.as_bytes()).await?;
+                                wr.write_all(SSE_HEADERS).await?;
                                 headers_sent = true;
                             }
                             let mut delta_obj = serde_json::Map::new();
@@ -6052,11 +6066,11 @@ async fn handle_chat_completions(
                             wr.write_all(write_sse_delta(Value::Object(delta_obj)).as_bytes())
                                 .await?;
                             wr.flush().await?;
+                            keepalive.reset();
                         }
                     } else {
                         if !headers_sent {
-                            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-                            wr.write_all(hdr.as_bytes()).await?;
+                            wr.write_all(SSE_HEADERS).await?;
                             headers_sent = true;
                         }
                         let delta_obj = if !role_sent {
@@ -6067,6 +6081,7 @@ async fn handle_chat_completions(
                         };
                         wr.write_all(write_sse_delta(delta_obj).as_bytes()).await?;
                         wr.flush().await?;
+                        keepalive.reset();
                     }
                 }
                 ChatStreamEvent::Finished {
@@ -6082,8 +6097,7 @@ async fn handle_chat_completions(
                         .tokens_generated_total
                         .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
                     if !headers_sent {
-                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-                        wr.write_all(hdr.as_bytes()).await?;
+                        wr.write_all(SSE_HEADERS).await?;
                     }
                     let mut tool_calls_emitted = 0usize;
                     if let Some(ref mut p) = parser {

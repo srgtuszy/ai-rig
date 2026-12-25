@@ -18,6 +18,10 @@ const MAX_TOOL_TIMEOUT_MS: u64 = 60_000;
 const MAX_FETCH_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CUSTOM_OUTPUT_BYTES: usize = 128 * 1024;
 const BROWSER_CONCURRENCY: usize = 1;
+const DDG_MIN_SPACING_MS: u64 = 1_100;
+const DDG_COOLDOWN_SECS: u64 = 60;
+const SEARCH_CACHE_TTL_SECS: u64 = 300;
+const SEARCH_CACHE_MAX_ENTRIES: usize = 64;
 
 const DESKTOP_CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
@@ -131,7 +135,7 @@ fn default_search_provider() -> String {
 }
 
 fn default_max_tool_rounds() -> usize {
-    6
+    10
 }
 
 fn default_builtin_enabled() -> HashMap<String, bool> {
@@ -175,6 +179,9 @@ pub struct ToolRegistry {
     browser_profile_dir: PathBuf,
     http_client: reqwest::Client,
     browser_sem: Arc<Semaphore>,
+    ddg_gate: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    ddg_cooldown_until: Arc<Mutex<Option<Instant>>>,
+    search_cache: Arc<Mutex<HashMap<String, (Instant, Vec<SearchResultItem>)>>>,
     settings: Mutex<ToolsSettings>,
 }
 
@@ -258,6 +265,9 @@ impl ToolRegistry {
             browser_profile_dir,
             http_client,
             browser_sem: Arc::new(Semaphore::new(BROWSER_CONCURRENCY)),
+            ddg_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            ddg_cooldown_until: Arc::new(Mutex::new(None)),
+            search_cache: Arc::new(Mutex::new(HashMap::new())),
             settings: Mutex::new(settings),
         }
     }
@@ -304,7 +314,7 @@ impl ToolRegistry {
             s.search_api_key = k.trim().to_owned();
         }
         if let Some(r) = patch.get("max_tool_rounds").and_then(Value::as_u64) {
-            s.max_tool_rounds = (r as usize).clamp(1, 16);
+            s.max_tool_rounds = (r as usize).clamp(1, 24);
         }
         if let Some(bp) = patch.get("browser_persist_profile").and_then(Value::as_bool) {
             s.browser_persist_profile = bp;
@@ -496,29 +506,60 @@ impl ToolRegistry {
             .clamp(1, 12) as usize;
 
         let settings = self.get_settings();
-        let items = match settings.search_provider.as_str() {
-            "searxng" => {
-                let base = settings.search_url.trim().trim_end_matches('/');
-                if base.is_empty() {
-                    return Err("search_provider is 'searxng' but search_url is empty".into());
+        let cache_key = format!(
+            "{}\0{}",
+            settings.search_provider,
+            query.to_ascii_lowercase()
+        );
+        let cached_items = {
+            let mut cache = self.search_cache.lock().unwrap();
+            let now = Instant::now();
+            cache.retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(SEARCH_CACHE_TTL_SECS));
+            cache
+                .get(&cache_key)
+                .filter(|(_, items)| !items.is_empty())
+                .map(|(_, items)| items.iter().take(max_results).cloned().collect::<Vec<_>>())
+        };
+        let items = if let Some(hit) = cached_items {
+            hit
+        } else {
+            let fetched = match settings.search_provider.as_str() {
+                "searxng" => {
+                    let base = settings.search_url.trim().trim_end_matches('/');
+                    if base.is_empty() {
+                        return Err("search_provider is 'searxng' but search_url is empty".into());
+                    }
+                    self.search_searxng(base, query, max_results).await?
                 }
-                self.search_searxng(base, query, max_results).await?
-            }
-            "brave" => {
-                if settings.search_api_key.trim().is_empty() {
-                    return Err("search_provider is 'brave' but search_api_key is empty".into());
+                "brave" => {
+                    if settings.search_api_key.trim().is_empty() {
+                        return Err("search_provider is 'brave' but search_api_key is empty".into());
+                    }
+                    self.search_brave(settings.search_api_key.trim(), query, max_results)
+                        .await?
                 }
-                self.search_brave(settings.search_api_key.trim(), query, max_results)
-                    .await?
-            }
-            "tavily" => {
-                if settings.search_api_key.trim().is_empty() {
-                    return Err("search_provider is 'tavily' but search_api_key is empty".into());
+                "tavily" => {
+                    if settings.search_api_key.trim().is_empty() {
+                        return Err("search_provider is 'tavily' but search_api_key is empty".into());
+                    }
+                    self.search_tavily(settings.search_api_key.trim(), query, max_results)
+                        .await?
                 }
-                self.search_tavily(settings.search_api_key.trim(), query, max_results)
-                    .await?
+                _ => self.search_duckduckgo(query, max_results).await?,
+            };
+            if !fetched.is_empty() {
+                let mut cache = self.search_cache.lock().unwrap();
+                if cache.len() >= SEARCH_CACHE_MAX_ENTRIES
+                    && let Some(oldest_k) = cache
+                        .iter()
+                        .min_by_key(|(_, (ts, _))| *ts)
+                        .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_k);
+                }
+                cache.insert(cache_key, (Instant::now(), fetched.clone()));
             }
-            _ => self.search_duckduckgo(query, max_results).await?,
+            fetched
         };
 
         let mut md = format!("Search results for \"{query}\" ({} results):\n\n", items.len());
@@ -551,6 +592,29 @@ impl ToolRegistry {
         query: &str,
         max_results: usize,
     ) -> Result<Vec<SearchResultItem>, String> {
+        {
+            let mut cd = self.ddg_cooldown_until.lock().unwrap();
+            if let Some(until) = *cd {
+                let now = Instant::now();
+                if now < until {
+                    let rem = until.duration_since(now).as_secs().max(1);
+                    return Err(format!(
+                        "DuckDuckGo web_search is temporarily rate-limited ({rem}s cooldown remaining). Do not retry DuckDuckGo web_search right now; use web_fetch on direct URLs or configure SearXNG/Brave/Tavily in Tools settings."
+                    ));
+                }
+                *cd = None;
+            }
+        }
+
+        let mut last_req = self.ddg_gate.lock().await;
+        if let Some(prev) = *last_req {
+            let min_gap = Duration::from_millis(DDG_MIN_SPACING_MS);
+            let elapsed = prev.elapsed();
+            if elapsed < min_gap {
+                tokio::time::sleep(min_gap - elapsed).await;
+            }
+        }
+
         let encoded = url_encode(query);
         let html_url = format!("https://html.duckduckgo.com/html/?q={encoded}");
         let resp = self
@@ -562,6 +626,7 @@ impl ToolRegistry {
             .send()
             .await
             .map_err(|e| format!("DuckDuckGo request failed: {e}"))?;
+        *last_req = Some(Instant::now());
 
         let status = resp.status().as_u16();
         let body = resp
@@ -569,10 +634,13 @@ impl ToolRegistry {
             .await
             .map_err(|e| format!("DuckDuckGo read failed: {e}"))?;
         let mut results = parse_ddg_html_results(&body, max_results);
+        let html_rate_limit = detect_ddg_rate_limit(status, &body);
 
-        if results.is_empty() || status == 202 || status == 403 {
-            // Fallback to DuckDuckGo Lite endpoint
+        if results.is_empty() {
+            // Fallback to DuckDuckGo Lite endpoint after a brief pause.
+            tokio::time::sleep(Duration::from_millis(350)).await;
             let lite_url = format!("https://lite.duckduckgo.com/lite/?q={encoded}");
+            let mut lite_rate_limit = None;
             if let Ok(resp2) = self
                 .http_client
                 .get(&lite_url)
@@ -580,12 +648,26 @@ impl ToolRegistry {
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .send()
                 .await
-                && let Ok(body2) = resp2.text().await
             {
-                let lite_results = parse_ddg_lite_results(&body2, max_results);
-                if !lite_results.is_empty() {
-                    results = lite_results;
+                *last_req = Some(Instant::now());
+                let status2 = resp2.status().as_u16();
+                if let Ok(body2) = resp2.text().await {
+                    let lite_results = parse_ddg_lite_results(&body2, max_results);
+                    if !lite_results.is_empty() {
+                        results = lite_results;
+                    } else {
+                        lite_rate_limit = detect_ddg_rate_limit(status2, &body2);
+                    }
                 }
+            }
+            if results.is_empty()
+                && let Some(reason) = html_rate_limit.or(lite_rate_limit)
+            {
+                *self.ddg_cooldown_until.lock().unwrap() =
+                    Some(Instant::now() + Duration::from_secs(DDG_COOLDOWN_SECS));
+                return Err(format!(
+                    "DuckDuckGo web_search was rate-limited ({reason}). Do not keep retrying DuckDuckGo web_search; pivot to web_fetch on known URLs or configure SearXNG/Brave/Tavily in Tools settings."
+                ));
             }
         }
         Ok(results)
@@ -1507,6 +1589,27 @@ fn url_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn detect_ddg_rate_limit(status: u16, html: &str) -> Option<String> {
+    if status == 202 || status == 403 || status == 429 || status == 503 {
+        return Some(format!("HTTP {status} bot-challenge / rate limit"));
+    }
+    let sample_end = html.len().min(32_768);
+    let mut boundary = sample_end;
+    while boundary > 0 && !html.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    let lc = html[..boundary].to_ascii_lowercase();
+    if lc.contains("anomaly.js")
+        || lc.contains("bots use duckduckgo")
+        || lc.contains("please complete the following challenge")
+        || lc.contains("cc=botnet")
+        || lc.contains("anomaly-modal")
+    {
+        return Some("DuckDuckGo anti-bot challenge page".into());
+    }
+    detect_bot_challenge(status, html)
 }
 
 pub fn detect_bot_challenge(status: u16, html: &str) -> Option<String> {
