@@ -1237,6 +1237,35 @@ fn test_pwa_web_ui_assets_and_manifest() {
         assert!(resolve_custom_web_asset_from_dir("/custom/.hidden", Some(&tmp)).is_none());
         assert!(resolve_custom_web_asset_from_dir("/custom/../etc/passwd", Some(&tmp)).is_none());
         assert!(resolve_custom_web_asset_from_dir("/custom/sub/a.css", Some(&tmp)).is_none());
+
+        // Per-host PWA manifest & icon overrides stay isolated to matching hosts.
+        use airig_router::web_ui::resolve_web_asset_from_theme_dir;
+        let host_dir = tmp.join("hosts").join("custom");
+        let _ = std::fs::create_dir_all(&host_dir);
+        std::fs::write(host_dir.join("manifest.webmanifest"), br#"{"name":"Custom App"}"#).unwrap();
+        std::fs::write(host_dir.join("icon-512.png"), b"\x89PNG\r\n\x1a\nCUSTOM").unwrap();
+
+        let custom_mf = resolve_web_asset_from_theme_dir(
+            "/manifest.webmanifest",
+            Some("custom.example.com:443"),
+            Some(&tmp),
+        )
+        .unwrap();
+        assert_eq!(&custom_mf.body[..], br#"{"name":"Custom App"}"#);
+        let custom_ico = resolve_web_asset_from_theme_dir(
+            "/icon-512.png",
+            Some("custom.example.com"),
+            Some(&tmp),
+        )
+        .unwrap();
+        assert_eq!(&custom_ico.body[..], b"\x89PNG\r\n\x1a\nCUSTOM");
+        let default_mf = resolve_web_asset_from_theme_dir(
+            "/manifest.webmanifest",
+            Some("other.example.com"),
+            Some(&tmp),
+        )
+        .unwrap();
+        assert_ne!(&default_mf.body[..], br#"{"name":"Custom App"}"#);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

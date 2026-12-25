@@ -128,10 +128,69 @@ pub fn resolve_custom_web_asset_from_dir(
     })
 }
 
+fn sanitize_host_key(raw_host: &str) -> Option<String> {
+    let trimmed = raw_host.trim().to_ascii_lowercase();
+    let host = if trimmed.starts_with('[') {
+        trimmed.split(']').next()?.trim_start_matches('[')
+    } else {
+        trimmed.split(':').next()?
+    };
+    let host = host.trim_end_matches('.');
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some(host.to_owned())
+}
+
+fn load_host_brand_override(
+    theme_dir: Option<&std::path::Path>,
+    host: Option<&str>,
+    filename: &str,
+) -> Option<Vec<u8>> {
+    let dir = theme_dir?;
+    if let Some(clean_host) = host.and_then(sanitize_host_key) {
+        let hosts_dir = dir.join("hosts");
+        if let Some(bytes) =
+            load_custom_theme_file(&hosts_dir.join(&clean_host), filename, MAX_CUSTOM_ASSET_BYTES)
+        {
+            return Some(bytes);
+        }
+        if let Some((first_label, _)) = clean_host.split_once('.')
+            && !first_label.is_empty()
+            && let Some(bytes) = load_custom_theme_file(
+                &hosts_dir.join(first_label),
+                filename,
+                MAX_CUSTOM_ASSET_BYTES,
+            )
+        {
+            return Some(bytes);
+        }
+    }
+    load_custom_theme_file(dir, filename, MAX_CUSTOM_ASSET_BYTES)
+}
+
 pub fn resolve_web_asset(route_path: &str) -> Option<WebAsset> {
+    resolve_web_asset_for_host(route_path, None)
+}
+
+pub fn resolve_web_asset_for_host(route_path: &str, host: Option<&str>) -> Option<WebAsset> {
+    let dir = resolve_custom_theme_dir();
+    resolve_web_asset_from_theme_dir(route_path, host, dir.as_deref())
+}
+
+pub fn resolve_web_asset_from_theme_dir(
+    route_path: &str,
+    host: Option<&str>,
+    theme_dir: Option<&std::path::Path>,
+) -> Option<WebAsset> {
     if route_path.starts_with("/custom/") {
-        let dir = resolve_custom_theme_dir();
-        return resolve_custom_web_asset_from_dir(route_path, dir.as_deref());
+        return resolve_custom_web_asset_from_dir(route_path, theme_dir);
     }
     match route_path {
         "/" | "/index.html" | "/chat" | "/chat/" => Some(WebAsset {
@@ -158,36 +217,79 @@ pub fn resolve_web_asset(route_path: &str) -> Option<WebAsset> {
             extra_headers: "",
             body: asset_bytes("markdown.js", MARKDOWN_JS),
         }),
-        "/manifest.webmanifest" => Some(WebAsset {
-            content_type: "application/manifest+json; charset=utf-8",
-            cache_control: "no-cache",
-            extra_headers: "",
-            body: asset_bytes("manifest.webmanifest", MANIFEST_JSON),
-        }),
+        "/manifest.webmanifest" => {
+            let body = load_host_brand_override(theme_dir, host, "manifest.webmanifest")
+                .map(Cow::Owned)
+                .unwrap_or_else(|| asset_bytes("manifest.webmanifest", MANIFEST_JSON));
+            Some(WebAsset {
+                content_type: "application/manifest+json; charset=utf-8",
+                cache_control: "no-cache",
+                extra_headers: "",
+                body,
+            })
+        }
         "/sw.js" => Some(WebAsset {
             content_type: "application/javascript; charset=utf-8",
             cache_control: "no-cache",
             extra_headers: "Service-Worker-Allowed: /\r\n",
             body: asset_bytes("sw.js", SW_JS),
         }),
-        "/icon.svg" | "/favicon.ico" => Some(WebAsset {
-            content_type: "image/svg+xml",
-            cache_control: "public, max-age=86400",
-            extra_headers: "",
-            body: asset_bytes("icon.svg", ICON_SVG),
-        }),
-        "/icon-192.png" => Some(WebAsset {
-            content_type: "image/png",
-            cache_control: "public, max-age=86400",
-            extra_headers: "",
-            body: asset_bytes("icon-192.png", ICON_192_PNG),
-        }),
-        "/icon-512.png" => Some(WebAsset {
-            content_type: "image/png",
-            cache_control: "public, max-age=86400",
-            extra_headers: "",
-            body: asset_bytes("icon-512.png", ICON_512_PNG),
-        }),
+        "/icon.svg" | "/favicon.ico" => {
+            if let Some(bytes) = load_host_brand_override(theme_dir, host, "icon.svg") {
+                return Some(WebAsset {
+                    content_type: "image/svg+xml",
+                    cache_control: "no-cache",
+                    extra_headers: "",
+                    body: Cow::Owned(bytes),
+                });
+            }
+            if let Some(bytes) = load_host_brand_override(theme_dir, host, "icon-192.png") {
+                return Some(WebAsset {
+                    content_type: "image/png",
+                    cache_control: "no-cache",
+                    extra_headers: "",
+                    body: Cow::Owned(bytes),
+                });
+            }
+            Some(WebAsset {
+                content_type: "image/svg+xml",
+                cache_control: "public, max-age=86400",
+                extra_headers: "",
+                body: asset_bytes("icon.svg", ICON_SVG),
+            })
+        }
+        "/icon-192.png" => {
+            if let Some(bytes) = load_host_brand_override(theme_dir, host, "icon-192.png") {
+                return Some(WebAsset {
+                    content_type: "image/png",
+                    cache_control: "no-cache",
+                    extra_headers: "",
+                    body: Cow::Owned(bytes),
+                });
+            }
+            Some(WebAsset {
+                content_type: "image/png",
+                cache_control: "public, max-age=86400",
+                extra_headers: "",
+                body: asset_bytes("icon-192.png", ICON_192_PNG),
+            })
+        }
+        "/icon-512.png" => {
+            if let Some(bytes) = load_host_brand_override(theme_dir, host, "icon-512.png") {
+                return Some(WebAsset {
+                    content_type: "image/png",
+                    cache_control: "no-cache",
+                    extra_headers: "",
+                    body: Cow::Owned(bytes),
+                });
+            }
+            Some(WebAsset {
+                content_type: "image/png",
+                cache_control: "public, max-age=86400",
+                extra_headers: "",
+                body: asset_bytes("icon-512.png", ICON_512_PNG),
+            })
+        }
         _ => None,
     }
 }

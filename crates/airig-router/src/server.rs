@@ -23,7 +23,7 @@ use crate::qwen_chat::{
 };
 use crate::tls::{RouterStream, TlsRuntimeInfo, prepare_tls};
 use crate::tools::{CustomToolDef, ToolRegistry};
-use crate::web_ui::{infer_mime_type, resolve_web_asset};
+use crate::web_ui::{infer_mime_type, resolve_web_asset, resolve_web_asset_for_host};
 use airig_gguf::{ChatMessage, MmprojHyperParams, resolve_cache_home, resolve_data_home};
 use airig_grammar::{CompiledGrammar, SchemaDfa};
 use airig_media::RgbImageU8;
@@ -5394,7 +5394,8 @@ async fn handle_conn(
         }
         ("POST", "/v1/messages") => handle_anthropic_messages(&mut stream, state, &body).await?,
         ("GET", p) => {
-            if let Some(asset) = resolve_web_asset(p) {
+            let req_host = headers.get("host").map(String::as_str);
+            if let Some(asset) = resolve_web_asset_for_host(p, req_host) {
                 let extra = format!(
                     "Cache-Control: {}\r\n{}",
                     asset.cache_control, asset.extra_headers
