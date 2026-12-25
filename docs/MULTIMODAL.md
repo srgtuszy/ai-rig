@@ -35,7 +35,7 @@ All decoding and rasterization is implemented in Pure Rust (`#0` Poppler / PDFiu
 ## 3. Vision Tower & Projector Pipelines
 
 ### 3.1 `DeepSeek-V4.1-Flash-1214` (`clip.projector_type = "deepseek41v"`)
-Discovered automatically from `/home/srgtuszy/models/deepseek-v4.1-flash-1214/mmproj-BF16.gguf` (`927.2 MiB`, `485M` params) whenever `projection_dim == 5120`:
+Discovered automatically from `~/models/deepseek-v4.1-flash-1214/mmproj-BF16.gguf` (`927.2 MiB`, `485M` params) whenever `projection_dim == 5120`:
 1. **Preprocessor (`preprocess_deepseek41v`)**: Dynamic tiling grid planner (`plan_grid`, `min_pixels = 12,096`, `max_pixels = 2,152,080`), aspect-preserving Pillow-exact bicubic resize, symmetric `ImageOps.pad(..., fill=127)`, `[0.5, 0.5, 0.5]` mean/std normalization, and IEEE BF16 round-to-nearest-even (`bf16` RTNE) simulation matching the Python reference.
 2. **ViT Tower (`32` layers, `n_embd = 1024`, `n_head = 16`, `head_dim = 64`, `n_ff = 2816`)**:
    - Patch projection (`v.patch_embd.weight` + bias) via `vision_patch_linear_f32`.

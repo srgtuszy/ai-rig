@@ -256,13 +256,14 @@ impl MmprojHyperParams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::path::PathBuf;
 
     #[test]
     fn parse_local_mmproj_headers_if_present() {
-        let dsv41_path = Path::new("/home/srgtuszy/models/deepseek-v4.1-flash-1214/mmproj-BF16.gguf");
-        if dsv41_path.is_file() {
-            let gf = GgufFile::open(dsv41_path).expect("open dsv41 mmproj");
+        let dsv41_path = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("models/deepseek-v4.1-flash-1214/mmproj-BF16.gguf"));
+        if let Some(dsv41_path) = dsv41_path.filter(|p| p.is_file()) {
+            let gf = GgufFile::open(&dsv41_path).expect("open dsv41 mmproj");
             let hp = MmprojHyperParams::from_gguf(&gf).expect("parse dsv41 mmproj");
             assert_eq!(hp.projector_type, MmprojProjectorType::DeepSeek41V);
             assert_eq!(hp.projection_dim, 5120);
@@ -278,10 +279,10 @@ mod tests {
             assert!(!hp.has_temporal_patch_1);
         }
 
-        let qwen38_path =
-            Path::new("/home/srgtuszy/.local/share/ai-rig/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf");
+        let qwen38_path = crate::resolve_data_home()
+            .join("models/mmproj-Qwen3.8-Flash-Next-BF16.gguf");
         if qwen38_path.is_file() {
-            let gf = GgufFile::open(qwen38_path).expect("open qwen38 mmproj");
+            let gf = GgufFile::open(&qwen38_path).expect("open qwen38 mmproj");
             let hp = MmprojHyperParams::from_gguf(&gf).expect("parse qwen38 mmproj");
             assert_eq!(hp.projector_type, MmprojProjectorType::Qwen3VlMerger);
             assert_eq!(hp.projection_dim, 2560);

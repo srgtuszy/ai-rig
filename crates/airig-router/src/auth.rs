@@ -545,7 +545,7 @@ impl PasskeyAuthStore {
     pub fn resolve_rp_id(&self, origin: &str) -> Result<String, String> {
         let Some((_scheme, host)) = parse_origin_host(origin) else {
             return Err(format!(
-                "Origin '{origin}' is not a valid WebAuthn secure domain origin (use HTTPS with a domain name like https://gigachad.tail4e9d64.ts.net or http://localhost)."
+                "Origin '{origin}' is not a valid WebAuthn secure domain origin (use HTTPS with a domain name like https://<host>.ts.net or https://ai-rig.example.com, or http://localhost)."
             ));
         };
         for allowed in &self.allowed_rp_ids {

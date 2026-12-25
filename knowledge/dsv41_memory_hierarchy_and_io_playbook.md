@@ -1,6 +1,6 @@
 # DeepSeek-V4.1 (`748B`) 5-Tier Memory Hierarchy, `H-AREX`, `OASD-5` & Linux 7.0 `io_uring` Playbook
 
-Cross-referenced against [deepseek41.rs](file:///home/srgtuszy/.gemini/antigravity-cli/worktrees/ai-rig/trajectory_profiling_dashboard/crates/airig-models/src/deepseek41.rs), [kernels.rs](file:///home/srgtuszy/.gemini/antigravity-cli/worktrees/ai-rig/trajectory_profiling_dashboard/crates/airig-cpu/src/kernels.rs), and **Linux 7.0 `io_uring` / `O_DIRECT` kernel documentation**.
+Cross-referenced against [deepseek41.rs](../crates/airig-models/src/deepseek41.rs), [kernels.rs](../crates/airig-cpu/src/kernels.rs), and **Linux 7.0 `io_uring` / `O_DIRECT` kernel documentation**.
 
 ---
 

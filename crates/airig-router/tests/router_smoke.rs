@@ -1249,7 +1249,7 @@ fn test_classify_http_request_prefix_rejects_tls_client_hello() {
     assert!(classify_http_request_prefix(&[0x00, 0x01, 0x02]).is_some());
 
     // Valid partial and complete HTTP/1.1 prefixes must pass.
-    assert!(classify_http_request_prefix(b"GET / HTTP/1.1\r\nHost: 100.114.132.106:8091").is_none());
+    assert!(classify_http_request_prefix(b"GET / HTTP/1.1\r\nHost: 100.64.0.10:8091").is_none());
     assert!(classify_http_request_prefix(b"POST /v1/files HTTP/1.1\r\nX-File-Name: zdj\xc4\x99cie.png").is_none());
     assert!(classify_http_request_prefix(b"OPTIONS").is_none());
 }
@@ -1269,18 +1269,18 @@ fn test_passkey_webauthn_es256_roundtrip_and_loopback_guards() {
 
     // 1. Direct loopback vs proxied Tailscale/LAN anti-spoofing checks
     let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 45123);
-    let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 115, 217, 94)), 45123);
+    let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 20)), 45123);
     let mut h_local = HashMap::new();
     h_local.insert("host".into(), "127.0.0.1:8091".into());
     assert!(is_direct_loopback_request(lo, &h_local));
     assert!(!is_direct_loopback_request(lan, &h_local));
 
     let mut h_proxied = h_local.clone();
-    h_proxied.insert("x-forwarded-for".into(), "100.115.217.94".into());
+    h_proxied.insert("x-forwarded-for".into(), "100.64.0.20".into());
     assert!(!is_direct_loopback_request(lo, &h_proxied));
 
     let mut h_ts = HashMap::new();
-    h_ts.insert("host".into(), "gigachad.tail4e9d64.ts.net".into());
+    h_ts.insert("host".into(), "host.example.ts.net".into());
     assert!(!is_direct_loopback_request(lo, &h_ts));
 
     // 2. Full ES256 WebAuthn registration + assertion + signCount rollback test
@@ -1294,12 +1294,12 @@ fn test_passkey_webauthn_es256_roundtrip_and_loopback_guards() {
     let store = PasskeyAuthStore::new(
         true,
         true,
-        vec!["gigachad.tail4e9d64.ts.net".into()],
+        vec!["host.example.ts.net".into()],
         Some(tmp.clone()),
     );
 
-    let origin = "https://gigachad.tail4e9d64.ts.net";
-    let rp_id = "gigachad.tail4e9d64.ts.net";
+    let origin = "https://host.example.ts.net";
+    let rp_id = "host.example.ts.net";
     // Unauthenticated without invite token must fail
     assert!(
         store

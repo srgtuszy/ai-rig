@@ -128,7 +128,6 @@ export function findLatestHsaco(repoRoot: string): string | null {
 	const candidatesRoots = [
 		path.join(repoRoot, "target", "release", "build"),
 		path.join(repoRoot, "target", "debug", "build"),
-		"/home/srgtuszy/projects/ai-rig/target/release/build",
 	];
 
 	let bestPath: string | null = null;

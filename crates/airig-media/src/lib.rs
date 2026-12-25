@@ -453,7 +453,7 @@ mod tests {
     use airig_gguf::{GgufFile, MmprojHyperParams, MmprojProjectorType};
     use lopdf::dictionary;
     use std::io::{Cursor, Write};
-    use std::path::Path;
+    use std::path::PathBuf;
 
     fn make_synthetic_png(w: u32, h: u32) -> Vec<u8> {
         let mut img = image::RgbaImage::new(w, h);
@@ -541,9 +541,10 @@ mod tests {
         assert!(svg_img.width >= 200 && svg_img.height >= 100);
 
         // Preprocess against real local mmproj headers if available, else synthetic hparams
-        let dsv41_hp = Path::new("/home/srgtuszy/models/deepseek-v4.1-flash-1214/mmproj-BF16.gguf");
-        let hp_ds = if dsv41_hp.is_file() {
-            MmprojHyperParams::from_gguf(&GgufFile::open(dsv41_hp).unwrap()).unwrap()
+        let dsv41_hp = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("models/deepseek-v4.1-flash-1214/mmproj-BF16.gguf"));
+        let hp_ds = if let Some(dsv41_hp) = dsv41_hp.filter(|p| p.is_file()) {
+            MmprojHyperParams::from_gguf(&GgufFile::open(&dsv41_hp).unwrap()).unwrap()
         } else {
             MmprojHyperParams {
                 name: "dsv41".into(),
