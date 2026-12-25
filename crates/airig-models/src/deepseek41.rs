@@ -6547,8 +6547,8 @@ impl DSparkDraftEngine {
                 nt_i,
             )?;
 
-            // Attention (fuse q_a + kv reading cur_norm once when nt <= 8)
-            if nt_u <= 8 && layer.q_a.qt == layer.kv.qt {
+            // Attention (fuse q_a + kv reading cur_norm once when nt <= 12)
+            if nt_u <= 12 && layer.q_a.qt == layer.kv.qt {
                 k.gemm_quant_dual(
                     stream,
                     layer.q_a.as_u8_ptr(),
@@ -9383,8 +9383,8 @@ impl DeepSeekV41Engine {
                     nt_i,
                 )?;
 
-                // Batched Q & KV projections + tail-64 RoPE (fuse q_a + kv reading cur_norm once when nt <= 8)
-                if nt <= 8 && layer.q_a.qt == layer.kv.qt {
+                // Batched Q & KV projections + tail-64 RoPE (fuse q_a + kv reading cur_norm once when nt <= 12)
+                if nt <= 12 && layer.q_a.qt == layer.kv.qt {
                     k.gemm_quant_dual(
                         stream,
                         layer.q_a.as_u8_ptr(),
@@ -9926,7 +9926,7 @@ impl DeepSeekV41Engine {
                     {
                         match sl.nt {
                             1 => 8,
-                            2..=5 => 4,
+                            2..=6 => 4,
                             _ => 2,
                         }
                     } else {
@@ -11614,6 +11614,7 @@ impl DeepSeekV41Engine {
                     mb_max_buckets,
                     i32::MAX,
                     clamp_exp,
+                    nt_mb > 6,
                 )?;
                 k.moe_down_bucketed_write_multibank(
                     stream,
@@ -11633,6 +11634,7 @@ impl DeepSeekV41Engine {
                     n_embd_i,
                     n_ff_i,
                     mb_max_buckets,
+                    nt_mb > 6,
                 )?;
             } else {
                 let max_buckets = gm.slot_to_exp.len().min(topk_len).max(1) as u32;
@@ -12909,6 +12911,7 @@ impl DeepSeekV41Engine {
                         mb_max_buckets,
                         i32::MAX,
                         clamp_exp,
+                        nt > 6,
                     )?;
                     k.moe_down_bucketed_write_multibank(
                         stream,
@@ -12928,6 +12931,7 @@ impl DeepSeekV41Engine {
                         n_embd,
                         n_ff,
                         mb_max_buckets,
+                        nt > 6,
                     )?;
                 } else {
                     if !gm.slot_to_exp.is_empty() {
@@ -22425,9 +22429,9 @@ fn dsv41_pingpong_enabled() -> bool {
             .ok()
             .map(|v| {
                 let l = v.trim().to_ascii_lowercase();
-                !(l == "0" || l == "false" || l == "off" || l == "no")
+                l == "1" || l == "true" || l == "on" || l == "yes"
             })
-            .unwrap_or(true)
+            .unwrap_or(false)
     })
 }
 
@@ -22849,7 +22853,7 @@ fn run_clamped_shexp_add(
         k.gemm_quant(stream, up.as_u8_ptr(), cur_norm.as_ptr(), shexp_u, n_ff, up.ne0 as i32, up.qt, nt_u)?;
         k.silu_glu_clamped(stream, shexp_g, shexp_u, shexp_g, nt * n_ff, limit)?;
     }
-    if nt <= 8
+    if nt <= 12
         && (n_embd % 8 == 0)
         && (n_ff % 128 == 0)
         && matches!(down.qt, QuantType::Q8_0 | QuantType::BF16 | QuantType::Q6_K)

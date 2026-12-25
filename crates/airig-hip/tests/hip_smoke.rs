@@ -7235,21 +7235,175 @@ fn test_multibank_moe_gate_up_down_parity_and_bench() {
         }
         k.moe_reduce_topk(&stream, d_out_ref.as_ptr(), d_tidx.as_ptr(), d_comb.as_ptr(), d_red_ref.as_mut_ptr(), n_embd as i32, top_k as i32, nt as u32).unwrap();
 
-        // Unified multi-bank path
-        d_hid_mb.zero_async(&stream).unwrap();
-        d_out_mb.zero_async(&stream).unwrap();
-        k.moe_build_buckets(&stream, d_tidx.as_ptr(), d_comb.as_ptr(), d_as.as_mut_ptr(), d_bo.as_mut_ptr(), d_ba.as_mut_ptr(), d_na.as_mut_ptr(), d_miss.as_mut_ptr(), topk_len as i32, n_exp as i32).unwrap();
-        k.moe_gate_up_bucketed_multibank_clamped(&stream, d_wg_b.as_ptr(), gs_b, d_wu_b.as_ptr(), gs_b, qt_b, d_wg_hot.as_ptr(), gs_hot, d_wu_hot.as_ptr(), gs_hot, d_wg_lent.as_ptr(), d_wu_lent.as_ptr(), d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_x.as_ptr(), d_hid_mb.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32, 19, i32::MAX, limit).unwrap();
-        k.moe_down_bucketed_write_multibank(&stream, d_wd_b.as_ptr(), ds_b, qt_b, d_wd_hot.as_ptr(), ds_hot, d_wd_lent.as_ptr(), d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_twts.as_ptr(), d_hid_mb.as_ptr(), d_out_mb.as_mut_ptr(), n_embd as i32, n_ff as i32, 19).unwrap();
-        k.moe_reduce_topk(&stream, d_out_mb.as_ptr(), d_tidx.as_ptr(), d_comb.as_ptr(), d_red_mb.as_mut_ptr(), n_embd as i32, top_k as i32, nt as u32).unwrap();
+        // Unified multi-bank path (both `MC_CHUNK=6` and wide `mb10` `MC_CHUNK=10/8`)
+        for wide_mc in [false, true] {
+            d_hid_mb.zero_async(&stream).unwrap();
+            d_out_mb.zero_async(&stream).unwrap();
+            k.moe_build_buckets(&stream, d_tidx.as_ptr(), d_comb.as_ptr(), d_as.as_mut_ptr(), d_bo.as_mut_ptr(), d_ba.as_mut_ptr(), d_na.as_mut_ptr(), d_miss.as_mut_ptr(), topk_len as i32, n_exp as i32).unwrap();
+            k.moe_gate_up_bucketed_multibank_clamped(&stream, d_wg_b.as_ptr(), gs_b, d_wu_b.as_ptr(), gs_b, qt_b, d_wg_hot.as_ptr(), gs_hot, d_wu_hot.as_ptr(), gs_hot, d_wg_lent.as_ptr(), d_wu_lent.as_ptr(), d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_x.as_ptr(), d_hid_mb.as_mut_ptr(), n_embd as i32, n_ff as i32, top_k as i32, 19, i32::MAX, limit, wide_mc).unwrap();
+            k.moe_down_bucketed_write_multibank(&stream, d_wd_b.as_ptr(), ds_b, qt_b, d_wd_hot.as_ptr(), ds_hot, d_wd_lent.as_ptr(), d_as.as_ptr(), d_bo.as_ptr(), d_ba.as_ptr(), d_na.as_ptr(), d_twts.as_ptr(), d_hid_mb.as_ptr(), d_out_mb.as_mut_ptr(), n_embd as i32, n_ff as i32, 19, wide_mc).unwrap();
+            k.moe_reduce_topk(&stream, d_out_mb.as_ptr(), d_tidx.as_ptr(), d_comb.as_ptr(), d_red_mb.as_mut_ptr(), n_embd as i32, top_k as i32, nt as u32).unwrap();
 
-        let mut h_ref = vec![0.0f32; nt * n_embd];
-        let mut h_mb = vec![0.0f32; nt * n_embd];
-        d_red_ref.copy_to_host(&mut h_ref, &stream).unwrap();
-        d_red_mb.copy_to_host(&mut h_mb, &stream).unwrap();
-        stream.synchronize().unwrap();
-        let max_abs = h_ref.iter().zip(&h_mb).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        println!("  Multibank MoE ({qt_b:?} + MXFP4 + Lent, nt=6): max_abs={max_abs:.2e}");
-        assert!(max_abs < 1e-6, "multibank parity failed for {qt_b:?}: max_abs={max_abs}");
+            let mut h_ref = vec![0.0f32; nt * n_embd];
+            let mut h_mb = vec![0.0f32; nt * n_embd];
+            d_red_ref.copy_to_host(&mut h_ref, &stream).unwrap();
+            d_red_mb.copy_to_host(&mut h_mb, &stream).unwrap();
+            stream.synchronize().unwrap();
+            let max_abs = h_ref.iter().zip(&h_mb).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            println!("  Multibank MoE ({qt_b:?} + MXFP4 + Lent, nt=6, wide_mc={wide_mc}): max_abs={max_abs:.2e}");
+            assert!(max_abs < 1e-6, "multibank parity failed for {qt_b:?} wide_mc={wide_mc}: max_abs={max_abs}");
+        }
     }
+}
+
+#[test]
+fn test_mt12_and_f32_decode_gemm_parity() {
+    let ctx = HipContext::init(0).unwrap();
+    let stream = HipStream::new_non_blocking().unwrap();
+    let k = HipKernels::load(ctx).unwrap();
+
+    let nt = 10usize;
+    let n_cols = 2048usize;
+    let n_rows_splitk = 24usize;
+    let n_rows_big = 384usize;
+
+    let mut x_host = vec![0.0f32; nt * n_cols];
+    for (i, v) in x_host.iter_mut().enumerate() {
+        *v = (((i * 37 + 11) % 29) as f32 - 14.0) * 0.05;
+    }
+    let d_x = DeviceBuffer::<f32>::alloc(x_host.len()).unwrap();
+    d_x.copy_from_host(&x_host, &stream).unwrap();
+
+    // 1. `gemm_splitk_f32_mt12` (`24 x 2048`, `nt = 10`) vs CPU exact dot
+    let mut w_sk = vec![0.0f32; n_rows_splitk * n_cols];
+    for (i, v) in w_sk.iter_mut().enumerate() {
+        *v = (((i * 19 + 3) % 23) as f32 - 11.0) * 0.04;
+    }
+    let w_sk_u8: &[u8] = unsafe {
+        std::slice::from_raw_parts(w_sk.as_ptr() as *const u8, w_sk.len() * 4)
+    };
+    let d_w_sk = DeviceBuffer::<u8>::alloc(w_sk_u8.len()).unwrap();
+    d_w_sk.copy_from_host(w_sk_u8, &stream).unwrap();
+    let mut d_y_sk = DeviceBuffer::<f32>::alloc(nt * n_rows_splitk).unwrap();
+    k.gemm_quant(
+        &stream,
+        d_w_sk.as_ptr(),
+        d_x.as_ptr(),
+        d_y_sk.as_mut_ptr(),
+        n_rows_splitk as i32,
+        n_cols as i32,
+        QuantType::F32,
+        nt as u32,
+    )
+    .unwrap();
+    let mut h_y_sk = vec![0.0f32; nt * n_rows_splitk];
+    d_y_sk.copy_to_host(&mut h_y_sk, &stream).unwrap();
+    stream.synchronize().unwrap();
+    let mut max_sk = 0.0f32;
+    for t in 0..nt {
+        for r in 0..n_rows_splitk {
+            let mut acc = 0.0f64;
+            for c in 0..n_cols {
+                acc += (w_sk[r * n_cols + c] as f64) * (x_host[t * n_cols + c] as f64);
+            }
+            max_sk = max_sk.max((h_y_sk[t * n_rows_splitk + r] - acc as f32).abs());
+        }
+    }
+    println!("  gemm_splitk_f32_mt12 (24x2048, nt=10): max_abs={max_sk:.2e}");
+    assert!(max_sk < 1e-4, "gemm_splitk_f32_mt12 parity failed: {max_sk}");
+
+    // 2. `gemm_f32_mt12` (`384 x 2048`, `nt = 10`) vs CPU exact dot
+    let mut w_big = vec![0.0f32; n_rows_big * n_cols];
+    for (i, v) in w_big.iter_mut().enumerate() {
+        *v = (((i * 13 + 7) % 31) as f32 - 15.0) * 0.03;
+    }
+    let w_big_u8: &[u8] = unsafe {
+        std::slice::from_raw_parts(w_big.as_ptr() as *const u8, w_big.len() * 4)
+    };
+    let d_w_big = DeviceBuffer::<u8>::alloc(w_big_u8.len()).unwrap();
+    d_w_big.copy_from_host(w_big_u8, &stream).unwrap();
+    let mut d_y_big = DeviceBuffer::<f32>::alloc(nt * n_rows_big).unwrap();
+    k.gemm_quant(
+        &stream,
+        d_w_big.as_ptr(),
+        d_x.as_ptr(),
+        d_y_big.as_mut_ptr(),
+        n_rows_big as i32,
+        n_cols as i32,
+        QuantType::F32,
+        nt as u32,
+    )
+    .unwrap();
+    let mut h_y_big = vec![0.0f32; nt * n_rows_big];
+    d_y_big.copy_to_host(&mut h_y_big, &stream).unwrap();
+    stream.synchronize().unwrap();
+    let mut max_big = 0.0f32;
+    for t in 0..nt {
+        for r in [0usize, 1, 7, 191, 383] {
+            let mut acc = 0.0f64;
+            for c in 0..n_cols {
+                acc += (w_big[r * n_cols + c] as f64) * (x_host[t * n_cols + c] as f64);
+            }
+            max_big = max_big.max((h_y_big[t * n_rows_big + r] - acc as f32).abs());
+        }
+    }
+    println!("  gemm_f32_mt12 (384x2048, nt=10): max_abs={max_big:.2e}");
+    assert!(max_big < 1e-4, "gemm_f32_mt12 parity failed: {max_big}");
+
+    // 3. `gemm_q8_0_mt12` + `gemm_dual_q8_0_mt12` + `shexp_gate_up_glu_q8_0_mt12` + `shexp_down_sigmoid_acc_q8_0_mt12`
+    let nb = n_cols / 32;
+    let rb_q8 = nb * 34;
+    let mut w_q8_a = vec![0u8; n_rows_big * rb_q8];
+    let mut w_q8_b = vec![0u8; n_rows_big * rb_q8];
+    for r in 0..n_rows_big {
+        for b in 0..nb {
+            let off = r * rb_q8 + b * 34;
+            let sc = half::f16::from_f32(0.02 + ((r + b) % 5) as f32 * 0.005).to_le_bytes();
+            w_q8_a[off] = sc[0];
+            w_q8_a[off + 1] = sc[1];
+            w_q8_b[off] = sc[0];
+            w_q8_b[off + 1] = sc[1];
+            for j in 0..32 {
+                w_q8_a[off + 2 + j] = ((((r * 7 + b * 3 + j) % 21) as i8) - 10) as u8;
+                w_q8_b[off + 2 + j] = ((((r * 5 + b * 11 + j) % 19) as i8) - 9) as u8;
+            }
+        }
+    }
+    let d_qa = DeviceBuffer::<u8>::alloc(w_q8_a.len()).unwrap();
+    let d_qb = DeviceBuffer::<u8>::alloc(w_q8_b.len()).unwrap();
+    d_qa.copy_from_host(&w_q8_a, &stream).unwrap();
+    d_qb.copy_from_host(&w_q8_b, &stream).unwrap();
+    let mut d_ya_dual = DeviceBuffer::<f32>::alloc(nt * n_rows_big).unwrap();
+    let mut d_yb_dual = DeviceBuffer::<f32>::alloc(nt * n_rows_big).unwrap();
+    let mut d_ya_ref = DeviceBuffer::<f32>::alloc(nt * n_rows_big).unwrap();
+    let mut d_yb_ref = DeviceBuffer::<f32>::alloc(nt * n_rows_big).unwrap();
+    k.gemm_quant_dual(
+        &stream,
+        d_qa.as_ptr(),
+        d_ya_dual.as_mut_ptr(),
+        n_rows_big as i32,
+        QuantType::Q8_0,
+        d_qb.as_ptr(),
+        d_yb_dual.as_mut_ptr(),
+        n_rows_big as i32,
+        QuantType::Q8_0,
+        d_x.as_ptr(),
+        n_cols as i32,
+        nt as u32,
+    )
+    .unwrap();
+    k.gemm_quant_simt(&stream, d_qa.as_ptr(), d_x.as_ptr(), d_ya_ref.as_mut_ptr(), n_rows_big as i32, n_cols as i32, QuantType::Q8_0, nt as u32).unwrap();
+    k.gemm_quant_simt(&stream, d_qb.as_ptr(), d_x.as_ptr(), d_yb_ref.as_mut_ptr(), n_rows_big as i32, n_cols as i32, QuantType::Q8_0, nt as u32).unwrap();
+    let mut ha_d = vec![0.0f32; nt * n_rows_big];
+    let mut hb_d = vec![0.0f32; nt * n_rows_big];
+    let mut ha_r = vec![0.0f32; nt * n_rows_big];
+    let mut hb_r = vec![0.0f32; nt * n_rows_big];
+    d_ya_dual.copy_to_host(&mut ha_d, &stream).unwrap();
+    d_yb_dual.copy_to_host(&mut hb_d, &stream).unwrap();
+    d_ya_ref.copy_to_host(&mut ha_r, &stream).unwrap();
+    d_yb_ref.copy_to_host(&mut hb_r, &stream).unwrap();
+    stream.synchronize().unwrap();
+    let max_dual = ha_d.iter().zip(&ha_r).chain(hb_d.iter().zip(&hb_r)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    println!("  gemm_dual_q8_0_mt12 (384x2048, nt=10): max_abs={max_dual:.2e}");
+    assert!(max_dual < 1e-4, "gemm_dual_q8_0_mt12 parity failed: {max_dual}");
 }

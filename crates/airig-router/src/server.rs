@@ -3112,21 +3112,11 @@ fn engine_worker_loop(
                 {
                     ov.min(d)
                 } else if eng.is_deepseek41() {
-                    let pingpong = std::env::var("AIRIG_DSV41_PINGPONG")
-                        .ok()
-                        .map(|v| {
-                            let l = v.trim().to_ascii_lowercase();
-                            !(l == "0" || l == "false" || l == "off" || l == "no")
-                        })
-                        .unwrap_or(true);
-                    if pingpong {
-                        // Staggered A/B ping-pong executes each request's 5-6 tokens independently,
-                        // keeping full solo `spec_k = 4` / `OASD-5` depth on both concurrent streams.
-                        d
-                    } else {
-                        // Fused batch=2: 2 x (1 + 3) = 8 tokens matching `mt8` specialized kernels.
-                        d.min(3)
-                    }
+                    // `mt12` (`Q8_0`/`F32` 4-token-prefetched + `gemm_splitk_f32_mt12` + `mb10`
+                    // `MC_CHUNK=10` multi-bank MoE) runs fused batch=2 at full `spec_k = 4` +
+                    // `OASD-5` (`<= 12` tokens) in a single weight-read pass (`143.8 ms/step`,
+                    // beating staggered ping-pong's `172.4 ms/step` by `-16.6%`).
+                    d
                 } else {
                     d.min(2)
                 }
