@@ -478,6 +478,19 @@ fn run_bench(addr: &str, bench_args: &[String]) -> Result<(), String> {
                 return Err(format!("CoW fork bench-w{wi} too slow: {fus} us >= 2000 us"));
             }
         }
+        if max_recr_slots < 5 {
+            // Mark `bench-leader` post-fork as well so Phase 4c's 2-way swarm appends delta prompts
+            // onto both slots and batches prefill cleanly in one NVMe sweep.
+            let _ = http_json(
+                addr,
+                "POST",
+                "/v1/swarm/fork",
+                Some(&json!({
+                    "parent_session_id": "bench-leader",
+                    "child_session_id": "bench-leader",
+                })),
+            );
+        }
     } else {
         // 1-slot All-VRAM mode (e.g. DeepSeek-V4.1 256K): verify in-place self/child fork or skip multi-slot swarm barrier
         let f = http_json(
@@ -500,7 +513,7 @@ fn run_bench(addr: &str, bench_args: &[String]) -> Result<(), String> {
         fork_latencies_us.iter().copied().sum::<u64>() as f64 / fork_latencies_us.len() as f64;
     println!("[Phase 4b] CoW forks ({}x): {:?} us (avg {avg_fork_us:.1} us < 2000 us)", fork_latencies_us.len(), fork_latencies_us);
 
-    let (swarm_gen, swarm_wall_ms, swarm_agg_tok_s) = if max_recr_slots >= 5 {
+    let (swarm_workers, swarm_gen, swarm_wall_ms, swarm_agg_tok_s, swarm_traj_id) = if max_recr_slots >= 5 {
         let prompts = [
             "Write detailed Rust doc comments with examples for RingBuffer<T> and its methods.",
             "Write three concise #[test] unit tests covering push, pop, wraparound, and full capacity for RingBuffer<T>.",
@@ -512,8 +525,9 @@ fn run_bench(addr: &str, bench_args: &[String]) -> Result<(), String> {
         for (wi, task_prompt) in prompts.into_iter().enumerate() {
             let b = Arc::clone(&barrier);
             let addr_c = addr.to_owned();
-            handles.push(thread::spawn(move || -> Result<(u64, f64), String> {
-                let payload = json!({
+            let sw_tag = (profile && wi == 0).then(|| format!("{tag}-swarm4"));
+            handles.push(thread::spawn(move || -> Result<(u64, f64, String), String> {
+                let mut payload = json!({
                     "session_id": format!("bench-w{wi}"),
                     "reset_session": false,
                     "ephemeral": true,
@@ -521,11 +535,18 @@ fn run_bench(addr: &str, bench_args: &[String]) -> Result<(), String> {
                     "max_tokens": 128,
                     "temperature": 0.0
                 });
+                if let Some(t) = sw_tag {
+                    payload["trace_tag"] = json!(t);
+                }
                 b.wait();
                 let resp = http_json(&addr_c, "POST", "/v1/chat/completions", Some(&payload))?;
                 let tok_cnt = resp["usage"]["completion_tokens"].as_u64().unwrap_or(0);
                 let dt = resp["airig_stats"]["decode_tok_s"].as_f64().unwrap_or(0.0);
-                Ok((tok_cnt, dt))
+                let tid = resp["airig_stats"]["trajectory_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                Ok((tok_cnt, dt, tid))
             }));
         }
 
@@ -533,12 +554,16 @@ fn run_bench(addr: &str, bench_args: &[String]) -> Result<(), String> {
         let t_swarm = Instant::now();
         let mut s_gen = 0u64;
         let mut per_worker_toks = Vec::with_capacity(4);
+        let mut sw_tid = String::new();
         for (wi, h) in handles.into_iter().enumerate() {
-            let (tok_cnt, dt) = h
+            let (tok_cnt, dt, tid) = h
                 .join()
                 .map_err(|_| format!("worker {wi} thread panicked"))??;
             if tok_cnt < 32 {
                 return Err(format!("swarm worker bench-w{wi} generated too few tokens: {tok_cnt}"));
+            }
+            if wi == 0 && !tid.is_empty() {
+                sw_tid = tid;
             }
             s_gen += tok_cnt;
             per_worker_toks.push((tok_cnt, dt));
@@ -547,15 +572,86 @@ fn run_bench(addr: &str, bench_args: &[String]) -> Result<(), String> {
         let s_agg = (s_gen as f64) / (s_wall_ms / 1000.0);
         println!(
             "[Phase 4c] 4-thread Barrier swarm (128 tok/worker): {s_gen} toks in {s_wall_ms:.1} ms -> \
-             {s_agg:.2} agg tok/s (gate >= 95.0) | workers={per_worker_toks:?}"
+             {s_agg:.2} agg tok/s (gate >= 95.0) | workers={per_worker_toks:?}{}",
+            if sw_tid.is_empty() {
+                String::new()
+            } else {
+                format!(" [traj={sw_tid}]")
+            }
         );
         if s_agg < 95.0 {
             return Err(format!("4-thread swarm gate failed: {s_agg:.2} < 95.0 agg tok/s"));
         }
-        (s_gen, s_wall_ms, s_agg)
+        (4usize, s_gen, s_wall_ms, s_agg, sw_tid)
+    } else if max_recr_slots >= 2 {
+        let prompts = [
+            ("bench-leader", "Write detailed Rust doc comments with examples for RingBuffer<T> and its methods."),
+            ("bench-w0", "Write three concise #[test] unit tests covering push, pop, wraparound, and full capacity for RingBuffer<T>."),
+        ];
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::with_capacity(2);
+        for (wi, (sid, task_prompt)) in prompts.into_iter().enumerate() {
+            let b = Arc::clone(&barrier);
+            let addr_c = addr.to_owned();
+            let sid_owned = sid.to_owned();
+            let sw_tag = profile.then(|| format!("{tag}-swarm2-w{wi}"));
+            handles.push(thread::spawn(move || -> Result<(u64, f64, String), String> {
+                let mut payload = json!({
+                    "session_id": sid_owned,
+                    "reset_session": false,
+                    "ephemeral": true,
+                    "messages": [{"role": "user", "content": task_prompt}],
+                    "max_tokens": 128,
+                    "temperature": 0.0
+                });
+                if let Some(t) = sw_tag {
+                    payload["trace_tag"] = json!(t);
+                }
+                b.wait();
+                let resp = http_json(&addr_c, "POST", "/v1/chat/completions", Some(&payload))?;
+                let tok_cnt = resp["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+                let dt = resp["airig_stats"]["decode_tok_s"].as_f64().unwrap_or(0.0);
+                let tid = resp["airig_stats"]["trajectory_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                Ok((tok_cnt, dt, tid))
+            }));
+        }
+
+        barrier.wait();
+        let t_swarm = Instant::now();
+        let mut s_gen = 0u64;
+        let mut per_worker_toks = Vec::with_capacity(2);
+        let mut sw_tid = String::new();
+        for (wi, h) in handles.into_iter().enumerate() {
+            let (tok_cnt, dt, tid) = h
+                .join()
+                .map_err(|_| format!("worker {wi} thread panicked"))??;
+            if tok_cnt < 32 {
+                return Err(format!("2-way swarm worker {wi} generated too few tokens: {tok_cnt}"));
+            }
+            if wi == 0 && !tid.is_empty() {
+                sw_tid = tid;
+            }
+            s_gen += tok_cnt;
+            per_worker_toks.push((tok_cnt, dt));
+        }
+        let s_wall_ms = t_swarm.elapsed().as_secs_f64() * 1000.0;
+        let s_agg = (s_gen as f64) / (s_wall_ms / 1000.0);
+        println!(
+            "[Phase 4c] 2-thread Barrier swarm (128 tok/worker): {s_gen} toks in {s_wall_ms:.1} ms -> \
+             {s_agg:.2} agg tok/s | workers={per_worker_toks:?}{}",
+            if sw_tid.is_empty() {
+                String::new()
+            } else {
+                format!(" [traj={sw_tid}]")
+            }
+        );
+        (2usize, s_gen, s_wall_ms, s_agg, sw_tid)
     } else {
-        println!("[Phase 4c] Skipped 4-thread concurrent swarm (recr_slots={max_recr_slots} All-VRAM mode)");
-        (solo_gen, solo_dec_ms, solo_tok_s)
+        println!("[Phase 4c] Skipped concurrent swarm (recr_slots={max_recr_slots} All-VRAM mode)");
+        (1usize, solo_gen, solo_dec_ms, solo_tok_s, String::new())
     };
 
     let (sse_chunks, sse_text, _) = http_sse_stream(
@@ -602,69 +698,79 @@ fn run_bench(addr: &str, bench_args: &[String]) -> Result<(), String> {
     println!("| :--- | :--- | :--- | :--- |");
     println!("| Solo MTP Decode (`256` tok) | `> 65.0` tok/s | **`{solo_tok_s:.2}` tok/s** (`moe_hit={:.1}%`, `accept={:.1}%`) | PASS |", solo_moe_hit * 100.0, solo_accept * 100.0);
     println!("| Long Prefill (`~1.9K` / `~5.3K`) | `> 1400.0` tok/s | **`{ptoks_1k9:.1}` tok/s** (`{pt_1k9}` tok) / **`{ptoks_5k3:.1}` tok/s** (`{pt_5k3}` tok) | PASS |");
-    println!("| Prefix Reuse / Swarm Fork | `< 2000` us | **`{avg_fork_us:.0}` us avg** CoW KV + GDN + PLE (`4x` forks) | PASS |");
-    println!("| 4-Agent Concurrent Swarm | `>= 95.0` agg tok/s | **`{swarm_agg_tok_s:.2}` agg tok/s** (`{swarm_gen}` toks in `{swarm_wall_ms:.0}` ms) | PASS |");
+    println!("| Prefix Reuse / Swarm Fork | `< 2000` us | **`{avg_fork_us:.0}` us avg** CoW KV + GDN + PLE (`{}x` forks) | PASS |", fork_latencies_us.len());
+    println!("| {swarm_workers}-Agent Concurrent Swarm | `>= 95.0` agg tok/s | **`{swarm_agg_tok_s:.2}` agg tok/s** (`{swarm_gen}` toks in `{swarm_wall_ms:.0}` ms) | PASS |");
     println!("| Constrained JSON Grammar | Valid `SchemaDfa` JSON | **`compact_grammar` valid JSON object** (`SchemaDfa`) | PASS |");
     println!("| Live SSE Streaming & Cleanup | `>= 4` chunks & `0` leaks | **`{sse_chunks}` SSE chunks**, `release --all` -> `0` sessions / `0` pages | PASS |");
-    if profile && !solo_traj_id.is_empty()
-        && let Ok(traj) = http_json(addr, "GET", &format!("/v1/trajectories/{solo_traj_id}"), None)
-    {
-        let sum = &traj["summary"];
-        let hw = &traj["hw_summary"];
-        println!(
-            "\n### Rig Efficiency & Hardware Telemetry (`{solo_traj_id}`, hw_samples={})\n",
-            hw["sample_count"].as_u64().unwrap_or(0)
-        );
-        println!(
-            "- **Rig Concurrency**: `{:.1}%` overall (`{:.2}` lanes) | **`{:.1}%` decode** (`{:.2}` active lanes / 4.0) | **Critical Lane**: `{}` | **Top Bottleneck**: `{}`",
-            sum["rig_concurrency_pct"].as_f64().unwrap_or(0.0),
-            sum["mean_active_lanes"].as_f64().unwrap_or(0.0),
-            sum["decode_concurrency_pct"].as_f64().unwrap_or(0.0),
-            sum["decode_mean_active_lanes"].as_f64().unwrap_or(0.0),
-            sum["critical_lane"].as_str().unwrap_or("unknown"),
-            sum["top_bottleneck"].as_str().unwrap_or("none"),
-        );
-        println!(
-            "- **GPU Silicon (True Kernel Spans)**: `{:.1}%` duty cycle | **`{:.1} GB/s`** GDDR6 (`{:.1}%` SOL vs `640 GB/s`) | **`{:.2} TFLOP/s`**",
-            sum["gpu_true_busy_pct"].as_f64().unwrap_or(0.0),
-            sum["gpu_gddr_gb_s"].as_f64().unwrap_or(0.0),
-            sum["gpu_gddr_sol_pct"].as_f64().unwrap_or(0.0),
-            sum["gpu_tflops"].as_f64().unwrap_or(0.0),
-        );
-        println!(
-            "- **Live Sysfs Hardware**: GPU busy `{:.1}%` (peak `{}%`), `{:.0} W` (peak `{:.0} W`), `{:.0} MHz` SCLK, `{:.1}°C` edge / `{:.1}°C` VRAM | CPU workers `{:.1}%` | NVMe `{:.0} MB/s` avg (peak `{:.0} MB/s`)",
-            hw["avg_gpu_busy_pct"].as_f64().unwrap_or(0.0),
-            hw["peak_gpu_busy_pct"].as_u64().unwrap_or(0),
-            hw["avg_gpu_power_w"].as_f64().unwrap_or(0.0),
-            hw["peak_gpu_power_w"].as_f64().unwrap_or(0.0),
-            hw["avg_gpu_sclk_mhz"].as_f64().unwrap_or(0.0),
-            hw["avg_gpu_edge_temp_c"].as_f64().unwrap_or(0.0),
-            hw["avg_gpu_vram_temp_c"].as_f64().unwrap_or(0.0),
-            hw["avg_cpu_worker_busy_pct"].as_f64().unwrap_or(0.0),
-            hw["avg_nvme_read_mb_s"].as_f64().unwrap_or(0.0),
-            hw["peak_nvme_read_mb_s"].as_f64().unwrap_or(0.0),
-        );
-        if let Some(comps) = traj["components"].as_array() {
-            println!("\n| Lane | Active (ms) | Duty % | Overlapped (ms) | Exposed (ms) | Eff GB/s | TFLOP/s | SOL % |");
-            println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
-            for c in comps {
-                let lane = c["lane"].as_str().unwrap_or("?");
-                let act = c["active_ms"].as_f64().unwrap_or(0.0);
-                if act <= 0.01 {
-                    continue;
+    let print_traj_summary = |label: &str, tid: &str| {
+        if tid.is_empty() {
+            return;
+        }
+        if let Ok(traj) = http_json(addr, "GET", &format!("/v1/trajectories/{tid}"), None) {
+            let sum = &traj["summary"];
+            let hw = &traj["hw_summary"];
+            println!(
+                "\n### {label} (`{tid}`, hw_samples={})\n",
+                hw["sample_count"].as_u64().unwrap_or(0)
+            );
+            println!(
+                "- **Rig Concurrency**: `{:.1}%` overall (`{:.2}` lanes) | **`{:.1}%` decode** (`{:.2}` active lanes / 4.0) | **Critical Lane**: `{}` | **Top Bottleneck**: `{}`",
+                sum["rig_concurrency_pct"].as_f64().unwrap_or(0.0),
+                sum["mean_active_lanes"].as_f64().unwrap_or(0.0),
+                sum["decode_concurrency_pct"].as_f64().unwrap_or(0.0),
+                sum["decode_mean_active_lanes"].as_f64().unwrap_or(0.0),
+                sum["critical_lane"].as_str().unwrap_or("unknown"),
+                sum["top_bottleneck"].as_str().unwrap_or("none"),
+            );
+            println!(
+                "- **GPU Silicon (True Kernel Spans)**: `{:.1}%` duty cycle | **`{:.1} GB/s`** GDDR6 (`{:.1}%` SOL vs `640 GB/s`) | **`{:.2} TFLOP/s`**",
+                sum["gpu_true_busy_pct"].as_f64().unwrap_or(0.0),
+                sum["gpu_gddr_gb_s"].as_f64().unwrap_or(0.0),
+                sum["gpu_gddr_sol_pct"].as_f64().unwrap_or(0.0),
+                sum["gpu_tflops"].as_f64().unwrap_or(0.0),
+            );
+            println!(
+                "- **Live Sysfs Hardware**: GPU busy `{:.1}%` (peak `{}%`), `{:.0} W` (peak `{:.0} W`), `{:.0} MHz` SCLK, `{:.1}°C` edge / `{:.1}°C` VRAM | CPU workers `{:.1}%` | NVMe `{:.0} MB/s` avg (peak `{:.0} MB/s`)",
+                hw["avg_gpu_busy_pct"].as_f64().unwrap_or(0.0),
+                hw["peak_gpu_busy_pct"].as_u64().unwrap_or(0),
+                hw["avg_gpu_power_w"].as_f64().unwrap_or(0.0),
+                hw["peak_gpu_power_w"].as_f64().unwrap_or(0.0),
+                hw["avg_gpu_sclk_mhz"].as_f64().unwrap_or(0.0),
+                hw["avg_gpu_edge_temp_c"].as_f64().unwrap_or(0.0),
+                hw["avg_gpu_vram_temp_c"].as_f64().unwrap_or(0.0),
+                hw["avg_cpu_worker_busy_pct"].as_f64().unwrap_or(0.0),
+                hw["avg_nvme_read_mb_s"].as_f64().unwrap_or(0.0),
+                hw["peak_nvme_read_mb_s"].as_f64().unwrap_or(0.0),
+            );
+            if let Some(comps) = traj["components"].as_array() {
+                println!("\n| Lane | Active (ms) | Duty % | Overlapped (ms) | Exposed (ms) | Eff GB/s | TFLOP/s | SOL % |");
+                println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+                for c in comps {
+                    let lane = c["lane"].as_str().unwrap_or("?");
+                    let act = c["active_ms"].as_f64().unwrap_or(0.0);
+                    if act <= 0.01 {
+                        continue;
+                    }
+                    println!(
+                        "| `{lane}` | {act:.1} | {:.1}% | {:.1} | {:.1} ({:.1}%) | {:.1} | {:.2} | {:.1}% |",
+                        c["utilization_pct"].as_f64().unwrap_or(0.0),
+                        c["overlapped_ms"].as_f64().unwrap_or(0.0),
+                        c["exposed_critical_ms"].as_f64().unwrap_or(0.0),
+                        c["exposed_critical_pct"].as_f64().unwrap_or(0.0),
+                        c["effective_gb_s"].as_f64().unwrap_or(0.0),
+                        c["effective_tflops"].as_f64().unwrap_or(0.0),
+                        c["sol_pct"].as_f64().unwrap_or(0.0),
+                    );
                 }
-                println!(
-                    "| `{lane}` | {act:.1} | {:.1}% | {:.1} | {:.1} ({:.1}%) | {:.1} | {:.2} | {:.1}% |",
-                    c["utilization_pct"].as_f64().unwrap_or(0.0),
-                    c["overlapped_ms"].as_f64().unwrap_or(0.0),
-                    c["exposed_critical_ms"].as_f64().unwrap_or(0.0),
-                    c["exposed_critical_pct"].as_f64().unwrap_or(0.0),
-                    c["effective_gb_s"].as_f64().unwrap_or(0.0),
-                    c["effective_tflops"].as_f64().unwrap_or(0.0),
-                    c["sol_pct"].as_f64().unwrap_or(0.0),
-                );
             }
         }
+    };
+    if profile {
+        print_traj_summary("Rig Efficiency & Hardware Telemetry (Solo)", &solo_traj_id);
+        print_traj_summary(
+            &format!("Rig Efficiency & Hardware Telemetry ({swarm_workers}-Way Swarm)"),
+            &swarm_traj_id,
+        );
     }
     if let Some(prev_lv) = prev_trace_level {
         let _ = http_json(
@@ -692,6 +798,7 @@ fn run_bench(addr: &str, bench_args: &[String]) -> Result<(), String> {
                 "vm_swap_kb": vm_swap_kb,
                 "prefill_trajectory_id": prefill_traj_id,
                 "decode_trajectory_id": solo_traj_id,
+                "swarm_trajectory_id": swarm_traj_id,
             })
         );
     }

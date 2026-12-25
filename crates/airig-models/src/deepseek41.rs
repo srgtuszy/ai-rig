@@ -6300,14 +6300,20 @@ impl DSparkDraftEngine {
         if n_inj == 0 {
             return Ok(());
         }
+        let h_off = if tap_row_off + n_inj <= self.h_inj_pos.as_slice().len() {
+            tap_row_off
+        } else {
+            stream.synchronize()?;
+            0
+        };
         {
-            let h_pos = &mut self.h_inj_pos.as_mut_slice()[..n_inj];
+            let h_pos = &mut self.h_inj_pos.as_mut_slice()[h_off..h_off + n_inj];
             for (i, dst) in h_pos.iter_mut().enumerate() {
                 *dst = (start_pos + i) as i32;
             }
         }
         self.d_inj_pos
-            .copy_chunk_from_host(0, &self.h_inj_pos.as_slice()[..n_inj], stream)?;
+            .copy_chunk_from_host(0, &self.h_inj_pos.as_slice()[h_off..h_off + n_inj], stream)?;
 
         let p0 = unsafe { dspark_tap[0].as_ptr().add(tap_row_off * N_EMBD) };
         let p1 = unsafe { dspark_tap[1].as_ptr().add(tap_row_off * N_EMBD) };
@@ -10143,6 +10149,17 @@ impl DeepSeekV41Engine {
                 let layer_lora = active_lora.as_deref().and_then(|a| a.layers.get(il));
                 let mut trace_ring_opt = (gpu_layer_trace && self.trace_ring.armed)
                     .then_some(&mut self.trace_ring);
+                let mut row_local_pos_packed = 0u64;
+                if slices.len() > 1 && nt <= 16 {
+                    for sl in slices {
+                        for j in 0..sl.nt {
+                            let flat = sl.row_off + j;
+                            if flat < 16 {
+                                row_local_pos_packed |= ((j.min(14) + 1) as u64) << (flat * 4);
+                            }
+                        }
+                    }
+                }
                 Self::run_hybrid_moe_layer(
                     k,
                     stream,
@@ -10166,6 +10183,7 @@ impl DeepSeekV41Engine {
                     is_decode,
                     chunk_has_vl,
                     &self.psr_cfg,
+                    row_local_pos_packed,
                     clamp_exp,
                     clamp_sh,
                     layer_lora,
@@ -10270,6 +10288,7 @@ impl DeepSeekV41Engine {
         is_decode: bool,
         has_vl_tokens: bool,
         psr_cfg: &Dsv41PsrConfig,
+        row_local_pos_packed: u64,
         clamp_exp: f32,
         clamp_sh: f32,
         layer_lora: Option<&LayerLoraSlots>,
@@ -10469,6 +10488,7 @@ impl DeepSeekV41Engine {
                             psr_cfg.pci_budget as i32,
                             psr_cfg.protect_top_j as i32,
                             psr_cfg.protect_rows as i32,
+                            row_local_pos_packed,
                         )?;
                     } else {
                         k.moe_topk_sqrtsoftplus_buckets_pack_seq(
@@ -15333,13 +15353,13 @@ impl DeepSeekV41Engine {
                     &self.d2h_ev,
                     &self.stream,
                 )?;
-                if gpu_layer_trace && self.trace_ring.armed && !self.trace_ring.has_dspark {
+                if gpu_layer_trace && self.trace_ring.armed {
                     self.trace_ring.ev_dspark_end.record(&self.stream)?;
                     self.trace_ring.has_dspark = true;
                     let (db, df) =
                         dspark.estimate_draft_work(drafted.0.len().max(1), self.vocab_size);
-                    self.trace_ring.dspark_bytes = db;
-                    self.trace_ring.dspark_flops = df;
+                    self.trace_ring.dspark_bytes += db;
+                    self.trace_ring.dspark_flops += df;
                 }
                 drafted
             } else {
@@ -15677,9 +15697,11 @@ impl DeepSeekV41Engine {
                     &mut self.state_pool,
                 )?;
                 let step_ms = step_t0.elapsed().as_secs_f32() * 1000.0;
-                dspark
-                    .trust
-                    .observe_step(&draft_probs_per_item[bi], a, step_ms);
+                if !draft_probs_per_item[bi].is_empty() {
+                    dspark
+                        .trust
+                        .observe_step(&draft_probs_per_item[bi], a, step_ms);
+                }
             }
 
             let st = self.state_pool.sessions.get_mut(&item.session_id).unwrap();
