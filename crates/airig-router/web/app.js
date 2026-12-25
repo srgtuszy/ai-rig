@@ -3622,7 +3622,7 @@ async function saveCustomToolFromForm() {
 function syncToolSettingsProviderFields() {
   const p = $('ts-provider').value;
   $('ts-url-wrap').classList.toggle('hidden', p !== 'searxng');
-  $('ts-key-wrap').classList.toggle('hidden', p !== 'brave' && p !== 'tavily');
+  $('ts-key-wrap').classList.toggle('hidden', p !== 'exa' && p !== 'brave' && p !== 'tavily');
 }
 
 function syncToolSettingsUi() {
@@ -3632,8 +3632,8 @@ function syncToolSettingsUi() {
   $('ts-url').value = s.search_url || '';
   $('ts-key').value = '';
   $('ts-key').placeholder = s.has_search_api_key
-    ? '•••••••• (API key saved — leave blank to keep)'
-    : 'API key for Brave or Tavily';
+    ? '•••••••• (API key active — leave blank to keep)'
+    : 'API key for Exa (or ~/.pi/web-search.json), Brave, or Tavily';
   $('ts-max-rounds').value = String(s.max_tool_rounds || 10);
   $('ts-persist-profile').checked = Boolean(s.browser_persist_profile);
   $('ts-browser-status').innerHTML =

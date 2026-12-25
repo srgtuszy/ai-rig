@@ -22,6 +22,8 @@ const DDG_MIN_SPACING_MS: u64 = 1_100;
 const DDG_COOLDOWN_SECS: u64 = 60;
 const SEARCH_CACHE_TTL_SECS: u64 = 300;
 const SEARCH_CACHE_MAX_ENTRIES: usize = 64;
+const EXA_DEFAULT_BASE_URL: &str = "https://api.exa.ai";
+const EXA_TIMEOUT_MS: u64 = 25_000;
 
 const DESKTOP_CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
@@ -126,12 +128,114 @@ pub struct ToolsSettings {
     pub builtin_enabled: HashMap<String, bool>,
 }
 
-fn default_search_provider() -> String {
-    std::env::var("AIRIG_SEARCH_PROVIDER")
+#[derive(Debug, Default, Clone)]
+struct PiExaConfig {
+    provider: Option<String>,
+    exa_api_key: Option<String>,
+    exa_base_url: Option<String>,
+    exa_search_type: Option<String>,
+}
+
+fn pi_web_search_config_path() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("AIRIG_PI_WEB_SEARCH_CONFIG")
+        && !explicit.trim().is_empty()
+    {
+        return Some(PathBuf::from(explicit.trim()));
+    }
+    std::env::var("HOME")
         .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "duckduckgo".into())
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".pi").join("web-search.json"))
+}
+
+fn read_pi_exa_config_from(path: &Path) -> PiExaConfig {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return PiExaConfig::default();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return PiExaConfig::default();
+    };
+    let str_field = |k: &str| -> Option<String> {
+        v.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let raw_key = str_field("exaApiKey").and_then(|s| {
+        if let Some(env_name) = s.strip_prefix('$') {
+            std::env::var(env_name)
+                .ok()
+                .map(|ev| ev.trim().to_owned())
+                .filter(|ev| !ev.is_empty())
+        } else {
+            Some(s)
+        }
+    });
+    let search_type = str_field("exaSearchType").filter(|s| {
+        matches!(s.as_str(), "auto" | "lite" | "deep-lite" | "deep")
+    });
+    PiExaConfig {
+        provider: str_field("provider").map(|s| s.to_ascii_lowercase()),
+        exa_api_key: raw_key,
+        exa_base_url: str_field("exaBaseUrl"),
+        exa_search_type: search_type,
+    }
+}
+
+fn load_pi_exa_config() -> PiExaConfig {
+    pi_web_search_config_path()
+        .map(|p| read_pi_exa_config_from(&p))
+        .unwrap_or_default()
+}
+
+fn resolve_exa_api_key(settings: &ToolsSettings) -> Option<String> {
+    if !settings.search_api_key.trim().is_empty() {
+        return Some(settings.search_api_key.trim().to_owned());
+    }
+    if let Ok(env_key) = std::env::var("EXA_API_KEY")
+        && !env_key.trim().is_empty()
+    {
+        return Some(env_key.trim().to_owned());
+    }
+    load_pi_exa_config().exa_api_key
+}
+
+fn resolve_exa_base_url(settings: &ToolsSettings) -> String {
+    if !settings.search_url.trim().is_empty() {
+        return settings.search_url.trim().trim_end_matches('/').to_owned();
+    }
+    if let Ok(env_url) = std::env::var("EXA_BASE_URL")
+        && !env_url.trim().is_empty()
+    {
+        return env_url.trim().trim_end_matches('/').to_owned();
+    }
+    load_pi_exa_config()
+        .exa_base_url
+        .map(|u| u.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| EXA_DEFAULT_BASE_URL.to_owned())
+}
+
+fn default_search_provider() -> String {
+    if let Ok(p) = std::env::var("AIRIG_SEARCH_PROVIDER") {
+        let clean = p.trim().to_ascii_lowercase();
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    if std::env::var("EXA_API_KEY")
+        .ok()
+        .is_some_and(|k| !k.trim().is_empty())
+    {
+        return "exa".into();
+    }
+    let pi_cfg = load_pi_exa_config();
+    if pi_cfg.exa_api_key.is_some()
+        && pi_cfg.provider.as_deref().is_none_or(|p| p == "exa")
+    {
+        return "exa".into();
+    }
+    "duckduckgo".into()
 }
 
 fn default_max_tool_rounds() -> usize {
@@ -283,10 +387,12 @@ impl ToolRegistry {
     /// Returns a sanitized view of settings safe for the browser UI (hides raw API key value).
     pub fn settings_public_json(&self) -> Value {
         let s = self.get_settings();
+        let has_key = !s.search_api_key.trim().is_empty()
+            || (s.search_provider == "exa" && resolve_exa_api_key(&s).is_some());
         json!({
             "search_provider": s.search_provider,
             "search_url": s.search_url,
-            "has_search_api_key": !s.search_api_key.trim().is_empty(),
+            "has_search_api_key": has_key,
             "max_tool_rounds": s.max_tool_rounds,
             "browser_persist_profile": s.browser_persist_profile,
             "builtin_enabled": s.builtin_enabled,
@@ -299,9 +405,9 @@ impl ToolRegistry {
         let mut s = self.settings.lock().unwrap();
         if let Some(p) = patch.get("search_provider").and_then(Value::as_str) {
             let clean = p.trim().to_ascii_lowercase();
-            if !matches!(clean.as_str(), "duckduckgo" | "searxng" | "brave" | "tavily") {
+            if !matches!(clean.as_str(), "exa" | "duckduckgo" | "searxng" | "brave" | "tavily") {
                 return Err(format!(
-                    "Unsupported search_provider '{clean}' (use duckduckgo, searxng, brave, or tavily)"
+                    "Unsupported search_provider '{clean}' (use exa, duckduckgo, searxng, brave, or tavily)"
                 ));
             }
             s.search_provider = clean;
@@ -524,6 +630,17 @@ impl ToolRegistry {
             hit
         } else {
             let fetched = match settings.search_provider.as_str() {
+                "exa" => {
+                    let api_key = resolve_exa_api_key(&settings).ok_or(
+                        "search_provider is 'exa' but no API key was found (set search_api_key, EXA_API_KEY, or exaApiKey in ~/.pi/web-search.json)",
+                    )?;
+                    let base_url = resolve_exa_base_url(&settings);
+                    let search_type = load_pi_exa_config()
+                        .exa_search_type
+                        .unwrap_or_else(|| "auto".into());
+                    self.search_exa(&api_key, &base_url, &search_type, query, max_results)
+                        .await?
+                }
                 "searxng" => {
                     let base = settings.search_url.trim().trim_end_matches('/');
                     if base.is_empty() {
@@ -671,6 +788,53 @@ impl ToolRegistry {
             }
         }
         Ok(results)
+    }
+
+    async fn search_exa(
+        &self,
+        api_key: &str,
+        base_url: &str,
+        search_type: &str,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<SearchResultItem>, String> {
+        let url = format!("{}/search", base_url.trim_end_matches('/'));
+        let resp = self
+            .http_client
+            .post(&url)
+            .timeout(Duration::from_millis(EXA_TIMEOUT_MS))
+            .header("x-api-key", api_key)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("x-exa-integration", "ai-rig")
+            .json(&json!({
+                "query": query,
+                "type": search_type,
+                "numResults": max_results,
+                "contents": {
+                    "highlights": true
+                }
+            }))
+            .send()
+            .await
+            .map_err(|e| {
+                let msg = e.to_string().replace(api_key, "[REDACTED]");
+                format!("Exa search request failed: {msg}")
+            })?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let safe = body.replace(api_key, "[REDACTED]");
+            let preview: String = safe.chars().take(240).collect();
+            return Err(format!("Exa returned HTTP {status}: {preview}"));
+        }
+
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Exa invalid JSON: {e}"))?;
+        Ok(parse_exa_search_results(&v, max_results))
     }
 
     async fn search_searxng(
@@ -1993,6 +2157,76 @@ fn unwrap_ddg_url(raw: &str) -> String {
         return format!("https:{decoded_ent}");
     }
     decoded_ent
+}
+
+pub fn parse_exa_search_results(v: &Value, max_results: usize) -> Vec<SearchResultItem> {
+    let mut out = Vec::new();
+    let Some(arr) = v.get("results").and_then(Value::as_array) else {
+        return out;
+    };
+    for item in arr.iter().take(max_results) {
+        let link = item
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if link.is_empty() {
+            continue;
+        }
+        let raw_title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let title = if raw_title.is_empty() {
+            link.clone()
+        } else {
+            raw_title.to_owned()
+        };
+
+        let mut snippet_parts: Vec<String> = Vec::new();
+        if let Some(date) = item
+            .get("publishedDate")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            let short_date: String = date.chars().take(10).collect();
+            snippet_parts.push(format!("[Published: {short_date}]"));
+        }
+        let highlights: Vec<String> = item
+            .get("highlights")
+            .and_then(Value::as_array)
+            .map(|hs| {
+                hs.iter()
+                    .filter_map(Value::as_str)
+                    .map(collapse_inline_ws)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !highlights.is_empty() {
+            let joined = highlights.join(" ... ");
+            let (clipped, _) = truncate_str_chars(&joined, 700);
+            snippet_parts.push(clipped);
+        } else if let Some(text) = item
+            .get("text")
+            .and_then(Value::as_str)
+            .map(collapse_inline_ws)
+            .filter(|s| !s.is_empty())
+        {
+            let (clipped, _) = truncate_str_chars(&text, 700);
+            snippet_parts.push(clipped);
+        }
+
+        out.push(SearchResultItem {
+            title,
+            url: link,
+            snippet: snippet_parts.join(" "),
+        });
+    }
+    out
 }
 
 pub fn parse_ddg_html_results(html: &str, max_results: usize) -> Vec<SearchResultItem> {

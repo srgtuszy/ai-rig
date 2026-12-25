@@ -1540,6 +1540,7 @@ async fn test_tools_registry_html_ssrf_and_custom_command() {
     use airig_router::tools::{
         CommandToolConfig, CustomToolDef, ToolKind, ToolRegistry, check_ip_ssrf,
         detect_bot_challenge, detect_ddg_rate_limit, html_to_markdown, parse_ddg_html_results,
+        parse_exa_search_results,
     };
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -1579,6 +1580,29 @@ async fn test_tools_registry_html_ssrf_and_custom_command() {
     assert_eq!(items[0].url, "https://rust-lang.org/");
     assert_eq!(items[0].title, "Rust Lang");
 
+    // Exa JSON parser (highlights + publishedDate + text fallback)
+    let exa_json = json!({
+        "results": [
+            {
+                "title": "Exa Doc",
+                "url": "https://exa.ai/docs",
+                "publishedDate": "2026-12-25T10:00:00Z",
+                "highlights": ["Fast semantic search.", "Clean highlights."]
+            },
+            {
+                "url": "https://example.com/fallback",
+                "text": "Fallback body text"
+            }
+        ]
+    });
+    let exa_items = parse_exa_search_results(&exa_json, 5);
+    assert_eq!(exa_items.len(), 2);
+    assert_eq!(exa_items[0].title, "Exa Doc");
+    assert!(exa_items[0].snippet.contains("[Published: 2026-12-25]"));
+    assert!(exa_items[0].snippet.contains("Fast semantic search."));
+    assert_eq!(exa_items[1].title, "https://example.com/fallback");
+    assert_eq!(exa_items[1].snippet, "Fallback body text");
+
     // Custom CLI command tool upsert + execution + persistence + delete
     let tmp = std::env::temp_dir().join(format!(
         "airig_tools_test_{}",
@@ -1605,6 +1629,10 @@ async fn test_tools_registry_html_ssrf_and_custom_command() {
         .update_settings(&json!({"max_tool_rounds": 0}))
         .expect("clamp low max_tool_rounds");
     assert_eq!(updated_low["max_tool_rounds"], 1);
+    let updated_exa = reg
+        .update_settings(&json!({"search_provider": "exa"}))
+        .expect("select exa provider");
+    assert_eq!(updated_exa["search_provider"], "exa");
 
     reg.upsert_custom_tool(CustomToolDef {
         name: "echo_env_tool".into(),

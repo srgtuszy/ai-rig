@@ -719,6 +719,7 @@
           <div class="field-stack">
             <label for="ts-provider">Web Search Provider</label>
             <select id="ts-provider">
+              <option value="exa">Exa AI (API key or ~/.pi/web-search.json)</option>
               <option value="duckduckgo">DuckDuckGo (Zero-config, no API key)</option>
               <option value="searxng">SearXNG (Self-hosted URL)</option>
               <option value="brave">Brave Search API</option>
@@ -731,7 +732,7 @@
           </div>
           <div class="field-stack" id="ts-key-wrap">
             <label for="ts-key">Search API Key (leave blank to keep existing)</label>
-            <input type="password" id="ts-key" class="mono-input" placeholder="API key for Brave or Tavily" autocomplete="off" />
+            <input type="password" id="ts-key" class="mono-input" placeholder="API key for Exa, Brave, or Tavily" autocomplete="off" />
           </div>
           <div class="field-stack">
             <label for="ts-max-rounds">Max Automatic Tool Rounds per Turn (1–24)</label>
