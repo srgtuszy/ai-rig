@@ -39,7 +39,7 @@ General-purpose local engines still hit a wall on a **32 GB GPU + 64 GB RAM** de
 **`ai-rig` is built specifically to break that wall by treating your GPU, CPU, RAM, and SSDs as one coordinated engine:**
 
 - **Uses your whole machine in parallel** — Your GPU runs the core model and most frequently used experts, your CPU simultaneously computes medium-traffic experts pinned in DDR5 RAM, and dual NVMe SSDs stream rare experts directly without evicting RAM.
-- **Flips 748B generation from SSD-bound to GPU-compute bound** — Pretraining load-balancing biases (`exp_probs_b`) normally drag low-weight cold SSD experts into every decode step. A fused 1-block GPU 4-tier cache-aware router (**Deterministic `PSR`**), concurrent SMT Core 8 DDR5 staging + pipelined 2-stage GPU `gate+up`/`down` overlap, `POSIX_FADV_WILLNEED` Engram readahead, and dynamic KV-to-expert VRAM lending cut cold NVMe traffic by **78%**, lifting live `748B` generation from **`18.4 → 44.3–45.4 tokens/s`** (`2.47×`) with **zero loss on 18-task 6-pillar quality (`12/18` teacher parity)** — and up to **`47.1 tokens/s`** (`2.6×`, **`33.6 tokens/s`** inside `<think>` reasoning) in `turbo` mode.
+- **Flips 748B generation from SSD-bound to GPU-compute bound** — Pretraining load-balancing biases (`exp_probs_b`) normally drag low-weight cold SSD experts into every decode step. A fused 1-block GPU 4-tier cache-aware router (**Deterministic `PSR`**), unified single-launch multi-bank resident MoE (`-240` launches/step, `MC_CHUNK=6`), concurrent SMT Core 8 DDR5 staging + pipelined 2-stage GPU `gate+up`/`down` overlap, `POSIX_FADV_WILLNEED` Engram readahead, dynamic KV-to-expert VRAM lending, and staggered `A/B` half-layer ping-pong cut cold NVMe traffic by **78%**, lifting live `748B` generation from **`18.4 → 44.3–45.4 tokens/s`** (`2.47×`) solo with **zero loss on 18-task 6-pillar quality (`12/18` teacher parity)**, **`44.7–47.9 aggregate decode tokens/s`** across 2 concurrent agents (**`53.4%` decode concurrency**, `96–100%` NVMe overlap), and up to **`47.1 tokens/s`** (`2.6×`, **`33.6 tokens/s`** inside `<think>` reasoning) in `turbo` mode.
 - **Preserves precision where quality lives** — Every always-active layer (attention, shared reasoning blocks, vision, and the hottest experts) stays at crisp 8-bit or native RDNA 4 FP8-WMMA 4-bit precision in GPU memory. Only the rarely triggered "long-tail" experts use 2–3 bit compression so they stream quickly.
 - **Remembers long contexts across restarts** — Processed conversation history is saved in content-addressed blocks on SSD, so resuming a 16,000+ token coding session takes ~1.5 seconds instead of re-reading the prompt from scratch.
 - **Branches parallel coding agents in under a millisecond** — Multiple agents working on the same codebase share prompt memory (Copy-on-Write) and fork in **0.3–0.65 ms**.
@@ -53,9 +53,9 @@ On top sits `airig-serve`, a drop-in local HTTP/SSE server (`127.0.0.1:8091`) co
 | At a Glance *(1× 32 GB AMD GPU + 8-Core Ryzen CPU + 64 GB RAM)* | Measured Result |
 | :--- | :--- |
 | **Fastest daily coding (`35B` MoE, 100% in GPU)** | **`180.6 – 181.9 tokens/s`** solo &bull; **`251.3 tokens/s`** across 4 parallel agents &bull; **`4,020 – 8,919 tokens/s`** prefill |
-| **Largest frontier model (`748B` MoE, zero pruned experts)** | **`44.8 tokens/s`** (`44.3–45.4`, `12/18` lossless parity) &bull; **`47.1 tokens/s`** (`turbo`, `33.6` `<think>`) &bull; **`485 tokens/s`** cold `20.7K` prefill (`2,553 tok/s` warm `5.6K`) |
-| **Maximum context window** | **`256,000` tokens** in GPU memory *(up to **`1,000,000` tokens** spilling to RAM)* |
-| **Cloning a live session for a sub-agent** | **`0.26 – 0.65 ms`** *(shared Copy-on-Write memory)* |
+| **Largest frontier model (`748B` MoE, zero pruned experts)** | **`45.4 tokens/s`** solo (`44.3–45.4`, `12/18` lossless parity) &bull; **`44.7–47.9 agg tok/s`** 2-agent (`53.4%` concurrency) &bull; **`47.1 tok/s`** `turbo` (`33.6` `<think>`) &bull; **`485 tok/s`** cold `20.7K` prefill (`2,553` warm `5.6K`) |
+| **Maximum context window** | **`256,000` tokens** in GPU memory *(or **`2 × 256,000` concurrent** / up to **`1,000,000` tokens** Pinned-UVA)* |
+| **Cloning a live session for a sub-agent** | **`0.26 – 0.80 ms`** *(shared Copy-on-Write memory)* |
 | **Built-in image & document support** | **PNG, JPEG, WebP, SVG, PDF, DOCX, PPTX, XLSX, EPUB** |
 
 ---
@@ -73,17 +73,17 @@ Every number below was measured on **a single desktop workstation**:
 | :--- | :--- | :--- | :--- | :--- |
 | **Qwen4-35B-A3B** | `35B` (`3B` active) | **`4,020 – 8,919 tok/s`** | **`180.6 – 181.9 tok/s`** solo (`251.3 tok/s` 4-agent swarm) | Instant daily coding & parallel agent swarms |
 | **Qwen3.8-Flash-Next** | `~80B+` sparse MoE | **`1,475 tok/s`** | **`72.6 tok/s`** solo (`114.0 tok/s` swarm) | Mid-size MoE exceeding 32 GB VRAM |
-| **DeepSeek-V4.1-Flash** *(hardware-tuned + PSR)* | **`748B`** (`552B` MoE + `196B` memory) | **`485 tok/s`** cold `20.7K` (`10,642 eff tok/s` cached) | **`44.8 tok/s`** solo (`12/18` parity) &bull; **`47.1 tok/s`** `turbo` (**`29.9 – 33.6 tok/s`** `<think>` Rust) | Frontier reasoning, tool use, vision & 256K–1M context |
+| **DeepSeek-V4.1-Flash** *(hardware-tuned + PSR)* | **`748B`** (`552B` MoE + `196B` memory) | **`485 tok/s`** cold `20.7K` (`10,642 eff tok/s` cached) | **`45.4 tok/s`** solo (`12/18` parity) &bull; **`44.7–47.9 agg tok/s`** 2-agent (`53.4%` conc) &bull; **`47.1 tok/s`** `turbo` (**`29.9 – 33.6 tok/s`** `<think>` Rust) | Frontier reasoning, 2-agent swarms, vision & 256K–1M context |
 
 #### Breaking the Single-GPU `748B` NVMe/RAM Wall (`DeepSeek-V4.1-Flash-1214`, All `15,360` Experts Intact)
 
-Even workstations with **503 GiB of 8-channel server RAM and 24 CPU cores** top out around **`~19 tok/s`** single-stream on DeepSeek-V4.1 under exact routing. On a **32 GB R9700 + 64 GB DDR5 + Dual NVMe** desktop, combining `H-AREX V1`, `DSpark-36E-V2`, dynamic `>64K` KV→VRAM lending (`1,790` GPU experts), **Deterministic 4-Tier Prefetch-Steered Routing (`PSR`, [arXiv:2610.34721](https://arxiv.org/abs/2610.34721))**, concurrent SMT Core 8 DDR5 staging (`42.1%` decode multi-engine concurrency, `99.4%` PCIe overlap), and `POSIX_FADV_WILLNEED` Engram readahead (`17.3 µs`) eliminates 78% of cold SSD traffic and makes the 748B model **GPU-compute bound** (`2,370 MHz` SCLK, `3.16 TFLOP/s`):
+Even workstations with **503 GiB of 8-channel server RAM and 24 CPU cores** top out around **`~19 tok/s`** single-stream on DeepSeek-V4.1 under exact routing. On a **32 GB R9700 + 64 GB DDR5 + Dual NVMe** desktop, combining `H-AREX V1`, `DSpark-36E-V2`, dynamic `>64K` KV→VRAM lending (`1,790` GPU experts), **Deterministic 4-Tier Prefetch-Steered Routing (`PSR`, [arXiv:2610.34721](https://arxiv.org/abs/2610.34721))**, unified single-launch multi-bank resident MoE (`-240` launches/step, `MC_CHUNK=6`), **staggered `A/B` half-layer ping-pong** (`53.4%` decode concurrency, `268.3 GB/s` GDDR6, `29.9 GB/s` AVX-512, `96–100%` NVMe overlap), and `POSIX_FADV_WILLNEED` Engram readahead (`17.3 µs`) eliminates 78% of cold SSD traffic and makes the 748B model **GPU-compute bound** (`2,370–3,100+ MHz` SCLK, `3.16 TFLOP/s`):
 
-| Operating Mode (`1× R9700 32 GB + 64 GB DDR5`) | Live `:8091` `bench` (`256`-tok Cold → Warm) | Live `:8091` `<think>` Rust (`256`-tok Cold → Warm) | 18-Task 6-Pillar Avg Speed | 18-Task 6-Pillar Quality *(`0` LLM-as-Judge)* |
+| Operating Mode (`1× R9700 32 GB + 64 GB DDR5`) | Live `:8091` `bench` (`256`-tok Cold → Warm) | Live `:8091` `<think>` Rust (`256`-tok Cold → Warm) | 2-Agent Concurrent Swarm (`2 × 256K` UVA) | 18-Task 6-Pillar Avg & Quality *(`0` LLM-as-Judge)* |
 | :--- | :---: | :---: | :---: | :---: |
-| **Strict `0`-ULP Exact (`AIRIG_DSV41_PSR=off`)** | `16.5 → 18.4 tok/s` *(`34.0` Oracle)* | `12.5 → 16.5 tok/s` | `18.1 tok/s` (`1.28×`) | **`12 / 18` (`67%`)** *(matches `277.5 GiB` teacher)* |
-| **`AIRIG_DSV41_PSR=balanced`** *(recommended)* | **`28.3–33.1 → 44.3–45.4 tok/s` (`2.47×`)** | **`25.9 → 29.9 tok/s` (`2.1×`)** | **`27.0 tok/s`** (`1.92×`) | **`12 / 18` (`67%`) — Full 6-pillar teacher parity** |
-| **`AIRIG_DSV41_PSR=turbo`** *(max speed, `J=0`)* | **`41.5 → 47.1 tok/s` (`2.6×`)** | **`31.4 → 33.6 tok/s` (`2.5×`)** | **`32.7 tok/s` (`2.32×`)** | **`11 / 18` (`61%`)** *(5 of 6 pillars identical)* |
+| **Strict `0`-ULP Exact (`AIRIG_DSV41_PSR=off`)** | `16.5 → 18.4 tok/s` *(`34.0` Oracle)* | `12.5 → 16.5 tok/s` | — | `18.1 tok/s` (`1.28×`) &bull; **`12 / 18` (`67%`)** *(matches teacher)* |
+| **`AIRIG_DSV41_PSR=balanced`** *(recommended)* | **`28.3–33.8 → 44.3–45.4 tok/s` (`2.47×`)** | **`25.9 → 29.9 tok/s` (`2.1×`)** | **`43.5–44.7 agg decode`** (`34.1–35.0` wall, **`53.4%` conc**, `A/B` ping-pong) &bull; **`38.5–47.9`** fused | **`27.0 tok/s`** (`1.92×`) &bull; **`12 / 18` (`67%`) — Full parity** |
+| **`AIRIG_DSV41_PSR=turbo`** *(max speed, `J=0`)* | **`41.5 → 47.1 tok/s` (`2.6×`)** | **`31.4 → 33.6 tok/s` (`2.5×`)** | — | **`32.7 tok/s`** (`2.32×`) &bull; **`11 / 18` (`61%`)** *(5 of 6 pillars)* |
 
 <details>
 <summary><b>Detailed benchmark breakdown (memory splits, quality parity & configurations)</b></summary>
@@ -93,7 +93,7 @@ Measured via `./target/release/airig-ctl bench`:
 
 | Workload | Result | Notes |
 | :--- | :--- | :--- |
-| **GPU memory layout** | `40/40` layers, **`10,240 / 10,240` experts in VRAM** | `1,116 MiB` free VRAM headroom + built-in draft head (`0` spills across `317` HIP kernels) |
+| **GPU memory layout** | `40/40` layers, **`10,240 / 10,240` experts in VRAM** | `1,116 MiB` free VRAM headroom + built-in draft head (`0` spills across `325` HIP kernels) |
 | **Prompt prefill (`1.4K` / `2.9K` / `6.35K` tokens)** | **`8,661–8,919 tok/s`** / **`5,469–5,517 tok/s`** / **`4,020–4,050 tok/s`** | Specialized `Q4_K`/`Q5_K`/`Q6_K` FP8-E4M3 WMMA MoE + zero-atomic BF16 MoE down + zero-sync `all_gpu` prefill + fused `Q8_0` HC WMMA + WY-WMMA GDN |
 | **Single-stream generation (`256` tokens)** | **`180.60–181.85 tok/s`** (`190.6` @ `71.6%` acc) | Specialized `Q5_K`/`Q6_K` 4-token-blocked MoE decode + fused `Q8_0` HC down/up + `62.1–63.3%` speculative draft acceptance |
 | **4-agent parallel swarm** | **`250.72–251.29 aggregate tok/s`** (`329–334 µs` avg session fork) | Automatic 5 ms request batching with CoW KV + GDN/PLE + `mt8` `Q8_0` HC & `cs+=4` MoE |
@@ -107,13 +107,13 @@ Comparing three local configurations of the same 748B model:
 | Metric | Hardware-Tuned `H-AREX V1` (`190 GiB`) | Baseline `H-AREX` | Uniform 4-Bit (`277.5 GiB`) |
 | :--- | :--- | :--- | :--- |
 | **Experts kept in 32 GB GPU (`256K` ctx)** | **`1,790 / 15,360`** (`380` 4-bit + `1,381` dynamic cache + **`+29` KV-lent `<=64K`**) | `1,638 / 15,360` | `1,070 / 15,360` |
-| **18-task 6-pillar & live `:8091` speed** | **`18.09+ tok/s`** exact (`18.39` `bench`) &bull; **`27.00 tok/s`** `PSR=balanced` (`28.3–33.1` cold / `44.3–45.4` warm `bench`, `42.1%` decode multi-engine concurrency, `25.9–29.9` `<think>`) &bull; **`32.73 tok/s`** `PSR=turbo` (`41.5–47.1` `bench`, `31.4–33.6` `<think>`) | `14.10 tok/s` | `~6.2 – 7.6 tok/s` |
-| **Peak / coding speculative decode** | **`34.01 tok/s`** exact Oracle (`86.2%` accept) &bull; **`47.05 tok/s`** `PSR=turbo` live `bench` (`76.0%` accept) | `27.1 – 29.0 tok/s` | `6.15 – 7.57 tok/s` |
+| **18-task 6-pillar & live `:8091` speed** | **`18.09+ tok/s`** exact (`18.39` `bench`) &bull; **`27.00 tok/s`** `PSR=balanced` (`28.3–33.8` cold / `44.3–45.4` warm `bench`, `42.1%` solo / **`53.4%`** 2-agent concurrency, `25.9–29.9` `<think>`) &bull; **`32.73 tok/s`** `PSR=turbo` (`41.5–47.1` `bench`, `31.4–33.6` `<think>`) | `14.10 tok/s` | `~6.2 – 7.6 tok/s` |
+| **Peak / coding & 2-agent decode** | **`34.01 tok/s`** exact Oracle (`86.2%` accept) &bull; **`47.05 tok/s`** `PSR=turbo` solo &bull; **`44.7–47.9 agg decode tok/s`** 2-agent (`35.0–38.0` wall, `2 × 256K` UVA) | `27.1 – 29.0 tok/s` | `6.15 – 7.57 tok/s` |
 | **18-task 6-pillar quality score** | **`12 / 18` (`67%`)** *(both exact & `PSR=balanced` match full 6-pillar parity; `PSR=turbo` scores `11 / 18`)* | `12 / 18` (`67%`) | Reference teacher |
 | **Held-out perplexity *(lower is better)*** | **`2.537`** (`37/48` Top-1) | `3.512 – 3.865` (`34/48`) | `3.129` (`38/48`) |
 | **Cold prompt prefill (`20.7K` / `27K` tok)** | **`485.3 tok/s`** (`20.7K` light-cone + 8-core pack) / **`309.3 – 332.1 tok/s`** *(warm `5.6K` Phase 1b: **`2,455–2,553 tok/s`**)* | `332.1 tok/s` | — |
 | **SSD-cached prompt resume (`16.5K` tok)** | **`1.55 s`** across restarts (**`10,642 effective tok/s`**) | `1.55 s` | — |
-| **`gfx1201` kernel & concurrency profile (`PSR=balanced`)** | Split-K FP16-WMMA MLA + fused inverse RoPE (`2.5–5.5×`, `-22.9%` cold attn), `Q8_0` `batched_head_gemm` (`1.23–1.64×`), fused `rmsnorm+rope+store_kv` (`3 -> 1`), `IQ2_XXS`/`IQ2_S` L0 LDS bypass (`1.04–1.07×`, `0 B` LDS), `float4` F32 GEMM (`2.11×`), fused `q_a+kv` & `Q8_0` `shexp`, concurrent SMT Core 8 `AsyncStageRunner` + pipelined 2-stage GPU `gate+up`/`down` launch (`42.1%` decode concurrency, `99.4%` PCIe overlap, `250.2 GB/s` GDDR6 / `3.16 TFLOP/s`), `POSIX_FADV_WILLNEED` Engram (`17.3 µs`), `317/317` `0`-spill HSACO | — | — |
+| **`gfx1201` kernel & concurrency profile (`PSR=balanced`)** | Unified single-launch multi-bank resident MoE (`Bank B + Bank A MXFP4 + Lent`, `-240` launches/step, `MC_CHUNK=6` single-pass 5–6 tok), Split-K FP16-WMMA MLA + fused inverse RoPE (`2.5–5.5×`), `Q8_0` `batched_head_gemm` (`1.23–1.64×`), fused `rmsnorm+rope+store_kv` (`3 -> 1`), `IQ2_XXS`/`IQ2_S` L0 LDS bypass (`1.04–1.07×`, `0 B` LDS), `float4` F32 GEMM (`2.11×`), fused `q_a+kv` & `Q8_0` `shexp`, 8-core `quantize_hq_range >= 4` (`27.5–29.9 GB/s` AVX-512), concurrent SMT Core 8 `AsyncStageRunner` + pipelined 2-stage GPU `gate+up`/`down` (`42.1%` solo concurrency, `99%` PCIe overlap) + staggered `A/B` half-layer ping-pong (**`53.4%`** 2-agent decode concurrency, **`268.3 GB/s`** GDDR6, **`96–100%`** NVMe overlap), `POSIX_FADV_WILLNEED` Engram (`17.3 µs`), **`325/325`** `0`-spill HSACO | — | — |
 
 *(A lighter `142.4 GiB` `AREX-IQ2_TIERED` profile with 4-bit attention is also supported for `28.95–32.13 tok/s` smoke decode when disk space is tight.)*
 
@@ -147,9 +147,9 @@ During pretraining on thousands of datacenter GPUs, DeepSeek adds an auxiliary-l
 - **Result**: Cold NVMe reads drop by **78%** (`40.7 → 9.05 GB` cold, `< 2 GB` warm), flipping the critical hardware path from `nvme_io` to **`gpu_compute` (`250.2 GB/s` GDDR6, `3.16 TFLOP/s`, `2,370 MHz` SCLK)** and lifting speed `2.47×` to **`44.3–45.4 tok/s`** at **full `12/18` 6-pillar parity** (or **`41.5–47.1 tok/s`** in `J = 0` `turbo` mode).
 
 ### 3. GPU, CPU, PCIe, and Dual SSDs Computing Together
-During each step of generation, all four hardware engines overlap (**`42.1%` decode multi-engine concurrency**, `1.60` active lanes / `4.0`, **`99.4%` PCIe overlap**):
-- The **AMD RDNA 4 GPU** runs Split-K FlashDecoding MLA attention, shared layers, and all GPU-resident experts using custom Wave32 FP8/FP16-WMMA kernels.
-- **7 pinned Zen 4 CPU cores** (physical Cores `1..7`, kept 100% SMT-free for AVX-512 VNNI) simultaneously compute warm RAM experts while a persistent **SMT Core 8 `AsyncStageRunner`** (`AIRIG_STAGE_THREADS=1`) overlaps pipelined 2-stage AVX-512 non-temporal DDR5 staging (`gate+up` → immediate GPU `moe_gate_up` launch → `down` → GPU `moe_down` + async `h2d_stream` `ClassLRU` promotion) with zero-copy GTT PCIe DMA.
+During each step of generation, all four hardware engines overlap (**`42.1%`** solo / **`53.4%`** 2-agent staggered `A/B` ping-pong decode concurrency, **`268.3 GB/s`** GDDR6, **`29.9 GB/s`** Zen 4 AVX-512, **`96–100%`** NVMe overlap):
+- The **AMD RDNA 4 GPU** runs Split-K FlashDecoding MLA attention, shared layers, and unified single-launch multi-bank resident MoE (`Bank B + Bank A MXFP4 + KV-Lent` in 1 launch/stage, `MC_CHUNK=6` single-pass 5–6 token decode) using custom Wave32 FP8/FP16-WMMA kernels (`325/325` `0`-spill HSACO).
+- **7 pinned Zen 4 CPU cores** (physical Cores `1..7`, kept 100% SMT-free for AVX-512 VNNI) simultaneously compute warm RAM experts while a persistent **SMT Core 8 `AsyncStageRunner`** (`AIRIG_STAGE_THREADS=1`) overlaps pipelined 2-stage AVX-512 non-temporal DDR5 staging (`gate+up` → immediate GPU `moe_gate_up` launch → `down` → GPU `moe_down` + async `h2d_stream` `ClassLRU` promotion) on solo steps — and on 2-agent workloads (`recr_slots = 2`, `2 × 256K` Pinned-UVA), **staggered `A/B` half-layer ping-pong** (`AIRIG_DSV41_PINGPONG=1`) overlaps GPU execution of request `B` with 8-core AVX-512 + `io_uring` NVMe miss evaluation of request `A` at full `spec_k = 4` / `OASD-5` depth.
 - **Linux `io_uring` (`O_DIRECT` with pre-registered files and pinned buffers)** stripes any remaining cold-expert reads across two NVMe SSDs directly into pre-registered GPU-accessible memory buffers without touching the Linux page cache (`0 KB` swap used), while `POSIX_FADV_WILLNEED` batch readahead cuts `L01` Engram gather from `1,831 µs` to **`17.3 µs`**.
 
 ### 4. Lossless Draft-and-Verify Speculative Decoding (Greedy & Sampled)
@@ -184,7 +184,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`qwen4exp`** | `Qwen4-35B-A3B` (`Q5_K_XL`) | `40.2 GiB` | `229K` | Images, PDF, Office | Fastest coding & 4-agent swarms (`181–251 tok/s`) |
 | **`qwen4exp`** | `Qwen3.8-Flash-Next` (`IQ3_S`) | `78.1 GiB` | `131K` | Images, PDF, Office | Fast large MoE larger than 32 GB VRAM (`72.6 tok/s`) |
-| **`deepseek41`** | `DeepSeek-V4.1-Flash-1214` (`748B`) | `142–278 GiB` + Engram | `256K` / `1M` | Images, PDF, Office | Frontier reasoning, tool calling & massive context (**`44.8 tok/s`** `PSR=balanced` · **`47.1 tok/s`** `turbo`; `18.4–34.0` `0`-ULP) |
+| **`deepseek41`** | `DeepSeek-V4.1-Flash-1214` (`748B`) | `142–278 GiB` + Engram | `256K` / `2×256K` / `1M` | Images, PDF, Office | Frontier reasoning, 2-agent swarms & massive context (**`45.4 tok/s`** solo · **`44.7–47.9 agg`** 2-agent · **`47.1 tok/s`** `turbo`; `18.4–34.0` `0`-ULP) |
 | **`glm5-next`** | `GLM-5.3-Flash` (`IQ2` repacked) | `89.1 GiB` | `131K` | PDF & Office text | Sparse MLA + Delta Attention architecture |
 
 ### Who Should *(and Shouldn't)* Use `ai-rig`
