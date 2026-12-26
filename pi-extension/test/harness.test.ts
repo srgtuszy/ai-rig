@@ -16,6 +16,7 @@ import {
 	type ProjectedMessageLike,
 	resolveAutoCompactThreshold,
 	resolveLiveContextTrashPolicy,
+	shouldTriggerProactiveCompact,
 } from "../src/context_trash.ts";
 import {
 	DEFAULT_MAX_BURST_TURNS,
@@ -792,6 +793,56 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 			);
 			assert.equal(resolveAutoCompactThreshold(262_144, ""), 160_000);
 			assert.equal(resolveAutoCompactThreshold(131_072, ""), 72_000);
+
+			// Proactive turn_end compaction: active in interactive TUI, skipped in headless --print (!hasUI)
+			assert.equal(
+				shouldTriggerProactiveCompact({
+					hasUI: false,
+					isSubagent: false,
+					compactInFlight: false,
+					contextTokens: 165_000,
+					contextWindow: 262_144,
+					turnsSinceLastCompact: 63,
+					envVal: "",
+				}),
+				false,
+			);
+			assert.equal(
+				shouldTriggerProactiveCompact({
+					hasUI: true,
+					isSubagent: false,
+					compactInFlight: false,
+					contextTokens: 165_000,
+					contextWindow: 262_144,
+					turnsSinceLastCompact: 63,
+					envVal: "",
+				}),
+				true,
+			);
+			assert.equal(
+				shouldTriggerProactiveCompact({
+					hasUI: true,
+					isSubagent: true,
+					compactInFlight: false,
+					contextTokens: 165_000,
+					contextWindow: 262_144,
+					turnsSinceLastCompact: 63,
+					envVal: "",
+				}),
+				false,
+			);
+			assert.equal(
+				shouldTriggerProactiveCompact({
+					hasUI: true,
+					isSubagent: false,
+					compactInFlight: false,
+					contextTokens: 165_000,
+					contextWindow: 262_144,
+					turnsSinceLastCompact: 5,
+					envVal: "",
+				}),
+				false,
+			);
 
 			// Subagent vs parent offload thresholds
 			assert.equal(defaultMaxCharsForTool("bash", true), 5_000);

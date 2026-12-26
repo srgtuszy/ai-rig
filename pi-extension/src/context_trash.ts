@@ -187,6 +187,33 @@ export function resolveAutoCompactThreshold(
 	return (contextWindow ?? 0) >= 200_000 ? 160_000 : 72_000;
 }
 
+export interface ProactiveCompactPolicyInput {
+	hasUI: boolean;
+	isSubagent: boolean;
+	compactInFlight: boolean;
+	contextTokens: number;
+	contextWindow?: number;
+	turnsSinceLastCompact: number;
+	envVal?: string;
+}
+
+/**
+ * Proactive `turn_end` `ctx.compact()` aborts the active turn and relies on `onComplete`
+ * to enqueue a follow-up turn. In headless `--print` / non-UI runs (`!hasUI`), `pi` exits
+ * immediately on `agent_settled { aborted: true }` before `onComplete` runs, so headless
+ * sessions must skip proactive `ctx.compact()` and defer to `pi`'s native compaction.
+ */
+export function shouldTriggerProactiveCompact(input: ProactiveCompactPolicyInput): boolean {
+	if (!input.hasUI || input.isSubagent || input.compactInFlight) {
+		return false;
+	}
+	if (input.turnsSinceLastCompact < 6) {
+		return false;
+	}
+	const threshold = resolveAutoCompactThreshold(input.contextWindow, input.envVal);
+	return input.contextTokens >= threshold;
+}
+
 /**
  * Computes epoch-batched ContextEdit replacements over live projected session entries.
  * Never returns `replacement: null` for toolResults so `<tool_call>`/`<tool_response>` pairing stays valid.

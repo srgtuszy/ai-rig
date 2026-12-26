@@ -25,8 +25,8 @@ import {
 import {
 	planContextTrash,
 	type ProjectedMessageLike,
-	resolveAutoCompactThreshold,
 	resolveLiveContextTrashPolicy,
+	shouldTriggerProactiveCompact,
 } from "../src/context_trash.ts";
 import {
 	MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE,
@@ -361,12 +361,15 @@ export default function (pi: ExtensionAPI) {
 				});
 			}
 
-			const compactThreshold = resolveAutoCompactThreshold(ctxWindow);
 			if (
-				!isSubagent &&
-				!stats.compactInFlight &&
-				ctxTokens >= compactThreshold &&
-				stats.totalTurnsObserved - stats.lastAutoCompactTurn >= 6
+				shouldTriggerProactiveCompact({
+					hasUI: ctx.hasUI,
+					isSubagent,
+					compactInFlight: stats.compactInFlight,
+					contextTokens: ctxTokens,
+					contextWindow: ctxWindow,
+					turnsSinceLastCompact: stats.totalTurnsObserved - stats.lastAutoCompactTurn,
+				})
 			) {
 				stats.lastAutoCompactTurn = stats.totalTurnsObserved;
 				stats.compactInFlight = true;
