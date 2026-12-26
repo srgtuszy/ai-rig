@@ -223,8 +223,37 @@ class TestSftDpoLossHelpers(unittest.TestCase):
         from train_rl_lora_h100 import (
             classify_batch_rows_sft_dpo,
             compute_dpo_pair_loss,
+            compute_dpo_seq_logratio,
             compute_sft_step_loss,
         )
+
+        # Verify 2-pass exact chain-rule DPO backward matches joint DPO backward to machine precision
+        import torch.nn.functional as F
+
+        w_param_joint = torch.tensor([0.3, -0.2, 0.5], requires_grad=True)
+        w_param_split = w_param_joint.detach().clone().requires_grad_(True)
+        feat_c = torch.randn(16, 3)
+        feat_r = torch.randn(32, 3)
+        ref_c2 = torch.full((16,), -1.4)
+        ref_r2 = torch.full((32,), -1.6)
+        m_c2 = torch.tensor([0, 1, 1, 1, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0], dtype=torch.uint8)
+        m_r2 = torch.full((32,), 1, dtype=torch.uint8)
+
+        dpo_j, kl_j, _, _ = compute_dpo_pair_loss(
+            feat_c @ w_param_joint - 1.4, ref_c2, m_c2, feat_r @ w_param_joint - 1.6, ref_r2, m_r2, 0.35, 0.15, 0.10
+        )
+        (dpo_j + 0.05 * kl_j).backward()
+
+        with torch.no_grad():
+            lr_r_det, _, _ = compute_dpo_seq_logratio(feat_r @ w_param_split - 1.6, ref_r2, m_r2, 0.35)
+        lr_c_s, nll_c_s, kl_c_s = compute_dpo_seq_logratio(feat_c @ w_param_split - 1.4, ref_c2, m_c2, 0.35)
+        lr_c_det = lr_c_s.detach()
+        (-F.logsigmoid(0.15 * (lr_c_s - lr_r_det)) + 0.10 * nll_c_s + 0.05 * kl_c_s).backward()
+        lr_r_s, _, _ = compute_dpo_seq_logratio(feat_r @ w_param_split - 1.6, ref_r2, m_r2, 0.35)
+        (-F.logsigmoid(0.15 * (lr_c_det - lr_r_s))).backward()
+
+        assert w_param_joint.grad is not None and w_param_split.grad is not None
+        self.assertTrue(torch.allclose(w_param_joint.grad, w_param_split.grad, atol=1e-6, rtol=1e-5))
 
         rewards = torch.tensor([1001.0, 1001.0, 1.0, 1.0, 1002.0, 1002.0, 1.0, 1.0])
         advs = torch.tensor([1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0])

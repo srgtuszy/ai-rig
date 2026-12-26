@@ -24,6 +24,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 from safetensors.torch import load_file, save_file
 
 from dsv41_pytorch import (
@@ -174,7 +175,7 @@ class FrozenDsv41LayerWithLora(nn.Module):
         n_blks = (self.n_ff * self.n_embd) // 32
         exp_bytes = n_blks * 17
         vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3) if device.type == "cuda" else 0.0
-        gpu_cap = self.n_expert if vram_gb >= 65.0 else (192 if vram_gb >= 38.0 else (128 if vram_gb >= 20.0 else 96))
+        gpu_cap = self.n_expert if vram_gb >= 65.0 else (192 if vram_gb >= 38.0 else (128 if vram_gb >= 20.0 else 48))
         gpu_idx = arex_order[:gpu_cap]
         cpu_idx = arex_order[gpu_cap:]
 
@@ -396,6 +397,23 @@ def compute_sft_step_loss(
     return sft_nll, kl_k3, has_sft
 
 
+def compute_dpo_seq_logratio(
+    cur_lp: torch.Tensor,  # [T-1]
+    ref_lp: torch.Tensor,  # [T-1]
+    amask: torch.Tensor,   # [T-1]
+    think_weight: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Length-normalized weighted log-ratio, chosen NLL, and active-token Schulman k3 KL for one sequence."""
+    w = torch.where(amask == 2, 1.0, torch.where(amask == 1, think_weight, 0.0))
+    denom = w.sum().clamp(min=1.0)
+    lr = ((cur_lp - ref_lp).clamp(-10.0, 10.0) * w).sum() / denom
+    nll = -(cur_lp * w).sum() / denom
+    act = (amask > 0).to(torch.float32)
+    delta = (ref_lp - cur_lp).clamp(-10.0, 10.0)
+    kl_k3 = ((torch.exp(delta) - delta - 1.0) * act).sum() / act.sum().clamp(min=1.0)
+    return lr, nll, kl_k3
+
+
 def compute_dpo_pair_loss(
     cur_lp_c: torch.Tensor,  # [T-1]
     ref_lp_c: torch.Tensor,  # [T-1]
@@ -410,22 +428,11 @@ def compute_dpo_pair_loss(
     """Length-normalized DPO loss with CPO/RPO chosen-NLL anchor and chosen-only Schulman k3 KL.
     Length normalization prevents long `loop_detected` rejected traces from swamping concise chosen traces.
     """
-    w_c = torch.where(amask_c == 2, 1.0, torch.where(amask_c == 1, think_weight, 0.0))
-    w_r = torch.where(amask_r == 2, 1.0, torch.where(amask_r == 1, think_weight, 0.0))
-    denom_c = w_c.sum().clamp(min=1.0)
-    denom_r = w_r.sum().clamp(min=1.0)
-
-    lr_c = ((cur_lp_c - ref_lp_c).clamp(-10.0, 10.0) * w_c).sum() / denom_c
-    lr_r = ((cur_lp_r - ref_lp_r).clamp(-10.0, 10.0) * w_r).sum() / denom_r
+    lr_c, chosen_nll, kl_k3_c = compute_dpo_seq_logratio(cur_lp_c, ref_lp_c, amask_c, think_weight)
+    lr_r, _, _ = compute_dpo_seq_logratio(cur_lp_r, ref_lp_r, amask_r, think_weight)
     margin = beta_dpo * (lr_c - lr_r)
     dpo_obj = -F.logsigmoid(margin)
-
-    chosen_nll = -(cur_lp_c * w_c).sum() / denom_c
     total_dpo = dpo_obj + dpo_nll_weight * chosen_nll
-
-    act_c = (amask_c > 0).to(torch.float32)
-    delta_c = (ref_lp_c - cur_lp_c).clamp(-10.0, 10.0)
-    kl_k3_c = ((torch.exp(delta_c) - delta_c - 1.0) * act_c).sum() / act_c.sum().clamp(min=1.0)
     pref_acc = (lr_c > lr_r).to(torch.float32).detach()
     return total_dpo, kl_k3_c, margin.detach(), pref_acc
 
@@ -515,48 +522,71 @@ def main() -> None:
         print(f"[rl-lora] Warm-started {loaded_cnt}/{len(all_loras)} LoRA modules from {args.init_adapter}", flush=True)
 
     # Precompute exact base-model reference logprobs (`use_lora=False`) + Step-0 parity vs local R9700 taps!
+    # Cache to disk keyed by taps manifest SHA-256 so resume/re-run skips recomputation.
     t_ref = time.time()
-    s0_t1_hits = 0
-    s0_t1_tot = 0
-    s0_kl_sum = 0.0
-    s0_kl_cnt = 0
-    val_ids_set = {id(vb) for vb in val_batches}
-    with torch.no_grad():
-        for b in train_batches + val_batches:
-            n_seq = b["token_ids"].shape[0]
-            seq_len = b["token_ids"].shape[1]
-            xhc_all = b["x_hc_36"].view(n_seq, seq_len, 4, 5120)
-            ref_chunks = []
-            is_val = id(b) in val_ids_set
-            for s0 in range(0, n_seq, args.seqs_per_step):
-                s1 = min(s0 + args.seqs_per_step, n_seq)
-                xhc = xhc_all[s0:s1].to(device=device, dtype=torch.float32)
-                pre = b["hc_pre_ffn_35"][s0:s1].to(device=device, dtype=torch.float32)
-                ckv = decode_fp8_e4m3_torch(b["comp_kv_20_fp8"][s0:s1].to(device), b["comp_kv_20_scale"][s0:s1].to(device))
-                for lyr in layers:
-                    xhc, pre = lyr.forward_layer(xhc, pre, ckv, use_lora=False)
-                h_fin = dsv41_hc_apply_pre(xhc, pre, output_norm, 1e-20)
-                tids = b["token_ids"][s0:s1].to(device=device, dtype=torch.long)
-                ref_lp, h_pred = gather_next_token_logprobs(h_fin, lm_head, tids, None)
-                ref_chunks.append(ref_lp.cpu())
-                if is_val:
-                    tk_ids = b["teacher_topk_ids"][s0:s1, :-1].to(device=device, dtype=torch.long).reshape(-1, 64)
-                    tk_lps = b["teacher_topk_logprobs"][s0:s1, :-1].to(device=device, dtype=torch.float32).reshape(-1, 64)
-                    for r0 in range(0, h_pred.shape[0], 256):
-                        r1 = min(r0 + 256, h_pred.shape[0])
-                        lg_c = F.linear(h_pred[r0:r1].to(compute_dt), lm_head).to(torch.float32)
-                        s0_t1_hits += int((lg_c.argmax(dim=-1) == tk_ids[r0:r1, 0]).sum().item())
-                        s0_t1_tot += (r1 - r0)
-                        s0_kl_sum += float(sparse_topk_kl_loss(lg_c, tk_ids[r0:r1], tk_lps[r0:r1]).item()) * (r1 - r0)
-                        s0_kl_cnt += (r1 - r0)
-            b["ref_logprobs"] = torch.cat(ref_chunks, dim=0)
-    step0_top1_pct = 100.0 * s0_t1_hits / max(s0_t1_tot, 1)
-    step0_teacher_kl = s0_kl_sum / max(s0_kl_cnt, 1)
-    print(
-        f"[rl-lora] Precomputed exact L36..L39 reference logprobs in {time.time() - t_ref:.1f}s | "
-        f"Step-0 parity vs R9700 taps: Top-1={step0_top1_pct:.2f}% KL={step0_teacher_kl:.5f} nats",
-        flush=True,
-    )
+    ref_cache_key = hashlib.sha256((args.taps_dir / "manifest.json").read_bytes()).hexdigest()[:16]
+    ref_cache_path = args.work_dir / f"ref_logprobs_{ref_cache_key}.pt"
+    if ref_cache_path.is_file():
+        cached = torch.load(str(ref_cache_path), map_location="cpu", weights_only=False)
+        for idx_b, b in enumerate(train_batches + val_batches):
+            b["ref_logprobs"] = cached["ref_logprobs"][idx_b]
+        step0_top1_pct = float(cached["step0_top1_pct"])
+        step0_teacher_kl = float(cached["step0_teacher_kl"])
+        print(
+            f"[rl-lora] Loaded cached L36..L39 reference logprobs ({ref_cache_path.name}) | "
+            f"Step-0 parity vs R9700 taps: Top-1={step0_top1_pct:.2f}% KL={step0_teacher_kl:.5f} nats",
+            flush=True,
+        )
+    else:
+        s0_t1_hits = 0
+        s0_t1_tot = 0
+        s0_kl_sum = 0.0
+        s0_kl_cnt = 0
+        val_ids_set = {id(vb) for vb in val_batches}
+        with torch.no_grad():
+            for b in train_batches + val_batches:
+                n_seq = b["token_ids"].shape[0]
+                seq_len = b["token_ids"].shape[1]
+                xhc_all = b["x_hc_36"].view(n_seq, seq_len, 4, 5120)
+                ref_chunks = []
+                is_val = id(b) in val_ids_set
+                for s0 in range(0, n_seq, args.seqs_per_step):
+                    s1 = min(s0 + args.seqs_per_step, n_seq)
+                    xhc = xhc_all[s0:s1].to(device=device, dtype=torch.float32)
+                    pre = b["hc_pre_ffn_35"][s0:s1].to(device=device, dtype=torch.float32)
+                    ckv = decode_fp8_e4m3_torch(b["comp_kv_20_fp8"][s0:s1].to(device), b["comp_kv_20_scale"][s0:s1].to(device))
+                    for lyr in layers:
+                        xhc, pre = lyr.forward_layer(xhc, pre, ckv, use_lora=False)
+                    h_fin = dsv41_hc_apply_pre(xhc, pre, output_norm, 1e-20)
+                    tids = b["token_ids"][s0:s1].to(device=device, dtype=torch.long)
+                    ref_lp, h_pred = gather_next_token_logprobs(h_fin, lm_head, tids, None)
+                    ref_chunks.append(ref_lp.cpu())
+                    if is_val:
+                        tk_ids = b["teacher_topk_ids"][s0:s1, :-1].to(device=device, dtype=torch.long).reshape(-1, 64)
+                        tk_lps = b["teacher_topk_logprobs"][s0:s1, :-1].to(device=device, dtype=torch.float32).reshape(-1, 64)
+                        for r0 in range(0, h_pred.shape[0], 256):
+                            r1 = min(r0 + 256, h_pred.shape[0])
+                            lg_c = F.linear(h_pred[r0:r1].to(compute_dt), lm_head).to(torch.float32)
+                            s0_t1_hits += int((lg_c.argmax(dim=-1) == tk_ids[r0:r1, 0]).sum().item())
+                            s0_t1_tot += (r1 - r0)
+                            s0_kl_sum += float(sparse_topk_kl_loss(lg_c, tk_ids[r0:r1], tk_lps[r0:r1]).item()) * (r1 - r0)
+                            s0_kl_cnt += (r1 - r0)
+                b["ref_logprobs"] = torch.cat(ref_chunks, dim=0)
+        step0_top1_pct = 100.0 * s0_t1_hits / max(s0_t1_tot, 1)
+        step0_teacher_kl = s0_kl_sum / max(s0_kl_cnt, 1)
+        torch.save(
+            {
+                "ref_logprobs": [b["ref_logprobs"] for b in train_batches + val_batches],
+                "step0_top1_pct": step0_top1_pct,
+                "step0_teacher_kl": step0_teacher_kl,
+            },
+            str(ref_cache_path),
+        )
+        print(
+            f"[rl-lora] Precomputed exact L36..L39 reference logprobs in {time.time() - t_ref:.1f}s | "
+            f"Step-0 parity vs R9700 taps: Top-1={step0_top1_pct:.2f}% KL={step0_teacher_kl:.5f} nats",
+            flush=True,
+        )
     if step0_top1_pct < 70.0:
         raise RuntimeError(
             f"Step-0 R9700 tap parity check failed (Top-1={step0_top1_pct:.2f}% < 70%); aborting before training."
@@ -594,6 +624,10 @@ def main() -> None:
                     tot_tok += int(mask.sum().item())
         return tot_kl / max(tot_tok, 1)
 
+    use_ckpt = vram_gb > 0.0 and vram_gb < 24.0
+    if use_ckpt:
+        print(f"[rl-lora] Enabling per-layer gradient checkpointing + 2-pass exact DPO for {vram_gb:.1f} GiB VRAM safety.", flush=True)
+
     def _forward_subset(
         b: dict[str, torch.Tensor],
         xhc_all: torch.Tensor,
@@ -608,7 +642,16 @@ def main() -> None:
             b["comp_kv_20_scale"].index_select(0, idx_cpu).to(device),
         )
         for lyr in layers:
-            xhc, pre = lyr.forward_layer(xhc, pre, ckv, use_lora=use_lora)
+            if use_ckpt and torch.is_grad_enabled():
+                xhc, pre = grad_checkpoint(
+                    lambda x_, p_, c_, _lyr=lyr: _lyr.forward_layer(x_, p_, c_, use_lora=use_lora),
+                    xhc,
+                    pre,
+                    ckv,
+                    use_reentrant=False,
+                )
+            else:
+                xhc, pre = lyr.forward_layer(xhc, pre, ckv, use_lora=use_lora)
         h_fin = dsv41_hc_apply_pre(xhc, pre, output_norm, 1e-20)
         tids = b["token_ids"].index_select(0, idx_cpu).to(device=device, dtype=torch.long)
         return gather_next_token_logprobs(h_fin, lm_head, tids, head_lora)
@@ -700,37 +743,59 @@ def main() -> None:
                 dpo_pairs, single_indices = classify_batch_rows_sft_dpo(b["reward"], b["advantage"])
 
                 for ic, ir in dpo_pairs:
-                    if args.seqs_per_step >= 2:
-                        pair_lp, _ = _forward_subset(b, xhc_all, [ic, ir], use_lora=True)
-                        cur_lp_c, cur_lp_r = pair_lp[0], pair_lp[1]
-                    else:
-                        cur_lp_c, _ = _forward_subset(b, xhc_all, [ic], use_lora=True)
-                        cur_lp_r, _ = _forward_subset(b, xhc_all, [ir], use_lora=True)
-                        cur_lp_c, cur_lp_r = cur_lp_c[0], cur_lp_r[0]
                     ref_lp_c = b["ref_logprobs"][ic].to(device=device)
                     ref_lp_r = b["ref_logprobs"][ir].to(device=device)
                     amask_c = b["action_mask"][ic, 1:].to(device=device)
                     amask_r = b["action_mask"][ir, 1:].to(device=device)
-                    dpo_loss, kl_k3, _, pref_acc = compute_dpo_pair_loss(
-                        cur_lp_c,
-                        ref_lp_c,
-                        amask_c,
-                        cur_lp_r,
-                        ref_lp_r,
-                        amask_r,
-                        think_weight=args.think_weight,
-                        beta_dpo=args.beta_dpo,
-                        dpo_nll_weight=args.dpo_nll_weight,
-                    )
-                    loss = (args.dpo_weight * dpo_loss + args.beta_kl * kl_k3) / float(grad_accum)
-                    loss.backward()
+                    if args.seqs_per_step >= 2:
+                        pair_lp, _ = _forward_subset(b, xhc_all, [ic, ir], use_lora=True)
+                        dpo_loss, kl_k3, _, pref_acc = compute_dpo_pair_loss(
+                            pair_lp[0],
+                            ref_lp_c,
+                            amask_c,
+                            pair_lp[1],
+                            ref_lp_r,
+                            amask_r,
+                            think_weight=args.think_weight,
+                            beta_dpo=args.beta_dpo,
+                            dpo_nll_weight=args.dpo_nll_weight,
+                        )
+                        loss = (args.dpo_weight * dpo_loss + args.beta_kl * kl_k3) / float(grad_accum)
+                        loss.backward()
+                        dpo_val = float(dpo_loss.item())
+                        kl_val = float(kl_k3.item())
+                        acc_val = float(pref_acc.item())
+                    else:
+                        # Exact 2-pass chain-rule DPO backward: 1-sequence peak activation VRAM!
+                        with torch.no_grad():
+                            r_lp_ng, _ = _forward_subset(b, xhc_all, [ir], use_lora=True)
+                            lr_r_val, _, _ = compute_dpo_seq_logratio(r_lp_ng[0], ref_lp_r, amask_r, args.think_weight)
+                            lr_r_det = lr_r_val.detach()
+                            del r_lp_ng
+
+                        c_lp, _ = _forward_subset(b, xhc_all, [ic], use_lora=True)
+                        lr_c, chosen_nll, kl_k3 = compute_dpo_seq_logratio(c_lp[0], ref_lp_c, amask_c, args.think_weight)
+                        lr_c_det = lr_c.detach()
+                        dpo_c = -F.logsigmoid(args.beta_dpo * (lr_c - lr_r_det)) + args.dpo_nll_weight * chosen_nll
+                        ((args.dpo_weight * dpo_c + args.beta_kl * kl_k3) / float(grad_accum)).backward()
+                        dpo_val = float(dpo_c.item())
+                        kl_val = float(kl_k3.item())
+                        acc_val = float((lr_c_det > lr_r_det).item())
+                        del c_lp, lr_c, chosen_nll, kl_k3, dpo_c
+
+                        r_lp, _ = _forward_subset(b, xhc_all, [ir], use_lora=True)
+                        lr_r, _, _ = compute_dpo_seq_logratio(r_lp[0], ref_lp_r, amask_r, args.think_weight)
+                        dpo_r = -F.logsigmoid(args.beta_dpo * (lr_c_det - lr_r))
+                        ((args.dpo_weight * dpo_r) / float(grad_accum)).backward()
+                        del r_lp, lr_r, dpo_r
+
                     _maybe_step()
 
-                    ep_dpo += float(dpo_loss.item())
-                    ep_dpo_acc += float(pref_acc.item())
+                    ep_dpo += dpo_val
+                    ep_dpo_acc += acc_val
                     ep_dpo_steps += 1
-                    ep_pg += float(args.dpo_weight * dpo_loss.item())
-                    ep_kl += float(kl_k3.item())
+                    ep_pg += float(args.dpo_weight * dpo_val)
+                    ep_kl += kl_val
                     ep_steps += 1
 
                 for k0 in range(0, len(single_indices), args.seqs_per_step):
