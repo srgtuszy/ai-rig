@@ -800,6 +800,8 @@ def run_rl_lora_job(args: argparse.Namespace) -> None:
         "python3",
         "-u",
         "/content/forge/scripts/train_rl_lora_h100.py",
+        "--mode",
+        args.rl_mode,
         "--taps-dir",
         "/content/forge/taps",
         "--arex-ranks",
@@ -809,7 +811,7 @@ def run_rl_lora_job(args: argparse.Namespace) -> None:
         "--out-adapter",
         "/content/rl_lora_work/adapter_model.safetensors",
         "--adapter-name",
-        args.out_name or "dsv41-pi-tool-rl",
+        args.out_name or ("dsv41-openfrontier-sft-dpo" if args.rl_mode == "sft-dpo" else "dsv41-pi-tool-rl"),
         "--rank",
         str(args.lora_rank),
         "--alpha",
@@ -820,6 +822,20 @@ def run_rl_lora_job(args: argparse.Namespace) -> None:
         str(args.lr),
         "--beta-kl",
         str(args.beta_kl),
+        "--beta-dpo",
+        str(args.beta_dpo),
+        "--dpo-nll-weight",
+        str(args.dpo_nll_weight),
+        "--sft-weight",
+        str(args.sft_weight),
+        "--dpo-weight",
+        str(args.dpo_weight),
+        "--think-weight",
+        str(args.think_weight),
+        "--replay-kl-weight",
+        str(args.replay_kl_weight),
+        "--seqs-per-step",
+        str(args.seqs_per_step),
         "--max-val-kl",
         str(args.max_delta_kl),
     ]
@@ -871,7 +887,15 @@ def main() -> None:
     ap.add_argument("--max-delta-kl", type=float, default=0.015)
     ap.add_argument("--lora-rank", type=int, default=32)
     ap.add_argument("--lora-alpha", type=float, default=32.0)
+    ap.add_argument("--rl-mode", choices=["grpo", "sft-dpo"], default="grpo")
     ap.add_argument("--beta-kl", type=float, default=0.04)
+    ap.add_argument("--beta-dpo", type=float, default=0.15)
+    ap.add_argument("--dpo-nll-weight", type=float, default=0.10)
+    ap.add_argument("--sft-weight", type=float, default=1.0)
+    ap.add_argument("--dpo-weight", type=float, default=1.0)
+    ap.add_argument("--think-weight", type=float, default=0.35)
+    ap.add_argument("--replay-kl-weight", type=float, default=1.0)
+    ap.add_argument("--seqs-per-step", type=int, default=2)
     ap.add_argument("--init-adapter", type=Path, default=None)
     ap.add_argument("--train-lm-head", action="store_true")
     ap.add_argument("--stop-after", action="store_true")
