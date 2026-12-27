@@ -38,7 +38,6 @@ import { readWorkingState, registerWorkingStateTool } from "../src/state_ledger.
 import {
 	filterIrrelevantTools,
 	findAiRigRepoRoot,
-	hasLocalCodeGraphIndex,
 	registerAiRigIntelTools,
 } from "../src/rig_intel_tools.ts";
 import { registerAiRigSubagentTool, type SubagentDetails } from "../src/subagent.ts";
@@ -181,7 +180,6 @@ export default function (pi: ExtensionAPI) {
 			if (Array.isArray(opts.selectedTools)) {
 				const filtered = filterIrrelevantTools(opts.selectedTools, {
 					inAiRigRepo: findAiRigRepoRoot(ctx.cwd) !== null,
-					hasCodeGraph: hasLocalCodeGraphIndex(ctx.cwd),
 				});
 				if (filtered.length !== opts.selectedTools.length) {
 					opts.selectedTools.splice(0, opts.selectedTools.length, ...filtered);

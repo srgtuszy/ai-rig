@@ -9,7 +9,13 @@
 
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { bridgeHipKernels, extractFileSymbols, searchSymbols } from "../autopilot/src/intel/code_intel.ts";
+import {
+	bridgeHipKernels,
+	exploreSymbols,
+	extractFileSymbols,
+	formatExploreReport,
+	searchSymbols,
+} from "../autopilot/src/intel/code_intel.ts";
 import { inspectHsaco } from "../autopilot/src/intel/hsaco.ts";
 import { searchRigKnowledge } from "../autopilot/src/intel/knowledge.ts";
 
@@ -52,6 +58,10 @@ if (cmd === "inspect-hsaco") {
 			2,
 		),
 	);
+} else if (cmd === "explore") {
+	const fileFilter = getFlagValue(rest, "--file");
+	const positional = rest.filter((a, i) => a !== "--file" && (i === 0 || rest[i - 1] !== "--file") && !a.startsWith("--file="));
+	console.log(formatExploreReport(exploreSymbols(REPO_ROOT, positional.join(" "), { fileFilter })));
 } else if (cmd === "bridge-kernel") {
 	const q = rest.join(" ");
 	console.log(JSON.stringify(bridgeHipKernels(REPO_ROOT, q), null, 2));
@@ -66,7 +76,7 @@ if (cmd === "inspect-hsaco") {
 	console.log(JSON.stringify(searchRigKnowledge(REPO_ROOT, rest.join(" ")), null, 2));
 } else {
 	console.error(
-		"Usage: node --experimental-strip-types scripts/airig-tools.mjs <inspect-hsaco|bridge-kernel|symbols|outline|search-knowledge> [args...]",
+		"Usage: node --experimental-strip-types scripts/airig-tools.mjs <explore|inspect-hsaco|bridge-kernel|symbols|outline|search-knowledge> [args...]",
 	);
 	process.exit(1);
 }

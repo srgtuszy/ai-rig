@@ -5,7 +5,13 @@ import * as path from "node:path";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { AutopilotGoalsConfig } from "./goals.ts";
-import { bridgeHipKernels, extractFileSymbols, rgSearch } from "./intel/code_intel.ts";
+import {
+	bridgeHipKernels,
+	exploreSymbols,
+	extractFileSymbols,
+	formatExploreReport,
+	rgSearch,
+} from "./intel/code_intel.ts";
 import { diffHsacoReports, findLatestHsaco, inspectHsaco } from "./intel/hsaco.ts";
 import { searchRigKnowledge } from "./intel/knowledge.ts";
 import { auditWorktreeDiff, validateWorktreePath } from "./worktree.ts";
@@ -99,6 +105,7 @@ function cargoEnv(sharedTargetDir: string): NodeJS.ProcessEnv {
 		PATH: `${os.homedir()}/.cargo/bin:${os.homedir()}/.local/bin:${rocm}/bin:${process.env.PATH || ""}`,
 		LD_LIBRARY_PATH: `${rocm}/lib:${process.env.LD_LIBRARY_PATH || ""}`,
 		CARGO_TARGET_DIR: sharedTargetDir,
+		CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || "6",
 		RUSTFLAGS: "-D warnings",
 	};
 }
@@ -115,8 +122,8 @@ export function buildAutopilotTools(
 		if (phase === "authoring" && ctx.getTurnContext && state.editsApplied === 0) {
 			const { turnCount, maxTurns } = ctx.getTurnContext();
 			const editDeadlineTurn = Math.max(4, Math.floor(maxTurns * 0.5));
-			const hardLockTurn = Math.min(maxTurns - 4, editDeadlineTurn + 3);
-			if ((turnCount >= hardLockTurn && state.readCalls >= 6) || state.readCalls >= 14) {
+			const hardLockTurn = Math.min(maxTurns - 4, editDeadlineTurn + 2);
+			if ((turnCount >= hardLockTurn && state.readCalls >= 8) || state.readCalls >= 28) {
 				return (
 					`[PHASE A READ-LOCK: turn ${turnCount}/${maxTurns}, ${state.readCalls} read calls, edits_applied=0]\n` +
 					`Read-only exploration tools are temporarily locked so you do not exhaust your ${maxTurns}-turn budget without submitting.\n` +
@@ -253,22 +260,28 @@ export function buildAutopilotTools(
 		name: "code_intel",
 		label: "3-Layer Rust + HIP + HSACO Code Intelligence",
 		description:
-			"Explore Rust and HIP C++ symbols (`symbols`), cross-reference Rust launch sites -> ops.rs -> gfx1201_ops.hip -> HSACO ELF VGPR/LDS (`bridge_kernel`), or run fast ripgrep (`rg_search`) inside the worktree.",
-		promptSnippet: "Inspect Rust/HIP symbols, trace Rust->HIP->HSACO kernel bridges, or ripgrep the worktree",
+			"Explore symbol definitions & callers (`explore`), outline Rust/HIP/TS/Python file symbols (`symbols`), cross-reference Rust launch sites -> ops.rs -> gfx1201_ops.hip -> HSACO ELF VGPR/LDS (`bridge_kernel`), or run fast ripgrep (`rg_search`) inside the worktree.",
+		promptSnippet: "Explore symbol definitions & callers, inspect Rust/HIP symbols, trace Rust->HIP->HSACO bridges, or ripgrep",
 		parameters: Type.Object({
 			action: Type.Union([
+				Type.Literal("explore"),
 				Type.Literal("symbols"),
 				Type.Literal("bridge_kernel"),
 				Type.Literal("rg_search"),
 			]),
 			target: Type.String({
-				description: "Relative file path for `symbols`, kernel substring for `bridge_kernel`, or regex pattern for `rg_search`",
+				description:
+					"Symbol names/query for `explore`, relative file path for `symbols`, kernel substring for `bridge_kernel`, or regex pattern for `rg_search`",
 			}),
-			path_filter: Type.Optional(Type.String({ description: "Optional subdirectory filter for `rg_search`" })),
+			path_filter: Type.Optional(Type.String({ description: "Optional file filter (`explore`) or glob (`rg_search`)" })),
 		}),
 		async execute(_id, params) {
 			const locked = checkReadBudgetLock();
 			if (locked) return textResult(locked);
+			if (params.action === "explore") {
+				const rep = exploreSymbols(ctx.worktreeDir, params.target, { fileFilter: params.path_filter });
+				return readResult(formatExploreReport(rep));
+			}
 			if (params.action === "symbols") {
 				const check = validateWorktreePath(ctx.worktreeDir, params.target, "read", ctx.goals.sandbox);
 				if (!check.ok) return textResult(`BLOCKED: ${check.reason}`);

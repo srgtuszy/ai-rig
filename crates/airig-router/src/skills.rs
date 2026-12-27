@@ -53,7 +53,7 @@ pub fn default_skill_roots() -> Vec<PathBuf> {
                     roots.push(p);
                 }
             }
-            if dir.join(".git").exists() || dir.join(".codegraph").exists() {
+            if dir.join(".git").exists() {
                 break;
             }
             cur = dir.parent();

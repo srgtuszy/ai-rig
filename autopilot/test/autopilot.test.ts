@@ -614,7 +614,7 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 			lastCpuCheckSummary: "",
 			compileAttempts: 0,
 			editsApplied: 0,
-			readCalls: 14,
+			readCalls: 28,
 			submitted: null,
 			recordedLesson: null,
 		};

@@ -137,6 +137,30 @@ export async function captureLiveBaselineBench(opts: {
 }): Promise<{ arch: string; metrics: BenchTrialMetrics }> {
 	const origin = (opts.airigBaseUrl ?? "http://127.0.0.1:8091").replace(/\/+$/, "");
 	const ctlBin = resolveAirigCtlBinary(opts.repoRoot, opts.sharedCargoTargetDir);
+
+	// If daytime host builds/browsers pushed cold startup pages of long-running :8091 into swap,
+	// restart ai-rig-serve.service once before capturing Iteration 1's baseline so VmSwap == 0
+	// (matching Phase B's freshly-booted candidate state).
+	try {
+		const stRes = await fetch(`${origin}/v1/status`, { signal: AbortSignal.timeout(3_000) });
+		if (stRes.ok) {
+			const st = (await stRes.json()) as any;
+			const vmSwapKb = Number(st?.quant_integrity?.vm_swap_kb ?? 0);
+			if (vmSwapKb > opts.goals.invariants.maxVmSwapKb) {
+				opts.onLog?.(
+					`[bench] Live :8091 has VmSwap=${vmSwapKb} KiB (> ${opts.goals.invariants.maxVmSwapKb} KiB) from prior host memory pressure; restarting ai-rig-serve.service for a clean VmSwap=0 baseline...`,
+				);
+				spawnSync("systemctl", ["--user", "restart", "ai-rig-serve.service"], {
+					encoding: "utf8",
+					timeout: 30_000,
+				});
+				await waitForHealth(origin, 180_000);
+			}
+		}
+	} catch {
+		// proceed to trace config & bench (which reports any genuine error)
+	}
+
 	let prevTraceLevel = "step_summary";
 	try {
 		const cfgRes = await fetch(`${origin}/v1/trace/config`, { signal: AbortSignal.timeout(3_000) });

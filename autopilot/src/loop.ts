@@ -87,7 +87,12 @@ async function resolveLocalAiRigModel(
 	const configured =
 		modelRuntime.getModel("ai-rig", targetModelId) ??
 		modelRuntime.getModels("ai-rig")[0];
-	if (configured) return configured;
+	if (configured) {
+		return {
+			...configured,
+			maxTokens: Math.min(configured.maxTokens || 4096, 4096),
+		};
+	}
 
 	const v1Url = `${airigBaseUrl.replace(/\/+$/, "")}/v1`;
 	const fallback: Model<"openai-completions"> = {
@@ -100,7 +105,7 @@ async function resolveLocalAiRigModel(
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		reasoning: true,
 		contextWindow: 262144,
-		maxTokens: 16384,
+		maxTokens: 4096,
 	};
 	return fallback;
 }
@@ -369,6 +374,24 @@ export async function runAutopilotIteration(
 				await session.prompt(
 					`Begin experiment ${expId}.${baselineHint} Inspect recent AI-Rig trajectories and workload shapes, consult the playbooks and experiments.jsonl, identify one concrete exposed bottleneck with room on the hardware SOL% roofline, apply a surgical edit via edit_worktree_file by turn ${editByTurn} (budget: ${goals.sandbox.maxTurnsPerPhase} turns total), verify 0 warnings via run_cpu_checks, and call submit_candidate_experiment.`,
 				);
+				for (let retry = 0; retry < 2; retry++) {
+					if (
+						toolState.submitted ||
+						turnBudgetReached ||
+						opts.abortSignal?.aborted ||
+						turnCount >= goals.sandbox.maxTurnsPerPhase - 1
+					) {
+						break;
+					}
+					const nudge =
+						toolState.editsApplied === 0
+							? `Your last turn ended without a tool call (0 edits applied so far, turn ${turnCount}/${goals.sandbox.maxTurnsPerPhase}). Do NOT write prose explanations — call edit_worktree_file NOW with one minimal surgical optimization, then run run_cpu_checks and submit_candidate_experiment.`
+							: !toolState.lastCpuChecksPassed
+								? `Your last turn ended with ${toolState.editsApplied} edit(s) applied but unverified. Call run_cpu_checks NOW.`
+								: `run_cpu_checks passed. Call submit_candidate_experiment NOW.`;
+					log(`Phase A recovery prompt (${retry + 1}/2): ${nudge}`);
+					await session.prompt(nudge);
+				}
 			} finally {
 				transcriptPath = sessionManager.getSessionFile() ?? transcriptPath;
 				unsub();

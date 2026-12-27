@@ -1,16 +1,22 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { resolveAiRigOrigin } from "./telemetry.ts";
 
-export const AIRIG_INTEL_TOOL_NAMES = new Set([
+const EXTENSION_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const CODE_INTEL_SCRIPT = path.join(EXTENSION_REPO_ROOT, "scripts", "code-intel.mjs");
+
+/**
+ * AI-Rig-specific hardware/profiler tools pruned outside `ai-rig` workspaces.
+ * Note: `code_intel` is universal (works in EVERY repository) and is never pruned!
+ */
+export const AIRIG_ONLY_INTEL_TOOL_NAMES = new Set([
 	"inspect_trajectories",
 	"search_rig_knowledge",
 	"inspect_hsaco",
-	"code_intel",
 ]);
 
 export function findAiRigRepoRoot(startCwd: string): string | null {
@@ -29,43 +35,24 @@ export function findAiRigRepoRoot(startCwd: string): string | null {
 }
 
 /**
- * Checks whether `startCwd` or an ancestor up to the git root has a local `.codegraph/codegraph.db`
- * index (ignoring global `~/.codegraph` daemon state).
- */
-export function hasLocalCodeGraphIndex(startCwd: string): boolean {
-	const homeDir = path.resolve(os.homedir());
-	let cur = path.resolve(startCwd);
-	while (true) {
-		if (cur !== homeDir && fs.existsSync(path.join(cur, ".codegraph", "codegraph.db"))) {
-			return true;
-		}
-		if (fs.existsSync(path.join(cur, ".git"))) {
-			return false;
-		}
-		const parent = path.dirname(cur);
-		if (parent === cur || cur === homeDir) return false;
-		cur = parent;
-	}
-}
-
-/**
  * Filters out irrelevant tool schemas statically at Turn 0 to cut prompt bloat and prevent
- * wasted tool calls (e.g. `codegraph_*` in unindexed repos or AI-Rig silicon tools outside ai-rig).
+ * wasted tool calls: strips legacy `codegraph_*` tools unconditionally and restricts
+ * AI-Rig hardware profiler tools outside `ai-rig`, while keeping universal `code_intel` active everywhere.
  */
 export function filterIrrelevantTools(
 	selectedTools: readonly string[],
-	opts: { inAiRigRepo: boolean; hasCodeGraph: boolean },
+	opts: { inAiRigRepo: boolean },
 ): string[] {
 	return selectedTools.filter((name) => {
-		if (!opts.hasCodeGraph && name.startsWith("codegraph_")) return false;
-		if (!opts.inAiRigRepo && AIRIG_INTEL_TOOL_NAMES.has(name)) return false;
+		if (name.startsWith("codegraph_")) return false;
+		if (!opts.inAiRigRepo && AIRIG_ONLY_INTEL_TOOL_NAMES.has(name)) return false;
 		return true;
 	});
 }
 
 function runAiRigCliTool(repoRoot: string, args: string[]): string {
 	const script = path.join(repoRoot, "scripts", "airig-tools.mjs");
-	const res = spawnSync(process.execPath, [script, ...args], {
+	const res = spawnSync(process.execPath, ["--experimental-strip-types", script, ...args], {
 		cwd: repoRoot,
 		encoding: "utf8",
 		timeout: 30_000,
@@ -77,9 +64,22 @@ function runAiRigCliTool(repoRoot: string, args: string[]): string {
 	return (res.stdout || "").trim();
 }
 
+function runUniversalCodeIntel(projectDir: string, args: string[]): string {
+	const res = spawnSync(process.execPath, ["--experimental-strip-types", CODE_INTEL_SCRIPT, ...args, "--project", projectDir], {
+		cwd: projectDir,
+		encoding: "utf8",
+		timeout: 30_000,
+		maxBuffer: 8 * 1024 * 1024,
+	});
+	if (res.status !== 0) {
+		return `code_intel error (exit ${res.status}): ${(res.stderr || res.stdout || "").trim()}`;
+	}
+	return (res.stdout || "").trim();
+}
+
 /**
- * Exposes AI-Rig's 3-layer Rust+HIP+HSACO code intelligence, trajectory profiler API,
- * and playbooks/experiments memory directly to interactive local DeepSeek sessions in Pi.
+ * Exposes universal zero-daemon multi-language `code_intel` across all repositories,
+ * plus AI-Rig's trajectory profiler API, HSACO inspector, and silicon playbooks inside `ai-rig`.
  */
 export function registerAiRigIntelTools(pi: ExtensionAPI): void {
 	pi.registerTool({
@@ -198,21 +198,33 @@ export function registerAiRigIntelTools(pi: ExtensionAPI): void {
 
 	pi.registerTool({
 		name: "code_intel",
-		label: "AI-Rig Rust <-> HIP <-> HSACO Code Intelligence",
+		label: "Universal Zero-Daemon Code Intelligence",
 		description:
-			"Outline Rust/.hip symbols (`symbols`) or trace 4-hop Rust launch sites -> ops.rs -> gfx1201_ops.hip -> HSACO ELF resources (`bridge_kernel`).",
-		promptSnippet: "Trace Rust <-> HIP <-> HSACO kernel bridges or list Rust/.hip file symbols",
+			"Explore multi-language symbol definitions + cross-file callers (`explore`), search symbols (`symbols`), outline declarations in a file (`outline`), search references (`refs`), or trace Rust <-> HIP <-> HSACO bridges (`bridge_kernel`). Works in any repository without background daemons.",
+		promptSnippet: "Explore symbol definitions & callers (`explore`), search symbols, outline files, or trace Rust<->HIP bridges",
 		parameters: Type.Object({
-			action: Type.Union([Type.Literal("symbols"), Type.Literal("bridge_kernel")]),
-			target: Type.String({ description: "Relative file path for `symbols` or kernel substring for `bridge_kernel`" }),
+			action: Type.Union([
+				Type.Literal("explore"),
+				Type.Literal("symbols"),
+				Type.Literal("outline"),
+				Type.Literal("refs"),
+				Type.Literal("bridge_kernel"),
+			]),
+			target: Type.String({
+				description:
+					"Symbol names/query (`explore` or `symbols`), relative file path (`outline`), regex (`refs`), or HIP kernel substring (`bridge_kernel`)",
+			}),
+			file_filter: Type.Optional(Type.String({ description: "Optional file substring (`explore`/`symbols`) or glob (`refs`)" })),
+			project_path: Type.Optional(Type.String({ description: "Optional repository/directory path (defaults to cwd)" })),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const repo = findAiRigRepoRoot(ctx.cwd);
-			if (!repo) {
-				return { content: [{ type: "text", text: "Not inside an AI-Rig repository." }], details: {} };
+			const targetDir = params.project_path ? path.resolve(ctx.cwd, params.project_path) : ctx.cwd;
+			const cmd = params.action === "bridge_kernel" ? "bridge-kernel" : params.action;
+			const args = [cmd, params.target];
+			if (params.file_filter) {
+				args.push(cmd === "refs" ? "--glob" : "--file", params.file_filter);
 			}
-			const cmd = params.action === "symbols" ? "symbols" : "bridge-kernel";
-			const out = runAiRigCliTool(repo, [cmd, params.target]);
+			const out = runUniversalCodeIntel(targetDir, args);
 			return { content: [{ type: "text", text: out }], details: {} };
 		},
 	});
