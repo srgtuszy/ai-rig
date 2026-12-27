@@ -464,14 +464,13 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 		assert.ok(k.priorExperiments.length >= 1);
 	});
 
-	it("serves Control Plane (:8092) bootstrap & dashboard assets and runs 3-Phase Mock-GPU loop", async () => {
+	it("serves headless Control Plane (:8092) bootstrap & unified UI redirect and runs 3-Phase Mock-GPU loop", async () => {
 		// Create an isolated mini git repo copy of knowledge + minimal crate so we never dirty REPO_ROOT's experiments.jsonl
 		const miniRepo = fs.mkdtempSync(path.join(os.tmpdir(), "airig-loop-test-"));
 		try {
 			fs.mkdirSync(path.join(miniRepo, "crates/airig-cpu/src"), { recursive: true });
 			fs.mkdirSync(path.join(miniRepo, "config"), { recursive: true });
 			fs.mkdirSync(path.join(miniRepo, "knowledge"), { recursive: true });
-			fs.mkdirSync(path.join(miniRepo, "dashboard"), { recursive: true });
 
 			fs.copyFileSync(
 				path.join(REPO_ROOT, "config/autopilot_goals.toml"),
@@ -485,9 +484,6 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 				path.join(REPO_ROOT, "knowledge/experiments.jsonl"),
 				path.join(miniRepo, "knowledge/experiments.jsonl"),
 			);
-			for (const asset of ["index.html", "styles.css", "app.js"]) {
-				fs.copyFileSync(path.join(REPO_ROOT, "dashboard", asset), path.join(miniRepo, "dashboard", asset));
-			}
 			fs.writeFileSync(
 				path.join(miniRepo, "crates/airig-cpu/src/kernels.rs"),
 				"pub fn sample_kernel(x: i32) -> i32 { x + 1 }\n",
@@ -509,7 +505,7 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 				{ cwd: miniRepo },
 			);
 
-			// 1. Test Control Plane Server on ephemeral port
+			// 1. Test Headless Control Plane Server on ephemeral port
 			const cp = await startControlPlaneServer({
 				repoRoot: miniRepo,
 				port: 0,
@@ -517,14 +513,14 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 				enableScheduler: false,
 			});
 			try {
-				const htmlRes = await fetch(`http://127.0.0.1:${cp.port}/`);
-				assert.equal(htmlRes.status, 200);
-				const html = await htmlRes.text();
-				assert.ok(html.includes("AI-Rig Trajectory &amp; Autopilot Console"));
+				const redirRes = await fetch(`http://127.0.0.1:${cp.port}/`, { redirect: "manual" });
+				assert.equal(redirRes.status, 302);
+				assert.equal(redirRes.headers.get("location"), "http://127.0.0.1:59999/dashboard");
 
 				const bootRes = await fetch(`http://127.0.0.1:${cp.port}/api/bootstrap`);
 				assert.equal(bootRes.status, 200);
 				const boot = (await bootRes.json()) as any;
+				assert.equal(boot.controlPlaneOnline, true);
 				assert.equal(boot.goals.activeProfile, "max_speed_preserve_quant");
 				assert.ok(Array.isArray(boot.hwSamples) && boot.hwSamples.length >= 1);
 			} finally {

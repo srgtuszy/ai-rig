@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#090c12" id="meta-theme-color" />
   <meta name="color-scheme" content="dark light" />
-  <meta name="description" content="Local-only multimodal inference chat interface for AI-Rig." />
+  <meta name="description" content="Local-only multimodal inference chat, silicon telemetry, 6-lane trajectory profiler, and Autopilot studio for AI-Rig." />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="AI-Rig Chat" />
-  <title>AI-Rig Chat</title>
+  <meta name="apple-mobile-web-app-title" content="AI-Rig Studio" />
+  <title>AI-Rig Studio</title>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/icon-192.png" />
@@ -131,6 +131,18 @@
               <div class="model-options" id="model-options"></div>
             </div>
           </div>
+
+          <!-- Unified Workspace Switcher (Chat <-> Silicon & Trajectory Dashboard) -->
+          <div class="workspace-switch" role="tablist" aria-label="Workspace view">
+            <button type="button" class="ws-tab active" role="tab" aria-selected="true" id="btn-view-chat" data-workspace-view="chat" title="Inference Chat Studio (Ctrl+Shift+D)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <span>Chat</span>
+            </button>
+            <button type="button" class="ws-tab" role="tab" aria-selected="false" id="btn-view-dashboard" data-workspace-view="dashboard" title="Silicon, 6-Lane Trajectories &amp; Autopilot Dashboard (Ctrl+Shift+D)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+              <span>Dashboard</span>
+            </button>
+          </div>
         </div>
 
         <div class="topbar-right">
@@ -156,7 +168,10 @@
                 <div class="hw-bar" id="hw-vram-bar"></div>
               </div>
               <div class="hw-popover-foot">
-                <button type="button" class="btn-subtle btn-xs" id="btn-release-all-kv">Release All KV Sessions</button>
+                <div class="hw-popover-actions">
+                  <button type="button" class="btn-subtle btn-xs" id="btn-release-all-kv">Release All KV</button>
+                  <button type="button" class="btn-primary btn-xs" id="btn-open-dashboard-from-hw">Full Dashboard →</button>
+                </div>
                 <span class="mono muted" id="hw-device-name">AMD RDNA 4</span>
               </div>
             </div>
@@ -298,6 +313,264 @@
           </div>
         </div>
       </main>
+
+      <!-- UNIFIED SILICON, 6-LANE TRAJECTORY & AUTOPILOT DASHBOARD STAGE -->
+      <section class="dashboard-stage hidden" id="dashboard-stage" aria-label="Silicon, Trajectory &amp; Autopilot Dashboard">
+        <div class="dash-subbar">
+          <nav class="dash-tabs" role="tablist" aria-label="Dashboard sections">
+            <button type="button" class="dash-tab active" role="tab" aria-selected="true" data-dash-tab="overview">1. Live Silicon &amp; Model</button>
+            <button type="button" class="dash-tab" role="tab" aria-selected="false" data-dash-tab="trajectories">2. 6-Lane Trajectories &amp; Diff</button>
+            <button type="button" class="dash-tab" role="tab" aria-selected="false" data-dash-tab="autopilot">3. Nightly Autopilot &amp; Goals</button>
+            <button type="button" class="dash-tab" role="tab" aria-selected="false" data-dash-tab="events">4. Event Stream</button>
+            <button type="button" class="dash-tab" role="tab" aria-selected="false" data-dash-tab="models">5. Model Watch</button>
+          </nav>
+
+          <div class="dash-badges">
+            <span class="dash-badge" id="dash-badge-engine">Engine …</span>
+            <span class="dash-badge" id="dash-badge-cp">Autopilot …</span>
+            <span class="dash-badge" id="dash-badge-quant">Quant Floor …</span>
+            <span class="dash-badge" id="dash-badge-swap">VmSwap 0 KiB</span>
+            <label class="dash-trace-ctl">
+              <span>Trace:</span>
+              <select id="dash-trace-level" aria-label="Trajectory profiler trace level">
+                <option value="off">off (0%)</option>
+                <option value="step_summary">step_summary (&lt;0.3%)</option>
+                <option value="layer_timeline">layer_timeline (6-lane)</option>
+                <option value="full_detailed">full_detailed</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="dash-scroll">
+          <div class="dash-container">
+            <!-- SUB-TAB 1: LIVE SILICON & MODEL -->
+            <div class="dash-panel active" id="dash-tab-overview">
+              <div class="dash-grid-3">
+                <div class="dash-card">
+                  <div class="dash-card-hdr">
+                    <h2>Radeon AI PRO R9700 (gfx1201)</h2>
+                    <span class="mono muted" id="dash-gpu-clocks">0 MHz</span>
+                  </div>
+                  <div class="dash-kpi-row">
+                    <div class="dash-kpi"><span class="lbl">GFX Busy</span><span class="val" id="dash-gpu-busy">0%</span></div>
+                    <div class="dash-kpi"><span class="lbl">Power</span><span class="val" id="dash-gpu-power">0 W</span></div>
+                    <div class="dash-kpi"><span class="lbl">Edge / VRAM</span><span class="val" id="dash-gpu-temp">0 / 0 °C</span></div>
+                    <div class="dash-kpi"><span class="lbl">GTT Tail</span><span class="val" id="dash-gpu-gtt">0 MiB</span></div>
+                  </div>
+                  <div class="dash-bar-label">32 GiB VRAM Allocation Breakdown</div>
+                  <div class="dash-stacked-bar" id="dash-vram-bar"></div>
+                  <div class="dash-legend-row" id="dash-vram-legend"></div>
+                </div>
+
+                <div class="dash-card">
+                  <div class="dash-card-hdr">
+                    <h2>Ryzen 7 7700 (16T Zen 4 Topology)</h2>
+                    <span class="mono muted" id="dash-ddr5-stat">DDR5 -- / -- GiB</span>
+                  </div>
+                  <div class="dash-core-grid" id="dash-core-grid"></div>
+                  <div class="dash-bar-label">Dual-NVMe Cold Sidecar &amp; Radix I/O</div>
+                  <div class="dash-nvme-list" id="dash-nvme-list"></div>
+                </div>
+
+                <div class="dash-card">
+                  <div class="dash-card-hdr">
+                    <h2>Active Engine &amp; Workload Shapes</h2>
+                    <span class="mono muted" id="dash-active-model">--</span>
+                  </div>
+                  <div class="dash-kpi-row">
+                    <div class="dash-kpi"><span class="lbl">KV Pages</span><span class="val" id="dash-kv-usage">0 / 0</span></div>
+                    <div class="dash-kpi"><span class="lbl">MoE VRAM Hit</span><span class="val" id="dash-moe-hit">--%</span></div>
+                    <div class="dash-kpi"><span class="lbl">Draft Accept</span><span class="val" id="dash-spec-accept">--%</span></div>
+                    <div class="dash-kpi"><span class="lbl">Decode Slots</span><span class="val" id="dash-decode-slots">0 / 4</span></div>
+                  </div>
+                  <div class="dash-bar-label">Rolling 60s GPU % &amp; NVMe Read MB/s</div>
+                  <canvas class="dash-canvas" id="dash-spark-canvas" width="440" height="108"></canvas>
+                  <div class="dash-info-box" id="dash-workload-shapes">Daytime workload capture: waiting for samples…</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- SUB-TAB 2: 6-LANE TRAJECTORY INSPECTOR & DIFF -->
+            <div class="dash-panel" id="dash-tab-trajectories">
+              <div class="dash-toolbar dash-card">
+                <label class="dash-inline-field">
+                  <span>Trajectory:</span>
+                  <select id="dash-traj-select"></select>
+                </label>
+                <label class="dash-inline-field">
+                  <span>Compare Baseline (A):</span>
+                  <select id="dash-traj-diff-base"><option value="">(none)</option></select>
+                </label>
+                <button type="button" class="btn-subtle btn-xs" id="dash-btn-refresh-traj">Refresh</button>
+                <button type="button" class="btn-subtle btn-xs" id="dash-btn-perfetto">Export Perfetto JSON</button>
+                <span class="mono muted" id="dash-traj-headline">Select a trajectory to inspect 6-lane timeline &amp; SOL%</span>
+              </div>
+
+              <div id="dash-diff-banner" class="dash-card hidden"></div>
+
+              <div class="dash-card">
+                <div class="dash-card-hdr">
+                  <h2>6-Lane Unified Clock Waterfall (Drag to Pan · Wheel to Zoom · Double-Click Reset)</h2>
+                  <span class="mono muted" id="dash-waterfall-hover">Hover any span for microsecond &amp; byte attribution</span>
+                </div>
+                <canvas class="dash-canvas dash-waterfall" id="dash-waterfall-canvas" width="1280" height="270"></canvas>
+              </div>
+
+              <div class="dash-grid-2">
+                <div class="dash-card">
+                  <div class="dash-card-hdr">
+                    <h2>Component Attribution &amp; Speed-of-Light (SOL%)</h2>
+                  </div>
+                  <div class="dash-table-wrap">
+                    <table class="dash-table" id="dash-comp-table">
+                      <thead>
+                        <tr>
+                          <th>Lane</th>
+                          <th>Active (ms)</th>
+                          <th>Overlapped</th>
+                          <th>Exposed Crit</th>
+                          <th>Idle %</th>
+                          <th>BW (GB/s)</th>
+                          <th>SOL %</th>
+                        </tr>
+                      </thead>
+                      <tbody></tbody>
+                    </table>
+                  </div>
+                  <h3>Automated Bottleneck Classifier</h3>
+                  <div id="dash-bottleneck-list" class="dash-finding-list"></div>
+                </div>
+
+                <div class="dash-card">
+                  <div class="dash-card-hdr">
+                    <h2>40-Layer 5-Tier MoE &amp; Stall Heatmap (L00..L39)</h2>
+                    <span class="mono muted" id="dash-layer-detail-lbl">Hover or click a layer cell</span>
+                  </div>
+                  <canvas class="dash-canvas" id="dash-layer-canvas" width="600" height="190"></canvas>
+                  <h3>Zen 4 PinnedPool Per-Core Busy vs Barrier Skew</h3>
+                  <div id="dash-core-skew-bars" class="dash-skew-bars"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- SUB-TAB 3: NIGHTLY AUTOPILOT & GOALS -->
+            <div class="dash-panel" id="dash-tab-autopilot">
+              <div class="dash-grid-2">
+                <div class="dash-card">
+                  <div class="dash-card-hdr">
+                    <h2>Goal Contract &amp; Nightly Sleep Schedule</h2>
+                    <span class="dash-badge" id="dash-autopilot-phase">IDLE</span>
+                  </div>
+                  <div class="dash-form-grid">
+                    <label>
+                      <span>Active Goal Profile</span>
+                      <select id="dash-goal-profile">
+                        <option value="max_speed_preserve_quant">max_speed_preserve_quant (Default)</option>
+                        <option value="decode_focus">decode_focus</option>
+                        <option value="prefill_ttft_focus">prefill_ttft_focus</option>
+                        <option value="expand_mxfp4_headroom">expand_mxfp4_headroom (Pareto Quality+Speed)</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span>Promotion Policy</span>
+                      <select id="dash-goal-promo">
+                        <option value="auto_promote">auto_promote (Hot-swap + auto-rollback)</option>
+                        <option value="staging_branch">staging_branch (Commit only)</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span>Nightly Window Start (Local)</span>
+                      <input type="text" id="dash-goal-win-start" value="01:00" />
+                    </label>
+                    <label>
+                      <span>Admission Cutoff / End</span>
+                      <input type="text" id="dash-goal-win-cutoff" value="05:30" />
+                    </label>
+                    <label>
+                      <span>Nightly Schedule Enabled</span>
+                      <select id="dash-goal-sched-enabled">
+                        <option value="true">Enabled (Every Night + 15m Idle Guard)</option>
+                        <option value="false">Paused (Manual Trigger Only)</option>
+                      </select>
+                    </label>
+                    <div class="dash-form-btn-cell">
+                      <button type="button" class="btn-primary btn-xs" id="dash-btn-save-goals">Save Contract</button>
+                    </div>
+                  </div>
+                  <div class="dash-action-bar">
+                    <button type="button" class="btn-primary btn-xs" id="dash-btn-run-once">Run 1 Live Iteration Now</button>
+                    <button type="button" class="btn-subtle btn-xs" id="dash-btn-run-mock">Run Zero-GPU Mock Gauntlet</button>
+                    <button type="button" class="btn-subtle btn-xs" id="dash-btn-consolidate-skills">Consolidate Skills Now</button>
+                    <button type="button" class="btn-subtle btn-xs dash-btn-warn" id="dash-btn-abort-loop">Abort Active Run</button>
+                    <button type="button" class="btn-danger btn-xs" id="dash-btn-rollback-prod">Rollback to last_known_good</button>
+                  </div>
+                  <div class="dash-info-box mono" id="dash-binary-lineage">Binary lineage: checking…</div>
+                </div>
+
+                <div class="dash-card">
+                  <div class="dash-card-hdr">
+                    <h2>Live Pi SDK (DeepSeek-V4.1) Engineering Stream</h2>
+                    <span class="mono muted" id="dash-autopilot-iter-lbl">No active run</span>
+                  </div>
+                  <pre class="dash-console-box" id="dash-autopilot-log">Waiting for nightly window or manual trigger…</pre>
+                </div>
+              </div>
+
+              <div class="dash-card">
+                <div class="dash-card-hdr">
+                  <h2>Compounding Experiment Memory Ledger (knowledge/experiments.jsonl)</h2>
+                </div>
+                <div class="dash-table-wrap">
+                  <table class="dash-table" id="dash-exp-table">
+                    <thead>
+                      <tr>
+                        <th>ID</th>
+                        <th>Category / Stage</th>
+                        <th>Hypothesis</th>
+                        <th>Verdict</th>
+                        <th>Key Metrics / Lesson</th>
+                      </tr>
+                    </thead>
+                    <tbody></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <!-- SUB-TAB 4: LIVE EVENT STREAM -->
+            <div class="dash-panel" id="dash-tab-events">
+              <div class="dash-card">
+                <div class="dash-card-hdr">
+                  <h2>Realtime Engine, Silicon &amp; Autopilot Event Stream</h2>
+                  <div class="dash-action-bar" style="margin-top:0">
+                    <button type="button" class="btn-subtle btn-xs" id="dash-btn-pause-events">Pause Stream</button>
+                    <button type="button" class="btn-subtle btn-xs" id="dash-btn-clear-events">Clear View</button>
+                  </div>
+                </div>
+                <div id="dash-event-feed" class="dash-event-feed"></div>
+              </div>
+            </div>
+
+            <!-- SUB-TAB 5: MODEL WATCH -->
+            <div class="dash-panel" id="dash-tab-models">
+              <div class="dash-card">
+                <div class="dash-card-hdr">
+                  <div>
+                    <h2>Frontier Model Watch — Suggestion-Only Advisory Feed</h2>
+                    <div class="dash-sub-meta">Air-gapped structured metadata scanner · Zero auto-downloads · Zero auto-swaps</div>
+                  </div>
+                  <div class="dash-action-bar" style="margin-top:0;align-items:center">
+                    <span class="mono muted" id="dash-scout-last-scan">Never scanned</span>
+                    <button type="button" class="btn-primary btn-xs" id="dash-btn-scan-models">Scan Watched Orgs Now</button>
+                  </div>
+                </div>
+                <div id="dash-model-cards" class="dash-model-grid"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
 
     <!-- RIGHT DRAWER: PARAMETER TUNING & ENGINE CONTROLS -->

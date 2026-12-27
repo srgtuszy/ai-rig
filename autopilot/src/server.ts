@@ -1,7 +1,5 @@
-import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
-import * as path from "node:path";
 import { loadGoalsConfig, saveGoalsOverride } from "./goals.ts";
 import { loadExperimentHistory } from "./intel/knowledge.ts";
 import { getLearningStatus } from "./learning_runner.ts";
@@ -157,7 +155,6 @@ export async function startControlPlaneServer(
 	const host = opts.host ?? "127.0.0.1";
 	const port = opts.port ?? 8092;
 	const origin8091 = (opts.airigBaseUrl ?? "http://127.0.0.1:8091").replace(/\/+$/, "");
-	const dashboardDir = path.join(opts.repoRoot, "dashboard");
 
 	const sseClients = new Set<http.ServerResponse>();
 	const broadcastSse = (eventName: string, data: unknown) => {
@@ -276,22 +273,6 @@ export async function startControlPlaneServer(
 	};
 	runUpstreamSseLoop().catch(() => {});
 
-	const serveStatic = (res: http.ServerResponse, fileName: string, contentType: string) => {
-		const fp = path.join(dashboardDir, fileName);
-		if (!fs.existsSync(fp)) {
-			sendJson(res, 404, { error: "Dashboard asset not found" });
-			return;
-		}
-		res.writeHead(200, {
-			"Content-Type": contentType,
-			"Cache-Control": "no-cache",
-			"X-Content-Type-Options": "nosniff",
-			"Content-Security-Policy":
-				"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'",
-		});
-		res.end(fs.readFileSync(fp));
-	};
-
 	const server = http.createServer(async (req, res) => {
 		try {
 			if (!isAllowedDashboardClientIp(req.socket.remoteAddress)) {
@@ -321,17 +302,17 @@ export async function startControlPlaneServer(
 				return;
 			}
 
-			// Static Dashboard Assets
-			if (req.method === "GET" && (p === "/" || p === "/index.html")) {
-				serveStatic(res, "index.html", "text/html; charset=utf-8");
-				return;
-			}
-			if (req.method === "GET" && p === "/styles.css") {
-				serveStatic(res, "styles.css", "text/css; charset=utf-8");
-				return;
-			}
-			if (req.method === "GET" && p === "/app.js") {
-				serveStatic(res, "app.js", "application/javascript; charset=utf-8");
+			// Redirect legacy standalone dashboard URLs to unified Passkey-protected airig-serve UI
+			if (
+				req.method === "GET" &&
+				(p === "/" || p === "/index.html" || p === "/dashboard" || p === "/dashboard/")
+			) {
+				const target = `${origin8091}/dashboard`;
+				res.writeHead(302, {
+					Location: target,
+					"Cache-Control": "no-store",
+				});
+				res.end(`Redirecting to unified AI-Rig Studio at ${target}\n`);
 				return;
 			}
 			if (req.method === "GET" && p === "/health") {
@@ -373,6 +354,7 @@ export async function startControlPlaneServer(
 				const lineage = inspectBinaryLineage();
 				const schedState = scheduler.getState();
 				sendJson(res, 200, {
+					controlPlaneOnline: true,
 					airigOnline,
 					airigMode: airigOnline ? "online" : schedState.phase,
 					status: latestStatus,
@@ -381,6 +363,7 @@ export async function startControlPlaneServer(
 					workloadShapes,
 					experiments: loadExperimentHistory(opts.repoRoot),
 					modelWatch: loadModelWatchState(opts.repoRoot),
+					learningStatus: getLearningStatus(opts.repoRoot),
 					goals: loadGoalsConfig(opts.repoRoot),
 					autopilotState: {
 						...schedState,

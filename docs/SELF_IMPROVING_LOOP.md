@@ -1,6 +1,6 @@
 # Trajectory Profiler, Realtime Control Plane & Nightly Self-Improving Loop
 
-`ai-rig` includes a built-in hardware trajectory profiler, an always-on web dashboard and control plane (`:8092`), an RDNA4/Zen4 silicon knowledge base, and a sandboxed nightly self-improving loop powered by the [Pi Coding Agent SDK](https://pi.dev) (`@earendil-works/pi-coding-agent`) driving local **`deepseek-v4.1-flash-1214-harex-h100-v1`** (`:8091`).
+`ai-rig` includes a built-in hardware trajectory profiler, a unified Passkey-protected Silicon, Trajectory & Autopilot Dashboard built directly into the `airig-serve` Chat Studio PWA (`/dashboard` + `/v1/control/*`), a local headless Autopilot control plane (`127.0.0.1:8092`), an RDNA4/Zen4 silicon knowledge base, and a sandboxed nightly self-improving loop powered by the [Pi Coding Agent SDK](https://pi.dev) (`@earendil-works/pi-coding-agent`) driving local **`deepseek-v4.1-flash-1214-harex-h100-v1`** (`:8091`).
 
 ---
 
@@ -8,16 +8,16 @@
 
 ```mermaid
 flowchart TB
-    subgraph Engine["airig-serve (:8091 — Rust + HIP gfx1201 + Zen 4 AVX-512)"]
+    subgraph Engine["airig-serve (:8091 — Rust + HIP gfx1201 + Zen 4 AVX-512 + Unified Studio PWA)"]
         Trace["crates/airig-trace (6-Lane CLOCK_MONOTONIC_RAW Spans & SOL%)"]
-        Sampler["250 ms sysfs/proc Silicon Sampler"]
+        Sampler["100-250 ms sysfs/proc Silicon Sampler"]
         Shapes["Text-Free Daytime Workload Shape Aggregator"]
         Quant["QuantIntegrityAttestation (Q8_0 Trunk + >=380 MXFP4 Bank A)"]
+        UI["crates/airig-router/web/ (Chat + 5-Tab Silicon/Trajectory/Autopilot Dashboard)"]
     end
 
-    subgraph Control["Always-On Control Plane & Dashboard (:8092 — autopilot/src/server.ts)"]
-        SSE["Resilient SSE Bridge + 250 ms Fallback Sysfs Sampler"]
-        UI["dashboard/ (60fps Canvas Waterfall, 40-Layer Heatmap, Diff, Perfetto)"]
+    subgraph Control["Headless Control Plane (127.0.0.1:8092 — autopilot/src/server.ts)"]
+        SSE["Autopilot Event Stream + Fallback Sysfs Sampler"]
         Sched["Nightly Sleep-Window Scheduler (01:00–06:00 Local)"]
         Scout["Air-Gapped Suggestion-Only Model Scout (05:45 Local)"]
     end
@@ -34,11 +34,12 @@ flowchart TB
         Intel["hsaco.ts + code_intel.ts (Rust <-> ops.rs <-> gfx1201_ops.hip <-> HSACO ELF/ISA)"]
     end
 
-    Engine -->|"/v1/telemetry/stream & /v1/trajectories"| SSE --> UI
+    Trace -->|"/v1/telemetry/stream & /v1/trajectories"| UI
+    Control -->|"/v1/control/* (Passkey + CSRF guarded)"| UI
     Sched --> PhaseA --> PhaseB --> PhaseC
     Brain --> PhaseA
     PhaseC -->|"append value-scored lesson"| Episodic
-    Scout -->|"read-only HF JSON metadata"| UI
+    Scout -->|"read-only HF JSON metadata"| Control
 ```
 
 ---
@@ -119,10 +120,10 @@ Because `deepseek-v4.1-flash-1214-harex-h100-v1` occupies `~32.1 GiB` of the R97
 Unattended nightly runs enforce six defense-in-depth boundaries:
 1. **No Raw Shell or Unbounded File Writes**: Built-in `bash`, `write`, `edit`, and MCP tools are disabled (`noTools: "builtin"`, explicit tool allowlist). Compilation runs exclusively through hardcoded `execFile`/`spawnSync` `cargo --offline --locked` invocations.
 2. **Text-Free Trajectories & Workload Shapes**: `airig-trace` never stores user prompts or model output strings in trajectory spans or `/v1/workload/shapes`, eliminating prompt injection via daytime chat traffic.
-3. **Immutable Evaluation & Config Denylist**: `autopilot/src/worktree.ts` canonicalizes realpaths (blocking `../` and symlink escapes) and hard-blocks edits to `Cargo.toml`, `Cargo.lock`, `**/build.rs` (preventing compile-time macro/build-script execution), `crates/*/tests/**` (preventing benchmark/gate tampering), `bins/**`, `autopilot/**`, `dashboard/**`, `sys/**`, `config/**`, and `.pi/**`.
+3. **Immutable Evaluation & Config Denylist**: `autopilot/src/worktree.ts` canonicalizes realpaths (blocking `../` and symlink escapes) and hard-blocks edits to `Cargo.toml`, `Cargo.lock`, `**/build.rs` (preventing compile-time macro/build-script execution), `crates/*/tests/**` (preventing benchmark/gate tampering), `bins/**`, `autopilot/**`, `dashboard/**`, `crates/airig-router/web/**`, `crates/airig-router/src/{web_ui,auth}.rs`, `sys/**`, `config/**`, and `.pi/**`.
 4. **Pre-Build Diff Policy Scanner**: Caps blast radius at `<= 4` files and `<= 300` changed lines per experiment, and auto-reverts diffs adding process-spawning, network-socket, directory-deletion, or `AIRIG_DISABLE_HAREX` patterns (`std::process::Command`, `tokio::process::Command`, `TcpStream::connect`, `remove_dir_all`, `libc::system`, etc.).
 5. **Air-Gapped Suggestion-Only Model Scout (`autopilot/src/model_scout.ts`)**: Runs a tool-free deterministic Node `fetch` against `https://huggingface.co/api/models` (`redirect: "error"`, ASCII-sanitized fields, zero shell, zero weight downloads, zero `nodes.toml` edits). Output in `knowledge/model_watch.json` renders strictly in Dashboard Tab 5 and never enters Autopilot LLM prompts.
-6. **Dashboard Network & CSRF Guard**: `:8092` accepts only loopback, RFC1918 LAN, local IPv6 `/64`, and Tailscale clients, and validates `Origin == Host` on all `POST` endpoints.
+6. **Passkey Auth, Loopback Control Plane & CSRF Guard**: All browser UI and `/v1/control/*` routes sit behind `airig-serve`'s WebAuthn Passkey gate (`:8091` / `:8443`) with strict `Origin == Host` CSRF verification on `POST /v1/control/*`, while the headless `autopilot` daemon binds `127.0.0.1:8092` by default (redirecting local `GET /` to `:8091/dashboard`).
 
 ---
 
@@ -139,7 +140,7 @@ Unattended nightly runs enforce six defense-in-depth boundaries:
 ### Operational Commands
 
 ```bash
-# Check or restart the always-on Control Plane & Dashboard (:8092)
+# Check or restart the local headless Autopilot Control Plane (127.0.0.1:8092)
 systemctl --user status ai-rig-dashboard.service
 systemctl --user restart ai-rig-dashboard.service
 
@@ -175,6 +176,6 @@ All nightly self-improvement runs inside the single `:8092` Autopilot control pl
    - Pairs directly with the bundled `.agents/skills/rdna4-gfx1201-hip-kernels/` skill (`scripts/verify_gfx1201_hip.py` + `scripts/selftest_gfx1201.py`) for deterministic `gfx1201` Wave32, `0`-spill, `<= 16,384 B` LDS, and `hipEventElapsedTime` verification.
 2. **Zero-Downtime Knowledge-Only Mode (`mode = "knowledge_only"`, zero GPU, zero `:8091` restarts)**:
    - Skips the `01:00–05:30` Phase A/B/C GPU benchmark loop and runs only `scripts/rl/consolidate_knowledge.py` at `05:35` (`POST /api/learning/consolidate`) + the `05:45` advisory Model Scout, distilling recent Pi sessions, git commits, and `knowledge/experiments.jsonl` into `~/.agents/skills/airig-learned-<repo>/SKILL.md` while keeping `:8091` online `24/7`.
-3. **Control Endpoints & CLI (`:8092`)**:
-   - `GET /api/learning/status`, `POST /api/learning/consolidate`
+3. **Control Endpoints & CLI (`:8091/v1/control/*` & local `127.0.0.1:8092/api/*`)**:
+   - `GET /v1/control/learning/status`, `POST /v1/control/learning/consolidate` (proxied to `127.0.0.1:8092/api/learning/*`)
    - `(cd autopilot && node --experimental-strip-types src/cli.ts consolidate)`

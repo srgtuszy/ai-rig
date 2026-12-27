@@ -1,4 +1,5 @@
 import { escapeHtml, renderMarkdown } from './markdown.js';
+import { createDashboardController } from './dashboard.js';
 
 const LS_CONVS_KEY = 'airig_chat_convs_v1';
 const LS_PREFS_KEY = 'airig_chat_prefs_v1';
@@ -107,6 +108,7 @@ const state = {
   deferredInstallPrompt: null,
   swappingModel: false,
   resetKvNextTurn: false,
+  workspaceView: 'chat',
   prefs: {
     theme: 'dark',
     sidebarCollapsed: false,
@@ -183,6 +185,8 @@ function toast(message, kind = 'info', durationMs = 3400) {
 // Preferences, Theme & Responsive Drawers
 // ============================================================
 
+const dashboardController = createDashboardController({ toast });
+
 function loadPrefs() {
   try {
     const raw = localStorage.getItem(LS_PREFS_KEY);
@@ -223,6 +227,45 @@ function applyTheme(theme, persist = true) {
   $('icon-sun').classList.toggle('hidden', resolved !== 'dark');
   $('icon-moon').classList.toggle('hidden', resolved !== 'light');
   if (persist) savePrefs();
+  dashboardController.redrawCanvases();
+}
+
+function setWorkspaceView(view, subTab = null, updateHistory = true) {
+  const isDash = view === 'dashboard';
+  state.workspaceView = isDash ? 'dashboard' : 'chat';
+  $('chat-stage')?.classList.toggle('hidden', isDash);
+  $('dashboard-stage')?.classList.toggle('hidden', !isDash);
+  $('btn-view-chat')?.classList.toggle('active', !isDash);
+  $('btn-view-chat')?.setAttribute('aria-selected', String(!isDash));
+  $('btn-view-dashboard')?.classList.toggle('active', isDash);
+  $('btn-view-dashboard')?.setAttribute('aria-selected', String(isDash));
+  dashboardController.setVisible(isDash, subTab);
+  if (updateHistory) {
+    const activeSub = dashboardController.getActiveSubTab();
+    const targetUrl = isDash
+      ? activeSub && activeSub !== 'overview'
+        ? `/dashboard#${activeSub}`
+        : '/dashboard'
+      : '/';
+    if (`${location.pathname}${location.hash}` !== targetUrl && !location.search.includes('invite=')) {
+      history.replaceState({}, '', targetUrl);
+    }
+  }
+}
+
+function resolveInitialWorkspaceRoute() {
+  const p = location.pathname.toLowerCase();
+  const qView = new URLSearchParams(location.search).get('view');
+  const rawHash = (location.hash || '').replace(/^#/, '').toLowerCase();
+  if (p.startsWith('/dashboard') || qView === 'dashboard' || rawHash.startsWith('dashboard')) {
+    const sub = rawHash.startsWith('dashboard:')
+      ? rawHash.split(':')[1]
+      : rawHash && rawHash !== 'dashboard'
+        ? rawHash
+        : null;
+    return { view: 'dashboard', subTab: sub };
+  }
+  return { view: 'chat', subTab: null };
 }
 
 function isMobileWidth() {
@@ -390,6 +433,7 @@ async function loadConversationById(id) {
   conv.messages = Array.isArray(conv.messages) ? conv.messages : [];
   state.activeConv = conv;
   state.resetKvNextTurn = false;
+  if (state.workspaceView !== 'chat') setWorkspaceView('chat');
   syncParamsUiFromConv();
   renderChatView();
   renderConversationList();
@@ -446,6 +490,7 @@ async function deleteConversation(id) {
 
 function startNewChat() {
   if (state.streaming) stopGeneration();
+  if (state.workspaceView !== 'chat') setWorkspaceView('chat');
   state.activeConv = makeFreshConversation(state.status?.model || null);
   state.stagedAttachments = [];
   state.resetKvNextTurn = false;
@@ -475,11 +520,11 @@ async function pollStatus() {
     state.status = data;
     state.models = Array.isArray(data.available_models) ? data.available_models : [];
     state.swappingModel = Boolean(data.swapping_to);
-    renderStatusUi();
   } catch {
     state.online = false;
-    renderStatusUi();
   }
+  dashboardController.syncEngineStatus(state.status, state.online);
+  renderStatusUi();
 }
 
 function renderStatusUi() {
@@ -2345,6 +2390,14 @@ function setupEvents() {
   $('drawer-backdrop').addEventListener('click', closeAllOverlays);
   $('btn-new-chat').addEventListener('click', startNewChat);
 
+  document.querySelectorAll('[data-workspace-view]').forEach((btn) => {
+    btn.addEventListener('click', () => setWorkspaceView(btn.dataset.workspaceView));
+  });
+  $('btn-open-dashboard-from-hw')?.addEventListener('click', () => {
+    $('hw-popover').classList.add('hidden');
+    setWorkspaceView('dashboard', 'overview');
+  });
+
   $('btn-theme').addEventListener('click', () => {
     applyTheme(state.prefs.theme === 'dark' ? 'light' : 'dark');
   });
@@ -2896,7 +2949,10 @@ function setupEvents() {
 
   // Global keyboard shortcuts
   window.addEventListener('keydown', (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      setWorkspaceView(state.workspaceView === 'dashboard' ? 'chat' : 'dashboard');
+    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       startNewChat();
     } else if (e.key === 'Escape') {
@@ -3280,6 +3336,7 @@ async function revokePasskey(id) {
 }
 
 async function signOutPasskey() {
+  dashboardController.setAuthenticated(false);
   await fetch('/v1/auth/logout', { method: 'POST' }).catch(() => {});
   $('auth-modal').classList.add('hidden');
   await refreshAuthStatus();
@@ -3668,6 +3725,7 @@ async function saveToolSettingsFromForm() {
 }
 
 async function loadAuthenticatedAppData() {
+  dashboardController.setAuthenticated(true);
   await Promise.all([pollStatus(), fetchConversationList(), refreshFileLibrary(), fetchTools()]);
   if (state.status?.model && state.activeConv && state.activeConv.messages.length === 0) {
     state.activeConv.model = state.status.model;
@@ -3683,6 +3741,7 @@ function registerServiceWorker() {
 }
 
 async function boot() {
+  dashboardController.init();
   loadPrefs();
   setupEvents();
   registerServiceWorker();
@@ -3690,6 +3749,9 @@ async function boot() {
   state.activeConv = makeFreshConversation();
   syncParamsUiFromConv();
   renderChatView();
+
+  const initRoute = resolveInitialWorkspaceRoute();
+  setWorkspaceView(initRoute.view, initRoute.subTab, false);
 
   const auth = await refreshAuthStatus();
   if (!auth || !auth.enabled || auth.authenticated) {

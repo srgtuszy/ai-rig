@@ -1,9 +1,10 @@
-const CACHE_NAME = 'airig-chat-shell-v8';
+const CACHE_NAME = 'airig-chat-shell-v9';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
   '/styles.css',
   '/app.js',
+  '/dashboard.js',
   '/markdown.js',
   '/manifest.webmanifest',
   '/icon.svg',
@@ -42,6 +43,7 @@ self.addEventListener('fetch', (event) => {
   // Never intercept or buffer live inference API, SSE streams, health, or metrics.
   if (
     url.pathname.startsWith('/v1/') ||
+    url.pathname.startsWith('/api/') ||
     url.pathname === '/health' ||
     url.pathname === '/metrics'
   ) {

@@ -37,7 +37,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::{Arc, OnceLock, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -3988,6 +3988,371 @@ fn infer_request_origin(headers: &HashMap<String, String>, is_native_tls: bool) 
     format!("{scheme}://{host}")
 }
 
+fn control_plane_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(1200))
+            .build()
+            .expect("build control-plane reqwest client")
+    })
+}
+
+fn resolve_control_plane_base_url() -> String {
+    std::env::var("AIRIG_CONTROL_PLANE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:8092".to_owned())
+}
+
+pub fn verify_same_origin_post(headers: &HashMap<String, String>) -> Result<(), &'static str> {
+    if let Some(origin) = headers.get("origin") {
+        let trimmed = origin.trim();
+        if !trimmed.is_empty() {
+            if trimmed.eq_ignore_ascii_case("null") {
+                return Err("Null Origin POST rejected");
+            }
+            let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Malformed Origin header")?;
+            let host_part = parsed.host_str().ok_or("Malformed Origin header")?;
+            let orig_host = match parsed.port() {
+                Some(p) => format!("{host_part}:{p}"),
+                None => host_part.to_owned(),
+            };
+            if let Some(req_host) = headers.get("host").map(|s| s.trim()).filter(|s| !s.is_empty())
+                && !orig_host.eq_ignore_ascii_case(req_host)
+            {
+                return Err("Cross-origin POST rejected");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn http_status_line(code: u16) -> &'static str {
+    match code {
+        200 => "200 OK",
+        201 => "201 Created",
+        202 => "202 Accepted",
+        204 => "204 No Content",
+        400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        409 => "409 Conflict",
+        429 => "429 Too Many Requests",
+        502 => "502 Bad Gateway",
+        503 => "503 Service Unavailable",
+        _ => "500 Internal Server Error",
+    }
+}
+
+fn resolve_repo_root_hint() -> PathBuf {
+    if let Ok(raw) = std::env::var("AIRIG_REPO_ROOT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && cwd.join("knowledge").is_dir()
+    {
+        return cwd;
+    }
+    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if manifest_root.join("knowledge").is_dir() {
+        return manifest_root;
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn load_repo_knowledge_fallback() -> (Vec<Value>, Value) {
+    let root = resolve_repo_root_hint();
+    let exp_path = root.join("knowledge").join("experiments.jsonl");
+    let mut experiments = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(&exp_path) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+            {
+                experiments.push(v);
+            }
+        }
+    }
+    let mw_path = root.join("knowledge").join("model_watch.json");
+    let model_watch = std::fs::read_to_string(&mw_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| json!({ "candidates": [], "lastScanTimestamp": null }));
+    (experiments, model_watch)
+}
+
+fn build_local_control_bootstrap_fallback(state: &RouterState) -> Value {
+    let snap = state.telemetry.read().unwrap().clone();
+    let est = &snap.estats;
+    let status = json!({
+        "status": "ok",
+        "engine": "ai-rig",
+        "model": snap.loaded_model,
+        "arch": snap.arch_name,
+        "swapping_to": snap.swapping_to,
+        "gpu": {
+            "device": est.device_name,
+            "total_vram_mb": est.total_vram_mb,
+            "free_vram_mb": est.free_vram_mb,
+            "dense_vram_mb": est.dense_vram_mb,
+            "mtp_vram_mb": est.mtp_vram_mb,
+            "moe_gpu_layers": est.moe_gpu_layers,
+            "moe_total_layers": est.moe_total_layers,
+            "moe_gpu_experts": est.moe_gpu_experts,
+            "moe_total_experts": est.moe_total_experts,
+            "moe_vram_mb": est.moe_vram_mb,
+            "kv_state_vram_mb": est.kv_state_vram_mb,
+            "mtp_enabled": est.mtp_enabled,
+            "qsa_enabled": est.qsa_enabled,
+        },
+        "moe": {
+            "lookups": est.moe_lookups,
+            "hits": est.moe_hits,
+            "hit_rate": est.moe_hit_rate,
+        },
+        "speculative": {
+            "mtp_enabled": est.mtp_enabled,
+            "default_spec_k": snap.default_spec_k,
+            "drafts_proposed": est.drafts_proposed,
+            "drafts_accepted": est.drafts_accepted,
+            "accept_rate": est.draft_accept_rate,
+        },
+        "scheduler": {
+            "kv_pages_used": snap.kv_pages_used,
+            "kv_pages_total": snap.kv_pages_total,
+            "max_active_slots": MAX_ACTIVE_SLOTS,
+            "max_recr_slots": snap.max_recr_slots,
+            "active_sessions": snap.active_sessions,
+            "active_decode_slots": snap.active_decode_slots,
+        },
+        "quant_integrity": snap.quant,
+        "trace_level": airig_trace::trace_level().as_str(),
+    });
+    let (experiments, model_watch) = load_repo_knowledge_fallback();
+    json!({
+        "controlPlaneOnline": false,
+        "airigOnline": true,
+        "airigMode": "online",
+        "status": status,
+        "hwSamples": state.trace_store.recent_hw_samples(120),
+        "trajectories": state.trace_store.list_summaries(40, None),
+        "workloadShapes": state.trace_store.summarize_workload_shapes(100),
+        "experiments": experiments,
+        "modelWatch": model_watch,
+        "goals": Value::Null,
+        "autopilotState": {
+            "phase": "OFFLINE",
+            "running": false,
+            "recentLogs": [
+                "Autopilot control-plane daemon (:8092) is offline.",
+                "Live Silicon, 6-Lane Trajectories, and Event Stream remain active directly from airig-serve (:8091).",
+                "Start ai-rig-dashboard.service on the host to enable nightly Autopilot runs and Model Scout scans."
+            ]
+        }
+    })
+}
+
+async fn handle_control_plane_route(
+    mut stream: RouterStream,
+    method: &str,
+    route_path: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+    state: &RouterState,
+) -> std::io::Result<()> {
+    if method == "POST"
+        && let Err(reason) = verify_same_origin_post(headers)
+    {
+        return write_http_response(
+            &mut stream,
+            "403 Forbidden",
+            "application/json",
+            json!({ "error": reason }).to_string().as_bytes(),
+        )
+        .await;
+    }
+
+    let cp_base = resolve_control_plane_base_url();
+    let client = control_plane_http_client();
+
+    if method == "GET" && route_path == "/v1/control/stream" {
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n";
+        wr.write_all(hdr.as_bytes()).await?;
+
+        let upstream = client
+            .get(format!("{cp_base}/api/stream"))
+            .header("Accept", "text/event-stream")
+            .send()
+            .await;
+        let Ok(mut resp) = upstream else {
+            let _ = wr
+                .write_all(b"event: control_plane_status\ndata: {\"online\":false}\n\n")
+                .await;
+            let _ = wr.flush().await;
+            return Ok(());
+        };
+        if !resp.status().is_success() {
+            let _ = wr
+                .write_all(b"event: control_plane_status\ndata: {\"online\":false}\n\n")
+                .await;
+            let _ = wr.flush().await;
+            return Ok(());
+        }
+        wr.write_all(b"event: control_plane_status\ndata: {\"online\":true}\n\n")
+            .await?;
+        wr.flush().await?;
+
+        let disconnect = wait_client_disconnect_io(&mut rd);
+        tokio::pin!(disconnect);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut disconnect => break,
+                chunk_res = resp.chunk() => match chunk_res {
+                    Ok(Some(chunk)) => {
+                        if wr.write_all(&chunk).await.is_err() || wr.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if method == "GET" && route_path == "/v1/control/health" {
+        if let Ok(resp) = client
+            .get(format!("{cp_base}/health"))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(mut v) = resp.json::<Value>().await
+        {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("controlPlaneOnline".into(), Value::Bool(true));
+            }
+            return write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                v.to_string().as_bytes(),
+            )
+            .await;
+        }
+        return write_http_response(
+            &mut stream,
+            "200 OK",
+            "application/json",
+            br#"{"ok":false,"controlPlaneOnline":false}"#,
+        )
+        .await;
+    }
+
+    if method == "GET" && route_path == "/v1/control/bootstrap" {
+        if let Ok(resp) = client
+            .get(format!("{cp_base}/api/bootstrap"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(mut v) = resp.json::<Value>().await
+        {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("controlPlaneOnline".into(), Value::Bool(true));
+            }
+            return write_http_response_with_headers(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                "Cache-Control: no-store\r\n",
+                v.to_string().as_bytes(),
+            )
+            .await;
+        }
+        let fallback = build_local_control_bootstrap_fallback(state);
+        return write_http_response_with_headers(
+            &mut stream,
+            "200 OK",
+            "application/json",
+            "Cache-Control: no-store\r\n",
+            fallback.to_string().as_bytes(),
+        )
+        .await;
+    }
+
+    let (upstream_path, timeout_secs) = match (method, route_path) {
+        ("GET", "/v1/control/goals") | ("POST", "/v1/control/goals") => ("/api/goals", 5),
+        ("POST", "/v1/control/autopilot/trigger") => ("/api/autopilot/trigger", 10),
+        ("POST", "/v1/control/autopilot/abort") => ("/api/autopilot/abort", 5),
+        ("POST", "/v1/control/autopilot/rollback") => ("/api/autopilot/rollback", 60),
+        ("GET", "/v1/control/learning/status") => ("/api/learning/status", 5),
+        ("POST", "/v1/control/learning/consolidate") => ("/api/learning/consolidate", 60),
+        ("GET", "/v1/control/model-watch") => ("/api/model-watch", 5),
+        ("POST", "/v1/control/model-watch/scan") => ("/api/model-watch/scan", 60),
+        ("POST", "/v1/control/model-watch/status") => ("/api/model-watch/status", 5),
+        _ => {
+            return write_http_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json",
+                br#"{"error":"control_route_not_found"}"#,
+            )
+            .await;
+        }
+    };
+
+    let req_method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
+    let mut req_builder = client
+        .request(req_method, format!("{cp_base}{upstream_path}"))
+        .timeout(Duration::from_secs(timeout_secs));
+    if method == "POST" {
+        req_builder = req_builder
+            .header("Content-Type", "application/json")
+            .body(body.to_vec());
+    }
+    match req_builder.send().await {
+        Ok(resp) => {
+            let status = http_status_line(resp.status().as_u16());
+            let resp_bytes = resp
+                .bytes()
+                .await
+                .unwrap_or_else(|_| br#"{"error":"upstream_read_failed"}"#.as_slice().into());
+            write_http_response_with_headers(
+                &mut stream,
+                status,
+                "application/json",
+                "Cache-Control: no-store\r\n",
+                &resp_bytes,
+            )
+            .await
+        }
+        Err(_) => {
+            let err_json = json!({
+                "error": "Autopilot control-plane daemon (:8092) is offline. Start ai-rig-dashboard.service on the host.",
+                "controlPlaneOnline": false,
+            });
+            write_http_response(
+                &mut stream,
+                "503 Service Unavailable",
+                "application/json",
+                err_json.to_string().as_bytes(),
+            )
+            .await
+        }
+    }
+}
+
 async fn handle_conn(
     mut stream: RouterStream,
     peer_addr: SocketAddr,
@@ -5083,6 +5448,9 @@ async fn handle_conn(
                 )
                 .await?;
             }
+        }
+        (m, p) if (m == "GET" || m == "POST") && p.starts_with("/v1/control/") => {
+            return handle_control_plane_route(stream, m, p, &headers, &body, &state).await;
         }
         ("POST", "/v1/files") => {
             let store = Arc::clone(&state.file_store);

@@ -11,7 +11,7 @@ flowchart TD
     Clients["Local Clients / Pi Coding Agent / airig-ctl"]
 
     subgraph Gateway["crates/airig-router (Tokio Multi-Thread HTTP/1.1 + SSE on 127.0.0.1:8091)"]
-        HTTP["Async HTTP + SSE Handlers\n/v1/chat/completions · /v1/messages · /v1/files\n/v1/swarm/fork · /v1/swarm/release · /v1/models/load"]
+        HTTP["Async HTTP + SSE Handlers & Unified Studio PWA\n/ · /chat · /dashboard · /v1/control/*\n/v1/chat/completions · /v1/messages · /v1/files\n/v1/swarm/fork · /v1/swarm/release · /v1/models/load"]
         Media["media_router + airig-media\nPure-Rust Image/SVG · Hybrid hayro/lopdf PDF · Office XML"]
         Parsers["Model-Specific Templates & Parsers\ndsv41_chat (｜DSML｜) · qwen_chat · glm_chat"]
         Telem["Lock-Free Read Telemetry\n/v1/status · /health · /metrics\n(Arc<RwLock<TelemetrySnapshot>>)"]

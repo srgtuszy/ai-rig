@@ -1744,3 +1744,107 @@ fn test_dsv41_dsml_json_repair_and_short_think_loop_guard() {
     }
     assert!(!detect_thinking_loop(&ok_toks));
 }
+
+#[tokio::test]
+async fn test_unified_dashboard_assets_auth_and_control_proxy() {
+    use airig_router::server::{serve_tools_only, verify_same_origin_post};
+    use airig_router::web_ui::resolve_web_asset;
+
+    // 1. Static asset consolidation checks
+    let dash_html = resolve_web_asset("/dashboard").expect("resolve /dashboard");
+    assert_eq!(dash_html.content_type, "text/html; charset=utf-8");
+    let html_str = std::str::from_utf8(&dash_html.body).expect("utf-8 index.html");
+    assert!(html_str.contains("id=\"dashboard-stage\""));
+    assert!(html_str.contains("id=\"btn-view-dashboard\""));
+
+    let dash_slash = resolve_web_asset("/dashboard/").expect("resolve /dashboard/");
+    assert_eq!(dash_slash.body.len(), dash_html.body.len());
+
+    let dash_js = resolve_web_asset("/dashboard.js").expect("resolve /dashboard.js");
+    assert_eq!(dash_js.content_type, "application/javascript; charset=utf-8");
+    let js_str = std::str::from_utf8(&dash_js.body).expect("utf-8 dashboard.js");
+    assert!(js_str.contains("createDashboardController"));
+    assert!(js_str.contains("/v1/control/bootstrap"));
+
+    // 2. Same-origin CSRF check unit tests
+    let mut ok_hdrs = HashMap::new();
+    ok_hdrs.insert("host".into(), "chat.example.com".into());
+    ok_hdrs.insert("origin".into(), "https://chat.example.com".into());
+    assert!(verify_same_origin_post(&ok_hdrs).is_ok());
+
+    let mut bad_hdrs = HashMap::new();
+    bad_hdrs.insert("host".into(), "chat.example.com".into());
+    bad_hdrs.insert("origin".into(), "https://evil.example.com".into());
+    assert!(verify_same_origin_post(&bad_hdrs).is_err());
+
+    let mut null_hdrs = HashMap::new();
+    null_hdrs.insert("host".into(), "chat.example.com".into());
+    null_hdrs.insert("origin".into(), "null".into());
+    assert!(verify_same_origin_post(&null_hdrs).is_err());
+
+    // 3. End-to-end TCP server test with Passkey auth enabled
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let mut cfg = SwarmConfig::load_toml(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../config/nodes.example.toml"
+    ))
+    .expect("load example config");
+    cfg.gateway.listen = format!("127.0.0.1:{port}");
+    cfg.gateway.auth_passkey_enabled = true;
+    cfg.gateway.auth_allow_loopback = true;
+
+    let srv_task = tokio::spawn(async move {
+        let _ = serve_tools_only(cfg).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    // Proxied external request gets the static /dashboard PWA shell (200 OK) so Passkey unlock renders...
+    let shell_res = client
+        .get(format!("{base}/dashboard"))
+        .header("Host", "chat.example.com")
+        .header("X-Forwarded-For", "203.0.113.42")
+        .header("X-Forwarded-Proto", "https")
+        .send()
+        .await
+        .expect("GET /dashboard");
+    assert_eq!(shell_res.status().as_u16(), 200);
+
+    // ...while proxied external /v1/control/bootstrap WITHOUT a Passkey cookie is blocked with 401!
+    let unauth_res = client
+        .get(format!("{base}/v1/control/bootstrap"))
+        .header("Host", "chat.example.com")
+        .header("X-Forwarded-For", "203.0.113.42")
+        .header("X-Forwarded-Proto", "https")
+        .send()
+        .await
+        .expect("GET unauthenticated /v1/control/bootstrap");
+    assert_eq!(unauth_res.status().as_u16(), 401);
+
+    // Direct trusted loopback /v1/control/bootstrap succeeds with valid JSON
+    let boot_res = client
+        .get(format!("{base}/v1/control/bootstrap"))
+        .send()
+        .await
+        .expect("GET loopback /v1/control/bootstrap");
+    assert_eq!(boot_res.status().as_u16(), 200);
+    let boot_json: serde_json::Value = boot_res.json().await.expect("parse bootstrap json");
+    assert!(boot_json.get("experiments").and_then(|v| v.as_array()).is_some());
+
+    // Cross-origin POST /v1/control/goals is rejected with 403 Forbidden even on loopback
+    let csrf_res = client
+        .post(format!("{base}/v1/control/goals"))
+        .header("Origin", "https://evil.example.com")
+        .body("{}")
+        .send()
+        .await
+        .expect("POST cross-origin /v1/control/goals");
+    assert_eq!(csrf_res.status().as_u16(), 403);
+
+    srv_task.abort();
+}

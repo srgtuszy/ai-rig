@@ -1,7 +1,7 @@
 {
   "name": "airig-autopilot",
   "version": "0.1.0",
-  "description": "AI-Rig Control Plane (:8092), Realtime Trajectory Dashboard Host, Advisory Model Scout, and Pi SDK Goal-Directed Self-Improving Loop.",
+  "description": "AI-Rig Headless Control Plane (:8092), Advisory Model Scout, and Pi SDK Goal-Directed Self-Improving Loop (UI consolidated into airig-serve).",
   "type": "module",
   "license": "MIT",
   "engines": {

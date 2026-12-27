@@ -2,14 +2,21 @@
 
 Default local bind address: `http://127.0.0.1:8091` (configured via `[gateway].listen` in `config/nodes.toml` or `airig-serve --listen`).
 
-> **Security Note (Local Only — No Auth):** `airig-serve` and its built-in Chat PWA do not perform authentication. **Never expose `:8091` to the public internet**; bind only to `127.0.0.1` or a private, trusted local network.
+> **Security Note:** Enable `auth_passkey_enabled = true` in `config/nodes.toml` (or `--auth-passkey`) whenever exposing `airig-serve` over HTTPS (`tls_listen`, `tailscale serve`, or a reverse proxy). Direct local loopback requests (`127.0.0.1` / `::1` with no proxy forwarding headers) remain exempted for `pi`, `airig-ctl`, and the local `127.0.0.1:8092` Autopilot control plane.
 
 ---
 
 ## 1. Local HTTP Endpoints
 
-### Built-in Inference Chat PWA (`GET /`, `/chat`, `/manifest.webmanifest`, `/sw.js`)
-Embedded zero-dependency responsive Progressive Web App served directly by `airig-serve` (override assets during UI development via `AIRIG_WEB_DIR`). Supports streaming chat with collapsible `<think>` blocks, live model hot-swap, multimodal file uploads & PDF page/mode controls, full sampling/penalty/reasoning/grammar parameter tuning, hardware telemetry, and persistent recent conversation history.
+### Unified AI-Rig Studio PWA (`GET /`, `/chat`, `/dashboard`, `/dashboard.js`, `/manifest.webmanifest`, `/sw.js`)
+Embedded zero-dependency responsive Progressive Web App served directly by `airig-serve` (override assets during UI development via `AIRIG_WEB_DIR`). Combines:
+- **Inference Chat (`/` or `/chat`)**: Streaming chat with collapsible `<think>` blocks, inline agentic web/skill/custom tool execution cards, live model hot-swap, multimodal file uploads & PDF page/mode controls, full sampling/penalty/reasoning/grammar parameter tuning, Passkey manager, and persistent conversation history.
+- **Silicon, 6-Lane Trajectory & Autopilot Dashboard (`/dashboard` or topbar `Chat | Dashboard` switcher / `Ctrl+Shift+D`)**: Live R9700/Zen 4/Dual-NVMe silicon telemetry, interactive 60fps 6-lane clock waterfall & trajectory diff/Perfetto exporter, 40-layer MoE stall heatmap, Autopilot goal contract & manual iteration/consolidation/rollback controls, live event stream, and suggestion-only Model Watch.
+
+### `GET /v1/control/*` and `POST /v1/control/*`
+Passkey-authenticated (and `Origin == Host` CSRF-verified) gateway routes to the local headless `autopilot` control plane (`AIRIG_CONTROL_PLANE_URL`, default `http://127.0.0.1:8092`):
+- **`GET /v1/control/bootstrap`**, **`GET /v1/control/stream`** (SSE), **`GET /v1/control/health`**: Hydrates dashboard state and streams `autopilot_event` updates (falling back cleanly to local `airig-serve` telemetry, `knowledge/experiments.jsonl`, and `knowledge/model_watch.json` when `:8092` is stopped).
+- **`GET/POST /v1/control/goals`**, **`POST /v1/control/autopilot/{trigger,abort,rollback}`**, **`GET /v1/control/learning/status`**, **`POST /v1/control/learning/consolidate`**, **`GET /v1/control/model-watch`**, **`POST /v1/control/model-watch/{scan,status}`**: Manage Autopilot schedules, goal profiles, skill consolidation, binary rollback, and advisory Model Watch.
 
 ### `GET /v1/conversations`, `POST /v1/conversations`, `GET/PUT/DELETE /v1/conversations/{id}`, `DELETE /v1/conversations`
 Local persistent conversation history store under `${AIRIG_CONVERSATIONS_DIR:-~/.cache/ai-rig/conversations/}` (bounded by `AIRIG_MAX_CONVERSATIONS`, default `500`).
@@ -111,7 +118,7 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 
 **Environment Variables**:
 - `AIRIG_DATA_DIR`, `AIRIG_MODEL_SHARDS`, `AIRIG_MTP_PATH`, `AIRIG_MMPROJ_PATH`, `AIRIG_DISABLE_VISION`, `AIRIG_DSPARK_PATH`, `AIRIG_ENGRAM_PATH`, `AIRIG_EXPERT_RANK_PATH`, `AIRIG_DSV41_DIR`: Shard/sidecar/`mmproj` discovery overrides.
-- `AIRIG_VISION_LRU_MB`, `AIRIG_FILE_STORE_DIR`, `AIRIG_FILE_STORE_MB`, `AIRIG_MAX_BODY_MB`, `AIRIG_MAX_PDF_VISUAL_PAGES`, `AIRIG_ALLOW_LOCAL_FILE_URLS`, `AIRIG_CONVERSATIONS_DIR`, `AIRIG_MAX_CONVERSATIONS`, `AIRIG_WEB_DIR`: Host BF16 vision embedding LRU size (`64` MiB), local `/v1/files` dir (`~/.cache/ai-rig/files`) & cap (`2048` MiB), HTTP upload cap (`128` MiB), default PDF visual page cap (`16`), opt-in `file://` URL reads (`1`), local `/v1/conversations` dir (`~/.cache/ai-rig/conversations`) & cap (`500`), and optional dev override directory for the embedded Chat PWA assets.
+- `AIRIG_VISION_LRU_MB`, `AIRIG_FILE_STORE_DIR`, `AIRIG_FILE_STORE_MB`, `AIRIG_MAX_BODY_MB`, `AIRIG_MAX_PDF_VISUAL_PAGES`, `AIRIG_ALLOW_LOCAL_FILE_URLS`, `AIRIG_CONVERSATIONS_DIR`, `AIRIG_MAX_CONVERSATIONS`, `AIRIG_WEB_DIR`, `AIRIG_CONTROL_PLANE_URL`: Host BF16 vision embedding LRU size (`64` MiB), local `/v1/files` dir (`~/.cache/ai-rig/files`) & cap (`2048` MiB), HTTP upload cap (`128` MiB), default PDF visual page cap (`16`), opt-in `file://` URL reads (`1`), local `/v1/conversations` dir (`~/.cache/ai-rig/conversations`) & cap (`500`), optional dev override directory for the embedded Studio PWA assets, and local headless Autopilot base URL (`http://127.0.0.1:8092`).
 - `AIRIG_TLS_LISTEN`, `AIRIG_TLS_CERT`, `AIRIG_TLS_KEY`, `AIRIG_TLS_DIR`, `AIRIG_AUTH_PASSKEY`, `AIRIG_AUTH_RP_IDS`: Native rustls HTTPS listener, PEM/local-CA directory (`~/.local/share/ai-rig/tls`), and WebAuthn Passkey-only auth overrides.
 - `AIRIG_TOOLS_DIR`, `AIRIG_SEARCH_PROVIDER`, `AIRIG_SEARCH_URL`, `AIRIG_SEARCH_API_KEY`, `AIRIG_CHROMIUM_BIN`, `AIRIG_XVFB_BIN`, `AIRIG_BROWSER_PROFILE_DIR`, `AIRIG_BROWSER_LOCALE`, `AIRIG_BROWSER_ACCEPT_LANG`, `AIRIG_BROWSER_WINDOW_SIZE`, `AIRIG_SKILLS_DIR`: Custom tool manifest directory (`~/.config/ai-rig/tools.d/*.json`), web search backend (`duckduckgo` | `searxng` | `brave` | `tavily`), Chromium/Xvfb binary overrides for `web_browse`, stealth browser locale (`pl-PL`), accept-language (`pl-PL,pl,en-US,en`), window size (`1440,900`), persistent profile dir (`~/snap/chromium/common/airig-browser-profile` when snap-confined), and colon-separated Agent Skills roots (`AIRIG_SKILLS_DIR`; defaults also include `~/.agents/skills`, `~/.config/opencode/skills`, `~/.claude/skills`, `~/.pi/agent/skills`, and repo-local `.agents/skills`, `.opencode/skills`, `.pi/skills`).
 - `AIRIG_CACHE_DIR`: Base cache dir (default `~/.cache/ai-rig`) storing `sessions/*.airs`, `dsv41_cold_v1_*.{bin,idx}`, and `dsv41_radix_kv_v1/*.{rkv,swa}`.

@@ -257,7 +257,7 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 
 ## Built-in Chat UI (PWA), Tools & Passkey Auth
 
-Opening **`https://<host>:8443/`**, **`https://<host>.ts.net/`** (via `tailscale serve`), or **`http://localhost:8091/`** launches the zero-dependency **AI-Rig Local Inference Chat** web app embedded directly in `airig-serve` — no separate frontend server or Node process required.
+Opening **`https://<host>:8443/`**, **`https://<host>.ts.net/`** (via `tailscale serve`), or **`http://localhost:8091/`** launches the zero-dependency **AI-Rig Local Inference Studio** web app embedded directly in `airig-serve` — combining multimodal Chat, live R9700/Zen 4 silicon telemetry, the 6-lane trajectory waterfall & diff inspector, and Autopilot controls in one Passkey-authenticated PWA (`/`, `/chat`, `/dashboard`).
 
 - **Installable Progressive Web App (PWA) & Responsive Layout**: Adapts cleanly across desktops, tablets, and phones (collapsible sidebar & parameter drawer, touch-friendly controls, safe-area support, Dark & Light themes, optional local CSS/asset and per-host PWA manifest/icon overlays from `~/.config/ai-rig/theme/` or `AIRIG_THEME_DIR`, offline shell caching via `/sw.js`, and 1-click **Install** via `/manifest.webmanifest`).
 - **Built-in Web Tools, Agent Skills & Roll-Your-Own Custom Tools Studio**: Includes zero-config **`web_search`** (Exa AI with automatic `~/.pi/web-search.json` / `EXA_API_KEY` reuse when configured, DuckDuckGo fallback with request pacing, rate-limit detection/cooldown & 5-minute result cache, plus optional SearXNG / Brave / Tavily), fast Pure-Rust **`web_fetch`** (HTML-to-Markdown with SSRF guard & bot-challenge detection), and stealth **`web_browse`** (non-headless Chromium under Xvfb with CDP control, native user-agent, locale matching, and persistent browser profile for DataDome/Cloudflare/reCAPTCHA/hCaptcha-protected sites). Built-in **`skill`** loads Agent Skills (`SKILL.md` + bundled references/scripts, including bundled `.agents/skills/web-browser-bot-bypass` and `.agents/skills/rdna4-gfx1201-hip-kernels`) discovered from `AIRIG_SKILLS_DIR`, `~/.agents/skills`, `~/.config/opencode/skills`, `~/.claude/skills`, `~/.pi/agent/skills`, and repo-local `.agents/skills`, `.opencode/skills`, `.pi/skills`; the catalog is injected as `<available_skills>` into OpenAI/Anthropic chat system prompts. Add your own **HTTP webhook / REST** or **local CLI / script** tools directly from the **Tools Studio** modal or by dropping JSON manifests into `~/.config/ai-rig/tools.d/*.json`, with inline agentic multi-turn execution cards (default `10` tool rounds, automatic final synthesis on budget/duplicate-guard limits, automatic retry on dropped SSE streams/tool requests, `5 s` SSE prefill keepalives, and one-click **Resume** on interrupted turns) and a built-in live **Test** runner.
@@ -273,7 +273,7 @@ Opening **`https://<host>:8443/`**, **`https://<host>.ts.net/`** (via `tailscale
 ## Coding Agents, Live Dashboard & Self-Tuning Loop
 
 - **Pi Coding Agent Extension ([`pi-extension/`](pi-extension/README.md))**: Connects the [Pi](https://pi.dev) terminal coding agent to `ai-rig` with cache-friendly context management, streaming `<think>` and tool calls, instant model switching (`/airig-model`), live hardware status (`/airig-status`), and parallel sub-agent delegation.
-- **Realtime Hardware Dashboard (`:8092`) & Self-Improving Loop ([`docs/SELF_IMPROVING_LOOP.md`](docs/SELF_IMPROVING_LOOP.md))**: `dashboard/` and `autopilot/` provide a live browser console visualizing GPU, PCIe, CPU, and NVMe timelines for every request — backed by saved trajectories with attached `100 ms` `SysfsSampler` hardware snapshots (`hw_samples` + `HardwareSummary`), true GPU GDDR6 `GB/s`/`SOL%`/`TFLOP/s`, and multi-engine rig concurrency (`airig-ctl bench --profile`) — plus a sandboxed nightly `mode = "engine_perf"` worktree loop (with `AIRIG_*` production env parity, `N = 3` gates, and SHA-256 `last_known_good` auto-rollback) and daily `05:35` `SKILL.md` consolidation (`mode = "knowledge_only"` also available for zero-downtime-only schedules).
+- **Unified Silicon, 6-Lane Trajectory & Autopilot Dashboard (`/dashboard`) & Self-Improving Loop ([`docs/SELF_IMPROVING_LOOP.md`](docs/SELF_IMPROVING_LOOP.md))**: Consolidated directly into the Passkey-protected `airig-serve` Studio PWA (`crates/airig-router/web/` + `/v1/control/*` proxy to the local `127.0.0.1:8092` headless `autopilot/` daemon), visualizing GPU, PCIe, CPU, and NVMe timelines for every request — backed by saved trajectories with attached `100 ms` `SysfsSampler` hardware snapshots (`hw_samples` + `HardwareSummary`), true GPU GDDR6 `GB/s`/`SOL%`/`TFLOP/s`, and multi-engine rig concurrency (`airig-ctl bench --profile`) — plus a sandboxed nightly `mode = "engine_perf"` worktree loop (with `AIRIG_*` production env parity, `N = 3` gates, and SHA-256 `last_known_good` auto-rollback) and daily `05:35` `SKILL.md` consolidation (`mode = "knowledge_only"` also available for zero-downtime-only schedules).
 
 ---
 
@@ -287,7 +287,7 @@ Opening **`https://<host>:8443/`**, **`https://<host>.ts.net/`** (via `tailscale
 | **[docs/API_AND_CLI.md](docs/API_AND_CLI.md)** | Full HTTP endpoint reference, `airig-serve` / `airig-ctl` flags, and model repacking tools |
 | **[docs/MULTIMODAL.md](docs/MULTIMODAL.md)** | How zero-permanent-VRAM vision (`mmproj`) and pure-Rust PDF/Office extraction work |
 | **[docs/OPERATIONS_AND_TUNING.md](docs/OPERATIONS_AND_TUNING.md)** | Linux kernel/GPU tuning, `config/nodes.toml` setup, SSD caches, and GPU profiling |
-| **[docs/SELF_IMPROVING_LOOP.md](docs/SELF_IMPROVING_LOOP.md)** | Hardware timeline profiler, `:8092` web dashboard, and sandboxed nightly self-tuning |
+| **[docs/SELF_IMPROVING_LOOP.md](docs/SELF_IMPROVING_LOOP.md)** | Hardware timeline profiler, unified `/dashboard` Studio view, and sandboxed nightly self-tuning |
 | **[FEATURE_CHECKLIST.md](FEATURE_CHECKLIST.md)** | Complete checklist of verified features vs. planned roadmap items |
 | **[AGENTS.md](AGENTS.md)** | Contributor build commands, silicon invariants, and non-regression performance gates |
 
@@ -303,10 +303,10 @@ Opening **`https://<host>:8443/`**, **`https://<host>.ts.net/`** (via `tailscale
 | `crates/airig-scheduler/` | Paged GPU context memory, Copy-on-Write session forks, and persistent SSD prompt cache |
 | `crates/airig-grammar/` | Fast JSON-schema to byte-mask compiler for guaranteed valid JSON outputs |
 | `crates/airig-models/` | Model execution engines (`DeepSeek-V4.1`, `Qwen4` / `Qwen3.8`, `GLM-5.3`, and streamed vision) |
-| `crates/airig-router/` | Request scheduler, batch coalescing, streaming tool parsers, and `/v1/files` upload store |
+| `crates/airig-router/` | Request scheduler, batch coalescing, streaming tool parsers, `/v1/files` upload store, and unified Chat + Silicon/Trajectory/Autopilot Studio PWA |
 | `crates/airig-trace/` | Low-overhead 6-lane GPU/PCIe/CPU/NVMe profiler, GPU GDDR6 `SOL%`/`TFLOP/s` & multi-engine concurrency analyzer, and `100 ms` `SysfsSampler` hardware telemetry |
 | `crates/airig-forge/` | Hardware-aware weight calibration, 18-task 6-pillar quality verifier, and MoE surgery tools |
-| `autopilot/` & `dashboard/` | `:8092` realtime web dashboard and sandboxed nightly self-improving loop |
+| `autopilot/` | Local `127.0.0.1:8092` headless control plane and sandboxed nightly self-improving loop |
 | `scripts/` & `sys/` | Model fetch/cloud-distillation scripts (`scripts/colab/`) and Linux host tuning (`sys/`) |
 
 ---

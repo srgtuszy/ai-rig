@@ -20,18 +20,20 @@ async function main(): Promise<void> {
 	const hostIdx = args.indexOf("--host");
 	const host =
 		(hostIdx >= 0 && args[hostIdx + 1] ? args[hostIdx + 1] : undefined) ||
+		process.env.AIRIG_CONTROL_HOST ||
 		process.env.AIRIG_DASHBOARD_HOST ||
-		"::";
+		"127.0.0.1";
 
 	if (cmd === "serve") {
+		const airigBaseUrl = process.env.AIRIG_URL || "http://127.0.0.1:8091";
 		const handle = await startControlPlaneServer({
 			repoRoot: REPO_ROOT,
 			host,
 			port,
-			airigBaseUrl: process.env.AIRIG_URL || "http://127.0.0.1:8091",
+			airigBaseUrl,
 		});
 		console.log(
-			`[airig-autopilot] Control Plane & Realtime Dashboard listening on http://127.0.0.1:${handle.port} (bind=${host})`,
+			`[airig-autopilot] Headless Control Plane listening on http://127.0.0.1:${handle.port} (bind=${host}; unified UI served by ${airigBaseUrl}/dashboard)`,
 		);
 		const shutdown = async () => {
 			await handle.close();

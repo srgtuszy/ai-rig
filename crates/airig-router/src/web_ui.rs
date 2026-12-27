@@ -11,6 +11,7 @@ pub struct WebAsset {
 const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
 const STYLES_CSS: &[u8] = include_bytes!("../web/styles.css");
 const APP_JS: &[u8] = include_bytes!("../web/app.js");
+const DASHBOARD_JS: &[u8] = include_bytes!("../web/dashboard.js");
 const MARKDOWN_JS: &[u8] = include_bytes!("../web/markdown.js");
 const MANIFEST_JSON: &[u8] = include_bytes!("../web/manifest.webmanifest");
 const SW_JS: &[u8] = include_bytes!("../web/sw.js");
@@ -193,7 +194,7 @@ pub fn resolve_web_asset_from_theme_dir(
         return resolve_custom_web_asset_from_dir(route_path, theme_dir);
     }
     match route_path {
-        "/" | "/index.html" | "/chat" | "/chat/" => Some(WebAsset {
+        "/" | "/index.html" | "/chat" | "/chat/" | "/dashboard" | "/dashboard/" => Some(WebAsset {
             content_type: "text/html; charset=utf-8",
             cache_control: "no-cache",
             extra_headers: "",
@@ -210,6 +211,12 @@ pub fn resolve_web_asset_from_theme_dir(
             cache_control: "no-cache",
             extra_headers: "",
             body: asset_bytes("app.js", APP_JS),
+        }),
+        "/dashboard.js" => Some(WebAsset {
+            content_type: "application/javascript; charset=utf-8",
+            cache_control: "no-cache",
+            extra_headers: "",
+            body: asset_bytes("dashboard.js", DASHBOARD_JS),
         }),
         "/markdown.js" => Some(WebAsset {
             content_type: "application/javascript; charset=utf-8",
