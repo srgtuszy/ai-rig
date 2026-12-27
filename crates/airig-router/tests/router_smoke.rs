@@ -31,7 +31,15 @@ fn test_nodes_toml_and_colab_circuit_breaker() {
         cfg.gateway.default_model,
         "deepseek-v4.1-flash-1214-arex-iq2"
     );
-    assert_eq!(cfg.models.len(), 6);
+    assert_eq!(cfg.models.len(), 7);
+    let dsv_unc = cfg
+        .find_local_model("dsv41-uncensored")
+        .expect("resolve dsv41-uncensored alias");
+    assert_eq!(dsv_unc.id, "deepseek-v4.1-flash-1214-harex-uncensored");
+    assert_eq!(
+        dsv_unc.adapter_path.as_deref(),
+        Some("dsv41-openuncensored")
+    );
     let q4 = cfg
         .find_local_model("qwen4-35b-a3b")
         .expect("resolve qwen4 alias");

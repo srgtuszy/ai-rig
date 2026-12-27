@@ -79,6 +79,8 @@ pub struct LocalModelConfig {
     pub mmproj_path: Option<String>,
     pub engram_path: Option<String>,
     pub expert_rank_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_path: Option<String>,
     pub kv_pages: Option<usize>,
     pub recr_slots: Option<usize>,
     pub spec_k: Option<usize>,
@@ -212,6 +214,10 @@ impl SwarmConfig {
                     "expert_rank_path" => {
                         let s = unquote(val);
                         m.expert_rank_path = if s.is_empty() { None } else { Some(s) };
+                    }
+                    "adapter_path" | "adapter" => {
+                        let s = unquote(val);
+                        m.adapter_path = if s.is_empty() { None } else { Some(s) };
                     }
                     "kv_pages" => {
                         if let Ok(n) = val.parse() {
@@ -360,5 +366,44 @@ impl ColabCircuitBreaker {
         self.units_used_today += est;
         self.last_used = Some(Instant::now());
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_model_adapter_path_and_strip_plus_suffix() {
+        let toml = r#"
+[gateway]
+default_model = "dsv41-base"
+
+[[models]]
+id = "dsv41-base"
+aliases = ["dsv41"]
+shards = ["/path/to/s1.gguf", "/path/to/s2.gguf"]
+
+[[models]]
+id = "dsv41-uncensored"
+aliases = ["dsv41-ablit"]
+shards = ["/path/to/s1.gguf", "/path/to/s2.gguf"]
+adapter_path = "dsv41-openuncensored"
+"#;
+        let cfg = SwarmConfig::parse_toml_str(toml);
+        assert_eq!(cfg.models.len(), 2);
+        assert_eq!(cfg.models[0].adapter_path, None);
+        assert_eq!(
+            cfg.models[1].adapter_path.as_deref(),
+            Some("dsv41-openuncensored")
+        );
+        assert_eq!(
+            cfg.find_local_model("dsv41-ablit").map(|m| m.id.as_str()),
+            Some("dsv41-uncensored")
+        );
+        assert_eq!(
+            cfg.find_local_model("dsv41-base+custom").map(|m| m.id.as_str()),
+            Some("dsv41-base")
+        );
     }
 }

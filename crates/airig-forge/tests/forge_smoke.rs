@@ -710,3 +710,237 @@ fn test_pillar5_10k_prompt_and_glm_moe_dsa_engine_parity() {
     assert_eq!(toks0.len(), 16);
     assert_eq!(toks0, toks2, "glm_moe_dsa greedy spec_k=2 must match spec_k=0 bit-for-bit!");
 }
+
+#[test]
+fn test_import_subspace_safetensors_and_fortran_npz_lora_projection() {
+    use airig_forge::{
+        SafetensorSpec, import_subspace_as_lora, merge_lora_into_gguf, write_safetensors_file,
+    };
+    use airig_gguf::quant::quantize_row_with_imatrix;
+    use airig_gguf::writer::{PlannedWriteTensor, write_gguf_shards_streaming};
+    use airig_gguf::{GgufModelSet, LoraSafetensors, MetaValue, QuantType};
+    use std::io::Write;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("airig_subspace_import_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let base_dir = tmp_dir.join("base");
+    let merged_dir = tmp_dir.join("merged");
+    std::fs::create_dir_all(&base_dir).unwrap();
+
+    let out_dim = 64usize;
+    let in_attn = 96usize;
+    let in_sh = 64usize;
+    let rank = 2usize;
+
+    // Build an exact orthonormal rank-2 basis B (`[out_dim, 2]` row-major)
+    let mut basis = vec![0.0f32; out_dim * rank];
+    let inv_norm = 1.0f32 / ((out_dim as f32).sqrt());
+    for r in 0..out_dim {
+        basis[r * 2] = inv_norm;
+        basis[r * 2 + 1] = if r % 2 == 0 { inv_norm } else { -inv_norm };
+    }
+
+    let make_q8_bytes = |rows: usize, cols: usize, seed: f32| -> (Vec<f32>, Vec<u8>) {
+        let mut f32_all = vec![0.0f32; rows * cols];
+        let rb = QuantType::Q8_0.row_bytes(cols);
+        let mut raw = vec![0u8; rows * rb];
+        for r in 0..rows {
+            for c in 0..cols {
+                f32_all[r * cols + c] =
+                    ((r as f32 * 0.13 + c as f32 * 0.07 + seed).sin()) * 0.75 + 0.15;
+            }
+            quantize_row_with_imatrix(
+                QuantType::Q8_0,
+                &f32_all[r * cols..(r + 1) * cols],
+                None,
+                &mut raw[r * rb..(r + 1) * rb],
+            )
+            .unwrap();
+        }
+        (f32_all, raw)
+    };
+
+    let (_w_attn_orig, q8_attn) = make_q8_bytes(out_dim, in_attn, 0.3);
+    let (_w_sh_orig, q8_sh) = make_q8_bytes(out_dim, in_sh, 1.1);
+
+    let mut meta = BTreeMap::new();
+    meta.insert(
+        "general.architecture".to_owned(),
+        MetaValue::Str("deepseek41".to_owned()),
+    );
+    let planned = vec![
+        PlannedWriteTensor::new(
+            "blk.0.attn_output_b.weight",
+            vec![in_attn as u64, out_dim as u64],
+            QuantType::Q8_0,
+        ),
+        PlannedWriteTensor::new(
+            "blk.0.ffn_down_shexp.weight",
+            vec![in_sh as u64, out_dim as u64],
+            QuantType::Q8_0,
+        ),
+    ];
+    let shards = write_gguf_shards_streaming(
+        &base_dir,
+        "synth-dsv41",
+        &meta,
+        planned,
+        1 << 24,
+        32,
+        |pt, w| {
+            let bytes = if pt.name.contains("attn_output_b") {
+                &q8_attn
+            } else {
+                &q8_sh
+            };
+            w.write_all(bytes).unwrap();
+            Ok(bytes.len())
+        },
+    )
+    .unwrap();
+
+    // 1. Test OpenUncensored-style `.safetensors` (`s = 1.0` exact orthogonal projection -> B^T W' == 0)
+    let edit_st = tmp_dir.join("edit.safetensors");
+    let mut b_bytes = Vec::with_capacity(basis.len() * 4);
+    for &v in &basis {
+        b_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    write_safetensors_file(
+        &edit_st,
+        &[
+            SafetensorSpec {
+                name: "basis.layer0".into(),
+                dtype: "F32",
+                shape: vec![out_dim, rank],
+                bytes: &b_bytes,
+            },
+            SafetensorSpec {
+                name: "strength.layer0.attn.wo_b".into(),
+                dtype: "F32",
+                shape: vec![1],
+                bytes: &1.0f32.to_le_bytes(),
+            },
+            SafetensorSpec {
+                name: "strength.layer0.ffn.shared_experts.w2".into(),
+                dtype: "F32",
+                shape: vec![1],
+                bytes: &1.25f32.to_le_bytes(),
+            },
+        ],
+    )
+    .unwrap();
+
+    let out_lora_st = tmp_dir.join("adp_st.safetensors");
+    let rep_st =
+        import_subspace_as_lora(&shards, &edit_st, &out_lora_st, Some("test-ou"), 1.0).unwrap();
+    assert_eq!(rep_st.tensors_projected, 2);
+    assert_eq!(rep_st.rank, 2);
+
+    // Verify `W + scale * B @ A` eliminates the refusal subspace (`||B^T W'|| / ||B^T W|| < 1e-2` in BF16)
+    let base_model = GgufModelSet::open(&shards).unwrap();
+    let w_deq = base_model
+        .req_tensor("blk.0.attn_output_b.weight")
+        .unwrap()
+        .dequantize_all_f32();
+    let pack = LoraSafetensors::open(&out_lora_st).unwrap();
+    let em = pack.entry("blk.0.attn_output_b.weight").unwrap();
+    assert!((em.scale - (-1.0)).abs() < 1e-6);
+    let a_f32 = pack.a_f32(em);
+    let b_f32 = pack.b_f32(em);
+
+    let mut w_proj = w_deq.clone();
+    for r in 0..out_dim {
+        for k_idx in 0..rank {
+            let bk = em.scale * b_f32[r * rank + k_idx];
+            for j in 0..in_attn {
+                w_proj[r * in_attn + j] += bk * a_f32[k_idx * in_attn + j];
+            }
+        }
+    }
+    let proj_norm = |mat: &[f32]| -> f64 {
+        let mut sum_sq = 0.0f64;
+        for k_idx in 0..rank {
+            for j in 0..in_attn {
+                let mut dot = 0.0f64;
+                for r in 0..out_dim {
+                    dot += (basis[r * rank + k_idx] as f64) * (mat[r * in_attn + j] as f64);
+                }
+                sum_sq += dot * dot;
+            }
+        }
+        sum_sq.sqrt()
+    };
+    let before_sub = proj_norm(&w_deq);
+    let after_sub = proj_norm(&w_proj);
+    assert!(before_sub > 0.5);
+    assert!(
+        after_sub < 0.01 * before_sub,
+        "subspace energy not removed: before={before_sub} after={after_sub}"
+    );
+
+    // Also verify `merge_lora_into_gguf` works seamlessly on the generated adapter
+    let merged_shards =
+        merge_lora_into_gguf(&shards, &out_lora_st, &merged_dir, "merged", 1, None).unwrap();
+    assert_eq!(merged_shards.len(), 1);
+
+    // 2. Test Lucid-style `.npz` with `fortran_order: True` on `Q.npy`!
+    let edit_npz = tmp_dir.join("edit.npz");
+    {
+        let f = std::fs::File::create(&edit_npz).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+
+        let make_npy = |hdr_dict: &str, payload: &[u8]| -> Vec<u8> {
+            let mut h = hdr_dict.as_bytes().to_vec();
+            while !(10 + h.len() + 1).is_multiple_of(64) {
+                h.push(b' ');
+            }
+            h.push(b'\n');
+            let mut out = Vec::with_capacity(10 + h.len() + payload.len());
+            out.extend_from_slice(b"\x93NUMPY\x01\x00");
+            out.extend_from_slice(&(h.len() as u16).to_le_bytes());
+            out.extend_from_slice(&h);
+            out.extend_from_slice(payload);
+            out
+        };
+
+        // Fortran-ordered `[out_dim, 2]`: all col 0 first, then all col 1
+        let mut q_fortran = Vec::with_capacity(out_dim * rank * 4);
+        for k_idx in 0..rank {
+            for r in 0..out_dim {
+                q_fortran.extend_from_slice(&basis[r * rank + k_idx].to_le_bytes());
+            }
+        }
+        let q_npy = make_npy(
+            &format!("{{'descr': '<f4', 'fortran_order': True, 'shape': ({out_dim}, {rank}), }}"),
+            &q_fortran,
+        );
+        zw.start_file("Q.npy", opts).unwrap();
+        zw.write_all(&q_npy).unwrap();
+
+        let mut sc_bytes = Vec::new();
+        sc_bytes.extend_from_slice(&1.0f32.to_le_bytes());
+        sc_bytes.extend_from_slice(&1.25f32.to_le_bytes());
+        let sc_npy = make_npy(
+            "{'descr': '<f4', 'fortran_order': False, 'shape': (1, 2), }",
+            &sc_bytes,
+        );
+        zw.start_file("scales.npy", opts).unwrap();
+        zw.write_all(&sc_npy).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let out_lora_npz = tmp_dir.join("adp_npz.safetensors");
+    let rep_npz =
+        import_subspace_as_lora(&shards, &edit_npz, &out_lora_npz, Some("test-lucid"), 1.0)
+            .unwrap();
+    assert_eq!(rep_npz.tensors_projected, 2);
+    let pack_npz = LoraSafetensors::open(&out_lora_npz).unwrap();
+    let a_npz = pack_npz.a_f32(pack_npz.entry("blk.0.attn_output_b.weight").unwrap());
+    for (x, y) in a_f32.iter().zip(a_npz.iter()) {
+        assert!((x - y).abs() < 1e-6, "Fortran NPZ vs Safetensors mismatch: {x} vs {y}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

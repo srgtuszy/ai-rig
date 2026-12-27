@@ -5,6 +5,7 @@ pub mod heal;
 pub mod ingest;
 pub mod merge;
 pub mod recipe;
+pub mod subspace;
 pub mod surgeon;
 
 pub use corpus::{BUILTIN_RUST_SECRE_DOMAIN_CORPUS, BUILTIN_THINK_REASONING_CORPUS};
@@ -25,6 +26,7 @@ pub use ingest::{
     ingest_repository_to_jsonl, verify_rust_snippet_standalone,
 };
 pub use merge::merge_lora_into_gguf;
+pub use subspace::{SubspaceImportReport, import_subspace_as_lora};
 pub use recipe::{
     CarveSpec, DistillSpec, EvalSummaryLock, ForgeLock, ForgeRecipe, GateSpec, SourceSpec,
 };

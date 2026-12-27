@@ -47,6 +47,7 @@ async fn main() {
     let mut explicit_ranks = std::env::var("AIRIG_EXPERT_RANK_PATH")
         .ok()
         .is_some_and(|s| !s.trim().is_empty());
+    let mut explicit_adapter = false;
     let mut explicit_kv_pages = false;
     let mut explicit_recr_slots = false;
     let mut explicit_spec_k = false;
@@ -187,6 +188,7 @@ async fn main() {
             }
             "--adapter" if i + 1 < args.len() => {
                 eng_cfg.adapter_path = Some(PathBuf::from(&args[i + 1]));
+                explicit_adapter = true;
                 i += 2;
             }
             "--help" | "-h" => {
@@ -267,6 +269,12 @@ async fn main() {
             if let Some(ref mut rp) = m.expert_rank_path {
                 *rp = resolve_rel(rp);
             }
+            if let Some(ref mut ap) = m.adapter_path {
+                let cand = PathBuf::from(ap.as_str());
+                if cand.is_relative() && !cand.exists() && repo_root.join(&cand).exists() {
+                    *ap = repo_root.join(cand).to_string_lossy().into_owned();
+                }
+            }
         }
     }
     if let Some(l) = listen {
@@ -319,6 +327,7 @@ async fn main() {
         let cli_enable_vision = eng_cfg.enable_vision;
         let cli_engram = eng_cfg.engram_path.clone();
         let cli_ranks = eng_cfg.expert_rank_path.clone();
+        let cli_adapter = eng_cfg.adapter_path.clone();
         let cli_kv = eng_cfg.kv_pages;
         let cli_recr = eng_cfg.recr_slots;
         let cli_spec_k = eng_cfg.spec_k;
@@ -336,6 +345,9 @@ async fn main() {
         }
         if explicit_ranks {
             eng_cfg.expert_rank_path = cli_ranks;
+        }
+        if explicit_adapter {
+            eng_cfg.adapter_path = cli_adapter;
         }
         if explicit_kv_pages {
             eng_cfg.kv_pages = cli_kv;

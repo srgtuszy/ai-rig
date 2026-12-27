@@ -227,6 +227,7 @@ pub struct TelemetrySnapshot {
     pub is_glm5: bool,
     pub is_qwen4: bool,
     pub is_deepseek41: bool,
+    pub active_adapter: Option<String>,
     pub swapping_to: Option<String>,
     pub estats: EngineStats,
     pub kv_pages_used: usize,
@@ -254,6 +255,7 @@ impl TelemetrySnapshot {
             is_glm5: eng.is_glm5(),
             is_qwen4: eng.is_qwen4(),
             is_deepseek41: eng.is_deepseek41(),
+            active_adapter: eng.active_adapter_name().map(ToOwned::to_owned),
             swapping_to,
             estats,
             kv_pages_used: eng.used_pages(),
@@ -280,6 +282,17 @@ pub fn build_engine_config_for_model(base: &EngineConfig, m: &LocalModelConfig) 
     }
     cfg.engram_path = m.engram_path.as_ref().map(PathBuf::from);
     cfg.expert_rank_path = m.expert_rank_path.as_ref().map(PathBuf::from);
+    cfg.adapter_path = m.adapter_path.as_deref().and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("base")
+        {
+            None
+        } else {
+            Some(resolve_adapter_path(trimmed).unwrap_or_else(|| PathBuf::from(trimmed)))
+        }
+    });
     if let Some(kv) = m.kv_pages {
         cfg.kv_pages = kv;
     }
@@ -296,6 +309,27 @@ pub fn build_engine_config_for_model(base: &EngineConfig, m: &LocalModelConfig) 
         cfg.spec_min_p = smp;
     }
     cfg
+}
+
+fn can_fast_swap_adapter_only(cur: &EngineConfig, next: &EngineConfig) -> bool {
+    !cur.model_shards.is_empty()
+        && cur.model_shards == next.model_shards
+        && cur.mtp_path == next.mtp_path
+        && cur.mmproj_path == next.mmproj_path
+        && cur.engram_path == next.engram_path
+        && cur.expert_rank_path == next.expert_rank_path
+        && cur.device_id == next.device_id
+        && cur.kv_pages == next.kv_pages
+        && cur.page_size == next.page_size
+        && cur.recr_slots == next.recr_slots
+        && cur.max_chunk_tokens == next.max_chunk_tokens
+        && cur.vram_safety_margin_mb == next.vram_safety_margin_mb
+        && cur.max_gpu_moe_layers == next.max_gpu_moe_layers
+        && cur.enable_mtp == next.enable_mtp
+        && cur.enable_vision == next.enable_vision
+        && cur.spec_k == next.spec_k
+        && (cur.spec_min_p - next.spec_min_p).abs() <= f32::EPSILON
+        && cur.enable_qsa == next.enable_qsa
 }
 
 enum ChatStreamEvent {
@@ -2655,6 +2689,70 @@ fn engine_worker_loop(
                     transcript_tracker.clear();
                     cur_adapter_spec = None;
 
+                    if can_fast_swap_adapter_only(&cur_engine_cfg, &engine_cfg)
+                        && let Some(ref mut live_eng) = eng_opt
+                    {
+                        let t_fast = Instant::now();
+                        let fast_res = match engine_cfg.adapter_path {
+                            None => {
+                                live_eng.clear_active_adapter();
+                                Ok(())
+                            }
+                            Some(ref ap) => {
+                                let key = ap
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("model-adapter");
+                                live_eng
+                                    .load_and_activate_adapter(key, ap)
+                                    .map(|_| ())
+                                    .map_err(|e| {
+                                        format!("failed to activate adapter '{}': {e}", ap.display())
+                                    })
+                            }
+                        };
+                        match fast_res {
+                            Ok(()) => {
+                                disk_cache = DiskSessionCache::from_engine(live_eng);
+                                cur_adapter_spec =
+                                    live_eng.active_adapter_name().map(|s| s.to_owned());
+                                cur_loaded_model = model_id.clone();
+                                cur_engine_cfg = engine_cfg;
+                                eprintln!(
+                                    "[airig-router] Fast-swapped GPU adapter model -> '{}' (active_adapter={:?}) in {:.2} ms",
+                                    cur_loaded_model,
+                                    cur_adapter_spec,
+                                    t_fast.elapsed().as_secs_f64() * 1000.0,
+                                );
+                                refresh_telemetry(
+                                    live_eng,
+                                    &cur_loaded_model,
+                                    None,
+                                    &telem,
+                                    0,
+                                    false,
+                                );
+                                state_mutated = false;
+                                let _ = reply.send(Ok(cur_loaded_model.clone()));
+                                continue;
+                            }
+                            Err(err_msg) => {
+                                cur_adapter_spec =
+                                    live_eng.active_adapter_name().map(|s| s.to_owned());
+                                refresh_telemetry(
+                                    live_eng,
+                                    &cur_loaded_model,
+                                    None,
+                                    &telem,
+                                    0,
+                                    false,
+                                );
+                                let _ = reply.send(Err(err_msg));
+                                continue;
+                            }
+                        }
+                    }
+
                     eprintln!(
                         "[airig-router] Hot-swapping GPU model: '{}' -> '{}'...",
                         cur_loaded_model, model_id
@@ -3610,6 +3708,7 @@ fn dummy_telemetry_snapshot() -> TelemetrySnapshot {
         is_glm5: false,
         is_qwen4: false,
         is_deepseek41: false,
+        active_adapter: None,
         swapping_to: None,
         estats: EngineStats {
             device_name: "tools-only".into(),
@@ -4913,6 +5012,7 @@ async fn handle_conn(
                 "status": "ok",
                 "engine": "ai-rig",
                 "model": snap.loaded_model,
+                "active_adapter": snap.active_adapter,
                 "default_model": state.config.gateway.default_model,
                 "arch": snap.arch_name,
                 "swapping_to": snap.swapping_to,
@@ -7819,5 +7919,53 @@ mod tests {
         }
         out2.push_str(&clean.finish());
         assert_eq!(out2, "alpha beta 🚀STOP_NOPE");
+    }
+
+    #[test]
+    fn adapter_fast_swap_matches_identical_trunk_configs() {
+        let base = EngineConfig {
+            model_shards: vec![PathBuf::from("/path/to/s1.gguf")],
+            mtp_path: Some(PathBuf::from("/path/to/dspark.gguf")),
+            mmproj_path: Some(PathBuf::from("/path/to/mmproj.gguf")),
+            engram_path: Some(PathBuf::from("/path/to/engram.gguf")),
+            expert_rank_path: Some(PathBuf::from("/path/to/rank.bin")),
+            adapter_path: Some(PathBuf::from("/path/to/cli_override.safetensors")),
+            kv_pages: 16384,
+            recr_slots: 2,
+            spec_k: 4,
+            spec_min_p: 0.0,
+            ..EngineConfig::default()
+        };
+        let m_stock = LocalModelConfig {
+            id: "dsv41-stock".into(),
+            shards: vec!["/path/to/s1.gguf".into()],
+            mtp_path: Some("/path/to/dspark.gguf".into()),
+            mmproj_path: Some("/path/to/mmproj.gguf".into()),
+            engram_path: Some("/path/to/engram.gguf".into()),
+            expert_rank_path: Some("/path/to/rank.bin".into()),
+            adapter_path: None,
+            kv_pages: Some(16384),
+            recr_slots: Some(2),
+            spec_k: Some(4),
+            spec_min_p: Some(0.0),
+            ..LocalModelConfig::default()
+        };
+        let mut m_ablit = m_stock.clone();
+        m_ablit.id = "dsv41-uncensored".into();
+        m_ablit.adapter_path = Some("/path/to/dsv41-openuncensored.safetensors".into());
+
+        let cfg_stock = build_engine_config_for_model(&base, &m_stock);
+        let cfg_ablit = build_engine_config_for_model(&base, &m_ablit);
+        assert_eq!(cfg_stock.adapter_path, None);
+        assert_eq!(
+            cfg_ablit.adapter_path,
+            Some(PathBuf::from("/path/to/dsv41-openuncensored.safetensors"))
+        );
+        assert!(can_fast_swap_adapter_only(&cfg_stock, &cfg_ablit));
+        assert!(can_fast_swap_adapter_only(&cfg_ablit, &cfg_stock));
+
+        let mut cfg_other = cfg_ablit.clone();
+        cfg_other.model_shards = vec![PathBuf::from("/path/to/other.gguf")];
+        assert!(!can_fast_swap_adapter_only(&cfg_stock, &cfg_other));
     }
 }

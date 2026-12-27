@@ -2,8 +2,9 @@ use airig_forge::{
     Dsv41TapOptions, EvalConfig, ForgeLock, ForgeRecipe, HealConfig, ModelEvalRun, ProfileMode,
     build_eval_lock_summary, build_verified_stripped_re_pairs,
     capture_dsv41_teacher_bundles_with_opts, discover_gguf_shards_in_dir, evaluate_shard_dir,
-    execute_carve_recipe, heal_glm5_specialist, ingest_repository_to_jsonl, merge_lora_into_gguf,
-    render_scorecard_markdown, verify_rust_snippet_standalone,
+    execute_carve_recipe, heal_glm5_specialist, import_subspace_as_lora,
+    ingest_repository_to_jsonl, merge_lora_into_gguf, render_scorecard_markdown,
+    verify_rust_snippet_standalone,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     match args.first().map(|s| s.as_str()) {
         Some("build") | Some("prune") => run_prune_or_build(&args[1..]),
         Some("merge") => run_merge(&args[1..]),
+        Some("import-subspace") => run_import_subspace(&args[1..]),
         Some("ingest") => run_ingest(&args[1..]),
         Some("verify-rust") => run_verify_rust(&args[1..]),
         Some("re-factory") => run_re_factory(&args[1..]),
@@ -22,13 +24,14 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         Some("eval") => run_eval(&args[1..]),
         Some("dsv41-tap") => run_dsv41_tap(&args[1..]),
         _ => Err(
-            "Usage: airig-ctl forge <build|prune|heal|merge|ingest|verify-rust|re-factory|learn|eval|dsv41-tap> [OPTIONS]\n\
+            "Usage: airig-ctl forge <build|prune|heal|merge|import-subspace|ingest|verify-rust|re-factory|learn|eval|dsv41-tap> [OPTIONS]\n\
              \n\
              Subcommands:\n\
                build <Forgefile.toml> [--mode gpu|cpu] [--out-dir DIR]   Run reproducible Forgefile recipe\n\
                prune --recipe <Forgefile.toml> [--mode gpu|cpu]          Carve giant model into specialist shards\n\
                heal --forged-dir DIR --out ADAPTER.safetensors [--base-dir DIR] Stage-5 teacher-aligned post-prune healer\n\
                merge --in-dir DIR --adapter ADAPTER.safetensors --out-dir DIR   Fuse .safetensors LoRA into standalone GGUF\n\
+               import-subspace --in-dir DIR --edit EDIT.{safetensors|npz} --out ADAPTER.safetensors [--scale-mult 1.0]\n\
                ingest --repo DIR --out SEEDS.jsonl                       Extract repo AST, unsafe & git-commit seeds\n\
                verify-rust --src FILE.rs [--test]                        Run deterministic rustc -Dwarnings gate\n\
                re-factory --symbol NAME --src FILE.rs --out RE.jsonl     Build stripped-ASM <-> source RE pairs\n\
@@ -143,6 +146,68 @@ fn run_merge(args: &[String]) -> Result<(), String> {
         out_paths.len(),
         t0.elapsed().as_secs_f64(),
         out_d.display()
+    );
+    Ok(())
+}
+
+fn run_import_subspace(args: &[String]) -> Result<(), String> {
+    let mut in_dir: Option<PathBuf> = None;
+    let mut explicit_shards: Vec<PathBuf> = Vec::new();
+    let mut edit_path: Option<PathBuf> = None;
+    let mut out_lora: Option<PathBuf> = None;
+    let mut name: Option<String> = None;
+    let mut scale_mult = 1.0f32;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--in-dir" if i + 1 < args.len() => {
+                in_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--shard" if i + 1 < args.len() => {
+                explicit_shards.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--edit" if i + 1 < args.len() => {
+                edit_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_lora = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--name" if i + 1 < args.len() => {
+                name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--scale-mult" if i + 1 < args.len() => {
+                scale_mult = args[i + 1]
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --scale-mult")?;
+                i += 2;
+            }
+            other => return Err(format!("unknown forge import-subspace flag: {other}")),
+        }
+    }
+    let shards = if !explicit_shards.is_empty() {
+        explicit_shards
+    } else {
+        let dir = in_dir.ok_or("missing --in-dir or --shard")?;
+        discover_gguf_shards_in_dir(&dir)?
+    };
+    let ep = edit_path.ok_or("missing --edit <edit.safetensors|edit.npz>")?;
+    let out_p = out_lora.ok_or("missing --out <ADAPTER.safetensors>")?;
+    let t0 = Instant::now();
+    let rep = import_subspace_as_lora(&shards, &ep, &out_p, name.as_deref(), scale_mult)?;
+    println!(
+        "forge import-subspace: projected {} tensors (rank={}, out_dim={}, format={}) in {:.2}s -> {} ({:.2} MiB BF16 VRAM)",
+        rep.tensors_projected,
+        rep.rank,
+        rep.out_features,
+        rep.edit_format,
+        t0.elapsed().as_secs_f64(),
+        rep.out_path,
+        rep.vram_bf16_bytes as f64 / (1024.0 * 1024.0),
     );
     Ok(())
 }
