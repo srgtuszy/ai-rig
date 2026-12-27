@@ -240,11 +240,17 @@ function setWorkspaceView(view, subTab = null, updateHistory = true) {
   state.workspaceView = isDash ? 'dashboard' : 'chat';
   $('chat-stage')?.classList.toggle('hidden', isDash);
   $('dashboard-stage')?.classList.toggle('hidden', !isDash);
-  $('btn-view-chat')?.classList.toggle('active', !isDash);
-  $('btn-view-chat')?.setAttribute('aria-selected', String(!isDash));
-  $('btn-view-dashboard')?.classList.toggle('active', isDash);
-  $('btn-view-dashboard')?.setAttribute('aria-selected', String(isDash));
+  for (const id of ['btn-view-chat', 'btn-mview-chat']) {
+    $(id)?.classList.toggle('active', !isDash);
+    $(id)?.setAttribute('aria-selected', String(!isDash));
+  }
+  for (const id of ['btn-view-dashboard', 'btn-mview-dashboard']) {
+    $(id)?.classList.toggle('active', isDash);
+    $(id)?.setAttribute('aria-selected', String(isDash));
+  }
+  $('btn-sidebar-dashboard')?.classList.toggle('active', isDash);
   dashboardController.setVisible(isDash, subTab);
+  if (isMobileWidth()) closeAllOverlays();
   if (updateHistory) {
     const activeSub = dashboardController.getActiveSubTab();
     const targetUrl = isDash
@@ -2471,6 +2477,12 @@ function setupEvents() {
   document.querySelectorAll('[data-workspace-view]').forEach((btn) => {
     btn.addEventListener('click', () => setWorkspaceView(btn.dataset.workspaceView));
   });
+  $('btn-sidebar-dashboard')?.addEventListener('click', () => {
+    setWorkspaceView('dashboard');
+  });
+  $('btn-welcome-dashboard')?.addEventListener('click', () => {
+    setWorkspaceView('dashboard');
+  });
   $('btn-open-dashboard-from-hw')?.addEventListener('click', () => {
     $('hw-popover').classList.add('hidden');
     setWorkspaceView('dashboard', 'overview');
@@ -3846,6 +3858,18 @@ function registerServiceWorker() {
 }
 
 async function boot() {
+  if ('caches' in window && BOOT_UI_VERSION && BOOT_UI_VERSION !== '__AIRIG_UI_VERSION__') {
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((k) => k !== `airig-studio-shell-${BOOT_UI_VERSION}`)
+            .map((k) => caches.delete(k))
+        )
+      )
+      .catch(() => {});
+  }
   dashboardController.init();
   loadPrefs();
   setupEvents();

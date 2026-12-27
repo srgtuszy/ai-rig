@@ -58,6 +58,12 @@
           <kbd class="kbd-hint">⌘K</kbd>
         </button>
 
+        <button type="button" class="btn-sidebar-dash" id="btn-sidebar-dashboard" title="Open Silicon, 6-Lane Trajectories &amp; Autopilot Dashboard (Ctrl+Shift+D)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>Silicon &amp; Autopilot</span>
+          <span class="dash-pill-tag">Dashboard</span>
+        </button>
+
         <div class="sidebar-tabs" role="tablist">
           <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-sidebar-tab="chats" id="tab-btn-chats">
             Chats <span class="tab-count" id="chat-count-badge">0</span>
@@ -203,6 +209,18 @@
         </div>
       </header>
 
+      <!-- Mobile Workspace Switcher Bar (<= 680px: full-width labeled Chat | Dashboard tabs) -->
+      <div class="mobile-workspace-bar" role="tablist" aria-label="Mobile workspace view">
+        <button type="button" class="mws-tab active" role="tab" aria-selected="true" id="btn-mview-chat" data-workspace-view="chat">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>Chat Studio</span>
+        </button>
+        <button type="button" class="mws-tab" role="tab" aria-selected="false" id="btn-mview-dashboard" data-workspace-view="dashboard">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>Silicon &amp; Dashboard</span>
+        </button>
+      </div>
+
       <!-- Swap / Offline Notice Banner -->
       <div class="status-banner hidden" id="status-banner" role="status" aria-live="polite"></div>
 
@@ -219,6 +237,13 @@
               Private, zero-cloud chat powered directly by your local AI-Rig engine.
             </p>
             <div class="welcome-caps" id="welcome-caps"></div>
+            <div class="welcome-dash-cta">
+              <button type="button" class="btn-welcome-dash" id="btn-welcome-dashboard">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                <span>Open Live Silicon, 6-Lane Trajectory &amp; Autopilot Dashboard</span>
+                <span aria-hidden="true">→</span>
+              </button>
+            </div>
             <div class="starter-grid">
               <button type="button" class="starter-card" data-prompt="Write a concise, idiomatic lock-free SPSC ring buffer in Rust with atomic Acquire/Release ordering and explain the memory barriers.">
                 <span class="starter-title">Systems Code</span>
