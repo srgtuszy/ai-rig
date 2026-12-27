@@ -461,6 +461,7 @@ async function loadConversationById(id) {
   }
   conv.settings = { ...DEFAULT_SETTINGS, ...(conv.settings || {}) };
   conv.messages = Array.isArray(conv.messages) ? conv.messages : [];
+  healConversationMessages(conv);
   state.activeConv = conv;
   state.resetKvNextTurn = false;
   if (state.workspaceView !== 'chat') setWorkspaceView('chat');
@@ -469,6 +470,10 @@ async function loadConversationById(id) {
   renderChatView();
   renderConversationList();
   if (isMobileWidth()) closeAllOverlays();
+  if (conv.turn_active && !state.streaming) {
+    delete conv.turn_active;
+    attachToRunningServerTurn(conv);
+  }
 }
 
 async function saveConversation(conv) {
@@ -1375,11 +1380,90 @@ function renderToolCallsHtml(toolCalls, toolSteps) {
   return stepsHtml + pendingHtml;
 }
 
+function isUiStopBannerLine(s) {
+  const t = String(s || '').trim();
+  return (
+    t === '*Generation stopped.*' ||
+    t === '*Generation stopped. Click **Resume** to continue from the completed tool steps.*' ||
+    (t.startsWith('*Reached the tool round limit (') && t.endsWith('*'))
+  );
+}
+
+function extractUiErrorBannerLine(s) {
+  const t = String(s || '').trim();
+  if (!t || t.includes('\n')) return null;
+  if (t.startsWith('**Error:**')) {
+    const msg = t.slice('**Error:**'.length).trim();
+    if (msg && msg.length <= 320) return msg;
+  }
+  if (t.startsWith('[airig error:') && t.endsWith(']')) {
+    return t.slice('[airig error:'.length, -1).trim();
+  }
+  return null;
+}
+
+function stripUiArtifactsFromContent(raw) {
+  const text = String(raw || '');
+  const trimmed = text.trim();
+  if (!trimmed) return { cleaned: '', error: null, stopped: false, changed: false };
+  const wholeErr = extractUiErrorBannerLine(trimmed);
+  if (wholeErr) return { cleaned: '', error: wholeErr, stopped: false, changed: true };
+  if (isUiStopBannerLine(trimmed)) {
+    return { cleaned: '', error: null, stopped: true, changed: true };
+  }
+  let cur = text;
+  let foundErr = null;
+  let foundStop = false;
+  let changed = false;
+  while (true) {
+    const t = cur.trimEnd();
+    const pos = t.lastIndexOf('\n\n');
+    if (pos < 0) break;
+    const tail = t.slice(pos + 2).trim();
+    const tailErr = extractUiErrorBannerLine(tail);
+    if (tailErr) {
+      if (!foundErr) foundErr = tailErr;
+      cur = t.slice(0, pos);
+      changed = true;
+      continue;
+    }
+    if (isUiStopBannerLine(tail)) {
+      foundStop = true;
+      cur = t.slice(0, pos);
+      changed = true;
+      continue;
+    }
+    break;
+  }
+  return {
+    cleaned: changed ? cur.trimEnd() : text,
+    error: foundErr,
+    stopped: foundStop,
+    changed,
+  };
+}
+
+function healConversationMessages(conv) {
+  if (!conv || !Array.isArray(conv.messages)) return false;
+  let mutated = false;
+  for (const m of conv.messages) {
+    if (!m || m.role !== 'assistant') continue;
+    const res = stripUiArtifactsFromContent(m.content || '');
+    if (res.changed) {
+      m.content = res.cleaned;
+      if (res.error && !m.error) m.error = res.error;
+      if (res.stopped || res.error) m.incomplete = true;
+      mutated = true;
+    }
+  }
+  return mutated;
+}
+
 function isAssistantResumable(msg, index) {
   if (!msg || msg.role !== 'assistant') return false;
   const msgs = state.activeConv?.messages || [];
   if (index !== msgs.length - 1) return false;
-  if (msg.incomplete) return true;
+  if (msg.incomplete || msg.error) return true;
   const c = String(msg.content || '');
   if (c.includes('**Error:**') || c.includes('*Generation stopped')) return true;
   return getPendingToolCalls(msg.tool_calls, msg.tool_steps).length > 0;
@@ -1484,6 +1568,19 @@ function buildMessageElement(msg, index, isStreamingThis = false) {
   const showResume = !isStreamingThis && isAssistantResumable(msg, index);
   const isPlayingThis = state.replayingMsgIndex === index;
   const canReplayAsst = !isStreamingThis && (Boolean(msg.voice_clip?.file_id) || Boolean(msg.content && msg.content.trim()));
+  const stoppedBannerHtml =
+    !isStreamingThis && msg.incomplete && !msg.error && !msg.content
+      ? `<div class="msg-stopped-note">Generation stopped.${showResume ? ' Click <strong>Resume</strong> to continue.' : ''}</div>`
+      : '';
+  const errorBannerHtml =
+    !isStreamingThis && msg.error
+      ? `
+        <div class="msg-error-banner">
+          <div class="msg-error-text"><strong>Connection / Turn Error:</strong> ${escapeHtml(msg.error)}</div>
+          ${showResume ? `<button type="button" class="btn-secondary btn-xs" data-msg-resume="${index}">Resume Turn</button>` : `<button type="button" class="btn-secondary btn-xs" data-msg-regen="${index}">Retry</button>`}
+        </div>
+      `
+      : '';
 
   row.innerHTML = `
     <div class="msg-asst-card">
@@ -1494,6 +1591,8 @@ function buildMessageElement(msg, index, isStreamingThis = false) {
       ${thinkHtml}
       ${toolsHtml}
       ${contentHtml ? `<div class="md-body">${contentHtml}</div>` : ''}
+      ${stoppedBannerHtml}
+      ${errorBannerHtml}
       <div class="msg-footer">
         <div class="msg-actions">
           ${canReplayAsst ? `<button type="button" class="msg-act-btn ${isPlayingThis ? 'stat-accent' : ''}" data-msg-replay="${index}">${isPlayingThis ? '■ Stop' : msg.voice_clip?.file_id ? '▶ Replay WAV' : '▶ Speak'}</button>` : ''}
@@ -1581,13 +1680,18 @@ function buildApiMessages(conv, limitCount = null) {
         out.push({ role: 'user', content: m.content || '' });
       }
     } else if (m.role === 'assistant') {
-      if (Array.isArray(m.tool_rounds) && m.tool_rounds.length) {
+      const hasRounds = Array.isArray(m.tool_rounds) && m.tool_rounds.length > 0;
+      if (hasRounds) {
         for (const round of m.tool_rounds) {
-          out.push({
+          const roundMsg = {
             role: 'assistant',
             content: round.content || '',
             tool_calls: round.tool_calls || [],
-          });
+          };
+          if (round.reasoning) {
+            roundMsg.reasoning_content = round.reasoning;
+          }
+          out.push(roundMsg);
           for (const tr of round.results || []) {
             out.push({
               role: 'tool',
@@ -1598,9 +1702,24 @@ function buildApiMessages(conv, limitCount = null) {
           }
         }
       }
-      const obj = { role: 'assistant', content: m.content || '' };
-      if (m.reasoning) obj.reasoning_content = m.reasoning;
-      if (m.tool_calls && m.tool_calls.length && !(m.tool_rounds && m.tool_rounds.length)) {
+      const stripped = stripUiArtifactsFromContent(m.content || '');
+      const cleanContent = stripped.cleaned;
+      const hasDirectCalls = m.tool_calls && m.tool_calls.length && !hasRounds;
+      const wasInterrupted = Boolean(m.error || m.incomplete || stripped.changed);
+      if (!cleanContent && !hasDirectCalls && wasInterrupted) {
+        if (hasRounds) {
+          out.push({
+            role: 'assistant',
+            content: '[Previous turn disconnected before final summary; all tool outputs above completed.]',
+          });
+        }
+        continue;
+      }
+      const obj = { role: 'assistant', content: cleanContent };
+      if (m.reasoning && !hasRounds && !wasInterrupted) {
+        obj.reasoning_content = m.reasoning;
+      }
+      if (hasDirectCalls) {
         obj.tool_calls = m.tool_calls;
       }
       out.push(obj);
@@ -1741,6 +1860,15 @@ function setStreamingUi(active) {
 }
 
 function stopGeneration() {
+  const activeServerCid = state.activeServerTurnConvId;
+  state.activeServerTurnConvId = null;
+  if (activeServerCid) {
+    fetch(`/v1/conversations/${encodeURIComponent(activeServerCid)}/turn/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }).catch(() => {});
+  }
   if (state.abortController) {
     state.abortController.abort();
     state.abortController = null;
@@ -1819,6 +1947,266 @@ function isTransientNetworkError(err) {
   if (err instanceof TypeError) return true;
   const msg = String(err.message || '');
   return /network|failed to fetch|load failed|connection|econnreset|eof|stream interrupted/i.test(msg);
+}
+
+async function waitUntilVisibleAndOnline(signal, maxHiddenWaitMs = 600_000) {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  const deadline = Date.now() + maxHiddenWaitMs;
+  while (
+    Date.now() < deadline &&
+    ((typeof document !== 'undefined' && document.visibilityState === 'hidden') ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false))
+  ) {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(cleanupAndResolve, 1000);
+      function cleanup() {
+        clearTimeout(timer);
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', cleanupAndResolve);
+        }
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('online', cleanupAndResolve);
+        }
+        if (signal) signal.removeEventListener('abort', onAbort);
+      }
+      function cleanupAndResolve() {
+        cleanup();
+        resolve();
+      }
+      function onAbort() {
+        cleanup();
+        reject(new DOMException('Aborted', 'AbortError'));
+      }
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', cleanupAndResolve, { once: true });
+      }
+      if (typeof window !== 'undefined') {
+        window.addEventListener('online', cleanupAndResolve, { once: true });
+      }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+}
+
+function applyServerMessageSnapshot(targetMsg, snapMsg) {
+  if (!targetMsg || !snapMsg || typeof snapMsg !== 'object') return;
+  for (const k of [
+    'id',
+    'role',
+    'model',
+    'content',
+    'reasoning',
+    'tool_calls',
+    'tool_steps',
+    'tool_rounds',
+    'stats',
+    'usage',
+    'think_ms',
+    'incomplete',
+    'in_progress',
+    'error',
+    'created_at',
+  ]) {
+    if (k in snapMsg) {
+      targetMsg[k] = snapMsg[k];
+    }
+  }
+  if (!('error' in snapMsg)) {
+    delete targetMsg.error;
+  }
+}
+
+async function consumeServerTurnSseResponse(res, conv, asstMsg, scheduleUpdate) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let sawTerminal = false;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) continue;
+      const payloadStr = line.slice(5).trim();
+      if (!payloadStr) continue;
+      if (payloadStr === '[DONE]') {
+        sawTerminal = true;
+        continue;
+      }
+      let pkt;
+      try {
+        pkt = JSON.parse(payloadStr);
+      } catch {
+        continue;
+      }
+      if (pkt.type === 'snapshot' && pkt.message) {
+        applyServerMessageSnapshot(asstMsg, pkt.message);
+        scheduleUpdate();
+      } else if (pkt.type === 'delta') {
+        if (typeof pkt.reasoning_delta === 'string' && pkt.reasoning_delta) {
+          asstMsg.reasoning = (asstMsg.reasoning || '') + pkt.reasoning_delta;
+        }
+        if (typeof pkt.content_delta === 'string' && pkt.content_delta) {
+          asstMsg.content = (asstMsg.content || '') + pkt.content_delta;
+        }
+        if (typeof pkt.think_ms === 'number') {
+          asstMsg.think_ms = pkt.think_ms;
+        }
+        scheduleUpdate();
+      } else if (pkt.type === 'done' && pkt.message) {
+        applyServerMessageSnapshot(asstMsg, pkt.message);
+        if (Array.isArray(pkt.loaded_mcp_tools) && pkt.loaded_mcp_tools.length) {
+          if (!Array.isArray(conv.loaded_mcp_tools)) conv.loaded_mcp_tools = [];
+          for (const def of pkt.loaded_mcp_tools) {
+            const fn = def?.function?.name;
+            if (fn && !conv.loaded_mcp_tools.some((d) => d?.function?.name === fn)) {
+              conv.loaded_mcp_tools.push(def);
+            }
+          }
+        }
+        sawTerminal = true;
+        scheduleUpdate();
+      } else if (pkt.type === 'completed' && pkt.conversation) {
+        const remoteMsgs = pkt.conversation.messages;
+        if (Array.isArray(remoteMsgs) && remoteMsgs.length) {
+          conv.messages = remoteMsgs;
+          healConversationMessages(conv);
+          const latest = conv.messages[conv.messages.length - 1];
+          if (latest && latest.role === 'assistant') {
+            applyServerMessageSnapshot(asstMsg, latest);
+          }
+        }
+        sawTerminal = true;
+        scheduleUpdate();
+      }
+    }
+  }
+  return sawTerminal;
+}
+
+async function streamOrReconnectServerTurn(conv, initialFetchFn, asstMsg, ac, scheduleUpdate) {
+  state.activeServerTurnConvId = conv.id;
+  let startedOnServer = false;
+  let reconnectAttempt = 0;
+
+  while (!ac.signal.aborted) {
+    try {
+      if (startedOnServer || reconnectAttempt > 0) {
+        await waitUntilVisibleAndOnline(ac.signal);
+      }
+      const res = !startedOnServer
+        ? await initialFetchFn()
+        : await fetch(`/v1/conversations/${encodeURIComponent(conv.id)}/turn/stream`, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: ac.signal,
+          });
+
+      if (res.status === 401) {
+        await refreshAuthStatus();
+        throw new Error('Passkey session expired — please sign in again.');
+      }
+      if (!res.ok) {
+        let errMsg = `HTTP ${res.status}`;
+        try {
+          const errJson = await res.json();
+          errMsg = errJson.error?.message || errJson.error || errMsg;
+        } catch {
+          // ignore
+        }
+        const httpErr = new Error(errMsg);
+        if (res.status >= 502 && res.status <= 504) httpErr.transient = true;
+        throw httpErr;
+      }
+
+      startedOnServer = true;
+      state.resetKvNextTurn = false;
+      const finished = await consumeServerTurnSseResponse(res, conv, asstMsg, scheduleUpdate);
+      if (finished) {
+        return;
+      }
+      // SSE stream ended before `[DONE]` (for example mobile screen lock or proxy timeout) —
+      // the turn continues running on the server; wait for visibility/network and re-attach!
+      reconnectAttempt += 1;
+      await waitUntilVisibleAndOnline(ac.signal);
+      await sleepAbortable(Math.min(4000, 800 * reconnectAttempt), ac.signal);
+    } catch (err) {
+      if (ac.signal.aborted || err?.name === 'AbortError') {
+        throw err;
+      }
+      if (isTransientNetworkError(err)) {
+        reconnectAttempt += 1;
+        // Wait while mobile tab is backgrounded/offline so we do not burn retries into offline void.
+        await waitUntilVisibleAndOnline(ac.signal);
+        if (!startedOnServer && reconnectAttempt > 4) {
+          throw err;
+        }
+        if (startedOnServer && reconnectAttempt > 20) {
+          throw err;
+        }
+        if (reconnectAttempt === 1) {
+          toast('Reconnecting to active background turn…', 'info', 2600);
+        }
+        await sleepAbortable(Math.min(4000, 900 * reconnectAttempt), ac.signal);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function attachToRunningServerTurn(conv) {
+  if (!conv || state.streaming || !Array.isArray(conv.messages) || !conv.messages.length) return;
+  const asstIndex = conv.messages.length - 1;
+  const asstMsg = conv.messages[asstIndex];
+  if (!asstMsg || asstMsg.role !== 'assistant') return;
+
+  setStreamingUi(true);
+  renderChatView(true);
+  const ac = new AbortController();
+  state.abortController = ac;
+  let raf = false;
+  const scheduleUpdate = () => {
+    if (raf) return;
+    raf = true;
+    requestAnimationFrame(() => {
+      raf = false;
+      renderChatView(false);
+    });
+  };
+  try {
+    await streamOrReconnectServerTurn(
+      conv,
+      () =>
+        fetch(`/v1/conversations/${encodeURIComponent(conv.id)}/turn/stream`, {
+          method: 'GET',
+          cache: 'no-store',
+          signal: ac.signal,
+        }),
+      asstMsg,
+      ac,
+      scheduleUpdate,
+    );
+  } catch (err) {
+    if (err?.name !== 'AbortError') {
+      asstMsg.error = err.message;
+      asstMsg.incomplete = true;
+    }
+  } finally {
+    state.activeServerTurnConvId = null;
+    state.abortController = null;
+    setStreamingUi(false);
+    renderChatView(false);
+    await saveConversation(conv);
+    pollStatus();
+  }
 }
 
 function sleepAbortable(ms, signal) {
@@ -1922,12 +2310,15 @@ async function runAssistantTurn(conv, opts = {}) {
     asstMsg.content = '';
     asstMsg.tool_calls = [];
     asstMsg.incomplete = false;
+    delete asstMsg.error;
     for (const r of asstMsg.tool_rounds) {
-      liveMessages.push({
+      const roundMsg = {
         role: 'assistant',
         content: r.content || '',
         tool_calls: r.tool_calls || [],
-      });
+      };
+      if (r.reasoning) roundMsg.reasoning_content = r.reasoning;
+      liveMessages.push(roundMsg);
       for (const tr of r.results || []) {
         liveMessages.push({
           role: 'tool',
@@ -2052,8 +2443,41 @@ async function runAssistantTurn(conv, opts = {}) {
   let lastCleanReasoning = asstMsg.reasoning || '';
 
   try {
+    // Use server-persisted background turn execution for standard chat turns so mobile
+    // screen locks, tab switches, and Wi-Fi/LTE handoffs never kill multi-round agent work.
+    const hasClientOnlyAdhocTools = Boolean((getSettings().tools_json || '').trim());
+    if (!opts.liveHooks && !hasClientOnlyAdhocTools && basePayload.stream) {
+      const serverPayload = {
+        ...basePayload,
+        messages: liveMessages,
+      };
+      if (isResume) {
+        delete serverPayload.reset_session;
+      }
+      await streamOrReconnectServerTurn(
+        conv,
+        () =>
+          fetch(`/v1/conversations/${encodeURIComponent(conv.id)}/turn`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              conversation: conv,
+              payload: serverPayload,
+              asst_index: asstIndex,
+              max_tool_rounds: maxRounds,
+            }),
+            signal: ac.signal,
+          }),
+        asstMsg,
+        ac,
+        scheduleUpdate,
+      );
+      return;
+    }
+
     for (let round = 0; round <= maxRounds + 2; round += 1) {
       let roundContent = '';
+      let roundReasoning = '';
       let roundToolCalls = [];
       const reasoningSnap = asstMsg.reasoning || '';
       const thinkMsSnap = asstMsg.think_ms || 0;
@@ -2061,12 +2485,16 @@ async function runAssistantTurn(conv, opts = {}) {
 
       for (let attempt = 0; attempt <= MAX_STREAM_RETRIES; attempt += 1) {
         roundContent = '';
+        roundReasoning = '';
         roundToolCalls = [];
         let roundHasReasoning = false;
         const payload = {
           ...basePayload,
           messages: liveMessages,
         };
+        if (forceSynthesis) {
+          delete payload.tools;
+        }
         if (round > 0 || attempt > 0 || isResume) {
           delete payload.reset_session;
         }
@@ -2104,6 +2532,7 @@ async function runAssistantTurn(conv, opts = {}) {
             const choice = data.choices?.[0]?.message || {};
             roundContent = choice.content || '';
             if (choice.reasoning_content) {
+              roundReasoning = choice.reasoning_content;
               asstMsg.reasoning += (asstMsg.reasoning ? '\n\n' : '') + choice.reasoning_content;
             }
             if (Array.isArray(choice.tool_calls)) roundToolCalls = choice.tool_calls;
@@ -2155,6 +2584,7 @@ async function runAssistantTurn(conv, opts = {}) {
                       asstMsg.reasoning += '\n\n';
                     }
                     roundHasReasoning = true;
+                    roundReasoning += delta.reasoning_content;
                     asstMsg.reasoning += delta.reasoning_content;
                     asstMsg.think_ms = thinkMsSnap + (performance.now() - thinkStart.t);
                   }
@@ -2223,6 +2653,7 @@ async function runAssistantTurn(conv, opts = {}) {
               'info',
               3200,
             );
+            await waitUntilVisibleAndOnline(ac.signal);
             await sleepAbortable(1500 * (attempt + 1), ac.signal);
             continue;
           }
@@ -2406,15 +2837,18 @@ async function runAssistantTurn(conv, opts = {}) {
       }
 
       asstMsg.tool_rounds.push({
+        reasoning: roundReasoning,
         content: roundContent,
         tool_calls: normalizedCalls,
         results: roundResults,
       });
-      liveMessages.push({
+      const roundAsstMsg = {
         role: 'assistant',
         content: roundContent || '',
         tool_calls: normalizedCalls,
-      });
+      };
+      if (roundReasoning) roundAsstMsg.reasoning_content = roundReasoning;
+      liveMessages.push(roundAsstMsg);
       for (const r of roundResults) {
         liveMessages.push({
           role: 'tool',
@@ -2431,18 +2865,17 @@ async function runAssistantTurn(conv, opts = {}) {
   } catch (err) {
     asstMsg.reasoning = lastCleanReasoning;
     asstMsg.incomplete = true;
+    asstMsg.in_progress = false;
     if (err.name === 'AbortError') {
-      if (!asstMsg.content && !asstMsg.reasoning && !asstMsg.tool_steps.length) {
-        asstMsg.content = '*Generation stopped.*';
-      } else if (!asstMsg.content && asstMsg.tool_steps.length) {
-        asstMsg.content = '*Generation stopped. Click **Resume** to continue from the completed tool steps.*';
-      }
       toast('Generation stopped', 'info', 2000);
     } else {
-      asstMsg.content += `${asstMsg.content ? '\n\n' : ''}**Error:** ${err.message}`;
-      toast(`Inference error: ${err.message}`, 'error', 5000);
+      // Store error on dedicated `asstMsg.error` field so UI renders a recoverable banner
+      // without poisoning `asstMsg.content` for future LLM turns!
+      asstMsg.error = err.message || 'Turn interrupted';
+      toast(`Inference error: ${asstMsg.error}`, 'error', 5000);
     }
   } finally {
+    state.activeServerTurnConvId = null;
     state.abortController = null;
     setStreamingUi(false);
     renderChatView(false);

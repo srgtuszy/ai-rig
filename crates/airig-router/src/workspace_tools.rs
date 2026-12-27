@@ -977,12 +977,99 @@ fn offload_large_bash_output(cwd: &Path, raw: &str) -> (String, bool, Option<Str
 }
 
 #[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    if pid > 0 {
-        unsafe {
-            let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+fn kill_process_tree_and_group(root_pid: u32) {
+    if root_pid == 0 {
+        return;
+    }
+    // Walk `/proc` to catch grandchildren that called `setsid()` / `{ detached: true }`
+    // (such as ad-hoc `chromium` or `Xvfb` processes) in addition to the bash process group.
+    let mut parent_to_children: std::collections::HashMap<u32, Vec<(u32, i32)>> =
+        std::collections::HashMap::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for entry in rd.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let stat_path = entry.path().join("stat");
+            let Ok(stat_raw) = std::fs::read_to_string(&stat_path) else {
+                continue;
+            };
+            if let Some(rparen) = stat_raw.rfind(')') {
+                let tail = stat_raw[rparen + 1..].trim();
+                let mut fields = tail.split_whitespace();
+                let _state = fields.next();
+                let ppid = fields.next().and_then(|s| s.parse::<u32>().ok());
+                let pgrp = fields.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                if let Some(pp) = ppid {
+                    parent_to_children.entry(pp).or_default().push((pid, pgrp));
+                }
+            }
         }
     }
+
+    let mut queue = std::collections::VecDeque::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut pgrps = std::collections::HashSet::new();
+    queue.push_back(root_pid);
+    seen.insert(root_pid);
+    pgrps.insert(root_pid as i32);
+
+    while let Some(cur) = queue.pop_front() {
+        if let Some(children) = parent_to_children.get(&cur) {
+            for &(cpid, cpgrp) in children {
+                if cpgrp > 1 {
+                    pgrps.insert(cpgrp);
+                }
+                if seen.insert(cpid) {
+                    queue.push_back(cpid);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        for pg in pgrps {
+            let _ = libc::kill(-pg, libc::SIGKILL);
+        }
+        for pid in seen {
+            let _ = libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+}
+
+fn diagnose_bash_failure_hint(
+    command: &str,
+    output: &str,
+    exit_code: i32,
+    timed_out: bool,
+) -> Option<&'static str> {
+    let lc_cmd = command.to_ascii_lowercase();
+    let lc_out = output.to_ascii_lowercase();
+
+    if lc_out.contains("devtoolsactiveport")
+        || (lc_out.contains("econnrefused") && (lc_cmd.contains("chromium") || lc_cmd.contains("chrome") || lc_cmd.contains("devtools")))
+        || lc_out.contains("no page target found on devtools port")
+    {
+        return Some(
+            "[AI-RIG RECOVERY HINT: Snap-confined Chromium cannot write `--user-data-dir` in `/tmp` or when `HOME` points to `/tmp`, and reusing an existing profile without deleting `DevToolsActivePort` reads stale dead ports. Stop writing raw CDP bash scripts — call `web_browse` directly with `wait_ms` (e.g. 6000), `wait_for_selector`, or `evaluate`, or load `chrome-devtools` MCP tools via `tool_search`.]",
+        );
+    }
+    if timed_out && (lc_cmd.contains("xvfb") || lc_cmd.contains("chromium") || lc_cmd.contains("chrome")) {
+        return Some(
+            "[AI-RIG RECOVERY HINT: Spawning `Xvfb` or `chromium` inside `bash` timed out (all orphaned descendant processes were terminated). Do not debug raw CDP sockets in `bash`; call `web_browse` (`wait_ms`, `wait_for_selector`, `evaluate`) or `tool_search` (`chrome-devtools` MCP) instead.]",
+        );
+    }
+    if timed_out && command.contains('&') {
+        return Some(
+            "[AI-RIG RECOVERY HINT: Background `&` commands inside `bash` block until exit if they inherit stdout/stderr pipes, and all descendants are killed when the call finishes or times out.]",
+        );
+    }
+    if exit_code == 2 && lc_out.contains("syntax error near unexpected token `&'") {
+        return Some(
+            "[AI-RIG RECOVERY HINT: Unquoted `&` in a URL was parsed as a shell background operator. Wrap URLs containing `?` or `&` in single quotes (`'https://example.com/?a=1&b=2'`) or use `web_fetch` (`urls: [...]`).]",
+        );
+    }
+    None
 }
 
 pub async fn exec_bash(
@@ -1064,17 +1151,30 @@ pub async fn exec_bash(
     match wait_res {
         Err(_) => {
             #[cfg(unix)]
-            kill_process_group(child_pid);
+            kill_process_tree_and_group(child_pid);
             let _ = child.kill().await;
-            let stdout_b = out_task.await.unwrap_or_default();
-            let stderr_b = err_task.await.unwrap_or_default();
+            let stdout_b = tokio::time::timeout(Duration::from_millis(250), out_task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let stderr_b = tokio::time::timeout(Duration::from_millis(250), err_task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             let partial = combine_stdout_stderr(&stdout_b, &stderr_b);
             let (model_out, truncated, saved_path) = offload_large_bash_output(cwd, &partial);
-            let msg = if model_out.is_empty() {
+            let hint = diagnose_bash_failure_hint(command, &partial, 124, true);
+            let mut msg = if model_out.is_empty() {
                 format!("Command timed out after {timeout_secs:.1}s")
             } else {
                 format!("{model_out}\n\nCommand timed out after {timeout_secs:.1}s")
             };
+            if let Some(h) = hint {
+                msg.push_str("\n\n");
+                msg.push_str(h);
+            }
             let structured = build_bash_structured(&partial, truncated, saved_path.as_deref(), 124, wall_secs);
             Err(WorkspaceToolFailure {
                 message: msg,
@@ -1084,13 +1184,14 @@ pub async fn exec_bash(
                     "wall_time_seconds": wall_secs,
                     "truncated": truncated,
                     "full_output_path": saved_path,
+                    "recovery_hint": hint,
                     "structured_content": structured,
                 })),
             })
         }
         Ok(Err(e)) => {
             #[cfg(unix)]
-            kill_process_group(child_pid);
+            kill_process_tree_and_group(child_pid);
             Err(WorkspaceToolFailure::from(format!("Failed waiting on bash process: {e}")))
         }
         Ok(Ok(status)) => {
@@ -1108,6 +1209,8 @@ pub async fn exec_bash(
             let exit_code = status.code().unwrap_or(1);
             let combined = combine_stdout_stderr(&stdout_b, &stderr_b);
             let (model_out, truncated, saved_path) = offload_large_bash_output(cwd, &combined);
+            // Also detect masked failures (e.g. `node probe.mjs 2>&1 | head -30` or `...; true`)
+            let hint = diagnose_bash_failure_hint(command, &combined, exit_code, false);
             let structured = build_bash_structured(
                 &combined,
                 truncated,
@@ -1120,24 +1223,33 @@ pub async fn exec_bash(
                 "wall_time_seconds": wall_secs,
                 "truncated": truncated,
                 "full_output_path": saved_path,
+                "recovery_hint": hint,
                 "structured_content": structured,
             });
             if exit_code != 0 {
-                let err_msg = if model_out.is_empty() {
+                let mut err_msg = if model_out.is_empty() {
                     format!("Command exited with code {exit_code}")
                 } else {
                     format!("{model_out}\n\nCommand exited with code {exit_code}")
                 };
+                if let Some(h) = hint {
+                    err_msg.push_str("\n\n");
+                    err_msg.push_str(h);
+                }
                 return Err(WorkspaceToolFailure {
                     message: err_msg,
                     metadata: Some(md),
                 });
             }
-            let display = if model_out.is_empty() {
+            let mut display = if model_out.is_empty() {
                 "(no output)".to_owned()
             } else {
                 model_out
             };
+            if let Some(h) = hint {
+                display.push_str("\n\n");
+                display.push_str(h);
+            }
             Ok((display, truncated, Some(md)))
         }
     }
@@ -1797,6 +1909,50 @@ mod tests {
         .expect("update_state");
         assert!(st_out.contains("## Goal"));
         assert!(read_working_state(&ws).unwrap().contains("Wire MCP client"));
+
+        // 7. Masked CDP/DevToolsActivePort failure recovery hint (even with `| head` exit 0)
+        let (masked_out, _, masked_md) = exec_bash(
+            &ws,
+            &json!({
+                "command": "printf 'probe_browser failed: No page target found on DevTools port\\n' | head -5"
+            }),
+        )
+        .await
+        .expect("masked exit 0");
+        assert!(masked_out.contains("[AI-RIG RECOVERY HINT:"));
+        assert!(masked_out.contains("web_browse"));
+        assert!(masked_md.unwrap()["recovery_hint"].is_string());
+
+        // 8. Timeout kills detached (`setsid`) grandchild processes cleanly + emits hint
+        let pid_file = ws.join("detached.pid");
+        let timeout_cmd = format!(
+            "setsid sleep 30 >/dev/null 2>&1 </dev/null & echo $! > '{}' ; exec sleep 10",
+            pid_file.display()
+        );
+        let to_err = exec_bash(&ws, &json!({ "command": timeout_cmd, "timeout": 0.6 }))
+            .await
+            .err()
+            .expect("must timeout");
+        assert!(to_err.message.contains("timed out"));
+        assert!(to_err.message.contains("[AI-RIG RECOVERY HINT:"));
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file)
+            && let Ok(dpid) = raw_pid.trim().parse::<i32>()
+        {
+            // Give kernel up to 100ms to reap SIGKILLed detached child
+            for _ in 0..10 {
+                let alive = std::path::Path::new(&format!("/proc/{dpid}")).exists();
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let status_txt = std::fs::read_to_string(format!("/proc/{dpid}/status")).unwrap_or_default();
+            let is_alive_non_zombie = !status_txt.is_empty() && !status_txt.contains("State:\tZ");
+            assert!(
+                !is_alive_non_zombie,
+                "detached setsid child {dpid} should be killed on timeout"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&ws);
     }

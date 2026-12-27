@@ -456,27 +456,22 @@ impl ToolRegistry {
     }
 
     pub fn effective_cwd(&self, override_cwd: Option<&str>) -> PathBuf {
+        let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         if let Some(raw) = override_cwd
             && !raw.trim().is_empty()
-            && let Ok(resolved) = resolve_workspace_path(
-                raw,
-                &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            )
-            && resolved.is_dir()
+            && let Ok(resolved) = resolve_workspace_path(raw, &base)
+            && ensure_workspace_dir_exists(&resolved)
         {
             return resolved;
         }
         let configured = self.get_settings().default_cwd;
         if !configured.trim().is_empty()
-            && let Ok(resolved) = resolve_workspace_path(
-                &configured,
-                &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            )
-            && resolved.is_dir()
+            && let Ok(resolved) = resolve_workspace_path(&configured, &base)
+            && ensure_workspace_dir_exists(&resolved)
         {
             return resolved;
         }
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        base
     }
 
     pub fn get_settings(&self) -> ToolsSettings {
@@ -541,9 +536,9 @@ impl ToolRegistry {
             } else {
                 let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let resolved = resolve_workspace_path(trimmed, &base)?;
-                if !resolved.is_dir() {
+                if !ensure_workspace_dir_exists(&resolved) {
                     return Err(format!(
-                        "Workspace directory '{}' does not exist",
+                        "Workspace directory '{}' does not exist and could not be created",
                         resolved.display()
                     ));
                 }
@@ -1453,7 +1448,7 @@ impl ToolRegistry {
             .get("wait_ms")
             .and_then(Value::as_u64)
             .unwrap_or(2500)
-            .clamp(500, 10_000);
+            .clamp(500, 20_000);
         let max_chars = args
             .get("max_chars")
             .and_then(Value::as_u64)
@@ -1463,6 +1458,19 @@ impl ToolRegistry {
             .get("include_links")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let wait_for_selector = args
+            .get("wait_for_selector")
+            .or_else(|| args.get("selector"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let evaluate = args
+            .get("evaluate")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
         validate_url_and_ssrf(url_str, false).await?;
 
@@ -1504,7 +1512,9 @@ impl ToolRegistry {
             chrome_bin,
             url: url_str.to_owned(),
             wait_ms,
-            max_wait_ms: wait_ms.saturating_add(5000),
+            wait_for_selector,
+            evaluate,
+            max_wait_ms: wait_ms.saturating_add(6000),
             profile_dir,
             persist_profile,
             locale,
@@ -1513,11 +1523,11 @@ impl ToolRegistry {
         };
 
         let result = tokio::time::timeout(
-            Duration::from_secs(35),
+            Duration::from_secs(45),
             tokio::task::spawn_blocking(move || crate::browser::run_stealth_browse(opts)),
         )
         .await
-        .map_err(|_| "web_browse timed out after 30s waiting for stealth Chromium")?
+        .map_err(|_| "web_browse timed out after 45s waiting for stealth Chromium")?
         .map_err(|e| format!("browser task join error: {e}"))??;
 
         let challenge = if result.blocked_by_challenge {
@@ -1526,7 +1536,33 @@ impl ToolRegistry {
             detect_bot_challenge(200, &result.html)
         };
         let extracted = html_to_markdown(&result.html, &result.final_url, include_links);
-        let (body, truncated) = truncate_str_chars(&extracted.markdown, max_chars);
+        let md_trimmed = extracted.markdown.trim();
+        let vis_trimmed = result.visible_text.trim();
+        let mut combined_body = if md_trimmed.is_empty()
+            || (vis_trimmed.len() > md_trimmed.len().saturating_mul(2) && md_trimmed.len() < 400)
+        {
+            if md_trimmed.is_empty() || vis_trimmed.contains(md_trimmed) {
+                vis_trimmed.to_owned()
+            } else {
+                format!("{md_trimmed}\n\n## Rendered Visible Text\n{vis_trimmed}")
+            }
+        } else {
+            extracted.markdown.clone()
+        };
+        if !result.controls.is_empty() && (md_trimmed.len() < 1200 || result.eval_output.is_some()) {
+            combined_body.push_str("\n\n## Interactive DOM Controls\n");
+            for ctrl in result.controls.iter().take(30) {
+                combined_body.push_str("- `");
+                combined_body.push_str(ctrl);
+                combined_body.push_str("`\n");
+            }
+        }
+        if let Some(ref ev) = result.eval_output {
+            combined_body.push_str("\n\n## JS Evaluate Output\n");
+            combined_body.push_str(ev);
+            combined_body.push('\n');
+        }
+        let (body, truncated) = truncate_str_chars(&combined_body, max_chars);
         let title = if result.title.trim().is_empty() {
             extracted.title.clone()
         } else {
@@ -1538,6 +1574,9 @@ impl ToolRegistry {
             out.push_str(&format!("# {}\n", title));
         }
         out.push_str(&format!("Source (rendered via stealth Chromium/Xvfb): {url_str}\n"));
+        if result.final_url != url_str && !result.final_url.is_empty() {
+            out.push_str(&format!("Resolved URL: {}\n", result.final_url));
+        }
         if let Some(ref reason) = challenge {
             out.push_str(&format!(
                 "\n> Note: Page appears gated by an anti-bot/human-verification challenge ({reason}).\n"
@@ -1552,6 +1591,8 @@ impl ToolRegistry {
             "title": title,
             "blocked_by_challenge": challenge.is_some(),
             "challenge_reason": challenge,
+            "controls_count": result.controls.len(),
+            "visible_text_chars": vis_trimmed.len(),
             "renderer": "stealth-chromium-xvfb",
             "persistent_profile": persist_profile,
         });
@@ -3205,7 +3246,7 @@ fn builtin_tool_descriptors_for_context(
         },
         ToolDescriptor {
             name: "web_browse".into(),
-            description: "Open a URL in a real desktop Chromium browser session under Xvfb (with JS execution, CDP stealth, and persistent session profile), wait for rendering, and extract clean readable Markdown.".into(),
+            description: "Open a URL in a real desktop Chromium browser session under Xvfb (with JS execution, CDP stealth, SPA hydration wait, Shadow-DOM/form-controls extraction, and isolated Snap-safe profiles) and extract readable Markdown + interactive controls.".into(),
             kind: ToolKind::Builtin,
             source: "builtin".into(),
             enabled: is_on("web_browse"),
@@ -3218,7 +3259,15 @@ fn builtin_tool_descriptors_for_context(
                     },
                     "wait_ms": {
                         "type": "integer",
-                        "description": "Milliseconds to allow JS rendering to settle (500-10000, default 2500)."
+                        "description": "Milliseconds to allow JS/SPA rendering to hydrate (500-20000, default 2500; use 5000-8000 for heavy SPAs)."
+                    },
+                    "wait_for_selector": {
+                        "type": "string",
+                        "description": "Optional CSS selector to wait for before extracting DOM (e.g. 'input[type=password]' or '.login-form')."
+                    },
+                    "evaluate": {
+                        "type": "string",
+                        "description": "Optional JavaScript expression evaluated in the live page via CDP after hydration (e.g. inspecting SPA state or DOM fields)."
                     },
                     "max_chars": {
                         "type": "integer",
@@ -3248,6 +3297,30 @@ fn builtin_tool_descriptors_for_context(
 
     out.extend(mcp_orchestration_tool_descriptors(is_on, has_mcp_servers));
     out
+}
+
+/// Ensure an explicit workspace `cwd` exists when its parent/ancestor is a normal user/temp
+/// directory (for example `/path/to/projects/new_app` where `/path/to/projects` already exists),
+/// so starting a conversation in a brand-new project directory creates the workspace instead of
+/// silently falling back to `airig-serve`'s own process directory.
+fn ensure_workspace_dir_exists(path: &Path) -> bool {
+    if path.is_dir() {
+        return true;
+    }
+    if path.exists() {
+        return false;
+    }
+    let s = path.to_string_lossy();
+    if s.starts_with("/proc") || s.starts_with("/sys") || s.starts_with("/dev") {
+        return false;
+    }
+    let ancestor_ok = path
+        .parent()
+        .is_some_and(|p| p.is_dir() || p.parent().is_some_and(Path::is_dir));
+    if !ancestor_ok {
+        return false;
+    }
+    std::fs::create_dir_all(path).is_ok() && path.is_dir()
 }
 
 pub fn is_valid_tool_name(name: &str) -> bool {

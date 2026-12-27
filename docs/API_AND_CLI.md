@@ -18,11 +18,12 @@ Passkey-authenticated (and `Origin == Host` CSRF-verified) gateway routes to the
 - **`GET /v1/control/bootstrap`**, **`GET /v1/control/stream`** (SSE), **`GET /v1/control/health`**: Hydrates dashboard state and streams `autopilot_event` updates (falling back cleanly to local `airig-serve` telemetry, `knowledge/experiments.jsonl`, and `knowledge/model_watch.json` when `:8092` is stopped).
 - **`GET/POST /v1/control/goals`**, **`POST /v1/control/autopilot/{trigger,abort,rollback}`**, **`GET /v1/control/learning/status`**, **`POST /v1/control/learning/consolidate`**, **`GET /v1/control/model-watch`**, **`POST /v1/control/model-watch/{scan,status}`**: Manage Autopilot schedules, goal profiles, skill consolidation, binary rollback, and advisory Model Watch.
 
-### `GET /v1/conversations`, `POST /v1/conversations`, `GET/PUT/DELETE /v1/conversations/{id}`, `DELETE /v1/conversations`
-Local persistent conversation history store under `${AIRIG_CONVERSATIONS_DIR:-~/.cache/ai-rig/conversations/}` (bounded by `AIRIG_MAX_CONVERSATIONS`, default `500`).
-- **`GET /v1/conversations`**: Lists conversation summaries (`id`, `title`, `model`, `session_id`, `pinned`, `created_at`, `updated_at`, `message_count`, `preview`) sorted by pinned then newest.
-- **`POST /v1/conversations`** / **`PUT /v1/conversations/{id}`**: Creates or updates a conversation record atomically on disk.
-- **`GET /v1/conversations/{id}`** / **`DELETE /v1/conversations/{id}`**: Retrieves or deletes a single conversation.
+### `GET /v1/conversations`, `POST /v1/conversations`, `GET/PUT/DELETE /v1/conversations/{id}`, `POST /v1/conversations/{id}/turn`, `GET /v1/conversations/{id}/turn/stream`, `POST /v1/conversations/{id}/turn/stop`, `DELETE /v1/conversations`
+Local persistent conversation history store under `${AIRIG_CONVERSATIONS_DIR:-~/.cache/ai-rig/conversations/}` (bounded by `AIRIG_MAX_CONVERSATIONS`, default `500`) plus background-resilient multi-round agent turn execution.
+- **`GET /v1/conversations`**: Lists conversation summaries (`id`, `title`, `model`, `cwd`, `session_id`, `pinned`, `created_at`, `updated_at`, `message_count`, `preview`) sorted by pinned then newest.
+- **`POST /v1/conversations`** / **`PUT /v1/conversations/{id}`**: Creates or updates a conversation record atomically on disk (protecting any in-flight server-side turn snapshot from stale backgrounded mobile tab overwrites).
+- **`GET /v1/conversations/{id}`** / **`DELETE /v1/conversations/{id}`**: Retrieves (overlaying `turn_active: true` and live `snapshot` when a background turn is running) or deletes a single conversation.
+- **`POST /v1/conversations/{id}/turn`**, **`GET /v1/conversations/{id}/turn/stream`**, **`POST /v1/conversations/{id}/turn/stop`**: Runs the multi-round model + `ToolRegistry` agent loop on the server detached from client HTTP socket drops (checkpointing every tool step to disk so mobile screen locks or network switches never abort long turns), streams live SSE `snapshot` / `delta` / `done` packets with automatic mobile wakeup re-attach, and cancels only on explicit `/turn/stop`.
 - **`DELETE /v1/conversations`**: Clears unpinned conversations (pass `?all=true` to delete pinned entries too).
 
 ### `GET /v1/status` and `GET /health`

@@ -2252,3 +2252,117 @@ for raw in sys.stdin:
     reg.mcp_manager().invalidate_server("calc-srv").await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_trajectory_poison_sanitization_auto_cwd_and_spa_web_browse_schema() {
+    use airig_router::dsv41_chat::{Dsv41PromptOptions, format_dsv41_prompt};
+    use airig_router::server::{
+        sanitize_messages_for_inference, strip_ui_error_or_stop_placeholder,
+    };
+    use airig_router::tools::ToolRegistry;
+
+    // 1. Direct unit checks for UI banner stripper
+    let (c1, p1) = strip_ui_error_or_stop_placeholder("**Error:** Failed to fetch");
+    assert!(p1 && c1.is_empty());
+    let (c2, p2) = strip_ui_error_or_stop_placeholder("*Generation stopped.*");
+    assert!(p2 && c2.is_empty());
+    let (c3, p3) =
+        strip_ui_error_or_stop_placeholder("Partial answer here.\n\n**Error:** network error");
+    assert!(p3 && c3 == "Partial answer here.");
+    let (c4, p4) = strip_ui_error_or_stop_placeholder(
+        "Here is a normal explanation:\n\n**Error:** means an exception type in JS.\nMore lines follow.",
+    );
+    assert!(!p4 && c4.contains("**Error:** means"));
+
+    // 2. Replay exact multi-turn poisoning sequence from live mobile trajectory:
+    //    - Aborted turn (`*Generation stopped.*`)
+    //    - 10-round tool turn ending in `**Error:** Failed to fetch` + orphaned reasoning
+    //    - User asking "What's wrong" + model parroting `**Error:** Failed to fetch`
+    let poisoned = vec![
+        json!({"role": "user", "content": "Does xtb have an app?"}),
+        json!({"role": "assistant", "content": "*Generation stopped.*"}),
+        json!({"role": "user", "content": "Check if you can load their website"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "Let me fetch xtb.com/pl and xstation5.xtb.com.",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "web_browse", "arguments": "{\"url\":\"https://xstation5.xtb.com/\"}"}
+            }]
+        }),
+        json!({
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "web_browse",
+            "content": "# xStation 5\nVersion: 2.114.0"
+        }),
+        json!({
+            "role": "assistant",
+            "content": "**Error:** Failed to fetch",
+            "reasoning_content": "Orphaned reasoning before mobile disconnect"
+        }),
+        json!({"role": "user", "content": "What's wrong"}),
+        json!({
+            "role": "assistant",
+            "content": "**Error:** Failed to fetch",
+            "reasoning_content": "Parroted reasoning"
+        }),
+        json!({"role": "user", "content": "Summarize what loaded so far"}),
+    ];
+
+    let sanitized = sanitize_messages_for_inference(poisoned);
+    let formatted = format_dsv41_prompt(&sanitized, &Dsv41PromptOptions::default(), true);
+    assert!(
+        !formatted.contains("**Error:** Failed to fetch"),
+        "formatted prompt must never contain poisoned UI fetch error: {formatted}"
+    );
+    assert!(
+        !formatted.contains("*Generation stopped.*"),
+        "formatted prompt must never contain UI stop placeholder: {formatted}"
+    );
+    assert!(
+        !formatted.contains("Orphaned reasoning before mobile disconnect"),
+        "orphaned reasoning on failed final synthesis must be stripped"
+    );
+    assert!(
+        formatted.contains("xStation 5") && formatted.contains("Version: 2.114.0"),
+        "completed tool outputs must remain intact"
+    );
+    assert!(
+        formatted.contains("[Previous turn disconnected before final summary"),
+        "interrupted post-tool turn should leave neutral structural bridge"
+    );
+
+    // 3. Auto-creation of new project workspace `cwd` + upgraded SPA `web_browse` schema
+    let tmp = std::env::temp_dir().join(format!(
+        "airig_cwd_auto_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let reg = ToolRegistry::with_paths(
+        tmp.join("tools.d"),
+        tmp.join("settings.json"),
+        tmp.join("browser-prof"),
+    );
+    let brand_new_project = tmp.join("new_project_workspace");
+    assert!(!brand_new_project.exists());
+    let eff = reg.effective_cwd(Some(&brand_new_project.display().to_string()));
+    assert_eq!(eff, brand_new_project);
+    assert!(brand_new_project.is_dir(), "effective_cwd must create missing project dir");
+
+    let wb = reg
+        .list_tools()
+        .into_iter()
+        .find(|t| t.name == "web_browse")
+        .expect("web_browse descriptor");
+    assert!(wb.parameters["properties"]["wait_for_selector"].is_object());
+    assert!(wb.parameters["properties"]["evaluate"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

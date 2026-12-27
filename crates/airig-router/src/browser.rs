@@ -11,6 +11,8 @@ pub struct StealthBrowseOptions {
     pub chrome_bin: PathBuf,
     pub url: String,
     pub wait_ms: u64,
+    pub wait_for_selector: Option<String>,
+    pub evaluate: Option<String>,
     pub profile_dir: Option<PathBuf>,
     pub persist_profile: bool,
     pub locale: String,
@@ -21,6 +23,9 @@ pub struct StealthBrowseOptions {
 
 pub struct StealthBrowseResult {
     pub html: String,
+    pub visible_text: String,
+    pub controls: Vec<String>,
+    pub eval_output: Option<String>,
     pub final_url: String,
     pub title: String,
     pub blocked_by_challenge: bool,
@@ -160,33 +165,86 @@ fn start_xvfb() -> Result<(XvfbGuard, u32), String> {
     Err("Could not start Xvfb on displays :90..=:120".into())
 }
 
-fn prepare_profile_dir(persistent: Option<&Path>) -> Result<(PathBuf, bool), String> {
-    if let Some(dir) = persistent {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("create browser profile dir {}: {e}", dir.display()))?;
-        return Ok((dir.to_path_buf(), false));
+fn real_user_home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::getuid() };
+        if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+            let uid_str = uid.to_string();
+            for line in passwd.lines() {
+                let mut cols = line.split(':');
+                let _name = cols.next();
+                let _pw = cols.next();
+                let pw_uid = cols.next();
+                let _gid = cols.next();
+                let _gecos = cols.next();
+                let dir = cols.next();
+                if pw_uid == Some(uid_str.as_str())
+                    && let Some(d) = dir
+                    && !d.trim().is_empty()
+                {
+                    let p = PathBuf::from(d.trim());
+                    if p.is_dir() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
     }
-    let home = std::env::var("HOME").ok();
-    let snap_common = home
-        .as_ref()
-        .map(|h| PathBuf::from(h).join("snap").join("chromium").join("common"));
-    let base = match snap_common {
-        Some(ref p) if p.is_dir() => p.clone(),
-        _ => std::env::temp_dir(),
-    };
+    std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h.trim()))
+        .filter(|p| p.is_dir())
+}
+
+fn snap_chromium_common_dir() -> Option<PathBuf> {
+    if let Ok(sc) = std::env::var("SNAP_USER_COMMON") {
+        let p = PathBuf::from(sc.trim());
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    real_user_home_dir()
+        .map(|h| h.join("snap").join("chromium").join("common"))
+        .filter(|p| p.is_dir())
+}
+
+fn persistent_profile_mutex() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn prepare_profile_dir(persistent: Option<&Path>) -> Result<(PathBuf, bool), String> {
+    let snap_common = snap_chromium_common_dir();
+    if let Some(dir) = persistent {
+        // Snap-confined Chromium cannot write outside the real user's home / ~/snap/chromium/common.
+        let usable = if let Some(ref sc) = snap_common {
+            let real_home = real_user_home_dir();
+            real_home
+                .as_ref()
+                .is_some_and(|rh| dir.starts_with(rh))
+                || dir.starts_with(sc)
+        } else {
+            true
+        };
+        if usable {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("create browser profile dir {}: {e}", dir.display()))?;
+            return Ok((dir.to_path_buf(), false));
+        }
+    }
+    let base = snap_common.clone().unwrap_or_else(std::env::temp_dir);
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = format!(
-        "airig-browser-profile-{}-{}",
+        "airig-browser-profile-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
-    let path = snap_common
-        .as_ref()
-        .filter(|p| p.is_dir())
-        .map(|p| p.join(&unique))
-        .unwrap_or_else(|| base.join(&unique));
+    let path = base.join(&unique);
     std::fs::create_dir_all(&base)
         .map_err(|e| format!("create browser profile base {}: {e}", base.display()))?;
     std::fs::create_dir_all(&path)
@@ -327,29 +385,53 @@ impl CdpClient {
     }
 }
 
-fn evaluate_value(client: &mut CdpClient, expression: &str) -> Result<Value, String> {
+fn evaluate_value_ext(
+    client: &mut CdpClient,
+    expression: &str,
+    await_promise: bool,
+) -> Result<Value, String> {
     let res = client.send(
         "Runtime.evaluate",
         json!({
             "expression": expression,
             "returnByValue": true,
-            "awaitPromise": false,
+            "awaitPromise": await_promise,
         }),
     )?;
+    if let Some(exc) = res.get("exceptionDetails") {
+        let desc = exc
+            .pointer("/exception/description")
+            .or_else(|| exc.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("JS evaluation threw an exception");
+        return Err(desc.to_owned());
+    }
     Ok(res
         .get("result")
         .and_then(|r| r.get("value"))
         .cloned()
-        .unwrap_or(Value::Null))
+        .unwrap_or_else(|| {
+            res.get("result")
+                .and_then(|r| r.get("description"))
+                .cloned()
+                .unwrap_or(Value::Null)
+        }))
 }
 
-fn status_expression() -> &'static str {
-    r#"(() => {
+fn evaluate_value(client: &mut CdpClient, expression: &str) -> Result<Value, String> {
+    evaluate_value_ext(client, expression, false)
+}
+
+fn build_status_expression(selector: Option<&str>) -> String {
+    let sel_json = serde_json::to_string(&selector.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(() => {{
+      const sel = {sel_json};
       const title = document.title || "";
       const href = location.href || "";
       const ready = document.readyState || "";
       const html = document.documentElement ? document.documentElement.outerHTML : "";
-      const bodyText = document.body ? document.body.innerText : "";
+      const bodyText = document.body ? (document.body.innerText || "") : "";
       const lcHtml = html.toLowerCase();
       const lcBody = bodyText.toLowerCase();
       const challenge = lcHtml.includes('geo.captcha-delivery.com')
@@ -362,8 +444,22 @@ fn status_expression() -> &'static str {
         || lcBody.includes('are you a robot')
         || lcBody.includes('access denied')
         || lcBody.includes('bot detection');
-      return { title, url: href, readyState: ready, challenge };
-    })()"#
+      const controlsCount = document.querySelectorAll('input, button, select, textarea, [role="button"], iframe').length;
+      let selectorFound = false;
+      if (sel) {{
+        try {{ selectorFound = Boolean(document.querySelector(sel)); }} catch (_) {{ selectorFound = false; }}
+      }}
+      return {{
+        title,
+        url: href,
+        readyState: ready,
+        challenge,
+        textLen: bodyText.trim().length,
+        controlsCount,
+        selectorFound,
+      }};
+    }})()"#
+    )
 }
 
 fn run_chromium_session(
@@ -445,33 +541,149 @@ fn run_chromium_session(
         return Err(format!("Page.navigate failed: {err}"));
     }
 
-    let status_expr = status_expression();
-    let deadline = Instant::now() + Duration::from_millis(opts.max_wait_ms);
+    let has_selector = opts
+        .wait_for_selector
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let status_expr = build_status_expression(opts.wait_for_selector.as_deref());
+    let nav_start = Instant::now();
+    let requested_wait = Duration::from_millis(opts.wait_ms);
+    // When caller explicitly sets wait_ms > 2500 (e.g. 6000-10000ms for JS SPAs), honor it;
+    // for default wait_ms (<= 2500), allow fast exit once >=200 chars of DOM text have stabilized,
+    // while giving sparse <200-char SPA shells up to 4500ms to boot and hydrate controls.
+    let explicit_long_wait = opts.wait_ms > 2500;
+    let spa_hydration_budget = if explicit_long_wait {
+        requested_wait
+    } else {
+        requested_wait.max(Duration::from_millis(4500))
+    };
+    let hard_deadline = nav_start + Duration::from_millis(opts.max_wait_ms);
+    let mut prev_sig: Option<(u64, u64)> = None;
+    let mut stable_ticks = 0u32;
+
     loop {
-        let value = evaluate_value(&mut client, status_expr)?;
+        let elapsed = nav_start.elapsed();
+        let value = evaluate_value(&mut client, &status_expr).unwrap_or(Value::Null);
         if !value.is_null() {
             let ready = value.get("readyState").and_then(Value::as_str).unwrap_or("");
             let url = value.get("url").and_then(Value::as_str).unwrap_or("");
             let challenge = value.get("challenge").and_then(Value::as_bool).unwrap_or(false);
+            let text_len = value.get("textLen").and_then(Value::as_u64).unwrap_or(0);
+            let controls_cnt = value.get("controlsCount").and_then(Value::as_u64).unwrap_or(0);
+            let selector_found = value
+                .get("selectorFound")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
             if ready == "complete" && !challenge && url != "about:blank" {
-                break;
+                let sig = (text_len, controls_cnt);
+                if prev_sig == Some(sig) {
+                    stable_ticks += 1;
+                } else {
+                    prev_sig = Some(sig);
+                    stable_ticks = 0;
+                }
+
+                if has_selector {
+                    if selector_found && elapsed >= Duration::from_millis(400) {
+                        break;
+                    }
+                    if elapsed >= spa_hydration_budget {
+                        break;
+                    }
+                } else if explicit_long_wait {
+                    // Honor explicit caller wait_ms, or exit slightly early if rich SPA DOM already hydrated & stabilized
+                    if elapsed >= requested_wait
+                        || (elapsed >= Duration::from_millis(2500)
+                            && (text_len >= 400 || controls_cnt >= 3)
+                            && stable_ticks >= 3)
+                    {
+                        break;
+                    }
+                } else if (text_len >= 200 || controls_cnt >= 3)
+                    && elapsed >= Duration::from_millis(900)
+                    && stable_ticks >= 1
+                {
+                    break;
+                } else if elapsed >= spa_hydration_budget {
+                    break;
+                }
             }
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= hard_deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
     }
 
-    // Give the page a short settle window after the challenge clears.
-    std::thread::sleep(Duration::from_millis(500));
+    // Extract HTML, visible text (including open Shadow DOM roots), and interactive form/UI controls.
     let dom = evaluate_value(
         &mut client,
         r##"(() => {
           const html = document.documentElement ? document.documentElement.outerHTML : "";
           const title = document.title || "";
           const href = location.href || "";
-          return { html, title, url: href };
+          const textChunks = [];
+          const controls = [];
+          const seenCtrl = new Set();
+          const pushCtrl = (desc) => {
+            const clean = String(desc || "").replace(/\s+/g, " ").trim();
+            if (clean && !seenCtrl.has(clean) && controls.length < 40) {
+              seenCtrl.add(clean);
+              controls.push(clean);
+            }
+          };
+          const inspectRoot = (root) => {
+            if (!root || !root.querySelectorAll) return;
+            const els = root.querySelectorAll('input, textarea, select, button, [role="button"], iframe, form');
+            for (const el of els) {
+              const tag = (el.tagName || "").toLowerCase();
+              if (tag === "iframe") {
+                const src = el.getAttribute("src") || "";
+                if (src) pushCtrl(`iframe[src="${src.slice(0, 140)}"]`);
+                continue;
+              }
+              if (tag === "form") {
+                const act = el.getAttribute("action") || "";
+                const id = el.id ? `#${el.id}` : "";
+                if (act || id) pushCtrl(`form${id}${act ? `[action="${act.slice(0, 100)}"]` : ""}`);
+                continue;
+              }
+              const type = el.getAttribute("type") || "";
+              const name = el.getAttribute("name") || el.id || "";
+              const ph = el.getAttribute("placeholder") || el.getAttribute("aria-label") || "";
+              const txt = (el.innerText || el.value || "").replace(/\s+/g, " ").trim().slice(0, 80);
+              const attrs = [
+                type ? `type=${type}` : "",
+                name ? `name="${name.slice(0, 50)}"` : "",
+                ph ? `placeholder="${ph.slice(0, 60)}"` : "",
+              ].filter(Boolean).join(" ");
+              pushCtrl(`${tag}${attrs ? `[${attrs}]` : ""}${txt ? ` "${txt}"` : ""}`);
+            }
+            const all = root.querySelectorAll("*");
+            for (const el of all) {
+              if (el.shadowRoot) {
+                for (const child of el.shadowRoot.children || []) {
+                  const ctag = (child.tagName || "").toLowerCase();
+                  if (ctag === "style" || ctag === "script" || ctag === "noscript" || ctag === "template") continue;
+                  const ct = (child.innerText || child.textContent || "").trim();
+                  if (ct) textChunks.push(ct);
+                }
+                inspectRoot(el.shadowRoot);
+              }
+            }
+          };
+          if (document.body && document.body.innerText) {
+            textChunks.push(document.body.innerText);
+          }
+          inspectRoot(document);
+          return {
+            html,
+            title,
+            url: href,
+            visibleText: textChunks.join("\n").trim().slice(0, 64000),
+            controls,
+          };
         })()"##,
     )?;
     let html = dom
@@ -479,6 +691,21 @@ fn run_chromium_session(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let visible_text = dom
+        .get("visibleText")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let controls: Vec<String> = dom
+        .get("controls")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
     let title = dom
         .get("title")
         .and_then(Value::as_str)
@@ -490,6 +717,18 @@ fn run_chromium_session(
         .unwrap_or(&opts.url)
         .to_owned();
 
+    let eval_output = if let Some(ref expr) = opts.evaluate
+        && !expr.trim().is_empty()
+    {
+        match evaluate_value_ext(&mut client, expr, true) {
+            Ok(Value::String(s)) => Some(s),
+            Ok(v) => Some(serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())),
+            Err(err) => Some(format!("JS evaluate error: {err}")),
+        }
+    } else {
+        None
+    };
+
     if html.trim().is_empty() {
         return Err("Chromium returned empty DOM".into());
     }
@@ -498,6 +737,9 @@ fn run_chromium_session(
     let blocked_by_challenge = challenge_reason.is_some();
     Ok(StealthBrowseResult {
         html,
+        visible_text,
+        controls,
+        eval_output,
         final_url,
         title,
         blocked_by_challenge,
@@ -533,7 +775,12 @@ fn detect_challenge(html: &str) -> Option<String> {
 pub fn run_stealth_browse(opts: StealthBrowseOptions) -> Result<StealthBrowseResult, String> {
     let (_xvfb_guard, display) = start_xvfb()?;
     let mut last_err = String::new();
-    if let Some(ref pdir) = opts.profile_dir {
+    // Serialize access to the shared persistent profile; if another concurrent `web_browse` call
+    // already holds the persistent profile, fall through immediately to an isolated temp profile
+    // so parallel calls never race on `DevToolsActivePort` or `SingletonLock`.
+    if let Some(ref pdir) = opts.profile_dir
+        && let Ok(_lock_guard) = persistent_profile_mutex().try_lock()
+    {
         let (path, temp) = prepare_profile_dir(Some(pdir))?;
         let _profile_guard = ProfileDir::new(path.clone(), temp);
         match run_chromium_session(&opts, display, &path) {

@@ -468,6 +468,16 @@ enum EngineCmd {
     },
 }
 
+pub struct ActiveConvTurn {
+    pub conv_id: String,
+    pub msg_id: String,
+    pub asst_index: usize,
+    pub cancel: Arc<AtomicBool>,
+    pub done: AtomicBool,
+    pub events_tx: broadcast::Sender<String>,
+    pub snapshot: std::sync::Mutex<Value>,
+}
+
 pub struct RouterState {
     pub config: SwarmConfig,
     pub base_engine_cfg: EngineConfig,
@@ -484,6 +494,7 @@ pub struct RouterState {
     pub tls_ca_pem: Option<String>,
     pub media_ingest_sem: Arc<Semaphore>,
     pub active_tokenizer: Arc<RwLock<Option<Arc<airig_gguf::BpeTokenizer>>>>,
+    active_conv_turns: std::sync::Mutex<HashMap<String, Arc<ActiveConvTurn>>>,
     cmd_tx: mpsc::Sender<EngineCmd>,
     pub telemetry: Arc<RwLock<TelemetrySnapshot>>,
     pub trace_store: Arc<airig_trace::TrajectoryStore>,
@@ -1842,6 +1853,20 @@ fn admit_chat_batch(
             continue;
         }
         let t_start = Instant::now();
+        // Account for new recurrent slots already reserved by earlier `prepared` items in this batch
+        // (whose slots are not allocated in `eng` until prefill runs below) so multi-request batches
+        // always evict idle non-active sessions upfront instead of hitting `No free ... session slots`.
+        let reserved_new_slots = prepared
+            .iter()
+            .filter(|p| eng.session_tokens(&p.session_id).is_none())
+            .count();
+        let mut iter_prot: Vec<&str> = prot_refs.clone();
+        for p in &prepared {
+            if !iter_prot.contains(&p.session_id.as_str()) {
+                iter_prot.push(p.session_id.as_str());
+            }
+        }
+        let need_one = reserved_new_slots + 1;
         let post_swarm_fork = if c.reset {
             forked_sessions.remove(&c.session_id);
             transcript_tracker.remove(&c.session_id);
@@ -1858,7 +1883,15 @@ fn admit_chat_batch(
                 last_used.remove(&c.session_id);
             }
             if eng.session_tokens(pid).is_none() && disk_cache.has_session(pid) {
-                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, 1, 64);
+                sweep_idle_and_lru(
+                    eng,
+                    disk_cache,
+                    last_used,
+                    active_slots,
+                    &iter_prot,
+                    need_one,
+                    64,
+                );
                 if pid == &c.session_id {
                     if disk_cache.restore_file_as(eng, pid, &c.session_id) {
                         last_used.insert(c.session_id.clone(), t_start);
@@ -1869,7 +1902,15 @@ fn admit_chat_batch(
                 }
             }
             if !did_fork {
-                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, 1, 32);
+                sweep_idle_and_lru(
+                    eng,
+                    disk_cache,
+                    last_used,
+                    active_slots,
+                    &iter_prot,
+                    need_one,
+                    32,
+                );
                 if let Err(e) = eng.fork_session(pid, &c.session_id) {
                     let _ = c.event_tx.send(ChatStreamEvent::Error(e.to_string()));
                     continue;
@@ -1890,15 +1931,39 @@ fn admit_chat_batch(
                     eng.release_session(&c.session_id);
                     last_used.remove(&c.session_id);
                 }
-                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, 1, 64);
+                sweep_idle_and_lru(
+                    eng,
+                    disk_cache,
+                    last_used,
+                    active_slots,
+                    &iter_prot,
+                    need_one,
+                    64,
+                );
             } else {
-                sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, 1, 64);
+                sweep_idle_and_lru(
+                    eng,
+                    disk_cache,
+                    last_used,
+                    active_slots,
+                    &iter_prot,
+                    need_one,
+                    64,
+                );
                 if !c.ephemeral && disk_cache.restore_file_as(eng, &c.session_id, &c.session_id) {
                     last_used.insert(c.session_id.clone(), t_start);
                 }
             }
         } else {
-            sweep_idle_and_lru(eng, disk_cache, last_used, active_slots, &prot_refs, 0, 0);
+            sweep_idle_and_lru(
+                eng,
+                disk_cache,
+                last_used,
+                active_slots,
+                &iter_prot,
+                reserved_new_slots,
+                0,
+            );
         }
 
         let (mut prompt_ids, mut total_prompt_tokens, mut cached_tokens, mut actual_reset) =
@@ -2263,6 +2328,23 @@ fn admit_chat_batch(
     let mut prefilled: Vec<(PreparedChat, u32, f64)> = Vec::with_capacity(prepared.len());
 
     if use_batched {
+        let batch_new_slots = prepared
+            .iter()
+            .filter(|p| p.actual_reset || eng.session_tokens(&p.session_id).is_none())
+            .count();
+        let batch_pages = total_nt.div_ceil(16) + prepared.len() * 16;
+        if batch_new_slots > 0 || eng.min_free_pages() < batch_pages {
+            let batch_prot: Vec<&str> = prepared.iter().map(|p| p.session_id.as_str()).collect();
+            sweep_idle_and_lru(
+                eng,
+                disk_cache,
+                last_used,
+                active_slots,
+                &batch_prot,
+                batch_new_slots,
+                batch_pages,
+            );
+        }
         let prefill_res = {
             let mut reqs: Vec<BatchPrefillReq<'_>> = prepared
                 .iter_mut()
@@ -2326,6 +2408,30 @@ fn admit_chat_batch(
                     p.abort_ckpt,
                 );
                 continue;
+            }
+            let need_slot = usize::from(p.actual_reset || eng.session_tokens(&p.session_id).is_none());
+            let need_pages = p.prompt_ids.len().div_ceil(16) + 32;
+            if (need_slot > 0 && eng.free_recr_slots() < need_slot)
+                || eng.min_free_pages() < need_pages
+            {
+                let mut pf_prot: Vec<&str> = prot_refs.clone();
+                if !pf_prot.contains(&p.session_id.as_str()) {
+                    pf_prot.push(p.session_id.as_str());
+                }
+                for (done_p, _, _) in &prefilled {
+                    if !pf_prot.contains(&done_p.session_id.as_str()) {
+                        pf_prot.push(done_p.session_id.as_str());
+                    }
+                }
+                sweep_idle_and_lru(
+                    eng,
+                    disk_cache,
+                    last_used,
+                    active_slots,
+                    &pf_prot,
+                    need_slot,
+                    need_pages,
+                );
             }
             let prev_col = airig_trace::swap_active_collector(p.traj.take());
             let pf_res = eng.prefill_session_multimodal_cancellable(
@@ -3656,6 +3762,7 @@ pub async fn serve_with_base_config(
         tls_ca_pem,
         media_ingest_sem: Arc::new(Semaphore::new(MEDIA_INGEST_CONCURRENCY)),
         active_tokenizer,
+        active_conv_turns: std::sync::Mutex::new(HashMap::new()),
         cmd_tx,
         telemetry,
         trace_store,
@@ -3779,6 +3886,7 @@ pub async fn serve_tools_only(config: SwarmConfig) -> std::io::Result<()> {
         tls_ca_pem: None,
         media_ingest_sem: Arc::new(Semaphore::new(MEDIA_INGEST_CONCURRENCY)),
         active_tokenizer: Arc::new(RwLock::new(None)),
+        active_conv_turns: std::sync::Mutex::new(HashMap::new()),
         cmd_tx,
         telemetry,
         trace_store,
@@ -3837,6 +3945,7 @@ pub async fn start_background(
         tls_ca_pem: None,
         media_ingest_sem: Arc::new(Semaphore::new(MEDIA_INGEST_CONCURRENCY)),
         active_tokenizer,
+        active_conv_turns: std::sync::Mutex::new(HashMap::new()),
         cmd_tx,
         telemetry,
         trace_store,
@@ -6191,18 +6300,107 @@ async fn handle_conn(
             )
             .await?;
         }
+        ("POST", p)
+            if p.starts_with("/v1/conversations/") && p.ends_with("/turn") =>
+        {
+            if let Err(reason) = verify_same_origin_post(&headers) {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    json!({"error": reason}).to_string().as_bytes(),
+                )
+                .await;
+            }
+            let cid = p
+                .trim_start_matches("/v1/conversations/")
+                .trim_end_matches("/turn")
+                .trim_end_matches('/')
+                .to_owned();
+            handle_start_conversation_turn(&mut stream, Arc::clone(&state), cid, &headers, &body)
+                .await?;
+        }
+        ("GET", p)
+            if p.starts_with("/v1/conversations/") && p.ends_with("/turn/stream") =>
+        {
+            let cid = p
+                .trim_start_matches("/v1/conversations/")
+                .trim_end_matches("/turn/stream")
+                .trim_end_matches('/')
+                .to_owned();
+            handle_stream_conversation_turn(&mut stream, Arc::clone(&state), cid).await?;
+        }
+        ("POST", p)
+            if p.starts_with("/v1/conversations/") && p.ends_with("/turn/stop") =>
+        {
+            if let Err(reason) = verify_same_origin_post(&headers) {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    json!({"error": reason}).to_string().as_bytes(),
+                )
+                .await;
+            }
+            let cid = p
+                .trim_start_matches("/v1/conversations/")
+                .trim_end_matches("/turn/stop")
+                .trim_end_matches('/');
+            let stopped = if let Some(active) = state
+                .active_conv_turns
+                .lock()
+                .unwrap()
+                .get(cid)
+                .cloned()
+            {
+                active.cancel.store(true, Ordering::Release);
+                !active.done.load(Ordering::Acquire)
+            } else {
+                false
+            };
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                json!({ "ok": true, "stopped": stopped }).to_string().as_bytes(),
+            )
+            .await?;
+        }
         ("GET", p) if p.starts_with("/v1/conversations/") => {
             let cid = p["/v1/conversations/".len()..].to_owned();
             let store = Arc::clone(&state.conversation_store);
-            let found = tokio::task::spawn_blocking(move || store.get(&cid))
+            let cid_lookup = cid.clone();
+            let found = tokio::task::spawn_blocking(move || store.get(&cid_lookup))
                 .await
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
-            if let Some(rec) = found {
-                write_http_response(
+            if let Some(mut rec) = found {
+                let mut turn_active = false;
+                if let Some(active) = state
+                    .active_conv_turns
+                    .lock()
+                    .unwrap()
+                    .get(&cid)
+                    .cloned()
+                    && !active.done.load(Ordering::Acquire)
+                {
+                    turn_active = true;
+                    let snap_msg = active.snapshot.lock().unwrap().clone();
+                    if active.asst_index < rec.messages.len() {
+                        rec.messages[active.asst_index] = snap_msg;
+                    } else {
+                        rec.messages.push(snap_msg);
+                    }
+                }
+                let mut out_val = serde_json::to_value(&rec).unwrap_or_else(|_| json!({}));
+                if turn_active && let Some(obj) = out_val.as_object_mut() {
+                    obj.insert("turn_active".into(), Value::Bool(true));
+                }
+                write_http_response_with_headers(
                     &mut stream,
                     "200 OK",
                     "application/json",
-                    serde_json::to_string(&rec).unwrap().as_bytes(),
+                    "Cache-Control: no-store\r\n",
+                    out_val.to_string().as_bytes(),
                 )
                 .await?;
             } else {
@@ -6229,7 +6427,29 @@ async fn handle_conn(
                     .await;
                 }
             };
-            rec.id = cid;
+            rec.id = cid.clone();
+            // Prevent a stale backgrounded mobile tab from overwriting an active server-side turn.
+            if let Some(active) = state
+                .active_conv_turns
+                .lock()
+                .unwrap()
+                .get(&cid)
+                .cloned()
+                && !active.done.load(Ordering::Acquire)
+            {
+                let snap_msg = active.snapshot.lock().unwrap().clone();
+                if let Some(pos) = rec
+                    .messages
+                    .iter()
+                    .position(|m| m.get("id").and_then(Value::as_str) == Some(active.msg_id.as_str()))
+                {
+                    rec.messages[pos] = snap_msg;
+                } else if active.asst_index < rec.messages.len() {
+                    rec.messages[active.asst_index] = snap_msg;
+                } else {
+                    rec.messages.push(snap_msg);
+                }
+            }
             let store = Arc::clone(&state.conversation_store);
             let res = tokio::task::spawn_blocking(move || store.upsert(rec))
                 .await
@@ -6919,6 +7139,7 @@ async fn handle_chat_completions(
         .get("tools")
         .and_then(|v| v.as_array())
         .is_some_and(|arr| !arr.is_empty());
+    let raw_msgs_val = sanitize_messages_for_inference(raw_msgs_val);
     let raw_msgs_val = inject_skills_and_guidelines_into_messages(
         raw_msgs_val,
         Some(&resolved_chat_cwd),
@@ -7617,6 +7838,7 @@ async fn handle_anthropic_messages(
     if let Some(arr) = req.get("messages").and_then(|v| v.as_array()) {
         raw_msgs.extend(arr.iter().cloned());
     }
+    let raw_msgs = sanitize_messages_for_inference(raw_msgs);
     let raw_msgs = inject_skills_into_messages(raw_msgs);
     let sampling = SamplingParams {
         max_tokens: req.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(512) as usize,
@@ -7961,7 +8183,7 @@ async fn handle_tokenize(
     {
         (p.to_owned(), add_special)
     } else if let Some(msgs_arr) = req.get("messages").and_then(Value::as_array) {
-        let mut msgs_val = msgs_arr.clone();
+        let mut msgs_val = sanitize_messages_for_inference(msgs_arr.clone());
         if req
             .get("inject_skills")
             .and_then(Value::as_bool)
@@ -8195,6 +8417,1343 @@ fn unix_ts() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn unix_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn is_ui_stop_banner_line(s: &str) -> bool {
+    let t = s.trim();
+    t == "*Generation stopped.*"
+        || t == "*Generation stopped. Click **Resume** to continue from the completed tool steps.*"
+        || (t.starts_with("*Reached the tool round limit (") && t.ends_with('*'))
+}
+
+fn is_ui_error_banner_line(s: &str) -> bool {
+    let t = s.trim();
+    if t.contains('\n') {
+        return false;
+    }
+    if let Some(rest) = t.strip_prefix("**Error:**") {
+        let msg = rest.trim();
+        return !msg.is_empty() && msg.len() <= 320;
+    }
+    t.starts_with("[airig error:") && t.ends_with(']')
+}
+
+/// Strip UI-injected error/stop banners (`**Error:** Failed to fetch`, `*Generation stopped.*`,
+/// `[airig error: ...]`) from an `assistant` message's text so transient client/network errors
+/// never poison future model prompts into parroting `**Error:** Failed to fetch`.
+pub fn strip_ui_error_or_stop_placeholder(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), false);
+    }
+    if is_ui_stop_banner_line(trimmed) || is_ui_error_banner_line(trimmed) {
+        return (String::new(), true);
+    }
+    let mut cur = raw.to_owned();
+    let mut changed = false;
+    loop {
+        let t = cur.trim_end();
+        if let Some(pos) = t.rfind("\n\n") {
+            let tail = t[pos + 2..].trim();
+            if is_ui_stop_banner_line(tail) || is_ui_error_banner_line(tail) {
+                cur.truncate(pos);
+                changed = true;
+                continue;
+            }
+        }
+        break;
+    }
+    if changed {
+        (cur.trim_end().to_owned(), true)
+    } else {
+        (raw.to_owned(), false)
+    }
+}
+
+/// Sanitize historical OpenAI-format chat messages before prompt formatting so UI-level
+/// disconnect/abort placeholders never enter the LLM context as model completions.
+pub fn sanitize_messages_for_inference(messages: Vec<Value>) -> Vec<Value> {
+    let n = messages.len();
+    let mut out: Vec<Value> = Vec::with_capacity(n);
+    for idx in 0..n {
+        let mut msg = messages[idx].clone();
+        let role = msg
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if role != "assistant" {
+            out.push(msg);
+            continue;
+        }
+        let has_tool_calls = msg
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let explicit_err = msg
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let (cleaned_content, had_ui_artifact) = match msg.get("content").and_then(Value::as_str) {
+            Some(s) => strip_ui_error_or_stop_placeholder(s),
+            None => (String::new(), false),
+        };
+        if had_ui_artifact {
+            if let Some(obj) = msg.as_object_mut() {
+                obj.insert("content".into(), Value::String(cleaned_content.clone()));
+            }
+        }
+        if (had_ui_artifact || explicit_err) && cleaned_content.is_empty() && !has_tool_calls {
+            let prev_is_tool = out
+                .last()
+                .and_then(|m| m.get("role"))
+                .and_then(Value::as_str)
+                == Some("tool");
+            let next_role = messages
+                .get(idx + 1)
+                .and_then(|m| m.get("role"))
+                .and_then(Value::as_str);
+            if prev_is_tool && next_role == Some("user") {
+                // Keep valid `tool -> assistant -> user` alternation while stripping orphaned
+                // reasoning and `**Error:** ...` text so the model uses the completed tool results.
+                out.push(json!({
+                    "role": "assistant",
+                    "content": "[Previous turn disconnected before final summary; all tool outputs above completed.]"
+                }));
+            }
+            // Otherwise drop the empty aborted/errored assistant stub completely.
+            continue;
+        }
+        out.push(msg);
+    }
+    out
+}
+
+fn canonical_server_tool_sig(name: &str, args: &Value) -> String {
+    let norm = match args {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = serde_json::Map::new();
+            for k in keys {
+                sorted.insert(k.clone(), map[k].clone());
+            }
+            Value::Object(sorted).to_string()
+        }
+        other => other.to_string(),
+    };
+    format!("{name}:{norm}")
+}
+
+fn is_adhoc_browser_probe_bash(cmd: &str) -> bool {
+    let lc = cmd.to_ascii_lowercase();
+    (lc.contains("chromium") || lc.contains("google-chrome") || lc.contains("xvfb") || lc.contains("devtoolsactiveport") || lc.contains("probe_browser.mjs"))
+        || (lc.contains("/tmp/") && (lc.contains("cdp") || lc.contains("websocket")))
+}
+
+async fn checkpoint_turn_conversation(
+    store: &Arc<LocalConversationStore>,
+    conv: &mut ConversationRecord,
+    asst_index: usize,
+    asst_msg: &Value,
+) {
+    if asst_index < conv.messages.len() {
+        conv.messages[asst_index] = asst_msg.clone();
+    } else {
+        conv.messages.push(asst_msg.clone());
+    }
+    conv.updated_at = unix_ms_now();
+    let snap = conv.clone();
+    let st = Arc::clone(store);
+    let _ = tokio::task::spawn_blocking(move || st.upsert(snap)).await;
+}
+
+struct SingleModelRoundOutput {
+    model: String,
+    reasoning: String,
+    content: String,
+    tool_calls: Vec<Value>,
+    usage: Value,
+    stats: Value,
+}
+
+async fn execute_single_agent_model_round<F>(
+    state: &Arc<RouterState>,
+    req: &Value,
+    headers: &HashMap<String, String>,
+    turn_cancel: &Arc<AtomicBool>,
+    mut on_delta: F,
+) -> Result<SingleModelRoundOutput, String>
+where
+    F: FnMut(&ParsedDelta),
+{
+    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    let raw_model_opt = req.get("model").and_then(Value::as_str);
+    let snap = ensure_local_model_loaded(state, raw_model_opt).await?;
+    let is_glm5 = snap.is_glm5;
+    let is_qwen4 = snap.is_qwen4;
+    let is_deepseek41 = snap.is_deepseek41;
+    let model = match raw_model_opt {
+        Some(m) if !is_generic_model_alias(m) => m.to_owned(),
+        _ => snap.loaded_model.clone(),
+    };
+    let grammar = build_grammar_from_openai(req)?;
+
+    let raw_msgs_val = req
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let req_cwd_opt = req
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolved_chat_cwd = state.tool_registry.effective_cwd(req_cwd_opt);
+    let has_req_tools = req
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    let raw_msgs_val = sanitize_messages_for_inference(raw_msgs_val);
+    let raw_msgs_val = inject_skills_and_guidelines_into_messages(
+        raw_msgs_val,
+        Some(&resolved_chat_cwd),
+        has_req_tools,
+    );
+    let (msgs_val, media_images) =
+        ingest_and_encode_request_media(state, &snap, raw_msgs_val, turn_cancel).await?;
+
+    let parser_kind = if is_glm5 {
+        StreamParserKind::Glm
+    } else if is_deepseek41 {
+        StreamParserKind::Dsv41
+    } else {
+        StreamParserKind::Qwen
+    };
+    let (prompt, prompt_opens_think, tools_for_parser, rich_mode) = if is_glm5 {
+        let opts = extract_glm_options(req, grammar.is_some());
+        let opens_think = opts.enable_thinking;
+        let tools = opts.tools.clone();
+        (
+            PromptInput::RichGlm {
+                messages: msgs_val,
+                opts,
+            },
+            opens_think,
+            tools,
+            true,
+        )
+    } else if is_deepseek41 {
+        let opts = extract_dsv41_options(req, grammar.is_some());
+        let opens_think = format_dsv41_prompt_opens_think(&msgs_val, &opts);
+        let tools = opts.tools.clone();
+        (
+            PromptInput::RichDsv41 {
+                messages: msgs_val,
+                opts,
+            },
+            opens_think,
+            tools,
+            true,
+        )
+    } else if is_qwen4 || is_rich_openai_request(req) {
+        let opts = extract_qwen_options_for_model(req, grammar.is_some(), is_qwen4);
+        let opens_think = opts.enable_thinking;
+        let tools = opts.tools.clone();
+        (
+            PromptInput::RichQwen {
+                messages: msgs_val,
+                opts,
+            },
+            opens_think,
+            tools,
+            true,
+        )
+    } else {
+        let messages: Vec<ChatMessage> = msgs_val
+            .iter()
+            .map(|m| ChatMessage {
+                role: m["role"].as_str().unwrap_or("user").to_owned(),
+                content: render_message_text(m.get("content").unwrap_or(&Value::Null)),
+            })
+            .collect();
+        (PromptInput::Legacy(messages), false, Vec::new(), false)
+    };
+
+    let max_tokens = req
+        .get("max_tokens")
+        .or_else(|| req.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(4096);
+    let raw_temp = req
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0) as f32;
+    let qwen4_antiloop_floor = is_qwen4 && grammar.is_none() && raw_temp > 0.0;
+    let default_min_p = if qwen4_antiloop_floor { 0.05 } else { 0.0 };
+    let default_presence = if qwen4_antiloop_floor { 0.60 } else { 0.0 };
+    let default_rep = if qwen4_antiloop_floor { 1.05 } else { 1.0 };
+
+    let sampling = SamplingParams {
+        max_tokens,
+        temperature: raw_temp,
+        top_k: req
+            .get("top_k")
+            .or_else(|| req.pointer("/extra_body/top_k"))
+            .and_then(Value::as_u64)
+            .unwrap_or(20) as usize,
+        top_p: req
+            .get("top_p")
+            .or_else(|| req.pointer("/extra_body/top_p"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.95) as f32,
+        min_p: req
+            .get("min_p")
+            .or_else(|| req.pointer("/extra_body/min_p"))
+            .and_then(Value::as_f64)
+            .unwrap_or(default_min_p)
+            .clamp(0.0, 1.0) as f32,
+        presence_penalty: req
+            .get("presence_penalty")
+            .or_else(|| req.pointer("/extra_body/presence_penalty"))
+            .and_then(Value::as_f64)
+            .unwrap_or(default_presence)
+            .clamp(-2.0, 2.0) as f32,
+        frequency_penalty: req
+            .get("frequency_penalty")
+            .or_else(|| req.pointer("/extra_body/frequency_penalty"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .clamp(-2.0, 2.0) as f32,
+        repetition_penalty: req
+            .get("repetition_penalty")
+            .or_else(|| req.pointer("/extra_body/repetition_penalty"))
+            .and_then(Value::as_f64)
+            .unwrap_or(default_rep)
+            .clamp(0.5, 2.0) as f32,
+        penalty_tokens: Vec::new(),
+    };
+
+    let explicit_sid = req
+        .get("session_id")
+        .or_else(|| req.pointer("/extra_body/session_id"))
+        .or_else(|| req.get("prompt_cache_key"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let has_explicit_sid = explicit_sid.is_some();
+    let req_seq = state.session_counter.fetch_add(1, Ordering::Relaxed);
+    let session_id = explicit_sid.unwrap_or_else(|| format!("req-{req_seq}"));
+    let ephemeral = req
+        .get("ephemeral")
+        .or_else(|| req.pointer("/extra_body/ephemeral"))
+        .and_then(Value::as_bool)
+        .unwrap_or(!has_explicit_sid);
+    let parent_id = req
+        .get("parent_session_id")
+        .or_else(|| req.pointer("/extra_body/parent_session_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let reset = req
+        .get("reset_session")
+        .or_else(|| req.pointer("/extra_body/reset_session"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let raw_thinking_budget = req
+        .get("thinking_budget_tokens")
+        .or_else(|| req.get("thinking_budget"))
+        .or_else(|| req.get("thinking_token_budget"))
+        .or_else(|| req.get("reasoning_budget_tokens"))
+        .and_then(Value::as_i64);
+    let thinking_budget = if is_deepseek41 {
+        let raw_eff = req
+            .get("reasoning_effort")
+            .or_else(|| req.pointer("/reasoning/effort"))
+            .and_then(Value::as_str);
+        let high_cap_env = std::env::var("AIRIG_DSV41_HIGH_THINK_CAP").ok();
+        resolve_dsv41_thinking_budget(
+            raw_thinking_budget,
+            raw_eff,
+            prompt_opens_think,
+            high_cap_env.as_deref(),
+        )
+    } else {
+        match raw_thinking_budget {
+            Some(0) if prompt_opens_think => 1,
+            Some(n) if n > 0 => n as usize,
+            _ => 0,
+        }
+    };
+    let spec_k_override = req
+        .get("spec_k")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).min(8));
+    let adapter_spec = req
+        .get("airig_adapter")
+        .or_else(|| req.get("adapter"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            req.get("model")
+                .and_then(Value::as_str)
+                .and_then(|m| m.split_once('+').map(|(_, a)| a.to_owned()))
+        });
+    let trace_tag = req
+        .get("trajectory_tag")
+        .and_then(Value::as_str)
+        .or_else(|| headers.get("x-airig-trace-tag").map(String::as_str))
+        .unwrap_or("live")
+        .to_owned();
+    let stop_sequences = parse_openai_stop_sequences(req);
+
+    let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
+    let local_cancel = Arc::new(AtomicBool::new(false));
+    state
+        .cmd_tx
+        .send(EngineCmd::Chat {
+            session_id: session_id.clone(),
+            parent_id,
+            adapter_spec,
+            trace_tag,
+            reset,
+            ephemeral,
+            is_stream: true,
+            prompt,
+            media_images,
+            thinking_budget,
+            spec_k_override,
+            sampling,
+            grammar,
+            cancel: Arc::clone(&local_cancel),
+            event_tx,
+        })
+        .map_err(|_| "engine worker stopped".to_owned())?;
+
+    let mut stop_scanner = StopSequenceScanner::new(stop_sequences);
+    let mut stopped_by_stop_seq = false;
+    let mut parser = rich_mode.then(|| {
+        ActiveStreamParser::new(parser_kind, prompt_opens_think, &tools_for_parser, req_seq)
+    });
+    let mut reasoning_acc = String::new();
+    let mut content_acc = String::new();
+    let mut tool_calls_acc: Vec<Value> = Vec::new();
+
+    let mut cancel_poll = tokio::time::interval(Duration::from_millis(80));
+    cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        if turn_cancel.load(Ordering::Acquire) {
+            local_cancel.store(true, Ordering::Release);
+            return Err("__TURN_ABORTED__".into());
+        }
+        let ev_opt = tokio::select! {
+            biased;
+            ev = event_rx.recv() => ev,
+            _ = cancel_poll.tick() => {
+                if turn_cancel.load(Ordering::Acquire) {
+                    local_cancel.store(true, Ordering::Release);
+                    return Err("__TURN_ABORTED__".into());
+                }
+                continue;
+            }
+        };
+        let Some(ev) = ev_opt else {
+            return Err("engine worker channel closed".into());
+        };
+        match ev {
+            ChatStreamEvent::Delta(delta) => {
+                if stopped_by_stop_seq {
+                    continue;
+                }
+                if let Some(ref mut p) = parser {
+                    for item in p.push(&delta) {
+                        if stopped_by_stop_seq {
+                            break;
+                        }
+                        match item {
+                            ParsedDelta::Reasoning(r) => {
+                                if !r.is_empty() {
+                                    reasoning_acc.push_str(&r);
+                                    on_delta(&ParsedDelta::Reasoning(r));
+                                }
+                            }
+                            ParsedDelta::Content(c) => {
+                                let (visible, hit_stop) = stop_scanner.push(&c);
+                                if hit_stop {
+                                    stopped_by_stop_seq = true;
+                                    local_cancel.store(true, Ordering::Release);
+                                }
+                                if !visible.is_empty() {
+                                    content_acc.push_str(&visible);
+                                    on_delta(&ParsedDelta::Content(visible));
+                                }
+                            }
+                            ParsedDelta::ToolCall(tc) => {
+                                tool_calls_acc.push(tool_call_to_openai_json(&tc));
+                                on_delta(&ParsedDelta::ToolCall(tc));
+                            }
+                        }
+                    }
+                } else {
+                    let (visible, hit_stop) = stop_scanner.push(&delta);
+                    if hit_stop {
+                        stopped_by_stop_seq = true;
+                        local_cancel.store(true, Ordering::Release);
+                    }
+                    if !visible.is_empty() {
+                        content_acc.push_str(&visible);
+                        on_delta(&ParsedDelta::Content(visible));
+                    }
+                }
+            }
+            ChatStreamEvent::Finished {
+                stats,
+                total_prompt_tokens,
+                cached_tokens,
+                trajectory_id,
+                ..
+            } => {
+                state
+                    .metrics
+                    .tokens_generated_total
+                    .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
+                if let Some(ref mut p) = parser {
+                    for item in p.finish() {
+                        if stopped_by_stop_seq {
+                            break;
+                        }
+                        match item {
+                            ParsedDelta::Reasoning(r) => {
+                                if !r.is_empty() {
+                                    reasoning_acc.push_str(&r);
+                                    on_delta(&ParsedDelta::Reasoning(r));
+                                }
+                            }
+                            ParsedDelta::Content(c) => {
+                                let (visible, hit_stop) = stop_scanner.push(&c);
+                                if hit_stop {
+                                    stopped_by_stop_seq = true;
+                                }
+                                if !visible.is_empty() {
+                                    content_acc.push_str(&visible);
+                                    on_delta(&ParsedDelta::Content(visible));
+                                }
+                            }
+                            ParsedDelta::ToolCall(tc) => {
+                                tool_calls_acc.push(tool_call_to_openai_json(&tc));
+                                on_delta(&ParsedDelta::ToolCall(tc));
+                            }
+                        }
+                    }
+                }
+                if !stopped_by_stop_seq {
+                    let tail_vis = stop_scanner.finish();
+                    if !tail_vis.is_empty() {
+                        content_acc.push_str(&tail_vis);
+                        on_delta(&ParsedDelta::Content(tail_vis));
+                    }
+                }
+                let usage = json!({
+                    "prompt_tokens": total_prompt_tokens,
+                    "completion_tokens": stats.generated_tokens,
+                    "total_tokens": total_prompt_tokens + stats.generated_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": cached_tokens
+                    }
+                });
+                let stats_val =
+                    airig_stats_json(&session_id, &stats, trajectory_id.as_deref());
+                return Ok(SingleModelRoundOutput {
+                    model,
+                    reasoning: reasoning_acc,
+                    content: content_acc,
+                    tool_calls: tool_calls_acc,
+                    usage,
+                    stats: stats_val,
+                });
+            }
+            ChatStreamEvent::Error(msg) => {
+                return Err(msg);
+            }
+        }
+    }
+}
+
+async fn run_server_conversation_turn(
+    state: Arc<RouterState>,
+    active: Arc<ActiveConvTurn>,
+    mut conv: ConversationRecord,
+    base_payload: Value,
+    headers: HashMap<String, String>,
+    max_rounds: usize,
+) {
+    let asst_index = active.asst_index;
+    let mut asst_msg = active.snapshot.lock().unwrap().clone();
+    let turn_cwd = conv
+        .cwd
+        .clone()
+        .or_else(|| {
+            base_payload
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|s| !s.trim().is_empty());
+
+    let publish_snapshot = |msg_val: &Value, running: bool| {
+        *active.snapshot.lock().unwrap() = msg_val.clone();
+        let pkt = json!({
+            "type": "snapshot",
+            "asst_index": asst_index,
+            "running": running,
+            "message": msg_val,
+        });
+        let _ = active.events_tx.send(pkt.to_string());
+    };
+
+    let mut live_messages = base_payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut active_tools = base_payload
+        .get("tools")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut loaded_mcp_tools: Vec<Value> = Vec::new();
+    let server_tool_list = state
+        .tool_registry
+        .list_tools_for_cwd(turn_cwd.as_deref())
+        .await;
+    let mut executable_names: HashSet<String> =
+        server_tool_list.into_iter().map(|t| t.name).collect();
+    for td in &active_tools {
+        if let Some(n) = td.pointer("/function/name").and_then(Value::as_str)
+            && n.starts_with("mcp__")
+        {
+            executable_names.insert(n.to_owned());
+        }
+    }
+
+    let mut seen_tool_calls: HashSet<String> = HashSet::new();
+    if let Some(steps) = asst_msg.get("tool_steps").and_then(Value::as_array) {
+        for st in steps {
+            if st.get("status").and_then(Value::as_str) == Some("ok")
+                && let Some(n) = st.get("name").and_then(Value::as_str)
+            {
+                let a = st.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                seen_tool_calls.insert(canonical_server_tool_sig(n, &a));
+            }
+        }
+    }
+
+    let mut tool_rounds_executed = 0usize;
+    let mut blocked_dup_rounds = 0usize;
+    let mut consecutive_failed_rounds = 0usize;
+    let mut browser_probe_streak = 0usize;
+    let mut force_synthesis = false;
+    let mut last_clean_reasoning = asst_msg
+        .get("reasoning")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut accum_think_ms = asst_msg
+        .get("think_ms")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+
+    for round in 0..=(max_rounds + 1) {
+        if active.cancel.load(Ordering::Acquire) {
+            asst_msg["incomplete"] = Value::Bool(true);
+            asst_msg["in_progress"] = Value::Bool(false);
+            break;
+        }
+
+        let mut req_payload = base_payload.clone();
+        if let Some(obj) = req_payload.as_object_mut() {
+            obj.insert("messages".into(), Value::Array(live_messages.clone()));
+            if round > 0 {
+                obj.remove("reset_session");
+            }
+            if force_synthesis {
+                // Omit `tools` on the forced final-synthesis round so the model writes a complete
+                // final prose response instead of wasting budget on skipped tool invocations.
+                obj.remove("tools");
+            } else if !active_tools.is_empty() {
+                obj.insert("tools".into(), Value::Array(active_tools.clone()));
+            }
+        }
+
+        let base_reasoning_for_round = last_clean_reasoning.clone();
+        let base_think_ms_for_round = accum_think_ms;
+        let mut round_think_t0: Option<Instant> = None;
+        let mut round_has_reasoning = false;
+        let mut streamed_content = String::new();
+        let mut streamed_reasoning = base_reasoning_for_round.clone();
+
+        let round_res = execute_single_agent_model_round(
+            &state,
+            &req_payload,
+            &headers,
+            &active.cancel,
+            |delta| match delta {
+                ParsedDelta::Reasoning(r) => {
+                    let t0 = *round_think_t0.get_or_insert_with(Instant::now);
+                    if !round_has_reasoning
+                        && !streamed_reasoning.is_empty()
+                        && !streamed_reasoning.ends_with('\n')
+                    {
+                        streamed_reasoning.push_str("\n\n");
+                    }
+                    round_has_reasoning = true;
+                    streamed_reasoning.push_str(r);
+                    let cur_ms = base_think_ms_for_round + t0.elapsed().as_secs_f64() * 1000.0;
+                    let mut snap = active.snapshot.lock().unwrap();
+                    snap["reasoning"] = Value::String(streamed_reasoning.clone());
+                    snap["think_ms"] = json!(cur_ms);
+                    drop(snap);
+                    let _ = active.events_tx.send(
+                        json!({
+                            "type": "delta",
+                            "asst_index": asst_index,
+                            "reasoning_delta": r,
+                            "think_ms": cur_ms,
+                        })
+                        .to_string(),
+                    );
+                }
+                ParsedDelta::Content(c) => {
+                    streamed_content.push_str(c);
+                    let cur_ms = match round_think_t0 {
+                        Some(t0) => base_think_ms_for_round + t0.elapsed().as_secs_f64() * 1000.0,
+                        None => base_think_ms_for_round,
+                    };
+                    let mut snap = active.snapshot.lock().unwrap();
+                    snap["content"] = Value::String(streamed_content.clone());
+                    snap["think_ms"] = json!(cur_ms);
+                    drop(snap);
+                    let _ = active.events_tx.send(
+                        json!({
+                            "type": "delta",
+                            "asst_index": asst_index,
+                            "content_delta": c,
+                            "think_ms": cur_ms,
+                        })
+                        .to_string(),
+                    );
+                }
+                ParsedDelta::ToolCall(_) => {}
+            },
+        )
+        .await;
+
+        let out = match round_res {
+            Ok(o) => o,
+            Err(err_msg) => {
+                asst_msg["reasoning"] = Value::String(last_clean_reasoning);
+                asst_msg["incomplete"] = Value::Bool(true);
+                asst_msg["in_progress"] = Value::Bool(false);
+                if err_msg != "__TURN_ABORTED__" && !active.cancel.load(Ordering::Acquire) {
+                    // Store error in dedicated `error` field — NEVER inside `content`!
+                    asst_msg["error"] = Value::String(err_msg);
+                }
+                break;
+            }
+        };
+
+        if let Some(t0) = round_think_t0 {
+            accum_think_ms = base_think_ms_for_round + t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        if !out.reasoning.is_empty() {
+            if !last_clean_reasoning.is_empty() && !last_clean_reasoning.ends_with('\n') {
+                last_clean_reasoning.push_str("\n\n");
+            }
+            last_clean_reasoning.push_str(&out.reasoning);
+        }
+        asst_msg["model"] = Value::String(out.model);
+        asst_msg["reasoning"] = Value::String(last_clean_reasoning.clone());
+        asst_msg["think_ms"] = json!(accum_think_ms);
+        asst_msg["usage"] = out.usage;
+        asst_msg["stats"] = out.stats;
+
+        let executable_calls: Vec<Value> = out
+            .tool_calls
+            .iter()
+            .filter(|tc| {
+                let raw_name = tc
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let clean = raw_name.strip_prefix("tools.").unwrap_or(raw_name);
+                executable_names.contains(clean) || clean.starts_with("mcp__")
+            })
+            .cloned()
+            .collect();
+
+        if force_synthesis || executable_calls.is_empty() {
+            asst_msg["content"] = Value::String(out.content);
+            asst_msg["tool_calls"] = json!([]);
+            asst_msg["incomplete"] = Value::Bool(false);
+            asst_msg["in_progress"] = Value::Bool(false);
+            asst_msg.as_object_mut().map(|o| o.remove("error"));
+            break;
+        }
+
+        let normalized_calls: Vec<Value> = out
+            .tool_calls
+            .iter()
+            .enumerate()
+            .map(|(ci, tc)| {
+                let id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("call_{}_{}", round + 1, ci));
+                let raw_name = tc
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let clean_name = raw_name.strip_prefix("tools.").unwrap_or(raw_name);
+                let args_str = match tc.pointer("/function/arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => "{}".into(),
+                };
+                json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": clean_name,
+                        "arguments": args_str,
+                    }
+                })
+            })
+            .collect();
+
+        let mut round_results: Vec<Value> = Vec::with_capacity(normalized_calls.len());
+        let mut round_blocked_all = !normalized_calls.is_empty();
+        let mut round_had_any_success = false;
+        let mut round_had_browser_probe_issue = false;
+
+        for tc in &normalized_calls {
+            if active.cancel.load(Ordering::Acquire) {
+                break;
+            }
+            let call_id = tc["id"].as_str().unwrap_or("call").to_owned();
+            let tool_name = tc["function"]["name"].as_str().unwrap_or("").to_owned();
+            let args_raw = tc["function"]["arguments"].as_str().unwrap_or("{}").to_owned();
+            let parsed_args: Value =
+                serde_json::from_str(&args_raw).unwrap_or_else(|_| json!({ "raw": args_raw }));
+            let call_sig = canonical_server_tool_sig(&tool_name, &parsed_args);
+
+            let running_step = json!({
+                "id": call_id,
+                "name": tool_name,
+                "arguments_raw": args_raw,
+                "arguments": parsed_args,
+                "status": "running",
+                "output": "",
+                "duration_ms": 0,
+                "truncated": false,
+            });
+            if !asst_msg.get("tool_steps").is_some_and(Value::is_array) {
+                asst_msg["tool_steps"] = json!([]);
+            }
+            let step_idx = {
+                let arr = asst_msg["tool_steps"].as_array_mut().unwrap();
+                arr.push(running_step);
+                arr.len() - 1
+            };
+            publish_snapshot(&asst_msg, true);
+
+            let (step_status, exec_out, dur_ms, truncated, meta_opt) =
+                if seen_tool_calls.contains(&call_sig) {
+                    let msg = format!(
+                        "[AI-RIG LOOP GUARD] Blocked duplicate '{tool_name}' call with identical arguments. Use the output already gathered or try a different approach."
+                    );
+                    ("error", msg, 0u64, false, None)
+                } else if executable_names.contains(&tool_name) || tool_name.starts_with("mcp__") {
+                    round_blocked_all = false;
+                    let res = state
+                        .tool_registry
+                        .execute_tool_in_cwd(&tool_name, &parsed_args, turn_cwd.as_deref())
+                        .await;
+                    if tool_name == "bash" {
+                        let cmd_str = parsed_args
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let has_hint = res
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("recovery_hint"))
+                            .is_some_and(|v| !v.is_null());
+                        if is_adhoc_browser_probe_bash(cmd_str) && (!res.ok || has_hint) {
+                            round_had_browser_probe_issue = true;
+                        }
+                    }
+                    if res.ok {
+                        round_had_any_success = true;
+                        seen_tool_calls.insert(call_sig);
+                        if matches!(tool_name.as_str(), "edit" | "write") {
+                            seen_tool_calls.clear();
+                        }
+                        if tool_name == "tool_search"
+                            && let Some(defs) = res
+                                .metadata
+                                .as_ref()
+                                .and_then(|m| m.get("loaded_definitions"))
+                                .and_then(Value::as_array)
+                        {
+                            for def in defs {
+                                if let Some(fn_name) =
+                                    def.pointer("/function/name").and_then(Value::as_str)
+                                {
+                                    executable_names.insert(fn_name.to_owned());
+                                    if !loaded_mcp_tools.iter().any(|d| {
+                                        d.pointer("/function/name").and_then(Value::as_str)
+                                            == Some(fn_name)
+                                    }) {
+                                        loaded_mcp_tools.push(def.clone());
+                                    }
+                                    if !active_tools.iter().any(|d| {
+                                        d.pointer("/function/name").and_then(Value::as_str)
+                                            == Some(fn_name)
+                                    }) {
+                                        active_tools.push(def.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (
+                        if res.ok { "ok" } else { "error" },
+                        res.output,
+                        res.duration_ms,
+                        res.truncated,
+                        res.metadata,
+                    )
+                } else {
+                    round_blocked_all = false;
+                    (
+                        "error",
+                        format!("Tool '{tool_name}' is not registered on the server."),
+                        0u64,
+                        false,
+                        None,
+                    )
+                };
+
+            if let Some(arr) = asst_msg["tool_steps"].as_array_mut()
+                && let Some(slot) = arr.get_mut(step_idx)
+            {
+                slot["status"] = Value::String(step_status.into());
+                slot["output"] = Value::String(exec_out.clone());
+                slot["duration_ms"] = json!(dur_ms);
+                slot["truncated"] = Value::Bool(truncated);
+                if let Some(m) = meta_opt {
+                    slot["metadata"] = m;
+                }
+            }
+            round_results.push(json!({
+                "tool_call_id": call_id,
+                "name": tool_name,
+                "content": exec_out,
+            }));
+            publish_snapshot(&asst_msg, true);
+            checkpoint_turn_conversation(&state.conversation_store, &mut conv, asst_index, &asst_msg)
+                .await;
+        }
+
+        if active.cancel.load(Ordering::Acquire) {
+            asst_msg["incomplete"] = Value::Bool(true);
+            asst_msg["in_progress"] = Value::Bool(false);
+            break;
+        }
+
+        tool_rounds_executed += 1;
+        if round_blocked_all {
+            blocked_dup_rounds += 1;
+        } else {
+            blocked_dup_rounds = 0;
+        }
+        if !round_had_any_success {
+            consecutive_failed_rounds += 1;
+        } else {
+            consecutive_failed_rounds = 0;
+        }
+        if round_had_browser_probe_issue {
+            browser_probe_streak += 1;
+        } else if round_had_any_success {
+            browser_probe_streak = 0;
+        }
+
+        if let Some(last_res) = round_results.last_mut()
+            && let Some(s) = last_res.get("content").and_then(Value::as_str).map(str::to_owned)
+        {
+            let mut appended = s;
+            if browser_probe_streak >= 2 && tool_rounds_executed < max_rounds {
+                appended.push_str(
+                    "\n\n[AI-RIG AGENT GUARD: Repeated ad-hoc Chromium/Xvfb bash probes failed. Stop writing `/tmp/*.mjs` CDP bash scripts immediately. Call `web_browse` (`wait_ms: 6000`, `wait_for_selector`, `evaluate`) or synthesize your answer from the evidence already gathered.]",
+                );
+            } else if consecutive_failed_rounds >= 3 && tool_rounds_executed < max_rounds {
+                appended.push_str(
+                    "\n\n[AI-RIG AGENT GUARD: 3 consecutive tool rounds failed without recovery. Change strategy immediately or write a direct answer explaining the observed blocker.]",
+                );
+            }
+            if tool_rounds_executed >= max_rounds {
+                force_synthesis = true;
+                appended.push_str(&format!(
+                    "\n\n[AI-RIG NOTICE: Final automatic tool round ({tool_rounds_executed}/{max_rounds}) completed. Write your complete final answer now using all gathered evidence.]"
+                ));
+            } else if blocked_dup_rounds >= 2 || browser_probe_streak >= 3 {
+                force_synthesis = true;
+                appended.push_str(
+                    "\n\n[AI-RIG NOTICE: Repeated unrecoverable tool loop stopped to preserve turn completion. Write your complete final answer now using the evidence already gathered.]",
+                );
+            }
+            last_res["content"] = Value::String(appended);
+        }
+
+        if !asst_msg.get("tool_rounds").is_some_and(Value::is_array) {
+            asst_msg["tool_rounds"] = json!([]);
+        }
+        if let Some(rounds_arr) = asst_msg["tool_rounds"].as_array_mut() {
+            rounds_arr.push(json!({
+                "reasoning": out.reasoning,
+                "content": out.content,
+                "tool_calls": normalized_calls,
+                "results": round_results,
+            }));
+        }
+
+        let mut asst_round_msg = json!({
+            "role": "assistant",
+            "content": out.content,
+            "tool_calls": normalized_calls,
+        });
+        if !out.reasoning.is_empty() {
+            asst_round_msg["reasoning_content"] = Value::String(out.reasoning);
+        }
+        live_messages.push(asst_round_msg);
+        for r in &round_results {
+            live_messages.push(json!({
+                "role": "tool",
+                "tool_call_id": r["tool_call_id"],
+                "name": r["name"],
+                "content": r["content"],
+            }));
+        }
+
+        asst_msg["content"] = Value::String(String::new());
+        asst_msg["tool_calls"] = json!([]);
+        publish_snapshot(&asst_msg, true);
+        checkpoint_turn_conversation(&state.conversation_store, &mut conv, asst_index, &asst_msg)
+            .await;
+    }
+
+    asst_msg["in_progress"] = Value::Bool(false);
+    checkpoint_turn_conversation(&state.conversation_store, &mut conv, asst_index, &asst_msg).await;
+    *active.snapshot.lock().unwrap() = asst_msg.clone();
+    active.done.store(true, Ordering::Release);
+    let _ = active.events_tx.send(
+        json!({
+            "type": "done",
+            "asst_index": asst_index,
+            "message": asst_msg,
+            "loaded_mcp_tools": loaded_mcp_tools,
+        })
+        .to_string(),
+    );
+    let mut map = state.active_conv_turns.lock().unwrap();
+    if map
+        .get(&active.conv_id)
+        .is_some_and(|cur| Arc::ptr_eq(cur, &active))
+    {
+        map.remove(&active.conv_id);
+    }
+}
+
+async fn stream_active_turn_sse(
+    stream: &mut RouterStream,
+    active: Arc<ActiveConvTurn>,
+) -> std::io::Result<()> {
+    const SSE_HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+    let mut rx = active.events_tx.subscribe();
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let disconnect = wait_client_disconnect_io(&mut rd);
+    tokio::pin!(disconnect);
+
+    wr.write_all(SSE_HEADERS).await?;
+    let init_done = active.done.load(Ordering::Acquire);
+    let init_msg = active.snapshot.lock().unwrap().clone();
+    if init_done {
+        let done_pkt = json!({
+            "type": "done",
+            "asst_index": active.asst_index,
+            "message": init_msg,
+        });
+        wr.write_all(format!("data: {done_pkt}\n\ndata: [DONE]\n\n").as_bytes())
+            .await?;
+        return wr.flush().await;
+    }
+
+    let snap_pkt = json!({
+        "type": "snapshot",
+        "asst_index": active.asst_index,
+        "running": true,
+        "message": init_msg,
+    });
+    wr.write_all(format!("data: {snap_pkt}\n\n").as_bytes())
+        .await?;
+    wr.flush().await?;
+
+    let mut keepalive =
+        tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(5), Duration::from_secs(5));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            biased;
+            // Disconnecting the SSE socket (e.g. mobile screen lock) deliberately does NOT
+            // cancel `active.cancel` so the background agent turn completes and persists cleanly!
+            _ = &mut disconnect => return Ok(()),
+            ev = rx.recv() => match ev {
+                Ok(pkt_str) => {
+                    let is_done = pkt_str.contains("\"type\":\"done\"");
+                    wr.write_all(format!("data: {pkt_str}\n\n").as_bytes()).await?;
+                    if is_done {
+                        wr.write_all(b"data: [DONE]\n\n").await?;
+                        return wr.flush().await;
+                    }
+                    wr.flush().await?;
+                    keepalive.reset();
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let cur_done = active.done.load(Ordering::Acquire);
+                    let cur_msg = active.snapshot.lock().unwrap().clone();
+                    if cur_done {
+                        let done_pkt = json!({
+                            "type": "done",
+                            "asst_index": active.asst_index,
+                            "message": cur_msg,
+                        });
+                        wr.write_all(format!("data: {done_pkt}\n\ndata: [DONE]\n\n").as_bytes()).await?;
+                        return wr.flush().await;
+                    }
+                    let catchup = json!({
+                        "type": "snapshot",
+                        "asst_index": active.asst_index,
+                        "running": true,
+                        "message": cur_msg,
+                    });
+                    wr.write_all(format!("data: {catchup}\n\n").as_bytes()).await?;
+                    wr.flush().await?;
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    let cur_msg = active.snapshot.lock().unwrap().clone();
+                    let done_pkt = json!({
+                        "type": "done",
+                        "asst_index": active.asst_index,
+                        "message": cur_msg,
+                    });
+                    wr.write_all(format!("data: {done_pkt}\n\ndata: [DONE]\n\n").as_bytes()).await?;
+                    return wr.flush().await;
+                }
+            },
+            _ = keepalive.tick() => {
+                if active.done.load(Ordering::Acquire) {
+                    let cur_msg = active.snapshot.lock().unwrap().clone();
+                    let done_pkt = json!({
+                        "type": "done",
+                        "asst_index": active.asst_index,
+                        "message": cur_msg,
+                    });
+                    wr.write_all(format!("data: {done_pkt}\n\ndata: [DONE]\n\n").as_bytes()).await?;
+                    return wr.flush().await;
+                }
+                wr.write_all(b": keepalive\n\n").await?;
+                wr.flush().await?;
+            }
+        }
+    }
+}
+
+async fn handle_start_conversation_turn(
+    stream: &mut RouterStream,
+    state: Arc<RouterState>,
+    cid: String,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let req: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_http_response(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                json!({"error": format!("Invalid JSON: {e}")}).to_string().as_bytes(),
+            )
+            .await;
+        }
+    };
+    let Some(conv_val) = req.get("conversation") else {
+        return write_http_response(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            br#"{"error":"Missing 'conversation' record"}"#,
+        )
+        .await;
+    };
+    let mut conv: ConversationRecord = match serde_json::from_value(conv_val.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            return write_http_response(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                json!({"error": format!("Invalid conversation record: {e}")})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await;
+        }
+    };
+    conv.id = cid.clone();
+    let payload = req.get("payload").cloned().unwrap_or_else(|| json!({}));
+    let asst_index = req
+        .get("asst_index")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or_else(|| conv.messages.len().saturating_sub(1));
+    if conv.messages.is_empty() || asst_index >= conv.messages.len() {
+        return write_http_response(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            br#"{"error":"Invalid 'asst_index' for conversation messages"}"#,
+        )
+        .await;
+    }
+
+    let max_rounds = req
+        .get("max_tool_rounds")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 24))
+        .unwrap_or_else(|| state.tool_registry.get_settings().max_tool_rounds.clamp(1, 24));
+
+    let mut init_asst = conv.messages[asst_index].clone();
+    init_asst["in_progress"] = Value::Bool(true);
+    init_asst["incomplete"] = Value::Bool(false);
+    if let Some(obj) = init_asst.as_object_mut() {
+        obj.remove("error");
+    }
+    let msg_id = init_asst
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("msg_turn")
+        .to_owned();
+    conv.messages[asst_index] = init_asst.clone();
+
+    // Persist the user message + in-progress assistant placeholder before starting generation.
+    let store = Arc::clone(&state.conversation_store);
+    let init_conv = conv.clone();
+    if let Err(err) = tokio::task::spawn_blocking(move || store.upsert(init_conv))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+    {
+        return write_http_response(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            json!({"error": err}).to_string().as_bytes(),
+        )
+        .await;
+    }
+
+    let (events_tx, _) = broadcast::channel(512);
+    let active = Arc::new(ActiveConvTurn {
+        conv_id: cid.clone(),
+        msg_id,
+        asst_index,
+        cancel: Arc::new(AtomicBool::new(false)),
+        done: AtomicBool::new(false),
+        events_tx,
+        snapshot: std::sync::Mutex::new(init_asst),
+    });
+
+    {
+        let mut map = state.active_conv_turns.lock().unwrap();
+        if let Some(prev) = map.insert(cid, Arc::clone(&active)) {
+            prev.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    tokio::spawn(run_server_conversation_turn(
+        Arc::clone(&state),
+        Arc::clone(&active),
+        conv,
+        payload,
+        headers.clone(),
+        max_rounds,
+    ));
+
+    stream_active_turn_sse(stream, active).await
+}
+
+async fn handle_stream_conversation_turn(
+    stream: &mut RouterStream,
+    state: Arc<RouterState>,
+    cid: String,
+) -> std::io::Result<()> {
+    let active_opt = state
+        .active_conv_turns
+        .lock()
+        .unwrap()
+        .get(&cid)
+        .cloned();
+    if let Some(active) = active_opt {
+        return stream_active_turn_sse(stream, active).await;
+    }
+
+    let store = Arc::clone(&state.conversation_store);
+    let found = tokio::task::spawn_blocking(move || store.get(&cid))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    if let Some(rec) = found {
+        const SSE_HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        let pkt = json!({
+            "type": "completed",
+            "conversation": rec,
+        });
+        stream.write_all(SSE_HEADERS).await?;
+        stream
+            .write_all(format!("data: {pkt}\n\ndata: [DONE]\n\n").as_bytes())
+            .await?;
+        stream.flush().await
+    } else {
+        write_http_response(
+            stream,
+            "404 Not Found",
+            "application/json",
+            br#"{"error":"conversation_not_found"}"#,
+        )
+        .await
+    }
 }
 
 #[cfg(test)]

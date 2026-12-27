@@ -12,10 +12,13 @@ The goal is to load the real rendered page in a real desktop browser session.
 ## Quick use
 
 - In AI-Rig web chat or Pi, call the `skill` tool with `{"name":"web-browser-bot-bypass"}` to load this skill.
-- Then call the AI-Rig `web_browse` tool with `{"url":"https://allegro.pl/"}`.
-  The AI-Rig `web_browse` tool already runs the stealth session described below.
-- For other harnesses, run `scripts/probe_browser.mjs <url>` from this skill directory.
-  The script prints JSON with `title`, `url`, `bodyLen`, and `challenge`.
+- Then call the AI-Rig `web_browse` tool directly:
+  - Standard page: `{"url":"https://allegro.pl/"}`
+  - Single-page application (SPA) or login view: `{"url":"https://xstation5.xtb.com/?branch=pl","wait_ms":6000,"wait_for_selector":"input","evaluate":"JSON.stringify({title:document.title,inputs:document.querySelectorAll('input').length})"}`
+  `web_browse` automatically handles `Xvfb`, Snap-safe isolated profiles, SPA hydration waits, visible Shadow-DOM text, interactive form controls, and optional JS evaluation — do **not** write ad-hoc `/tmp/cdp_*.mjs` bash scripts when `web_browse` suffices.
+- For interactive multi-step browser clicking/typing, load `chrome-devtools` MCP tools via `tool_search` (`{"query":"chrome devtools navigate snapshot click"}`) or `codemode`.
+- For standalone CLI probing, run `node scripts/probe_browser.mjs <url> [--wait-ms 6000] [--selector "input"] [--eval "<js>"]` from this skill directory.
+  The script uses an isolated per-run Snap-safe profile (even if `HOME` is overridden) and prints JSON with `title`, `url`, `bodyLen`, `htmlLen`, `challenge`, `controls`, and `textPreview`.
 
 ## Core technique
 
@@ -61,5 +64,5 @@ The goal is to load the real rendered page in a real desktop browser session.
   Pass `--disable-gpu` to avoid VRAM contention with local inference.
 - Do not use `pkill -f chromium` in a shell command that contains the same substring.
   Kill the process group by PID.
-- Do not reuse a profile directory that is denied by snap AppArmor.
-  Use `~/snap/chromium/common/airig-browser-profile` when the snap directory exists.
+- Do not reuse a profile directory that is denied by snap AppArmor, and NEVER put `--user-data-dir` under `/tmp` or override `HOME=/tmp/...` when launching Snap-confined `/usr/bin/chromium-browser` (`/snap/bin/chromium` cannot write `DevToolsActivePort` in `/tmp`).
+  Always place profiles inside the real user's `~/snap/chromium/common/<unique-dir>` and unlink any stale `DevToolsActivePort` and `SingletonLock` before spawning Chromium.

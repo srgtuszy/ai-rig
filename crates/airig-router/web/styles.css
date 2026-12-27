@@ -3312,3 +3312,28 @@ input[type="range"] {
   overflow-y: auto;
   margin-top: 8px;
 }
+
+.msg-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: rgba(239, 68, 68, 0.11);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+  font-size: 12.5px;
+}
+.msg-error-text {
+  min-width: 0;
+  word-break: break-word;
+}
+.msg-stopped-note {
+  margin-top: 8px;
+  font-size: 12.5px;
+  font-style: italic;
+  color: var(--text-3);
+}

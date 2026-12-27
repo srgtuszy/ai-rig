@@ -639,11 +639,13 @@ export function registerUnifiedWorkspaceAndWebTools(
 		name: "web_browse",
 		label: "Stealth Web Browse (Chromium + Xvfb)",
 		description:
-			"Open a URL in AI-Rig's real non-headless desktop Chromium session under Xvfb (with CDP stealth and persistent profile), wait for JS rendering, and extract clean Markdown.",
-		promptSnippet: "Render JS-heavy or bot-protected pages via stealth Chromium under Xvfb",
+			"Open a URL in AI-Rig's real non-headless desktop Chromium session under Xvfb (with CDP stealth, SPA hydration wait, Shadow-DOM/form-controls extraction, and isolated Snap-safe profile), and extract clean Markdown + interactive controls.",
+		promptSnippet: "Render JS-heavy SPAs or bot-protected pages via stealth Chromium under Xvfb",
 		parameters: Type.Object({
 			url: Type.String({ description: "The http:// or https:// URL to open in Chromium" }),
-			wait_ms: Type.Optional(Type.Number({ description: "Milliseconds for JS rendering to settle (500-10000, default 2500)" })),
+			wait_ms: Type.Optional(Type.Number({ description: "Milliseconds for JS/SPA rendering to hydrate (500-20000, default 2500)" })),
+			wait_for_selector: Type.Optional(Type.String({ description: "Optional CSS selector to wait for before extracting DOM (e.g. 'input[type=password]')" })),
+			evaluate: Type.Optional(Type.String({ description: "Optional JavaScript expression evaluated in the live page via CDP after hydration" })),
 			max_chars: Type.Optional(Type.Number({ description: "Max characters to return (500-64000, default 20000)" })),
 			include_links: Type.Optional(Type.Boolean({ description: "Keep inline markdown hyperlinks (default true)" })),
 		}),
@@ -653,7 +655,7 @@ export function registerUnifiedWorkspaceAndWebTools(
 				baseUrl: ctx.model?.baseUrl,
 				headers: ctx.model?.headers,
 				signal,
-				timeoutMs: 45_000,
+				timeoutMs: 50_000,
 			});
 			return toPiToolReturn("web_browse", res);
 		},
