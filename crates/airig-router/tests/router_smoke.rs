@@ -1748,14 +1748,31 @@ fn test_dsv41_dsml_json_repair_and_short_think_loop_guard() {
 #[tokio::test]
 async fn test_unified_dashboard_assets_auth_and_control_proxy() {
     use airig_router::server::{serve_tools_only, verify_same_origin_post};
-    use airig_router::web_ui::resolve_web_asset;
+    use airig_router::web_ui::{current_web_ui_version, resolve_web_asset};
 
-    // 1. Static asset consolidation checks
+    // 1. Static asset consolidation & build-version stamping checks
+    let ui_ver = current_web_ui_version();
+    assert_eq!(ui_ver.len(), 12);
+    assert!(ui_ver.chars().all(|c| c.is_ascii_hexdigit()));
+
     let dash_html = resolve_web_asset("/dashboard").expect("resolve /dashboard");
     assert_eq!(dash_html.content_type, "text/html; charset=utf-8");
+    assert_eq!(dash_html.cache_control, "no-store, must-revalidate");
     let html_str = std::str::from_utf8(&dash_html.body).expect("utf-8 index.html");
     assert!(html_str.contains("id=\"dashboard-stage\""));
     assert!(html_str.contains("id=\"btn-view-dashboard\""));
+    assert!(!html_str.contains("__AIRIG_UI_VERSION__"));
+    assert!(html_str.contains(&format!("/app.js?v={ui_ver}")));
+
+    let sw_asset = resolve_web_asset("/sw.js").expect("resolve /sw.js");
+    let sw_str = std::str::from_utf8(&sw_asset.body).expect("utf-8 sw.js");
+    assert!(!sw_str.contains("__AIRIG_UI_VERSION__"));
+    assert!(sw_str.contains(&ui_ver));
+
+    let app_asset = resolve_web_asset(&format!("/app.js?v={ui_ver}")).expect("resolve /app.js?v=...");
+    let app_str = std::str::from_utf8(&app_asset.body).expect("utf-8 app.js");
+    assert!(!app_str.contains("__AIRIG_UI_VERSION__"));
+    assert!(app_str.contains(&format!("./dashboard.js?v={ui_ver}")));
 
     let dash_slash = resolve_web_asset("/dashboard/").expect("resolve /dashboard/");
     assert_eq!(dash_slash.body.len(), dash_html.body.len());
@@ -1804,7 +1821,7 @@ async fn test_unified_dashboard_assets_auth_and_control_proxy() {
     let client = reqwest::Client::new();
     let base = format!("http://127.0.0.1:{port}");
 
-    // Proxied external request gets the static /dashboard PWA shell (200 OK) so Passkey unlock renders...
+    // Proxied external GET and HEAD requests get the static /dashboard PWA shell (200 OK) so Passkey unlock renders...
     let shell_res = client
         .get(format!("{base}/dashboard"))
         .header("Host", "chat.example.com")
@@ -1814,6 +1831,28 @@ async fn test_unified_dashboard_assets_auth_and_control_proxy() {
         .await
         .expect("GET /dashboard");
     assert_eq!(shell_res.status().as_u16(), 200);
+
+    let head_res = client
+        .head(format!("{base}/dashboard"))
+        .header("Host", "chat.example.com")
+        .header("X-Forwarded-For", "203.0.113.42")
+        .header("X-Forwarded-Proto", "https")
+        .send()
+        .await
+        .expect("HEAD /dashboard");
+    assert_eq!(head_res.status().as_u16(), 200);
+
+    let auth_status_res = client
+        .get(format!("{base}/v1/auth/status"))
+        .header("Host", "chat.example.com")
+        .header("X-Forwarded-For", "203.0.113.42")
+        .header("X-Forwarded-Proto", "https")
+        .send()
+        .await
+        .expect("GET /v1/auth/status");
+    assert_eq!(auth_status_res.status().as_u16(), 200);
+    let auth_json: serde_json::Value = auth_status_res.json().await.expect("parse auth status");
+    assert_eq!(auth_json.get("ui_version").and_then(|v| v.as_str()), Some(ui_ver.as_str()));
 
     // ...while proxied external /v1/control/bootstrap WITHOUT a Passkey cookie is blocked with 401!
     let unauth_res = client

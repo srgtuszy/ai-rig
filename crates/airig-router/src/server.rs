@@ -23,7 +23,9 @@ use crate::qwen_chat::{
 };
 use crate::tls::{RouterStream, TlsRuntimeInfo, prepare_tls};
 use crate::tools::{CustomToolDef, ToolRegistry};
-use crate::web_ui::{infer_mime_type, resolve_web_asset, resolve_web_asset_for_host};
+use crate::web_ui::{
+    current_web_ui_version, infer_mime_type, resolve_web_asset, resolve_web_asset_for_host,
+};
 use airig_gguf::{ChatMessage, MmprojHyperParams, resolve_cache_home, resolve_data_home};
 use airig_grammar::{CompiledGrammar, SchemaDfa};
 use airig_media::RgbImageU8;
@@ -3950,7 +3952,7 @@ fn is_unauthenticated_route(method: &str, route_path: &str) -> bool {
     if method == "OPTIONS" {
         return true;
     }
-    if method == "GET"
+    if (method == "GET" || method == "HEAD")
         && (resolve_web_asset(route_path).is_some()
             || route_path == "/health"
             || route_path == "/v1/auth/status"
@@ -4409,11 +4411,12 @@ async fn handle_conn(
         .await;
     }
 
-    if method == "GET" && route_path == "/health" && !auth_check.authenticated {
+    if (method == "GET" || method == "HEAD") && route_path == "/health" && !auth_check.authenticated {
         let msg = json!({
             "status": "ok",
             "auth_required": true,
             "mode": "passkey_only",
+            "ui_version": current_web_ui_version(),
         });
         return write_http_response(
             &mut stream,
@@ -4446,9 +4449,12 @@ async fn handle_conn(
             }
         }
         ("GET", "/v1/auth/status") => {
-            let payload = state
+            let mut payload = state
                 .auth_store
                 .status_json(&auth_check, &headers, is_native_tls, &state.tls_info);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ui_version".into(), Value::String(current_web_ui_version()));
+            }
             write_http_response_with_headers(
                 &mut stream,
                 "200 OK",
@@ -4926,6 +4932,7 @@ async fn handle_conn(
             val["quant_integrity"] = json!(snap.quant);
             val["trace_level"] = json!(airig_trace::trace_level().as_str());
             val["last_request_ms"] = json!(state.trace_store.last_request_ms());
+            val["ui_version"] = json!(current_web_ui_version());
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -5765,19 +5772,26 @@ async fn handle_conn(
             handle_chat_completions(&mut stream, state, &headers, &body).await?
         }
         ("POST", "/v1/messages") => handle_anthropic_messages(&mut stream, state, &body).await?,
-        ("GET", p) => {
+        ("GET" | "HEAD", p) => {
             let req_host = headers.get("host").map(String::as_str);
             if let Some(asset) = resolve_web_asset_for_host(p, req_host) {
                 let extra = format!(
-                    "Cache-Control: {}\r\n{}",
-                    asset.cache_control, asset.extra_headers
+                    "Cache-Control: {}\r\nX-Airig-UI-Version: {}\r\n{}",
+                    asset.cache_control,
+                    current_web_ui_version(),
+                    asset.extra_headers
                 );
+                let body_ref: &[u8] = if method == "HEAD" {
+                    &[]
+                } else {
+                    asset.body.as_ref()
+                };
                 write_http_response_with_headers(
                     &mut stream,
                     "200 OK",
                     asset.content_type,
                     &extra,
-                    asset.body.as_ref(),
+                    body_ref,
                 )
                 .await?;
             } else {

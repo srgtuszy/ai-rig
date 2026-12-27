@@ -9,7 +9,7 @@ Default local bind address: `http://127.0.0.1:8091` (configured via `[gateway].l
 ## 1. Local HTTP Endpoints
 
 ### Unified AI-Rig Studio PWA (`GET /`, `/chat`, `/dashboard`, `/dashboard.js`, `/manifest.webmanifest`, `/sw.js`)
-Embedded zero-dependency responsive Progressive Web App served directly by `airig-serve` (override assets during UI development via `AIRIG_WEB_DIR`). Combines:
+Embedded zero-dependency responsive Progressive Web App served directly by `airig-serve` (override assets during UI development via `AIRIG_WEB_DIR`). Stamps a SHA-256 asset fingerprint (`ui_version`, exposed in `/v1/status` and `/v1/auth/status`) into cache-busted asset URLs and `/sw.js` (`Cache-Control: no-store, must-revalidate`, `updateViaCache: 'none'`) so installed PWAs automatically purge stale caches and reload within 4 seconds of any deploy once idle. Combines:
 - **Inference Chat (`/` or `/chat`)**: Streaming chat with collapsible `<think>` blocks, inline agentic web/skill/custom tool execution cards, live model hot-swap, multimodal file uploads & PDF page/mode controls, full sampling/penalty/reasoning/grammar parameter tuning, Passkey manager, and persistent conversation history.
 - **Silicon, 6-Lane Trajectory & Autopilot Dashboard (`/dashboard` or topbar `Chat | Dashboard` switcher / `Ctrl+Shift+D`)**: Live R9700/Zen 4/Dual-NVMe silicon telemetry, interactive 60fps 6-lane clock waterfall & trajectory diff/Perfetto exporter, 40-layer MoE stall heatmap, Autopilot goal contract & manual iteration/consolidation/rollback controls, live event stream, and suggestion-only Model Watch.
 

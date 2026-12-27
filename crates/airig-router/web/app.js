@@ -1,5 +1,8 @@
-import { escapeHtml, renderMarkdown } from './markdown.js';
-import { createDashboardController } from './dashboard.js';
+import { escapeHtml, renderMarkdown } from './markdown.js?v=__AIRIG_UI_VERSION__';
+import { createDashboardController } from './dashboard.js?v=__AIRIG_UI_VERSION__';
+
+const BOOT_UI_VERSION =
+  document.getElementById('meta-ui-version')?.getAttribute('content') || '__AIRIG_UI_VERSION__';
 
 const LS_CONVS_KEY = 'airig_chat_convs_v1';
 const LS_PREFS_KEY = 'airig_chat_prefs_v1';
@@ -109,6 +112,8 @@ const state = {
   swappingModel: false,
   resetKvNextTurn: false,
   workspaceView: 'chat',
+  pendingUiVersion: null,
+  reloadingUi: false,
   prefs: {
     theme: 'dark',
     sidebarCollapsed: false,
@@ -506,8 +511,74 @@ function startNewChat() {
 // Server Status, Telemetry & Model Selection / Hot-Swap
 // ============================================================
 
+function isSafeToAutoReloadNow() {
+  if (state.streaming || state.swappingModel) return false;
+  const draft = $('chat-input')?.value?.trim() || '';
+  if (draft.length > 0) return false;
+  if (state.stagedAttachments.some((a) => a.uploading)) return false;
+  return true;
+}
+
+async function performCleanUiReload(targetVersion = 'next') {
+  if (state.reloadingUi) return;
+  try {
+    const guardKey = 'airig_reloaded_ui_ver';
+    if (targetVersion && sessionStorage.getItem(guardKey) === targetVersion) {
+      return;
+    }
+    if (targetVersion) sessionStorage.setItem(guardKey, targetVersion);
+  } catch {
+    // ignore sessionStorage restrictions
+  }
+  state.reloadingUi = true;
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration('/');
+      if (reg) await reg.update().catch(() => {});
+    }
+    if ('caches' in window) {
+      const keys = await caches.keys();
+      await Promise.all(
+        keys
+          .filter((k) => k !== `airig-studio-shell-${targetVersion}`)
+          .map((k) => caches.delete(k))
+      );
+    }
+  } catch {
+    // ignore cache cleanup errors
+  }
+  location.reload();
+}
+
+function observeServerUiVersion(serverUiVersion) {
+  if (
+    !serverUiVersion ||
+    !BOOT_UI_VERSION ||
+    BOOT_UI_VERSION === '__AIRIG_UI_VERSION__' ||
+    serverUiVersion === BOOT_UI_VERSION
+  ) {
+    return;
+  }
+  state.pendingUiVersion = serverUiVersion;
+  if (isSafeToAutoReloadNow()) {
+    performCleanUiReload(serverUiVersion);
+    return;
+  }
+  const banner = $('status-banner');
+  if (banner && !banner.dataset.uiUpdateBound) {
+    banner.textContent = 'New AI-Rig Studio update deployed — click to reload now (or auto-reloads when idle).';
+    banner.className = 'status-banner';
+    banner.style.cursor = 'pointer';
+    banner.dataset.uiUpdateBound = '1';
+    banner.onclick = () => performCleanUiReload(state.pendingUiVersion || serverUiVersion);
+  }
+}
+
 async function pollStatus() {
-  if (state.auth && state.auth.enabled && !state.auth.authenticated) return;
+  if (state.auth && state.auth.enabled && !state.auth.authenticated) {
+    await refreshAuthStatus();
+    return;
+  }
   try {
     const res = await fetch('/v1/status', { cache: 'no-store' });
     if (res.status === 401) {
@@ -520,6 +591,11 @@ async function pollStatus() {
     state.status = data;
     state.models = Array.isArray(data.available_models) ? data.available_models : [];
     state.swappingModel = Boolean(data.swapping_to);
+    observeServerUiVersion(data.ui_version);
+    if (state.pendingUiVersion && isSafeToAutoReloadNow()) {
+      performCleanUiReload(state.pendingUiVersion);
+      return;
+    }
   } catch {
     state.online = false;
   }
@@ -565,7 +641,9 @@ function renderStatusUi() {
     const vis = s.vision?.enabled ? 'Vision' : 'Text';
     const spec = s.speculative?.mtp_enabled ? `Spec K=${s.speculative.default_spec_k}` : 'No Spec';
     mMeta.textContent = [s.arch, ctxK, vis, spec].filter(Boolean).join(' · ');
-    banner.className = 'status-banner hidden';
+    if (!state.pendingUiVersion) {
+      banner.className = 'status-banner hidden';
+    }
   }
 
   // Hardware pill
@@ -3042,6 +3120,7 @@ async function refreshAuthStatus() {
     const res = await fetch('/v1/auth/status', { cache: 'no-store' });
     if (!res.ok) return null;
     state.auth = await res.json();
+    observeServerUiVersion(state.auth?.ui_version);
     renderAuthUi();
     return state.auth;
   } catch {
@@ -3733,11 +3812,37 @@ async function loadAuthenticatedAppData() {
 }
 
 function registerServiceWorker() {
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
+  if (!('serviceWorker' in navigator)) return;
+  const hadController = Boolean(navigator.serviceWorker.controller);
+
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) return;
+    if (isSafeToAutoReloadNow()) {
+      performCleanUiReload(state.pendingUiVersion || 'sw-controllerchange');
+    } else {
+      state.pendingUiVersion = state.pendingUiVersion || 'sw-controllerchange';
+    }
+  });
+
+  navigator.serviceWorker
+    .register('/sw.js', { scope: '/', updateViaCache: 'none' })
+    .then((reg) => {
+      reg.update().catch(() => {});
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          reg.update().catch(() => {});
+          pollStatus();
+        }
+      });
+      setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          reg.update().catch(() => {});
+        }
+      }, 60000);
+    })
+    .catch(() => {
       // Service worker registration requires localhost or HTTPS
     });
-  }
 }
 
 async function boot() {
