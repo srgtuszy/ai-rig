@@ -1,30 +1,43 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import {
+	analyzeFileWithTreeSitter,
+	type AstSymbol,
+	type AstSymbolKind,
+	buildProjectAstGraph,
+	formatCallGraphReport,
+	inspectFileAstTree,
+	queryProjectCallGraph,
+	type ResolvedCallEdge,
+	SUPPORTED_SOURCE_EXTENSIONS,
+} from "./ast_engine.ts";
 import { type HsacoKernelMetrics, inspectHsaco } from "./hsaco.ts";
 
-export type SymbolKind =
-	| "fn"
-	| "struct"
-	| "enum"
-	| "trait"
-	| "impl"
-	| "type"
-	| "const"
-	| "mod"
-	| "class"
-	| "interface"
-	| "hip_global"
-	| "hip_device"
-	| "hip_macro"
-	| "ts_decl";
+export {
+	analyzeFileWithTreeSitter,
+	type AstSymbol,
+	type AstSymbolKind,
+	buildProjectAstGraph,
+	formatCallGraphReport,
+	inspectFileAstTree,
+	queryProjectCallGraph,
+	SUPPORTED_SOURCE_EXTENSIONS,
+};
+
+export type SymbolKind = AstSymbolKind;
 
 export interface SymbolEntry {
 	name: string;
+	qualifiedName?: string;
+	scope?: string;
 	kind: SymbolKind;
+	language?: string;
 	file: string;
 	line: number;
+	endLine?: number;
 	signature: string;
+	calleeCount?: number;
 }
 
 export interface HipKernelBridgeEntry {
@@ -41,55 +54,24 @@ export interface ExploredSymbolBlock {
 	symbol: SymbolEntry;
 	startLine: number;
 	endLine: number;
+	astEndLine?: number;
 	snippet: string;
+	astCallers: ResolvedCallEdge[];
+	astCallees: ResolvedCallEdge[];
+	externalCallees: string[];
 	references: string[];
 }
 
 export interface ExploreReport {
 	projectRoot: string;
+	engine: "tree-sitter-ast" | "fallback";
+	languagesIndexed?: Record<string, number>;
 	query: string;
 	terms: string[];
 	definitions: ExploredSymbolBlock[];
 	hipBridges: HipKernelBridgeEntry[];
 	fallbackMatches?: string;
 }
-
-const SKIP_DIRS = new Set([
-	"target",
-	"node_modules",
-	".git",
-	".airig-lab",
-	".codegraph",
-	"dist",
-	"build",
-	"__pycache__",
-	".venv",
-	"venv",
-	".next",
-	"coverage",
-]);
-
-const CODE_EXTS = new Set([
-	".rs",
-	".hip",
-	".hiph",
-	".cu",
-	".cuh",
-	".c",
-	".cc",
-	".cpp",
-	".cxx",
-	".h",
-	".hpp",
-	".ts",
-	".tsx",
-	".js",
-	".jsx",
-	".mjs",
-	".cjs",
-	".py",
-	".go",
-]);
 
 export function resolveProjectRoot(startDir: string): string {
 	let cur = path.resolve(startDir);
@@ -103,240 +85,17 @@ export function resolveProjectRoot(startDir: string): string {
 	}
 }
 
-function walkSourceFiles(rootDir: string, exts: Set<string>, out: string[] = [], relBase = rootDir): string[] {
-	if (!fs.existsSync(rootDir)) return out;
-	let entries: fs.Dirent[];
-	try {
-		entries = fs.readdirSync(rootDir, { withFileTypes: true });
-	} catch {
-		return out;
-	}
-	for (const ent of entries) {
-		if (SKIP_DIRS.has(ent.name)) continue;
-		const full = path.join(rootDir, ent.name);
-		if (ent.isDirectory()) {
-			walkSourceFiles(full, exts, out, relBase);
-		} else if (ent.isFile()) {
-			const ext = path.extname(ent.name).toLowerCase();
-			if (exts.has(ext)) {
-				out.push(path.relative(relBase, full));
-			}
-		}
-	}
-	return out;
-}
-
-export function extractFileSymbols(repoRoot: string, relFile: string): SymbolEntry[] {
-	const full = path.isAbsolute(relFile) ? relFile : path.join(repoRoot, relFile);
-	const normRel = path.isAbsolute(relFile) ? path.relative(repoRoot, relFile) : relFile;
-	if (!fs.existsSync(full)) return [];
-	let stat: fs.Stats;
-	try {
-		stat = fs.statSync(full);
-	} catch {
-		return [];
-	}
-	if (!stat.isFile() || stat.size > 8 * 1024 * 1024) return [];
-
-	const ext = path.extname(normRel).toLowerCase();
-	const lines = fs.readFileSync(full, "utf8").split("\n");
-	const symbols: SymbolEntry[] = [];
-
-	for (let i = 0; i < lines.length; i++) {
-		const raw = lines[i];
-		const trimmed = raw.trim();
-		if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*")) continue;
-
-		if (ext === ".rs") {
-			let m = trimmed.match(/^(?:pub(?:\([^)]+\))?\s+)?(?:unsafe\s+)?(?:async\s+)?(?:const\s+)?fn\s+([A-Za-z0-9_]+)/);
-			if (m) {
-				symbols.push({ name: m[1], kind: "fn", file: normRel, line: i + 1, signature: trimmed.slice(0, 140) });
-				continue;
-			}
-			m = trimmed.match(/^(?:pub(?:\([^)]+\))?\s+)?(struct|enum|trait|type|const|mod)\s+([A-Za-z0-9_]+)/);
-			if (m) {
-				symbols.push({
-					name: m[2],
-					kind: m[1] as SymbolKind,
-					file: normRel,
-					line: i + 1,
-					signature: trimmed.slice(0, 140),
-				});
-				continue;
-			}
-			m = trimmed.match(/^impl(?:<[^>]+>)?\s+([A-Za-z0-9_:<>]+)/);
-			if (m) {
-				symbols.push({ name: m[1], kind: "impl", file: normRel, line: i + 1, signature: trimmed.slice(0, 140) });
-			}
-		} else if (
-			ext === ".hip" ||
-			ext === ".hiph" ||
-			ext === ".cu" ||
-			ext === ".cuh" ||
-			ext === ".c" ||
-			ext === ".cc" ||
-			ext === ".cpp" ||
-			ext === ".cxx" ||
-			ext === ".h" ||
-			ext === ".hpp"
-		) {
-			if (trimmed.startsWith("#") && !trimmed.startsWith("#define")) continue;
-			let m = trimmed.match(/(?:extern\s+"C"\s+)?__global__\s+void\s+(?:__launch_bounds__\([^)]*\)\s+)?([A-Za-z0-9_#]+)/);
-			if (m) {
-				symbols.push({
-					name: m[1],
-					kind: "hip_global",
-					file: normRel,
-					line: i + 1,
-					signature: trimmed.slice(0, 160),
-				});
-				continue;
-			}
-			m = trimmed.match(/^(?:static\s+)?__device__\s+(?:__forceinline__\s+|inline\s+)?[^\s(]+\s+([A-Za-z0-9_]+)\s*\(/);
-			if (m) {
-				symbols.push({
-					name: m[1],
-					kind: "hip_device",
-					file: normRel,
-					line: i + 1,
-					signature: trimmed.slice(0, 160),
-				});
-				continue;
-			}
-			m = trimmed.match(/^#define\s+([A-Za-z_][A-Za-z0-9_]{2,})\b/);
-			if (m) {
-				symbols.push({
-					name: m[1],
-					kind: "hip_macro",
-					file: normRel,
-					line: i + 1,
-					signature: trimmed.slice(0, 160),
-				});
-				continue;
-			}
-			m = trimmed.match(/^(?:template\s*<[^>]+>\s*)?(struct|class|enum(?:\s+class)?)\s+([A-Za-z_][A-Za-z0-9_]*)\b/);
-			if (m && !trimmed.endsWith(";")) {
-				const kind: SymbolKind = m[1].startsWith("enum") ? "enum" : m[1] === "class" ? "class" : "struct";
-				symbols.push({ name: m[2], kind, file: normRel, line: i + 1, signature: trimmed.slice(0, 160) });
-				continue;
-			}
-			// Top-level C/C++ function declarations/definitions (unindented)
-			if (!raw.startsWith(" ") && !raw.startsWith("\t")) {
-				m = trimmed.match(
-					/^(?:static\s+|inline\s+|extern\s+|constexpr\s+|virtual\s+)*[A-Za-z_][A-Za-z0-9_:<>*&\s]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/,
-				);
-				if (m && !["if", "for", "while", "switch", "return", "sizeof"].includes(m[1])) {
-					symbols.push({ name: m[1], kind: "fn", file: normRel, line: i + 1, signature: trimmed.slice(0, 160) });
-				}
-			}
-		} else if (
-			ext === ".ts" ||
-			ext === ".tsx" ||
-			ext === ".js" ||
-			ext === ".jsx" ||
-			ext === ".mjs" ||
-			ext === ".cjs"
-		) {
-			let m = trimmed.match(/^(?:export\s+)?(?:default\s+)?(?:async\s+)?(function|class|interface|type|enum)\s+([A-Za-z0-9_$]+)/);
-			if (m) {
-				symbols.push({ name: m[2], kind: "ts_decl", file: normRel, line: i + 1, signature: trimmed.slice(0, 140) });
-				continue;
-			}
-			m = trimmed.match(/^(?:export\s+)?const\s+([A-Za-z0-9_$]+)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z0-9_$]+)\s*=>/);
-			if (m) {
-				symbols.push({ name: m[1], kind: "fn", file: normRel, line: i + 1, signature: trimmed.slice(0, 140) });
-			}
-		} else if (ext === ".py") {
-			if (trimmed.startsWith("#")) continue;
-			const m = trimmed.match(/^(?:async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b/);
-			if (m) {
-				symbols.push({
-					name: m[2],
-					kind: m[1] === "class" ? "class" : "fn",
-					file: normRel,
-					line: i + 1,
-					signature: trimmed.slice(0, 140),
-				});
-			}
-		} else if (ext === ".go") {
-			let m = trimmed.match(/^func\s+(?:\([^)]+\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
-			if (m) {
-				symbols.push({ name: m[1], kind: "fn", file: normRel, line: i + 1, signature: trimmed.slice(0, 140) });
-				continue;
-			}
-			m = trimmed.match(/^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(struct|interface)\b/);
-			if (m) {
-				symbols.push({
-					name: m[1],
-					kind: m[2] === "interface" ? "interface" : "struct",
-					file: normRel,
-					line: i + 1,
-					signature: trimmed.slice(0, 140),
-				});
-			}
-		}
-	}
-	return symbols;
-}
-
-export function searchSymbols(
+function readNumberedSnippet(
 	repoRoot: string,
-	query: string,
-	options?: { fileFilter?: string; limit?: number },
-): SymbolEntry[] {
-	const files = walkSourceFiles(repoRoot, CODE_EXTS);
-	const q = query.trim().toLowerCase();
-	const terms = q
-		.split(/[\s,;|]+/)
-		.map((t) => t.trim())
-		.filter((t) => t.length >= 2);
-	const fFilter = options?.fileFilter?.trim().toLowerCase();
-	const limit = options?.limit ?? 40;
-
-	const scored: Array<{ score: number; sym: SymbolEntry }> = [];
-	for (const rel of files) {
-		if (fFilter && !rel.toLowerCase().includes(fFilter)) continue;
-		for (const sym of extractFileSymbols(repoRoot, rel)) {
-			const low = sym.name.toLowerCase();
-			const sigLow = sym.signature.toLowerCase();
-			let score = 0;
-			if (!q) {
-				score = 10;
-			} else if (low === q) {
-				score = 120;
-			} else if (low.startsWith(q)) {
-				score = 85;
-			} else if (low.includes(q)) {
-				score = 60;
-			} else if (sigLow.includes(q)) {
-				score = 30;
-			}
-			for (const term of terms) {
-				if (low === term) score = Math.max(score, 110);
-				else if (low.startsWith(term)) score = Math.max(score, 80);
-				else if (low.includes(term)) score += 35;
-				else if (sigLow.includes(term)) score += 12;
-			}
-			if (score > 0) {
-				if (sym.kind === "hip_global") score += 10;
-				scored.push({ score, sym });
-			}
-		}
-	}
-	scored.sort((a, b) => b.score - a.score || a.sym.file.localeCompare(b.sym.file) || a.sym.line - b.sym.line);
-	return scored.slice(0, limit).map((x) => x.sym);
-}
-
-function readNumberedSnippet(repoRoot: string, relFile: string, startLine: number, maxLines: number): {
-	startLine: number;
-	endLine: number;
-	snippet: string;
-} {
+	relFile: string,
+	startLine: number,
+	endLineInclusive: number,
+): { startLine: number; endLine: number; snippet: string } {
 	const full = path.join(repoRoot, relFile);
 	if (!fs.existsSync(full)) return { startLine, endLine: startLine, snippet: "" };
 	const lines = fs.readFileSync(full, "utf8").split("\n");
 	const s = Math.max(1, startLine);
-	const e = Math.min(lines.length, s + Math.max(8, maxLines) - 1);
+	const e = Math.min(lines.length, Math.max(s, endLineInclusive));
 	const snippet = lines
 		.slice(s - 1, e)
 		.map((ln, idx) => `${String(s + idx).padStart(5, " ")} | ${ln}`)
@@ -344,7 +103,7 @@ function readNumberedSnippet(repoRoot: string, relFile: string, startLine: numbe
 	return { startLine: s, endLine: e, snippet };
 }
 
-function findSymbolReferences(repoRoot: string, sym: SymbolEntry, maxRefs = 10): string[] {
+function findSymbolReferences(repoRoot: string, sym: { name: string; file: string; line: number }, maxRefs = 8): string[] {
 	if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(sym.name) || sym.name.length < 3) return [];
 	const raw = rgSearch(repoRoot, `\\b${sym.name}\\b`, { maxMatches: maxRefs + 6 });
 	if (raw === "(no matches)") return [];
@@ -386,36 +145,151 @@ const STOP_WORDS = new Set([
 	"code",
 ]);
 
+function astSymbolToEntry(s: AstSymbol): SymbolEntry {
+	return {
+		name: s.name,
+		qualifiedName: s.qualifiedName,
+		scope: s.scope,
+		kind: s.kind,
+		language: s.language,
+		file: s.file,
+		line: s.line,
+		endLine: s.endLine,
+		signature: s.signature,
+		calleeCount: s.calls.length,
+	};
+}
+
 /**
- * Zero-daemon multi-symbol code exploration (replaces `codegraph_explore` / `codegraph explore`):
- * locates top matching symbol definitions across the repository, extracts line-numbered source bodies,
- * finds cross-file call sites/references via `rg`, and attaches 4-hop Rust <-> HIP <-> HSACO kernel bridges
- * automatically when inside an AI-Rig HIP workspace.
+ * AST-powered file outline across 33+ Tree-sitter languages.
  */
-export function exploreSymbols(
+export async function outlineFileAst(repoRoot: string, relFile: string): Promise<{
+	language: string;
+	hasSyntaxError: boolean;
+	symbols: Array<SymbolEntry & { callees: string[] }>;
+}> {
+	const parsed = await analyzeFileWithTreeSitter(repoRoot, relFile);
+	if (!parsed) {
+		const fallback = extractFileSymbols(repoRoot, relFile);
+		return {
+			language: path.extname(relFile).replace(/^\./, "") || "unknown",
+			hasSyntaxError: false,
+			symbols: fallback.map((s) => ({ ...s, callees: [] })),
+		};
+	}
+	return {
+		language: parsed.language,
+		hasSyntaxError: parsed.hasSyntaxError,
+		symbols: parsed.symbols.map((s) => ({
+			...astSymbolToEntry(s),
+			callees: Array.from(new Set(s.calls.map((c) => (c.qualifier ? `${c.qualifier}.${c.callee}` : c.callee)))).slice(0, 25),
+		})),
+	};
+}
+
+/**
+ * AST-powered multi-language symbol search across the project.
+ */
+export async function searchSymbolsAst(
 	startDir: string,
 	query: string,
-	options?: { fileFilter?: string; maxSymbols?: number; contextLines?: number },
-): ExploreReport {
+	options?: { fileFilter?: string; limit?: number },
+): Promise<{ projectRoot: string; languages: Record<string, number>; symbols: SymbolEntry[] }> {
+	const projectRoot = resolveProjectRoot(startDir);
+	const graph = await buildProjectAstGraph(projectRoot, { fileFilter: options?.fileFilter });
+	const q = query.trim().toLowerCase();
+	const terms = q
+		.split(/[\s,;|]+/)
+		.map((t) => t.trim())
+		.filter((t) => t.length >= 2);
+	const limit = options?.limit ?? 40;
+
+	const scored: Array<{ score: number; sym: AstSymbol }> = [];
+	for (const sym of graph.symbols) {
+		const nLow = sym.name.toLowerCase();
+		const qLow = sym.qualifiedName.toLowerCase();
+		const sigLow = sym.signature.toLowerCase();
+		let score = 0;
+		if (!q) {
+			score = 10;
+		} else if (nLow === q || qLow === q) {
+			score = 140;
+		} else if (qLow.endsWith(`::${q}`) || qLow.endsWith(`.${q}`)) {
+			score = 125;
+		} else if (nLow.startsWith(q)) {
+			score = 90;
+		} else if (nLow.includes(q) || qLow.includes(q)) {
+			score = 65;
+		} else if (sigLow.includes(q)) {
+			score = 30;
+		}
+		for (const term of terms) {
+			if (nLow === term) score = Math.max(score, 120);
+			else if (nLow.startsWith(term)) score = Math.max(score, 85);
+			else if (nLow.includes(term) || qLow.includes(term)) score += 35;
+			else if (sigLow.includes(term)) score += 12;
+		}
+		if (score > 0) {
+			if (sym.kind === "hip_global") score += 12;
+			else if (sym.kind === "fn" || sym.kind === "method") score += 6;
+			scored.push({ score, sym });
+		}
+	}
+
+	scored.sort((a, b) => b.score - a.score || a.sym.file.localeCompare(b.sym.file) || a.sym.line - b.sym.line);
+	return {
+		projectRoot,
+		languages: graph.languages,
+		symbols: scored.slice(0, limit).map((x) => astSymbolToEntry(x.sym)),
+	};
+}
+
+/**
+ * Real Tree-sitter AST + Static Call-Graph multi-symbol explorer (`code-intel explore`).
+ * Returns AST-bounded source bodies, AST upstream callers, AST downstream callees,
+ * cross-file references, and AI-Rig 4-hop Rust <-> HIP <-> HSACO kernel bridges.
+ */
+export async function exploreSymbolsAst(
+	startDir: string,
+	query: string,
+	options?: { fileFilter?: string; maxSymbols?: number; maxLinesPerSymbol?: number },
+): Promise<ExploreReport> {
 	const projectRoot = resolveProjectRoot(startDir);
 	const maxSymbols = Math.min(10, Math.max(1, options?.maxSymbols ?? 5));
-	const contextLines = Math.min(80, Math.max(12, options?.contextLines ?? 28));
+	const maxLinesPerSymbol = Math.min(90, Math.max(14, options?.maxLinesPerSymbol ?? 42));
 	const terms = query
 		.split(/[^A-Za-z0-9_]+/)
 		.map((t) => t.trim())
-		.filter((t) => t.length >= 3 && !STOP_WORDS.has(t.toLowerCase()));
+		.filter((t) => t.length >= 2 && !STOP_WORDS.has(t.toLowerCase()));
 
-	const effectiveQuery = terms.length > 0 ? terms.join(" ") : query.trim();
-	const matched = searchSymbols(projectRoot, effectiveQuery, {
-		fileFilter: options?.fileFilter,
-		limit: maxSymbols * 3,
-	});
+	const graph = await buildProjectAstGraph(projectRoot, { fileFilter: options?.fileFilter });
+	const q = (terms.length > 0 ? terms.join(" ") : query.trim()).toLowerCase();
 
-	// Deduplicate by file:line while diversifying across distinct symbol names
-	const picked: SymbolEntry[] = [];
+	const scored: Array<{ score: number; sym: AstSymbol }> = [];
+	for (const sym of graph.symbols) {
+		const nLow = sym.name.toLowerCase();
+		const qLow = sym.qualifiedName.toLowerCase();
+		let score = 0;
+		if (nLow === q || qLow === q) score = 150;
+		for (const term of terms) {
+			const tLow = term.toLowerCase();
+			if (nLow === tLow || qLow === tLow) score += 120;
+			else if (qLow.endsWith(`::${tLow}`) || qLow.endsWith(`.${tLow}`)) score += 105;
+			else if (nLow.startsWith(tLow)) score += 70;
+			else if (nLow.includes(tLow) || qLow.includes(tLow)) score += 40;
+		}
+		if (score > 0) {
+			if (sym.kind === "hip_global") score += 12;
+			else if (sym.kind === "fn" || sym.kind === "method") score += 8;
+			scored.push({ score, sym });
+		}
+	}
+	scored.sort((a, b) => b.score - a.score || a.sym.file.localeCompare(b.sym.file) || a.sym.line - b.sym.line);
+
+	const picked: AstSymbol[] = [];
 	const seenLoc = new Set<string>();
 	const seenNames = new Map<string, number>();
-	for (const sym of matched) {
+	for (const { sym } of scored) {
 		const loc = `${sym.file}:${sym.line}`;
 		if (seenLoc.has(loc)) continue;
 		const cnt = seenNames.get(sym.name) ?? 0;
@@ -426,15 +300,32 @@ export function exploreSymbols(
 		if (picked.length >= maxSymbols) break;
 	}
 
-	const definitions: ExploredSymbolBlock[] = picked.map((symbol) => {
-		const block = readNumberedSnippet(projectRoot, symbol.file, symbol.line, contextLines);
-		const references = findSymbolReferences(projectRoot, symbol, 8);
+	const definitions: ExploredSymbolBlock[] = picked.map((sym) => {
+		const targetEnd = Math.min(sym.endLine, sym.line + maxLinesPerSymbol - 1);
+		const block = readNumberedSnippet(projectRoot, sym.file, sym.line, targetEnd);
+		const astCallers = (graph.incoming.get(sym.id) ?? []).slice(0, 10);
+		const astCallees = (graph.outgoing.get(sym.id) ?? []).slice(0, 12);
+		const extRaw = graph.externalCalls.get(sym.id) ?? [];
+		const externalCallees = Array.from(
+			new Set(extRaw.map((c) => (c.qualifier ? `${c.qualifier}.${c.callee}` : c.callee))),
+		).slice(0, 12);
+
+		// Avoid duplicating lines already shown in AST callers
+		const callerLineKeys = new Set(astCallers.map((e) => `${e.callerFile}:${e.callLine}:`));
+		const references = findSymbolReferences(projectRoot, sym, 10).filter(
+			(r) => !Array.from(callerLineKeys).some((k) => r.startsWith(k)),
+		);
+
 		return {
-			symbol,
+			symbol: astSymbolToEntry(sym),
 			startLine: block.startLine,
 			endLine: block.endLine,
+			astEndLine: sym.endLine,
 			snippet: block.snippet,
-			references,
+			astCallers,
+			astCallees,
+			externalCallees,
+			references: references.slice(0, 6),
 		};
 	});
 
@@ -461,6 +352,8 @@ export function exploreSymbols(
 
 	return {
 		projectRoot,
+		engine: "tree-sitter-ast",
+		languagesIndexed: graph.languages,
 		query,
 		terms,
 		definitions,
@@ -470,9 +363,18 @@ export function exploreSymbols(
 }
 
 export function formatExploreReport(rep: ExploreReport): string {
-	const lines: string[] = [`# Code Intel Explore — ${rep.projectRoot}`, `Query: ${rep.query}`];
+	const langSummary = rep.languagesIndexed
+		? Object.entries(rep.languagesIndexed)
+				.map(([k, v]) => `${k}:${v}`)
+				.join(", ")
+		: "";
+	const lines: string[] = [
+		`# Code Intel AST Explore — ${rep.projectRoot}${langSummary ? ` [${langSummary}]` : ""}`,
+		`Query: ${rep.query}`,
+	];
+
 	if (rep.definitions.length === 0) {
-		lines.push("", "No matching symbol definitions found.");
+		lines.push("", "No matching AST symbol definitions found.");
 		if (rep.fallbackMatches) {
 			lines.push("", "## Text Matches (`rg`)", rep.fallbackMatches);
 		}
@@ -480,13 +382,32 @@ export function formatExploreReport(rep: ExploreReport): string {
 	}
 
 	for (const def of rep.definitions) {
+		const qName = def.symbol.qualifiedName || def.symbol.name;
+		const langTag = def.symbol.language ? `, ${def.symbol.language}` : "";
+		const truncNote =
+			def.astEndLine && def.astEndLine > def.endLine ? ` (AST body ends at L${def.astEndLine})` : "";
 		lines.push(
 			"",
-			`## [${def.symbol.kind}] \`${def.symbol.name}\` — ${def.symbol.file}:${def.startLine}-${def.endLine}`,
+			`## [${def.symbol.kind}${langTag}] \`${qName}\` — ${def.symbol.file}:${def.startLine}-${def.endLine}${truncNote}`,
 			def.snippet,
 		);
+		if (def.astCallers.length > 0) {
+			lines.push("AST Callers (enclosing functions):");
+			for (const c of def.astCallers) {
+				lines.push(`  <- \`${c.callerName}\` (${c.callerFile}:${c.callerLine}) [calls at L${c.callLine}]`);
+			}
+		}
+		if (def.astCallees.length > 0) {
+			lines.push("AST Callees (in-repo definitions):");
+			for (const c of def.astCallees) {
+				lines.push(`  -> \`${c.calleeName}\` (${c.calleeFile}:${c.calleeLine}) [called at L${c.callLine}]`);
+			}
+		}
+		if (def.externalCallees.length > 0) {
+			lines.push(`External Callees: ${def.externalCallees.join(", ")}`);
+		}
 		if (def.references.length > 0) {
-			lines.push("Callers / References:");
+			lines.push("Other References:");
 			for (const ref of def.references) {
 				lines.push(`  - ${ref}`);
 			}
@@ -498,6 +419,34 @@ export function formatExploreReport(rep: ExploreReport): string {
 		lines.push(JSON.stringify(rep.hipBridges, null, 2));
 	}
 	return lines.join("\n");
+}
+
+// Synchronous lightweight fallback scanner preserved for backward compatibility
+export function extractFileSymbols(repoRoot: string, relFile: string): SymbolEntry[] {
+	const full = path.isAbsolute(relFile) ? relFile : path.join(repoRoot, relFile);
+	const normRel = path.isAbsolute(relFile) ? path.relative(repoRoot, relFile) : relFile;
+	if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return [];
+	const ext = path.extname(normRel).toLowerCase();
+	const lines = fs.readFileSync(full, "utf8").split("\n");
+	const symbols: SymbolEntry[] = [];
+
+	for (let i = 0; i < lines.length; i++) {
+		const trimmed = lines[i].trim();
+		if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*")) continue;
+		if (ext === ".rs") {
+			const m =
+				trimmed.match(/^(?:pub(?:\([^)]+\))?\s+)?(?:unsafe\s+)?(?:async\s+)?(?:const\s+)?(fn)\s+([A-Za-z0-9_]+)/) ??
+				trimmed.match(/^(?:pub(?:\([^)]+\))?\s+)?(struct|enum|trait|type|const|mod)\s+([A-Za-z0-9_]+)/);
+			if (m) symbols.push({ name: m[2], kind: m[1] as SymbolKind, file: normRel, line: i + 1, signature: trimmed.slice(0, 140) });
+		} else if (ext === ".ts" || ext === ".tsx" || ext === ".js" || ext === ".mjs") {
+			const m = trimmed.match(/^(?:export\s+)?(?:async\s+)?(function|class|interface|type|enum)\s+([A-Za-z0-9_$]+)/);
+			if (m) symbols.push({ name: m[2], kind: "ts_decl", file: normRel, line: i + 1, signature: trimmed.slice(0, 140) });
+		} else if (ext === ".py") {
+			const m = trimmed.match(/^(?:async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/);
+			if (m) symbols.push({ name: m[2], kind: m[1] === "class" ? "class" : "fn", file: normRel, line: i + 1, signature: trimmed.slice(0, 140) });
+		}
+	}
+	return symbols;
 }
 
 export function bridgeHipKernels(
@@ -514,7 +463,6 @@ export function bridgeHipKernels(
 	const opsLines = fs.readFileSync(opsFull, "utf8").split("\n");
 	const hipLines = fs.readFileSync(hipFull, "utf8").split("\n");
 
-	// 1. Parse field -> kernel name from `ctx.function("...")` in ops.rs
 	const fieldToKernel = new Map<string, { kernelName: string; line: number }>();
 	const kernelToField = new Map<string, { fieldName: string; line: number }>();
 	for (let i = 0; i < opsLines.length; i++) {
@@ -532,7 +480,6 @@ export function bridgeHipKernels(
 		}
 	}
 
-	// 2. Map `pub fn <wrapper>` in `impl HipKernels` -> `self.<field>.launch` or `let f = &self.<field>`
 	const fieldToWrappers = new Map<string, Array<{ method: string; line: number }>>();
 	let currentMethod: { method: string; line: number } | null = null;
 	for (let i = 0; i < opsLines.length; i++) {
@@ -555,7 +502,6 @@ export function bridgeHipKernels(
 		}
 	}
 
-	// 3. Parse HIP definitions (direct `extern "C" __global__` + macro instantiation lines)
 	const hipDefs = new Map<string, { file: string; line: number; kind: string; signature: string }>();
 	for (let i = 0; i < hipLines.length; i++) {
 		const trimmed = hipLines[i].trim();
@@ -573,7 +519,6 @@ export function bridgeHipKernels(
 		}
 	}
 
-	// 4. Optional HSACO metadata attachment
 	const hsacoMap = new Map<string, HsacoKernelMetrics>();
 	if (options?.includeHsaco !== false) {
 		try {
@@ -586,7 +531,6 @@ export function bridgeHipKernels(
 		}
 	}
 
-	// 5. Filter matching kernels by query
 	const q = query.trim().toLowerCase();
 	const allKernelNames = new Set<string>([...kernelToField.keys(), ...hipDefs.keys(), ...hsacoMap.keys()]);
 	const matched: string[] = [];
@@ -602,7 +546,6 @@ export function bridgeHipKernels(
 	matched.sort();
 	const limited = matched.slice(0, options?.limit ?? 20);
 
-	// 6. Locate engine call sites (`crates/airig-models/src/*.rs`) for matched wrapper methods
 	const modelDir = path.join(repoRoot, "crates", "airig-models", "src");
 	const modelFiles = fs.existsSync(modelDir)
 		? fs

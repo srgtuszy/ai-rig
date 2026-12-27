@@ -7,9 +7,12 @@ import { Type } from "typebox";
 import type { AutopilotGoalsConfig } from "./goals.ts";
 import {
 	bridgeHipKernels,
-	exploreSymbols,
-	extractFileSymbols,
+	exploreSymbolsAst,
+	formatCallGraphReport,
 	formatExploreReport,
+	inspectFileAstTree,
+	outlineFileAst,
+	queryProjectCallGraph,
 	rgSearch,
 } from "./intel/code_intel.ts";
 import { diffHsacoReports, findLatestHsaco, inspectHsaco } from "./intel/hsaco.ts";
@@ -258,35 +261,65 @@ export function buildAutopilotTools(
 
 	const codeIntelTool = defineTool({
 		name: "code_intel",
-		label: "3-Layer Rust + HIP + HSACO Code Intelligence",
+		label: "Tree-sitter AST, Call-Graph & Rust+HIP+HSACO Code Intelligence",
 		description:
-			"Explore symbol definitions & callers (`explore`), outline Rust/HIP/TS/Python file symbols (`symbols`), cross-reference Rust launch sites -> ops.rs -> gfx1201_ops.hip -> HSACO ELF VGPR/LDS (`bridge_kernel`), or run fast ripgrep (`rg_search`) inside the worktree.",
-		promptSnippet: "Explore symbol definitions & callers, inspect Rust/HIP symbols, trace Rust->HIP->HSACO bridges, or ripgrep",
+			"Explore Tree-sitter AST symbol definitions + AST callers/callees (`explore`), trace multi-hop call graphs or shortest call paths `fnA -> fnB` (`call_graph`), inspect syntax trees (`ast`), outline file symbols (`symbols`), cross-reference Rust launch sites -> ops.rs -> gfx1201_ops.hip -> HSACO ELF VGPR/LDS (`bridge_kernel`), or run fast ripgrep (`rg_search`) inside the worktree.",
+		promptSnippet:
+			"Explore AST symbol definitions & call graphs (`explore`/`call_graph`), inspect ASTs (`ast`), trace Rust->HIP->HSACO bridges, or ripgrep",
 		parameters: Type.Object({
 			action: Type.Union([
 				Type.Literal("explore"),
+				Type.Literal("call_graph"),
+				Type.Literal("ast"),
 				Type.Literal("symbols"),
 				Type.Literal("bridge_kernel"),
 				Type.Literal("rg_search"),
 			]),
 			target: Type.String({
 				description:
-					"Symbol names/query for `explore`, relative file path for `symbols`, kernel substring for `bridge_kernel`, or regex pattern for `rg_search`",
+					"Symbol names for `explore`, function or `fnA -> fnB` for `call_graph`, relative file path for `ast`/`symbols`, kernel substring for `bridge_kernel`, or regex pattern for `rg_search`",
 			}),
-			path_filter: Type.Optional(Type.String({ description: "Optional file filter (`explore`) or glob (`rg_search`)" })),
+			path_filter: Type.Optional(Type.String({ description: "Optional file filter (`explore`/`call_graph`), line range `start-end` (`ast`), or glob (`rg_search`)" })),
 		}),
 		async execute(_id, params) {
 			const locked = checkReadBudgetLock();
 			if (locked) return textResult(locked);
 			if (params.action === "explore") {
-				const rep = exploreSymbols(ctx.worktreeDir, params.target, { fileFilter: params.path_filter });
+				const rep = await exploreSymbolsAst(ctx.worktreeDir, params.target, { fileFilter: params.path_filter });
 				return readResult(formatExploreReport(rep));
+			}
+			if (params.action === "call_graph") {
+				const cg = await queryProjectCallGraph(ctx.worktreeDir, params.target, {
+					fileFilter: params.path_filter,
+					depth: 2,
+				});
+				return readResult(formatCallGraphReport(cg));
+			}
+			if (params.action === "ast") {
+				const check = validateWorktreePath(ctx.worktreeDir, params.target, "read", ctx.goals.sandbox);
+				if (!check.ok) return textResult(`BLOCKED: ${check.reason}`);
+				const m = params.path_filter?.trim().match(/^(\d+)(?:\s*[-:..]+\s*(\d+))?$/);
+				const startLine = m ? Number(m[1]) : undefined;
+				const endLine = m && m[2] ? Number(m[2]) : startLine ? startLine + 60 : undefined;
+				const treeOut = await inspectFileAstTree(ctx.worktreeDir, check.normalizedRel, { startLine, endLine });
+				return readResult(treeOut);
 			}
 			if (params.action === "symbols") {
 				const check = validateWorktreePath(ctx.worktreeDir, params.target, "read", ctx.goals.sandbox);
 				if (!check.ok) return textResult(`BLOCKED: ${check.reason}`);
-				const syms = extractFileSymbols(ctx.worktreeDir, check.normalizedRel);
-				return readResult(JSON.stringify({ file: check.normalizedRel, count: syms.length, symbols: syms.slice(0, 80) }, null, 2));
+				const out = await outlineFileAst(ctx.worktreeDir, check.normalizedRel);
+				return readResult(
+					JSON.stringify(
+						{
+							file: check.normalizedRel,
+							language: out.language,
+							count: out.symbols.length,
+							symbols: out.symbols.slice(0, 80),
+						},
+						null,
+						2,
+					),
+				);
 			}
 			if (params.action === "bridge_kernel") {
 				const bridges = bridgeHipKernels(ctx.worktreeDir, params.target);
@@ -413,6 +446,11 @@ export function buildAutopilotTools(
 			if (!check.ok) return textResult(`SANDBOX DENY: ${check.reason}`);
 			if (!fs.existsSync(check.absPath)) {
 				return textResult(`File does not exist: ${check.normalizedRel}`);
+			}
+			if (params.target === params.replacement) {
+				return textResult(
+					`Edit rejected: target and replacement are identical (0-line no-op in ${check.normalizedRel}). Provide an actual code change.`,
+				);
 			}
 			const original = fs.readFileSync(check.absPath, "utf8");
 			const firstIdx = original.indexOf(params.target);

@@ -198,13 +198,17 @@ export function registerAiRigIntelTools(pi: ExtensionAPI): void {
 
 	pi.registerTool({
 		name: "code_intel",
-		label: "Universal Zero-Daemon Code Intelligence",
+		label: "Universal Tree-sitter AST & Call-Graph Code Intelligence",
 		description:
-			"Explore multi-language symbol definitions + cross-file callers (`explore`), search symbols (`symbols`), outline declarations in a file (`outline`), search references (`refs`), or trace Rust <-> HIP <-> HSACO bridges (`bridge_kernel`). Works in any repository without background daemons.",
-		promptSnippet: "Explore symbol definitions & callers (`explore`), search symbols, outline files, or trace Rust<->HIP bridges",
+			"Tree-sitter AST & static Call-Graph code intelligence across 33+ programming languages (Rust, C, C++, HIP, CUDA, TypeScript, TSX, JavaScript, Python, Go, Java, C#, Kotlin, Swift, Ruby, Zig, Lua, Bash, PHP, Elixir, Scala, Solidity, Dart, OCaml, etc.) with zero background daemons. " +
+			"Use `explore` for AST symbol definitions + AST callers/callees, `call_graph` for multi-hop call trees & shortest cross-file call paths (`fnA -> fnB`), `ast` to inspect raw Tree-sitter syntax trees, `symbols` to search AST declarations, `outline` for file outlines, `refs` for fast ripgrep, or `bridge_kernel` for AI-Rig Rust<->HIP<->HSACO bridges.",
+		promptSnippet:
+			"Explore Tree-sitter AST definitions & call graphs (`explore`/`call_graph`), inspect syntax trees (`ast`), outline files, or trace Rust<->HIP bridges",
 		parameters: Type.Object({
 			action: Type.Union([
 				Type.Literal("explore"),
+				Type.Literal("call_graph"),
+				Type.Literal("ast"),
 				Type.Literal("symbols"),
 				Type.Literal("outline"),
 				Type.Literal("refs"),
@@ -212,15 +216,31 @@ export function registerAiRigIntelTools(pi: ExtensionAPI): void {
 			]),
 			target: Type.String({
 				description:
-					"Symbol names/query (`explore` or `symbols`), relative file path (`outline`), regex (`refs`), or HIP kernel substring (`bridge_kernel`)",
+					"Symbol names (`explore`/`symbols`), function or `caller -> callee` (`call_graph`), relative file path (`ast`/`outline`), regex (`refs`), or HIP kernel substring (`bridge_kernel`)",
 			}),
-			file_filter: Type.Optional(Type.String({ description: "Optional file substring (`explore`/`symbols`) or glob (`refs`)" })),
+			to_symbol: Type.Optional(Type.String({ description: "Optional destination symbol for `call_graph` shortest call-path BFS" })),
+			direction: Type.Optional(
+				Type.Union([Type.Literal("both"), Type.Literal("callers"), Type.Literal("callees")], {
+					description: "Traversal direction for `call_graph` (default: both)",
+				}),
+			),
+			depth: Type.Optional(Type.Number({ description: "Depth for `call_graph` (1..5, default 2) or `ast` (default 6)" })),
+			lines: Type.Optional(Type.String({ description: "Optional line range `start-end` (e.g. `50-120`) for `ast`" })),
+			file_filter: Type.Optional(Type.String({ description: "Optional file substring (`explore`/`symbols`/`call_graph`) or glob (`refs`)" })),
 			project_path: Type.Optional(Type.String({ description: "Optional repository/directory path (defaults to cwd)" })),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const targetDir = params.project_path ? path.resolve(ctx.cwd, params.project_path) : ctx.cwd;
-			const cmd = params.action === "bridge_kernel" ? "bridge-kernel" : params.action;
+			const cmdMap: Record<string, string> = {
+				bridge_kernel: "bridge-kernel",
+				call_graph: "call-graph",
+			};
+			const cmd = cmdMap[params.action] ?? params.action;
 			const args = [cmd, params.target];
+			if (params.to_symbol) args.push("--to", params.to_symbol);
+			if (params.direction) args.push("--direction", params.direction);
+			if (params.depth) args.push("--depth", String(params.depth));
+			if (params.lines) args.push("--lines", params.lines);
 			if (params.file_filter) {
 				args.push(cmd === "refs" ? "--glob" : "--file", params.file_filter);
 			}

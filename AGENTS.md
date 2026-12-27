@@ -168,7 +168,7 @@ Do **not** break these empirically proven RDNA4 (`gfx1201`) + Zen 4 (`Ryzen 7 77
 | Architecture, API, operations, multimodal, & self-improving loop docs | `docs/{API_AND_CLI,HOW_IT_WORKS,MULTIMODAL,OPERATIONS_AND_TUNING,SELF_IMPROVING_LOOP}.md` |
 | 6-lane `CLOCK_MONOTONIC_RAW` trajectory profiler, GPU bytes/FLOPs `SOL%` & multi-engine rig concurrency analyzer, `HardwareSummary` + attached `SysfsSampler` `hw_samples` (`100 ms`) | `crates/airig-trace/src/{lib,analyzer,sysfs,store}.rs` |
 | `127.0.0.1:8092` Headless Autopilot Control Plane, Pi SDK self-improving loop (`engine_perf` + `05:35` `SKILL.md` consolidation, or `knowledge_only`), HSACO & Rust↔HIP intel, Model Scout | `autopilot/src/*.ts`, `autopilot/src/intel/*.ts`, `config/autopilot_goals.toml` |
-| RDNA4/Zen4/H-AREX silicon playbooks, official ISA audits, `experiments.jsonl`, universal `code-intel` CLI + MCP server | `knowledge/{*.md,experiments.jsonl}`, `.pi/skills/ai-rig-engineering/SKILL.md`, `scripts/{code-intel,airig-tools}.mjs` |
+| RDNA4/Zen4/H-AREX silicon playbooks, official ISA audits, `experiments.jsonl`, 33-language Tree-sitter AST & static Call-Graph `code-intel` CLI + MCP server | `knowledge/{*.md,experiments.jsonl}`, `.pi/skills/ai-rig-engineering/SKILL.md`, `autopilot/src/intel/{ast_engine,code_intel}.ts`, `scripts/{code-intel,airig-tools}.mjs` |
 | Bundled Agent Skills (`SKILL.md` + verifier scripts/references) for stealth browser bypass & RDNA4 `gfx1201` HIP kernel authoring | `.agents/skills/web-browser-bot-bypass/`, `.agents/skills/rdna4-gfx1201-hip-kernels/` |
 | Server flags & expert calibration corpus | `bins/airig-serve/src/main.rs` |
 | CLI subcommands, `repack-glm5`, & 5-phase live benchmark | `bins/airig-ctl/src/main.rs` |

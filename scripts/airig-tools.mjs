@@ -11,10 +11,13 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	bridgeHipKernels,
-	exploreSymbols,
-	extractFileSymbols,
+	exploreSymbolsAst,
+	formatCallGraphReport,
 	formatExploreReport,
-	searchSymbols,
+	inspectFileAstTree,
+	outlineFileAst,
+	queryProjectCallGraph,
+	searchSymbolsAst,
 } from "../autopilot/src/intel/code_intel.ts";
 import { inspectHsaco } from "../autopilot/src/intel/hsaco.ts";
 import { searchRigKnowledge } from "../autopilot/src/intel/knowledge.ts";
@@ -61,22 +64,46 @@ if (cmd === "inspect-hsaco") {
 } else if (cmd === "explore") {
 	const fileFilter = getFlagValue(rest, "--file");
 	const positional = rest.filter((a, i) => a !== "--file" && (i === 0 || rest[i - 1] !== "--file") && !a.startsWith("--file="));
-	console.log(formatExploreReport(exploreSymbols(REPO_ROOT, positional.join(" "), { fileFilter })));
+	console.log(formatExploreReport(await exploreSymbolsAst(REPO_ROOT, positional.join(" "), { fileFilter })));
+} else if (cmd === "call-graph" || cmd === "call_graph") {
+	const toSymbol = getFlagValue(rest, "--to");
+	const depthRaw = getFlagValue(rest, "--depth");
+	const positional = rest.filter(
+		(a, i) =>
+			a !== "--to" &&
+			a !== "--depth" &&
+			(i === 0 || (rest[i - 1] !== "--to" && rest[i - 1] !== "--depth")) &&
+			!a.startsWith("--to=") &&
+			!a.startsWith("--depth="),
+	);
+	console.log(
+		formatCallGraphReport(
+			await queryProjectCallGraph(REPO_ROOT, positional.join(" "), {
+				toSymbol,
+				depth: depthRaw ? Number(depthRaw) : 2,
+			}),
+		),
+	);
+} else if (cmd === "ast") {
+	const relFile = rest[0] ?? "";
+	console.log(await inspectFileAstTree(REPO_ROOT, relFile));
 } else if (cmd === "bridge-kernel") {
 	const q = rest.join(" ");
 	console.log(JSON.stringify(bridgeHipKernels(REPO_ROOT, q), null, 2));
 } else if (cmd === "symbols") {
 	const fileFilter = getFlagValue(rest, "--file");
 	const positional = rest.filter((a, i) => a !== "--file" && (i === 0 || rest[i - 1] !== "--file") && !a.startsWith("--file="));
-	console.log(JSON.stringify(searchSymbols(REPO_ROOT, positional.join(" "), { fileFilter }), null, 2));
+	const res = await searchSymbolsAst(REPO_ROOT, positional.join(" "), { fileFilter });
+	console.log(JSON.stringify(res.symbols, null, 2));
 } else if (cmd === "outline") {
 	const relFile = rest[0] ?? "";
-	console.log(JSON.stringify(extractFileSymbols(REPO_ROOT, relFile), null, 2));
+	const out = await outlineFileAst(REPO_ROOT, relFile);
+	console.log(JSON.stringify(out.symbols, null, 2));
 } else if (cmd === "search-knowledge") {
 	console.log(JSON.stringify(searchRigKnowledge(REPO_ROOT, rest.join(" ")), null, 2));
 } else {
 	console.error(
-		"Usage: node --experimental-strip-types scripts/airig-tools.mjs <explore|inspect-hsaco|bridge-kernel|symbols|outline|search-knowledge> [args...]",
+		"Usage: node --experimental-strip-types scripts/airig-tools.mjs <explore|call-graph|ast|inspect-hsaco|bridge-kernel|symbols|outline|search-knowledge> [args...]",
 	);
 	process.exit(1);
 }

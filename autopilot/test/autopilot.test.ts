@@ -10,6 +10,12 @@ import { type BenchTrialMetrics, evaluateCandidateGates } from "../src/gates.ts"
 import { defaultGoalsConfig, loadGoalsConfig } from "../src/goals.ts";
 import { acquireGpuLease } from "../src/gpu_lease.ts";
 import { diffHsacoReports, findLatestHsaco, inspectHsaco } from "../src/intel/hsaco.ts";
+import {
+	exploreSymbolsAst,
+	formatCallGraphReport,
+	inspectFileAstTree,
+	queryProjectCallGraph,
+} from "../src/intel/code_intel.ts";
 import { loadExperimentHistory, searchRigKnowledge } from "../src/intel/knowledge.ts";
 import { computePhaseASteerMessage, runAutopilotIteration } from "../src/loop.ts";
 import { inspectBinaryLineage, promoteCandidateRelease } from "../src/promoter.ts";
@@ -653,5 +659,154 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 		);
 		const unlockedText = String((unlockedOut.content[0] as any)?.text ?? "");
 		assert.doesNotMatch(unlockedText, /PHASE A READ-LOCK/);
+	});
+
+	it("analyzes real Tree-sitter ASTs and multi-hop call graphs across polyglot languages and rejects no-op edits", async () => {
+		const polyDir = fs.mkdtempSync(path.join(os.tmpdir(), "airig-poly-ast-"));
+		try {
+			fs.mkdirSync(path.join(polyDir, ".git"));
+			fs.mkdirSync(path.join(polyDir, "crates/airig-cpu/src"), { recursive: true });
+			// 1. Rust 3-hop chain + comment/string decoys that must NOT pollute AST call graph
+			fs.writeFileSync(
+				path.join(polyDir, "crates/airig-cpu/src/lib.rs"),
+				[
+					"pub struct Engine;",
+					"impl Engine {",
+					"    pub fn entry_dispatch(&self, x: i32) -> i32 {",
+					'        // decoy_never_called(x);',
+					'        let _msg = "decoy_never_called(1)";',
+					"        mid_transform(x)",
+					"    }",
+					"}",
+					"pub fn mid_transform(v: i32) -> i32 {",
+					"    leaf_kernel_math(v) + 1",
+					"}",
+					"pub fn leaf_kernel_math(z: i32) -> i32 { z * 2 }",
+					"pub fn decoy_never_called(z: i32) -> i32 { z }",
+				].join("\n"),
+				"utf8",
+			);
+			// 2. HIP C++ __global__ kernel + <<<grid, block>>> chevron launch
+			fs.writeFileSync(
+				path.join(polyDir, "kern.hip"),
+				[
+					'__device__ __forceinline__ float warp_reduce(float v) { return v; }',
+					'extern "C" __global__ void __launch_bounds__(256) rms_kernel(float* x) {',
+					"    float r = warp_reduce(x[0]);",
+					"    x[0] = r;",
+					"}",
+					"void host_launch(float* d_x) {",
+					"    rms_kernel<<<64, 256>>>(d_x);",
+					"}",
+				].join("\n"),
+				"utf8",
+			);
+			// 3. Python, Go, Java, TypeScript, Zig, Ruby, Bash
+			fs.writeFileSync(
+				path.join(polyDir, "worker.py"),
+				"class Worker:\n    def run_job(self, n):\n        return compute_step(n)\n\ndef compute_step(k):\n    return k + 1\n",
+				"utf8",
+			);
+			fs.writeFileSync(
+				path.join(polyDir, "svc.go"),
+				"package main\nfunc ServeReq(x int) int { return ValidateInput(x) }\nfunc ValidateInput(x int) int { return x }\n",
+				"utf8",
+			);
+			fs.writeFileSync(
+				path.join(polyDir, "App.java"),
+				"class App { int start(int x) { return helperJava(x); } int helperJava(int y) { return y; } }\n",
+				"utf8",
+			);
+			fs.writeFileSync(
+				path.join(polyDir, "math.zig"),
+				"pub fn zigEntry(x: i32) i32 { return zigLeaf(x); }\npub fn zigLeaf(y: i32) i32 { return y; }\n",
+				"utf8",
+			);
+			fs.writeFileSync(
+				path.join(polyDir, "run.sh"),
+				"deploy_main() {\n  build_step \"$1\"\n}\nbuild_step() {\n  true\n}\n",
+				"utf8",
+			);
+
+			// Verify AST explore finds Rust callers/callees and ignores comments & string literals
+			const expMid = await exploreSymbolsAst(polyDir, "mid_transform");
+			assert.equal(expMid.engine, "tree-sitter-ast");
+			assert.equal(expMid.definitions.length, 1);
+			assert.equal(expMid.definitions[0].astCallers[0]?.callerName, "Engine::entry_dispatch");
+			assert.equal(expMid.definitions[0].astCallees[0]?.calleeName, "leaf_kernel_math");
+
+			const expDecoy = await exploreSymbolsAst(polyDir, "decoy_never_called");
+			assert.equal(expDecoy.definitions[0].astCallers.length, 0, "Comments/strings must not create AST call edges");
+
+			// Verify shortest 3-hop call path BFS (`entry_dispatch -> leaf_kernel_math`)
+			const cgRust = await queryProjectCallGraph(polyDir, "entry_dispatch -> leaf_kernel_math");
+			assert.ok(cgRust.shortestPath);
+			assert.deepEqual(
+				cgRust.shortestPath.map((s) => s.symbol.name),
+				["entry_dispatch", "mid_transform", "leaf_kernel_math"],
+			);
+			assert.match(formatCallGraphReport(cgRust), /Shortest Call Path/);
+
+			// Verify HIP __global__ + <<<grid, block>>> launch parsed without syntax error and linked in call graph
+			const hipTree = await inspectFileAstTree(polyDir, "kern.hip", { maxDepth: 4 });
+			assert.match(hipTree, /hasError=false/);
+			const cgHip = await queryProjectCallGraph(polyDir, "host_launch -> warp_reduce");
+			assert.deepEqual(
+				cgHip.shortestPath?.map((s) => s.symbol.name),
+				["host_launch", "rms_kernel", "warp_reduce"],
+			);
+
+			// Verify Python, Go, Java, Zig, and Bash call graphs all resolve cleanly
+			for (const pair of [
+				"run_job -> compute_step",
+				"ServeReq -> ValidateInput",
+				"start -> helperJava",
+				"zigEntry -> zigLeaf",
+				"deploy_main -> build_step",
+			]) {
+				const cg = await queryProjectCallGraph(polyDir, pair);
+				assert.equal(cg.shortestPath?.length, 2, `Expected 2-node AST call path for ${pair}`);
+			}
+
+			// Verify edit_worktree_file rejects identical target === replacement (0-line no-op)
+			const goals = loadGoalsConfig(REPO_ROOT);
+			const st: AutopilotToolSessionState = {
+				lastCpuChecksPassed: false,
+				lastCpuCheckSummary: "",
+				compileAttempts: 0,
+				editsApplied: 0,
+				readCalls: 0,
+				submitted: null,
+				recordedLesson: null,
+			};
+			const tools = buildAutopilotTools(
+				{
+					repoRoot: polyDir,
+					worktreeDir: polyDir,
+					expId: "exp-noop-edit",
+					sharedCargoTargetDir: path.join(REPO_ROOT, "target"),
+					airigBaseUrl: "http://127.0.0.1:8091",
+					goals,
+					onCandidateSubmitted: () => {},
+				},
+				st,
+			);
+			const editTool = tools.find((t) => t.name === "edit_worktree_file")!;
+			const noopRes = await editTool.execute(
+				"e1",
+				{
+					path: "crates/airig-cpu/src/lib.rs",
+					target: "pub fn leaf_kernel_math(z: i32) -> i32 { z * 2 }",
+					replacement: "pub fn leaf_kernel_math(z: i32) -> i32 { z * 2 }",
+				},
+				undefined,
+				undefined,
+				{} as any,
+			);
+			assert.match(String((noopRes.content[0] as any)?.text ?? ""), /0-line no-op/);
+			assert.equal(st.editsApplied, 0);
+		} finally {
+			fs.rmSync(polyDir, { recursive: true, force: true });
+		}
 	});
 });

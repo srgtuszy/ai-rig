@@ -89,7 +89,7 @@ Because `deepseek-v4.1-flash-1214-harex-h100-v1` occupies `~32.1 GiB` of the R97
 4. DeepSeek uses strictly typed custom tools (`autopilot/src/tools.ts`):
    - `inspect_trajectories` & `query_trajectory_detail` (6-lane `SOL%`, bottlenecks, slowest layers, daytime workload shapes).
    - `search_rig_knowledge` (searches `knowledge/*.md` playbooks and value-ranked `knowledge/experiments.jsonl`, surfacing `REJECTED_*` dead-end warnings automatically).
-   - `code_intel` (`symbols`, 4-hop `bridge_kernel` Rust → `ops.rs` → `gfx1201_ops.hip` → HSACO ELF, and `rg_search`).
+   - `code_intel` (33-language Tree-sitter AST `explore`, multi-hop static `call_graph` & shortest call-path BFS `fnA -> fnB`, raw syntax tree `ast`, `symbols`, 4-hop `bridge_kernel` Rust → `ops.rs` → `gfx1201_ops.hip` → HSACO ELF, and `rg_search`; also exposed machine-wide via `scripts/code-intel.mjs` CLI & stdio MCP server).
    - `inspect_hsaco` (unbundles `__CLANG_OFFLOAD_BUNDLE__`, parses `NT_AMDGPU_METADATA` VGPR/SGPR/LDS/spill counts across all 227 `gfx1201` kernels, diffs against baseline, and disassembles RDNA4 ISA via `llvm-objdump --mcpu=gfx1201`).
    - `read_worktree_file` & `edit_worktree_file` (sandboxed inside writable engine source globs).
    - `run_cpu_checks` (`cargo build --release --workspace --offline --locked`, `cargo test --release --workspace --no-run --offline --locked`, fast CPU/router unit tests with `RUSTFLAGS="-D warnings"`, and HSACO LDS/spill regression diffing).

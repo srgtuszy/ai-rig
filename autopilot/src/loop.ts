@@ -320,7 +320,7 @@ export async function runAutopilotIteration(
 				agentDir,
 				modelRuntime,
 				model,
-				thinkingLevel: "medium",
+				thinkingLevel: "high",
 				noTools: "builtin",
 				tools: authoringTools.map((t) => t.name),
 				customTools: authoringTools,
