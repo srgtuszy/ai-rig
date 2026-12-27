@@ -111,6 +111,23 @@ export function buildAutopilotTools(
 	const phase = options?.phase ?? "authoring";
 	const origin = ctx.airigBaseUrl.replace(/\/+$/, "");
 
+	const checkReadBudgetLock = (): string | null => {
+		if (phase === "authoring" && ctx.getTurnContext && state.editsApplied === 0) {
+			const { turnCount, maxTurns } = ctx.getTurnContext();
+			const editDeadlineTurn = Math.max(4, Math.floor(maxTurns * 0.5));
+			const hardLockTurn = Math.min(maxTurns - 4, editDeadlineTurn + 3);
+			if ((turnCount >= hardLockTurn && state.readCalls >= 6) || state.readCalls >= 14) {
+				return (
+					`[PHASE A READ-LOCK: turn ${turnCount}/${maxTurns}, ${state.readCalls} read calls, edits_applied=0]\n` +
+					`Read-only exploration tools are temporarily locked so you do not exhaust your ${maxTurns}-turn budget without submitting.\n` +
+					`Call edit_worktree_file NOW with your surgical optimization based on the files you already read ` +
+					`(read tools unlock automatically once edits_applied >= 1).`
+				);
+			}
+		}
+		return null;
+	};
+
 	const readResult = (text: string, details?: Record<string, unknown>) => {
 		state.readCalls += 1;
 		let out = text;
@@ -250,6 +267,8 @@ export function buildAutopilotTools(
 			path_filter: Type.Optional(Type.String({ description: "Optional subdirectory filter for `rg_search`" })),
 		}),
 		async execute(_id, params) {
+			const locked = checkReadBudgetLock();
+			if (locked) return textResult(locked);
 			if (params.action === "symbols") {
 				const check = validateWorktreePath(ctx.worktreeDir, params.target, "read", ctx.goals.sandbox);
 				if (!check.ok) return textResult(`BLOCKED: ${check.reason}`);
@@ -347,6 +366,8 @@ export function buildAutopilotTools(
 			end_line: Type.Optional(Type.Number({ description: "1-indexed inclusive end line (max 200 lines per call)" })),
 		}),
 		async execute(_id, params) {
+			const locked = checkReadBudgetLock();
+			if (locked) return textResult(locked);
 			const check = validateWorktreePath(ctx.worktreeDir, params.path, "read", ctx.goals.sandbox);
 			if (!check.ok) return textResult(`BLOCKED: ${check.reason}`);
 			if (!fs.existsSync(check.absPath) || !fs.statSync(check.absPath).isFile()) {

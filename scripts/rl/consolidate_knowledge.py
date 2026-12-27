@@ -5,9 +5,7 @@ Scans recent daytime Pi sessions (`~/.pi/agent/sessions/*/*.jsonl`), git commits
 `knowledge/experiments.jsonl`, then distills strictly verified engineering lessons into:
   1. Compact auto-discovered Agent Skills (`~/.agents/skills/airig-learned-<repo>/SKILL.md`)
      compatible with `crates/airig-router/src/skills.rs` and Pi's `<available_skills>`.
-  2. Deterministic sandbox-verified repo RLVR tasks (`~/.local/share/ai-rig/rl_nightly/repo_tasks.jsonl`)
-     targeting the most frequent real failure traps.
-  3. Structured consolidation report (`~/.local/share/ai-rig/rl_nightly/consolidation_latest.json`).
+  2. Structured consolidation report (`~/.local/share/ai-rig/learning/consolidation_latest.json`).
 """
 
 from __future__ import annotations
@@ -24,8 +22,6 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-
-from pi_tasks import PiRlTask, verify_task_in_dir
 
 _SECRET_PATTERNS = [
     re.compile(r"(?i)(api[_-]?key|token|secret|password|bearer|authorization)\s*[:=]\s*['\"]?[A-Za-z0-9_\-\.]{8,}['\"]?"),
@@ -390,156 +386,12 @@ def render_learned_skill_md(
     return "\n".join(lines) + "\n"
 
 
-def synthesize_targeted_repo_tasks(global_errors: dict[str, int]) -> list[dict[str, Any]]:
-    """Build deterministic, sandbox-verifiable coding tasks targeting the top real failure traps."""
-    candidates: list[dict[str, Any]] = [
-        {
-            "id": "CONSOL_EDIT_QUOTES_RS",
-            "category": "rust_edit_precision",
-            "prompt": (
-                "Inspect `src/lib.rs` with `read`. Fix `format_json_field` so double quotes and backslashes "
-                "inside `val` are properly escaped before wrapping in quotes. Use `edit` (do not patch via `bash`), "
-                "then verify with `rustc --test src/lib.rs -o /tmp/t_q && /tmp/t_q`."
-            ),
-            "files": {
-                "src/lib.rs": (
-                    'pub fn format_json_field(key: &str, val: &str) -> String {\n'
-                    '    format!("\\"{}\\":\\"{}\\"", key, val)\n'
-                    '}\n\n'
-                    '#[cfg(test)]\n'
-                    'mod tests {\n'
-                    '    use super::*;\n'
-                    '    #[test]\n'
-                    '    fn escapes_quotes_and_slashes() {\n'
-                    '        assert_eq!(format_json_field("cmd", r#"a\\b "c""#), r#"\"cmd\":\"a\\\\b \\\"c\\\"\""#.replace("\\\\\\"", "\\\\\\""));\n'
-                    '    }\n'
-                    '}\n'
-                )
-            },
-            "verify_cmd": ["bash", "-lc", "rustc --test src/lib.rs -o test_bin && ./test_bin"],
-            "require_edit": True,
-            "require_read": True,
-            "max_bash_calls": 2,
-            "expect_subagent": False,
-        },
-        {
-            "id": "CONSOL_TS_SCHEMA_GUARD",
-            "category": "ts_tool_discipline",
-            "prompt": (
-                "Read `src/guard.ts` and `test.mjs`. Fix `parseEditHunks` so it rejects non-array `edits` "
-                "and trims empty oldText hunks, then verify with `node test.mjs`. Use `edit`, not `bash`, to modify code."
-            ),
-            "files": {
-                "src/guard.ts": (
-                    "export function parseEditHunks(raw) {\n"
-                    "  return raw.edits;\n"
-                    "}\n"
-                ),
-                "test.mjs": (
-                    "import assert from 'node:assert/strict';\n"
-                    "import { parseEditHunks } from './src/guard.ts';\n"
-                    "assert.throws(() => parseEditHunks({ edits: 'bad' }));\n"
-                    "assert.deepEqual(\n"
-                    "  parseEditHunks({ edits: [{ oldText: '', newText: 'x' }, { oldText: 'a', newText: 'b' }] }),\n"
-                    "  [{ oldText: 'a', newText: 'b' }]\n"
-                    ");\n"
-                    "console.log('OK');\n"
-                ),
-            },
-            "verify_cmd": ["node", "--experimental-strip-types", "test.mjs"],
-            "require_edit": True,
-            "require_read": True,
-            "max_bash_calls": 2,
-            "expect_subagent": False,
-        },
-        {
-            "id": "CONSOL_RUST_BORROW_FIX",
-            "category": "rust_compile_recovery",
-            "prompt": (
-                "Read `src/cache.rs`, fix the bug in `LruSet::insert` so inserting an existing key refreshes its "
-                "recency without duplicating it and respects `cap`, using `edit` (never `bash` patching). "
-                "Verify with `rustc --test src/cache.rs -o test_lru && ./test_lru`."
-            ),
-            "files": {
-                "src/cache.rs": (
-                    "pub struct LruSet {\n"
-                    "    cap: usize,\n"
-                    "    items: Vec<u32>,\n"
-                    "}\n\n"
-                    "impl LruSet {\n"
-                    "    pub fn new(cap: usize) -> Self { Self { cap, items: Vec::new() } }\n"
-                    "    pub fn insert(&mut self, k: u32) {\n"
-                    "        self.items.push(k);\n"
-                    "    }\n"
-                    "    pub fn as_slice(&self) -> &[u32] { &self.items }\n"
-                    "}\n\n"
-                    "#[cfg(test)]\n"
-                    "mod tests {\n"
-                    "    use super::*;\n"
-                    "    #[test]\n"
-                    "    fn deduplicates_and_evicts_oldest() {\n"
-                    "        let mut s = LruSet::new(2);\n"
-                    "        s.insert(1); s.insert(2); s.insert(1); s.insert(3);\n"
-                    "        assert_eq!(s.as_slice(), &[1, 3]);\n"
-                    "    }\n"
-                    "}\n"
-                )
-            },
-            "verify_cmd": ["bash", "-lc", "rustc --test src/cache.rs -o test_lru && ./test_lru"],
-            "require_edit": True,
-            "require_read": True,
-            "max_bash_calls": 2,
-            "expect_subagent": False,
-        },
-    ]
-
-    # Fix test expectation in CONSOL_EDIT_QUOTES_RS so it is crisp & unambiguous
-    candidates[0]["files"]["src/lib.rs"] = (
-        'pub fn format_json_field(key: &str, val: &str) -> String {\n'
-        '    format!("\\"{}\\":\\"{}\\"", key, val)\n'
-        '}\n\n'
-        '#[cfg(test)]\n'
-        'mod tests {\n'
-        '    use super::*;\n'
-        '    #[test]\n'
-        '    fn escapes_quotes_and_slashes() {\n'
-        '        let got = format_json_field("cmd", "a\\\\b \\"c\\"");\n'
-        '        assert_eq!(got, "\\"cmd\\":\\"a\\\\\\\\b \\\\\\"c\\\\\\"\\"");\n'
-        '    }\n'
-        '}\n'
-    )
-
-    # Verify each starter task FAILS before editing (proving the verification harness catches the bug!)
-    verified_tasks: list[dict[str, Any]] = []
-    import shutil
-    import tempfile
-
-    for raw in candidates:
-        t = PiRlTask(**raw)
-        td = Path(tempfile.mkdtemp(prefix="airig_consol_chk_"))
-        try:
-            for rel, body in t.files.items():
-                fp = td / rel
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                fp.write_text(body, encoding="utf-8")
-            ok_before, _ = verify_task_in_dir(t, td)
-            if not ok_before:
-                verified_tasks.append(raw)
-        finally:
-            shutil.rmtree(td, ignore_errors=True)
-
-    # Prioritize tasks matching active failure classes
-    if global_errors.get("edit_mismatch", 0) > 0 or global_errors.get("schema:edit", 0) > 0:
-        verified_tasks.sort(key=lambda r: 0 if "EDIT" in r["id"] or "SCHEMA" in r["id"] else 1)
-    return verified_tasks
-
-
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Consolidate daytime Pi sessions & git lessons into Agent Skills + RLVR tasks.")
+    ap = argparse.ArgumentParser(description="Consolidate daytime Pi sessions & git lessons into Agent Skills.")
     ap.add_argument("--repo-root", type=Path, default=Path.cwd())
     ap.add_argument("--sessions-glob", type=str, default=str(Path.home() / ".pi/agent/sessions/*/*.jsonl"))
     ap.add_argument("--skills-root", type=Path, default=Path.home() / ".agents/skills")
-    ap.add_argument("--work-dir", type=Path, default=Path.home() / ".local/share/ai-rig/rl_nightly")
+    ap.add_argument("--work-dir", type=Path, default=Path.home() / ".local/share/ai-rig/learning")
     ap.add_argument("--lookback-days", type=int, default=14)
     ap.add_argument("--min-tool-calls", type=int, default=3)
     ap.add_argument("--append-experiment", action="store_true")
@@ -607,21 +459,12 @@ def main() -> None:
             }
         )
 
-    # Generate verified targeted RLVR tasks
-    repo_tasks = synthesize_targeted_repo_tasks(harvested["global_errors"])
-    tasks_path = args.work_dir / "repo_tasks.jsonl"
-    with open(tasks_path, "w", encoding="utf-8") as tf:
-        for t in repo_tasks:
-            tf.write(json.dumps(t, ensure_ascii=False) + "\n")
-
     report = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "lookback_days": args.lookback_days,
         "sessions_scanned": harvested["sessions_scanned"],
         "global_errors": harvested["global_errors"],
         "skills_updated": skills_written,
-        "repo_tasks_path": str(tasks_path),
-        "repo_tasks_count": len(repo_tasks),
     }
     rep_path = args.work_dir / "consolidation_latest.json"
     rep_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -634,7 +477,6 @@ def main() -> None:
             "timestamp": report["timestamp"],
             "sessions_scanned": report["sessions_scanned"],
             "skills_updated": [s["name"] for s in skills_written],
-            "repo_tasks_count": len(repo_tasks),
             "top_errors": list(harvested["global_errors"].items())[:5],
         }
         with open(hist_file, "a", encoding="utf-8") as hf:

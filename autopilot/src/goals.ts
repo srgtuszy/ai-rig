@@ -68,17 +68,10 @@ export interface AutopilotGoalsConfig {
 		watchedOrgs: string[];
 	};
 	learning: {
-		mode: "unified" | "engine_perf" | "tool_rl" | "knowledge_only";
+		mode: "knowledge_only" | "engine_perf";
 		consolidateKnowledgeNightly: boolean;
 		consolidationLocal: string;
 		lookbackDays: number;
-		toolRlEnabled: boolean;
-		toolRlMaxNights: number;
-		toolRlTargetPassRate: number;
-		toolRlColabGpu: string;
-		toolRlEpochs: number;
-		toolRlLoraRank: number;
-		toolRlMaxValKl: number;
 	};
 }
 
@@ -128,7 +121,7 @@ export function defaultGoalsConfig(): AutopilotGoalsConfig {
 			cargoOfflineLocked: true,
 			maxFilesChanged: 4,
 			maxLinesChanged: 300,
-			maxTurnsPerPhase: 18,
+			maxTurnsPerPhase: 24,
 			maxCompileRetries: 4,
 			writableGlobs: [
 				"crates/airig-models/src/**",
@@ -205,17 +198,10 @@ export function defaultGoalsConfig(): AutopilotGoalsConfig {
 			watchedOrgs: ["deepseek-ai", "Qwen", "THUDM", "zai-org", "moonshotai", "MiniMaxAI", "unsloth"],
 		},
 		learning: {
-			mode: "unified",
+			mode: "knowledge_only",
 			consolidateKnowledgeNightly: true,
 			consolidationLocal: "05:35",
 			lookbackDays: 14,
-			toolRlEnabled: true,
-			toolRlMaxNights: 5,
-			toolRlTargetPassRate: 0.9,
-			toolRlColabGpu: "A100",
-			toolRlEpochs: 3,
-			toolRlLoraRank: 32,
-			toolRlMaxValKl: 0.025,
 		},
 	};
 }
@@ -284,10 +270,7 @@ export function loadGoalsConfig(repoRoot: string): AutopilotGoalsConfig {
 				if (key === "max_ppl_delta" && typeof val === "number") cfg.invariants.maxPplDelta = val;
 				if (key === "min_free_vram_mb" && typeof val === "number") cfg.invariants.minFreeVramMb = Math.max(400, val);
 			} else if (section === "learning") {
-				if (
-					key === "mode" &&
-					(val === "unified" || val === "engine_perf" || val === "tool_rl" || val === "knowledge_only")
-				) {
+				if (key === "mode" && (val === "engine_perf" || val === "knowledge_only")) {
 					cfg.learning.mode = val;
 				}
 				if (key === "consolidate_knowledge_nightly" && typeof val === "boolean") {
@@ -298,23 +281,6 @@ export function loadGoalsConfig(repoRoot: string): AutopilotGoalsConfig {
 				}
 				if (key === "lookback_days" && typeof val === "number") {
 					cfg.learning.lookbackDays = Math.max(1, Math.min(90, val));
-				}
-				if (key === "tool_rl_enabled" && typeof val === "boolean") cfg.learning.toolRlEnabled = val;
-				if (key === "tool_rl_max_nights" && typeof val === "number") {
-					cfg.learning.toolRlMaxNights = Math.max(1, Math.min(30, val));
-				}
-				if (key === "tool_rl_target_pass_rate" && typeof val === "number") {
-					cfg.learning.toolRlTargetPassRate = Math.max(0.5, Math.min(1.0, val));
-				}
-				if (key === "tool_rl_colab_gpu" && typeof val === "string") cfg.learning.toolRlColabGpu = val;
-				if (key === "tool_rl_epochs" && typeof val === "number") {
-					cfg.learning.toolRlEpochs = Math.max(1, Math.min(10, val));
-				}
-				if (key === "tool_rl_lora_rank" && typeof val === "number") {
-					cfg.learning.toolRlLoraRank = Math.max(4, Math.min(128, val));
-				}
-				if (key === "tool_rl_max_val_kl" && typeof val === "number") {
-					cfg.learning.toolRlMaxValKl = Math.max(0.005, Math.min(0.1, val));
 				}
 			}
 		}
@@ -350,25 +316,11 @@ export function loadGoalsConfig(repoRoot: string): AutopilotGoalsConfig {
 				cfg.promotion.mode = ov.promotion.mode;
 			}
 			if (ov.learning && typeof ov.learning === "object") {
-				if (
-					ov.learning.mode === "unified" ||
-					ov.learning.mode === "engine_perf" ||
-					ov.learning.mode === "tool_rl" ||
-					ov.learning.mode === "knowledge_only"
-				) {
+				if (ov.learning.mode === "engine_perf" || ov.learning.mode === "knowledge_only") {
 					cfg.learning.mode = ov.learning.mode;
 				}
 				if (typeof ov.learning.consolidateKnowledgeNightly === "boolean") {
 					cfg.learning.consolidateKnowledgeNightly = ov.learning.consolidateKnowledgeNightly;
-				}
-				if (typeof ov.learning.toolRlEnabled === "boolean") {
-					cfg.learning.toolRlEnabled = ov.learning.toolRlEnabled;
-				}
-				if (typeof ov.learning.toolRlMaxNights === "number") {
-					cfg.learning.toolRlMaxNights = Math.max(1, Math.min(30, ov.learning.toolRlMaxNights));
-				}
-				if (typeof ov.learning.toolRlTargetPassRate === "number") {
-					cfg.learning.toolRlTargetPassRate = Math.max(0.5, Math.min(1.0, ov.learning.toolRlTargetPassRate));
 				}
 			}
 		} catch {

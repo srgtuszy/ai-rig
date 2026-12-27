@@ -12,6 +12,10 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+fn default_tap_start_layer() -> usize {
+    36
+}
+
 #[derive(Debug, Clone)]
 pub struct Dsv41TapOptions {
     pub keep_harex: bool,
@@ -20,6 +24,7 @@ pub struct Dsv41TapOptions {
     pub rollouts_jsonl: Option<PathBuf>,
     pub mtp_path: Option<PathBuf>,
     pub val_batch_count: usize,
+    pub tap_start_layer: usize,
 }
 
 impl Default for Dsv41TapOptions {
@@ -31,6 +36,7 @@ impl Default for Dsv41TapOptions {
             rollouts_jsonl: None,
             mtp_path: None,
             val_batch_count: 1,
+            tap_start_layer: 36,
         }
     }
 }
@@ -55,6 +61,8 @@ pub struct Dsv41TapManifest {
     pub n_seqs: usize,
     pub seq_len: usize,
     pub batch_seqs: usize,
+    #[serde(default = "default_tap_start_layer")]
+    pub tap_start_layer: usize,
     pub train_batches: Vec<usize>,
     pub val_batches: Vec<usize>,
     pub top_k_logits: usize,
@@ -1513,8 +1521,14 @@ pub fn capture_dsv41_teacher_bundles_with_opts(
             "n_seqs ({n_seqs}) must be a positive multiple of batch_seqs ({batch_seqs})"
         ));
     }
-    if seq_len == 0 || !seq_len.is_multiple_of(2) || seq_len > 1024 {
-        return Err(format!("seq_len ({seq_len}) must be even and <= 1024"));
+    if seq_len == 0 || !seq_len.is_multiple_of(2) || seq_len > 4096 {
+        return Err(format!("seq_len ({seq_len}) must be even and <= 4096"));
+    }
+    if !(21..=39).contains(&opts.tap_start_layer) {
+        return Err(format!(
+            "tap_start_layer ({}) must be in 21..=39",
+            opts.tap_start_layer
+        ));
     }
 
     let shards = discover_gguf_shards_in_dir(teacher_dir)?;
@@ -1610,110 +1624,284 @@ pub fn capture_dsv41_teacher_bundles_with_opts(
     let eff_n_batches = eff_n_seqs / eff_batch_seqs;
     let used_n_seqs = eff_n_batches * eff_batch_seqs;
     let seqs = &seqs[..used_n_seqs];
-    println!(
-        "dsv41-tap: built {} BOS-anchored sequences x {} tokens = {} total tokens (rl_mode={}); running Mega-Slab capture...",
-        seqs.len(),
-        seq_len,
-        seqs.len() * seq_len,
-        rl_adv_rew.is_some(),
-    );
-
-    let t_cap = Instant::now();
-    let tap = engine
-        .capture_calibration_slab(seqs, seq_len, top_k_logits)
-        .map_err(|e| format!("capture_calibration_slab: {e}"))?;
-    let cap_secs = t_cap.elapsed().as_secs_f64();
-    println!(
-        "dsv41-tap: captured {} tokens in {:.2}s ({:.1} tok/s) | eval_tail_logits parity: {}/{} Top-1 (max |Δlogp| = {:.5})",
-        used_n_seqs * seq_len,
-        cap_secs,
-        (used_n_seqs * seq_len) as f64 / cap_secs.max(1e-6),
-        tap.parity_top1_matches,
-        tap.parity_checked,
-        tap.parity_max_logprob_diff,
-    );
-    if tap.parity_checked > 0 && tap.parity_top1_matches + 2 < tap.parity_checked {
-        return Err(format!(
-            "independent Mega-Slab parity check failed: only {}/{} Top-1 matches (max |Δlogp|={})",
-            tap.parity_top1_matches, tap.parity_checked, tap.parity_max_logprob_diff
-        ));
-    }
-
-    // Drop engine immediately to free all 32 GiB R9700 VRAM while writing disk bundles!
-    drop(engine);
-    unsafe {
-        std::env::remove_var("AIRIG_DISABLE_HAREX");
-    }
-
-    fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     let n_batches = eff_n_batches;
     let batch_seqs = eff_batch_seqs;
     let n_seqs = used_n_seqs;
     let b_toks = batch_seqs * seq_len;
-    let cols_dim = tap.engram_cols_dim;
-    let tk = tap.top_k_logits;
+    // Stream in <= 32,768-token Mega-Slab super-chunks so host RAM stays <= ~2.6 GiB
+    // regardless of `n_seqs` (512..2048+) while preserving 1-sweep/32K cold-NVMe throughput.
+    let batches_per_super = ((32_768usize / b_toks.max(1)).max(1)).min(n_batches.max(1));
+    println!(
+        "dsv41-tap: built {} BOS-anchored sequences x {} tokens = {} total tokens (rl_mode={}, tap_start_layer=L{:02}, super_batches={}); running streamed Mega-Slab capture...",
+        seqs.len(),
+        seq_len,
+        seqs.len() * seq_len,
+        rl_adv_rew.is_some(),
+        opts.tap_start_layer,
+        batches_per_super,
+    );
 
+    fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     let mut shard_records = Vec::with_capacity(n_batches * 3);
     let mut train_batches = Vec::new();
     let mut val_batches = Vec::new();
     let val_cnt = opts.val_batch_count.clamp(1, n_batches.saturating_sub(1).max(1));
 
-    for b in 0..n_batches {
-        let is_val = n_batches >= 2 && b + val_cnt >= n_batches;
-        let split = if is_val { "val" } else { "train" };
-        if is_val {
-            val_batches.push(b);
-        } else {
-            train_batches.push(b);
+    let t_cap = Instant::now();
+    let mut cap_secs = 0.0f64;
+    let mut cols_dim = 0usize;
+    let mut tk = top_k_logits;
+    let mut parity_top1_matches = 0usize;
+    let mut parity_checked = 0usize;
+    let mut parity_max_logprob_diff = 0.0f32;
+
+    let mut b0 = 0usize;
+    while b0 < n_batches {
+        let b1 = (b0 + batches_per_super).min(n_batches);
+        let seq_s0 = b0 * batch_seqs;
+        let seq_s1 = b1 * batch_seqs;
+        let t_sub = Instant::now();
+        let tap = engine
+            .capture_calibration_slab_with_opts(
+                &seqs[seq_s0..seq_s1],
+                seq_len,
+                top_k_logits,
+                opts.tap_start_layer,
+                b0 == 0,
+            )
+            .map_err(|e| format!("capture_calibration_slab (batches {b0}..{b1}): {e}"))?;
+        let sub_secs = t_sub.elapsed().as_secs_f64();
+        cap_secs += sub_secs;
+        cols_dim = tap.engram_cols_dim;
+        tk = tap.top_k_logits;
+        if b0 == 0 {
+            parity_top1_matches = tap.parity_top1_matches;
+            parity_checked = tap.parity_checked;
+            parity_max_logprob_diff = tap.parity_max_logprob_diff;
+            if parity_checked > 0 && parity_top1_matches + 2 < parity_checked {
+                return Err(format!(
+                    "independent Mega-Slab parity check failed: only {}/{} Top-1 matches (max |Δlogp|={})",
+                    parity_top1_matches, parity_checked, parity_max_logprob_diff
+                ));
+            }
         }
-        let t0_off = b * b_toks;
-        let t1_off = t0_off + b_toks;
+        println!(
+            "dsv41-tap: [batches {b0}..{b1}/{n_batches}] captured {} tokens in {:.2}s ({:.1} tok/s)",
+            (seq_s1 - seq_s0) * seq_len,
+            sub_secs,
+            ((seq_s1 - seq_s0) * seq_len) as f64 / sub_secs.max(1e-6),
+        );
 
-        let tok_sl = &tap.token_ids[t0_off..t1_off];
-        let top_ids_sl = &tap.topk_ids[t0_off * tk..t1_off * tk];
-        let top_lps_sl = &tap.topk_logprobs[t0_off * tk..t1_off * tk];
+        for b in b0..b1 {
+            let local_b = b - b0;
+            let is_val = n_batches >= 2 && b + val_cnt >= n_batches;
+            let split = if is_val { "val" } else { "train" };
+            if is_val {
+                val_batches.push(b);
+            } else {
+                train_batches.push(b);
+            }
+            let t0_off = local_b * b_toks;
+            let t1_off = t0_off + b_toks;
+            let g_t0_off = b * b_toks;
+            let g_t1_off = g_t0_off + b_toks;
 
-        if let Some((ref advs, ref rews)) = rl_adv_rew {
-            let s0 = b * batch_seqs;
-            let s1 = s0 + batch_seqs;
-            let rl_name = format!("rl_batch_{b:02}.safetensors");
-            let rl_path = out_dir.join(&rl_name);
+            let tok_sl = &tap.token_ids[t0_off..t1_off];
+            let top_ids_sl = &tap.topk_ids[t0_off * tk..t1_off * tk];
+            let top_lps_sl = &tap.topk_logprobs[t0_off * tk..t1_off * tk];
+
+            if let Some((ref advs, ref rews)) = rl_adv_rew {
+                let s0 = b * batch_seqs;
+                let s1 = s0 + batch_seqs;
+                let rl_name = format!("rl_batch_{b:02}.safetensors");
+                let rl_path = out_dir.join(&rl_name);
+                let ckv_fp8_sl = &tap.comp_kv_20_fp8[t0_off * 512..t1_off * 512];
+                let ckv_sc_sl = &tap.comp_kv_20_scale[t0_off..t1_off];
+                let idx_fp8_sl = &tap.idx_k_20_fp8[t0_off * 128..t1_off * 128];
+                let idx_sc_sl = &tap.idx_k_20_scale[t0_off..t1_off];
+                let pre35_sl = &tap.hc_pre_ffn_35[t0_off * 4..t1_off * 4];
+                let xhc36_sl = &tap.x_hc_36[t0_off * 20480..t1_off * 20480];
+                let mask_sl = opt_masks
+                    .as_ref()
+                    .map(|m| &m[g_t0_off..g_t1_off])
+                    .unwrap_or(&[]);
+                let (rl_bytes, rl_sha) = write_safetensors_file(
+                    &rl_path,
+                    &[
+                        SafetensorSpec {
+                            name: "token_ids",
+                            dtype: "I32",
+                            shape: vec![batch_seqs, seq_len],
+                            bytes: slice_as_le_bytes(tok_sl),
+                        },
+                        SafetensorSpec {
+                            name: "action_mask",
+                            dtype: "U8",
+                            shape: vec![batch_seqs, seq_len],
+                            bytes: mask_sl,
+                        },
+                        SafetensorSpec {
+                            name: "advantage",
+                            dtype: "F32",
+                            shape: vec![batch_seqs],
+                            bytes: slice_as_le_bytes(&advs[s0..s1]),
+                        },
+                        SafetensorSpec {
+                            name: "reward",
+                            dtype: "F32",
+                            shape: vec![batch_seqs],
+                            bytes: slice_as_le_bytes(&rews[s0..s1]),
+                        },
+                        SafetensorSpec {
+                            name: "comp_kv_20_fp8",
+                            dtype: "U8",
+                            shape: vec![batch_seqs, seq_len, 512],
+                            bytes: ckv_fp8_sl,
+                        },
+                        SafetensorSpec {
+                            name: "comp_kv_20_scale",
+                            dtype: "F32",
+                            shape: vec![batch_seqs, seq_len],
+                            bytes: slice_as_le_bytes(ckv_sc_sl),
+                        },
+                        SafetensorSpec {
+                            name: "idx_k_20_fp8",
+                            dtype: "U8",
+                            shape: vec![batch_seqs, seq_len, 128],
+                            bytes: idx_fp8_sl,
+                        },
+                        SafetensorSpec {
+                            name: "idx_k_20_scale",
+                            dtype: "F32",
+                            shape: vec![batch_seqs, seq_len],
+                            bytes: slice_as_le_bytes(idx_sc_sl),
+                        },
+                        SafetensorSpec {
+                            name: "hc_pre_ffn_35",
+                            dtype: "F32",
+                            shape: vec![batch_seqs, seq_len, 4],
+                            bytes: slice_as_le_bytes(pre35_sl),
+                        },
+                        SafetensorSpec {
+                            name: "x_hc_36",
+                            dtype: "BF16",
+                            shape: vec![batch_seqs, seq_len, 20480],
+                            bytes: slice_as_le_bytes(xhc36_sl),
+                        },
+                        SafetensorSpec {
+                            name: "teacher_topk_ids",
+                            dtype: "I32",
+                            shape: vec![batch_seqs, seq_len, tk],
+                            bytes: slice_as_le_bytes(top_ids_sl),
+                        },
+                        SafetensorSpec {
+                            name: "teacher_topk_logprobs",
+                            dtype: "F32",
+                            shape: vec![batch_seqs, seq_len, tk],
+                            bytes: slice_as_le_bytes(top_lps_sl),
+                        },
+                    ],
+                )?;
+                shard_records.push(TapShardRecord {
+                    filename: rl_name,
+                    kind: "rl_pilot".into(),
+                    batch_idx: b,
+                    split: split.into(),
+                    seq_start: s0,
+                    n_seqs: batch_seqs,
+                    seq_len,
+                    bytes: rl_bytes,
+                    sha256: rl_sha,
+                });
+                continue;
+            }
+
+            // 1. DSpark bundle (`~122 MiB` per 8x512 batch)
+            let dsp_name = format!("dspark_batch_{b:02}.safetensors");
+            let dsp_path = out_dir.join(&dsp_name);
+            let tap0_sl = &tap.dspark_taps[0][t0_off * 5120..t1_off * 5120];
+            let tap1_sl = &tap.dspark_taps[1][t0_off * 5120..t1_off * 5120];
+            let tap2_sl = &tap.dspark_taps[2][t0_off * 5120..t1_off * 5120];
+            let mut dsp_specs = vec![
+                SafetensorSpec {
+                    name: "token_ids",
+                    dtype: "I32",
+                    shape: vec![batch_seqs, seq_len],
+                    bytes: slice_as_le_bytes(tok_sl),
+                },
+                SafetensorSpec {
+                    name: "dspark_tap_l37",
+                    dtype: "BF16",
+                    shape: vec![batch_seqs, seq_len, 5120],
+                    bytes: slice_as_le_bytes(tap0_sl),
+                },
+                SafetensorSpec {
+                    name: "dspark_tap_l38",
+                    dtype: "BF16",
+                    shape: vec![batch_seqs, seq_len, 5120],
+                    bytes: slice_as_le_bytes(tap1_sl),
+                },
+                SafetensorSpec {
+                    name: "dspark_tap_l39",
+                    dtype: "BF16",
+                    shape: vec![batch_seqs, seq_len, 5120],
+                    bytes: slice_as_le_bytes(tap2_sl),
+                },
+                SafetensorSpec {
+                    name: "teacher_topk_ids",
+                    dtype: "I32",
+                    shape: vec![batch_seqs, seq_len, tk],
+                    bytes: slice_as_le_bytes(top_ids_sl),
+                },
+                SafetensorSpec {
+                    name: "teacher_topk_logprobs",
+                    dtype: "F32",
+                    shape: vec![batch_seqs, seq_len, tk],
+                    bytes: slice_as_le_bytes(top_lps_sl),
+                },
+            ];
+            if let Some(ref fm) = opt_masks {
+                dsp_specs.push(SafetensorSpec {
+                    name: "loss_mask",
+                    dtype: "U8",
+                    shape: vec![batch_seqs, seq_len],
+                    bytes: &fm[g_t0_off..g_t1_off],
+                });
+            }
+            let (dsp_bytes, dsp_sha) = write_safetensors_file(&dsp_path, &dsp_specs)?;
+            shard_records.push(TapShardRecord {
+                filename: dsp_name,
+                kind: "dspark".into(),
+                batch_idx: b,
+                split: split.into(),
+                seq_start: b * batch_seqs,
+                n_seqs: batch_seqs,
+                seq_len,
+                bytes: dsp_bytes,
+                sha256: dsp_sha,
+            });
+
+            if opts.dspark_only {
+                continue;
+            }
+
+            // 2. Pilot L{tap_start_layer}..L39 exact-KL bundle
+            let pil_name = format!("pilot_batch_{b:02}.safetensors");
+            let pil_path = out_dir.join(&pil_name);
             let ckv_fp8_sl = &tap.comp_kv_20_fp8[t0_off * 512..t1_off * 512];
             let ckv_sc_sl = &tap.comp_kv_20_scale[t0_off..t1_off];
             let idx_fp8_sl = &tap.idx_k_20_fp8[t0_off * 128..t1_off * 128];
             let idx_sc_sl = &tap.idx_k_20_scale[t0_off..t1_off];
             let pre35_sl = &tap.hc_pre_ffn_35[t0_off * 4..t1_off * 4];
             let xhc36_sl = &tap.x_hc_36[t0_off * 20480..t1_off * 20480];
-            let mask_sl = opt_masks
-                .as_ref()
-                .map(|m| &m[t0_off..t1_off])
-                .unwrap_or(&[]);
-            let (rl_bytes, rl_sha) = write_safetensors_file(
-                &rl_path,
+            let (pil_bytes, pil_sha) = write_safetensors_file(
+                &pil_path,
                 &[
                     SafetensorSpec {
                         name: "token_ids",
                         dtype: "I32",
                         shape: vec![batch_seqs, seq_len],
                         bytes: slice_as_le_bytes(tok_sl),
-                    },
-                    SafetensorSpec {
-                        name: "action_mask",
-                        dtype: "U8",
-                        shape: vec![batch_seqs, seq_len],
-                        bytes: mask_sl,
-                    },
-                    SafetensorSpec {
-                        name: "advantage",
-                        dtype: "F32",
-                        shape: vec![batch_seqs],
-                        bytes: slice_as_le_bytes(&advs[s0..s1]),
-                    },
-                    SafetensorSpec {
-                        name: "reward",
-                        dtype: "F32",
-                        shape: vec![batch_seqs],
-                        bytes: slice_as_le_bytes(&rews[s0..s1]),
                     },
                     SafetensorSpec {
                         name: "comp_kv_20_fp8",
@@ -1766,220 +1954,86 @@ pub fn capture_dsv41_teacher_bundles_with_opts(
                 ],
             )?;
             shard_records.push(TapShardRecord {
-                filename: rl_name,
-                kind: "rl_pilot".into(),
+                filename: pil_name,
+                kind: "pilot".into(),
                 batch_idx: b,
                 split: split.into(),
-                seq_start: s0,
+                seq_start: b * batch_seqs,
                 n_seqs: batch_seqs,
                 seq_len,
-                bytes: rl_bytes,
-                sha256: rl_sha,
+                bytes: pil_bytes,
+                sha256: pil_sha,
             });
-            continue;
-        }
 
-        // 1. DSpark bundle (`~122 MiB` per 8x512 batch)
-        let dsp_name = format!("dspark_batch_{b:02}.safetensors");
-        let dsp_path = out_dir.join(&dsp_name);
-        let tap0_sl = &tap.dspark_taps[0][t0_off * 5120..t1_off * 5120];
-        let tap1_sl = &tap.dspark_taps[1][t0_off * 5120..t1_off * 5120];
-        let tap2_sl = &tap.dspark_taps[2][t0_off * 5120..t1_off * 5120];
-        let mut dsp_specs = vec![
-            SafetensorSpec {
-                name: "token_ids",
-                dtype: "I32",
-                shape: vec![batch_seqs, seq_len],
-                bytes: slice_as_le_bytes(tok_sl),
-            },
-            SafetensorSpec {
-                name: "dspark_tap_l37",
-                dtype: "BF16",
-                shape: vec![batch_seqs, seq_len, 5120],
-                bytes: slice_as_le_bytes(tap0_sl),
-            },
-            SafetensorSpec {
-                name: "dspark_tap_l38",
-                dtype: "BF16",
-                shape: vec![batch_seqs, seq_len, 5120],
-                bytes: slice_as_le_bytes(tap1_sl),
-            },
-            SafetensorSpec {
-                name: "dspark_tap_l39",
-                dtype: "BF16",
-                shape: vec![batch_seqs, seq_len, 5120],
-                bytes: slice_as_le_bytes(tap2_sl),
-            },
-            SafetensorSpec {
-                name: "teacher_topk_ids",
-                dtype: "I32",
-                shape: vec![batch_seqs, seq_len, tk],
-                bytes: slice_as_le_bytes(top_ids_sl),
-            },
-            SafetensorSpec {
-                name: "teacher_topk_logprobs",
-                dtype: "F32",
-                shape: vec![batch_seqs, seq_len, tk],
-                bytes: slice_as_le_bytes(top_lps_sl),
-            },
-        ];
-        if let Some(ref fm) = opt_masks {
-            dsp_specs.push(SafetensorSpec {
-                name: "loss_mask",
-                dtype: "U8",
-                shape: vec![batch_seqs, seq_len],
-                bytes: &fm[t0_off..t1_off],
+            // 3. Full 40-layer sweep bundle
+            let f40_name = format!("full40_batch_{b:02}.safetensors");
+            let f40_path = out_dir.join(&f40_name);
+            let eng1_sl = &tap.engram_in_l1[t0_off * cols_dim..t1_off * cols_dim];
+            let eng14_sl = &tap.engram_in_l14[t0_off * cols_dim..t1_off * cols_dim];
+            let (f40_bytes, f40_sha) = write_safetensors_file(
+                &f40_path,
+                &[
+                    SafetensorSpec {
+                        name: "token_ids",
+                        dtype: "I32",
+                        shape: vec![batch_seqs, seq_len],
+                        bytes: slice_as_le_bytes(tok_sl),
+                    },
+                    SafetensorSpec {
+                        name: "engram_in_l1",
+                        dtype: "BF16",
+                        shape: vec![batch_seqs, seq_len, cols_dim],
+                        bytes: slice_as_le_bytes(eng1_sl),
+                    },
+                    SafetensorSpec {
+                        name: "engram_in_l14",
+                        dtype: "BF16",
+                        shape: vec![batch_seqs, seq_len, cols_dim],
+                        bytes: slice_as_le_bytes(eng14_sl),
+                    },
+                    SafetensorSpec {
+                        name: "teacher_topk_ids",
+                        dtype: "I32",
+                        shape: vec![batch_seqs, seq_len, tk],
+                        bytes: slice_as_le_bytes(top_ids_sl),
+                    },
+                    SafetensorSpec {
+                        name: "teacher_topk_logprobs",
+                        dtype: "F32",
+                        shape: vec![batch_seqs, seq_len, tk],
+                        bytes: slice_as_le_bytes(top_lps_sl),
+                    },
+                ],
+            )?;
+            shard_records.push(TapShardRecord {
+                filename: f40_name,
+                kind: "full40".into(),
+                batch_idx: b,
+                split: split.into(),
+                seq_start: b * batch_seqs,
+                n_seqs: batch_seqs,
+                seq_len,
+                bytes: f40_bytes,
+                sha256: f40_sha,
             });
         }
-        let (dsp_bytes, dsp_sha) = write_safetensors_file(&dsp_path, &dsp_specs)?;
-        shard_records.push(TapShardRecord {
-            filename: dsp_name,
-            kind: "dspark".into(),
-            batch_idx: b,
-            split: split.into(),
-            seq_start: b * batch_seqs,
-            n_seqs: batch_seqs,
-            seq_len,
-            bytes: dsp_bytes,
-            sha256: dsp_sha,
-        });
-
-        if opts.dspark_only {
-            continue;
-        }
-
-        // 2. Pilot L36..L39 exact-KL bundle (`~165 MiB` per 8x512 batch)
-        let pil_name = format!("pilot_batch_{b:02}.safetensors");
-        let pil_path = out_dir.join(&pil_name);
-        let ckv_fp8_sl = &tap.comp_kv_20_fp8[t0_off * 512..t1_off * 512];
-        let ckv_sc_sl = &tap.comp_kv_20_scale[t0_off..t1_off];
-        let idx_fp8_sl = &tap.idx_k_20_fp8[t0_off * 128..t1_off * 128];
-        let idx_sc_sl = &tap.idx_k_20_scale[t0_off..t1_off];
-        let pre35_sl = &tap.hc_pre_ffn_35[t0_off * 4..t1_off * 4];
-        let xhc36_sl = &tap.x_hc_36[t0_off * 20480..t1_off * 20480];
-        let (pil_bytes, pil_sha) = write_safetensors_file(
-            &pil_path,
-            &[
-                SafetensorSpec {
-                    name: "token_ids",
-                    dtype: "I32",
-                    shape: vec![batch_seqs, seq_len],
-                    bytes: slice_as_le_bytes(tok_sl),
-                },
-                SafetensorSpec {
-                    name: "comp_kv_20_fp8",
-                    dtype: "U8",
-                    shape: vec![batch_seqs, seq_len, 512],
-                    bytes: ckv_fp8_sl,
-                },
-                SafetensorSpec {
-                    name: "comp_kv_20_scale",
-                    dtype: "F32",
-                    shape: vec![batch_seqs, seq_len],
-                    bytes: slice_as_le_bytes(ckv_sc_sl),
-                },
-                SafetensorSpec {
-                    name: "idx_k_20_fp8",
-                    dtype: "U8",
-                    shape: vec![batch_seqs, seq_len, 128],
-                    bytes: idx_fp8_sl,
-                },
-                SafetensorSpec {
-                    name: "idx_k_20_scale",
-                    dtype: "F32",
-                    shape: vec![batch_seqs, seq_len],
-                    bytes: slice_as_le_bytes(idx_sc_sl),
-                },
-                SafetensorSpec {
-                    name: "hc_pre_ffn_35",
-                    dtype: "F32",
-                    shape: vec![batch_seqs, seq_len, 4],
-                    bytes: slice_as_le_bytes(pre35_sl),
-                },
-                SafetensorSpec {
-                    name: "x_hc_36",
-                    dtype: "BF16",
-                    shape: vec![batch_seqs, seq_len, 20480],
-                    bytes: slice_as_le_bytes(xhc36_sl),
-                },
-                SafetensorSpec {
-                    name: "teacher_topk_ids",
-                    dtype: "I32",
-                    shape: vec![batch_seqs, seq_len, tk],
-                    bytes: slice_as_le_bytes(top_ids_sl),
-                },
-                SafetensorSpec {
-                    name: "teacher_topk_logprobs",
-                    dtype: "F32",
-                    shape: vec![batch_seqs, seq_len, tk],
-                    bytes: slice_as_le_bytes(top_lps_sl),
-                },
-            ],
-        )?;
-        shard_records.push(TapShardRecord {
-            filename: pil_name,
-            kind: "pilot".into(),
-            batch_idx: b,
-            split: split.into(),
-            seq_start: b * batch_seqs,
-            n_seqs: batch_seqs,
-            seq_len,
-            bytes: pil_bytes,
-            sha256: pil_sha,
-        });
-
-        // 3. Full 40-layer sweep bundle (`~98 MiB` per 8x512 batch)
-        let f40_name = format!("full40_batch_{b:02}.safetensors");
-        let f40_path = out_dir.join(&f40_name);
-        let eng1_sl = &tap.engram_in_l1[t0_off * cols_dim..t1_off * cols_dim];
-        let eng14_sl = &tap.engram_in_l14[t0_off * cols_dim..t1_off * cols_dim];
-        let (f40_bytes, f40_sha) = write_safetensors_file(
-            &f40_path,
-            &[
-                SafetensorSpec {
-                    name: "token_ids",
-                    dtype: "I32",
-                    shape: vec![batch_seqs, seq_len],
-                    bytes: slice_as_le_bytes(tok_sl),
-                },
-                SafetensorSpec {
-                    name: "engram_in_l1",
-                    dtype: "BF16",
-                    shape: vec![batch_seqs, seq_len, cols_dim],
-                    bytes: slice_as_le_bytes(eng1_sl),
-                },
-                SafetensorSpec {
-                    name: "engram_in_l14",
-                    dtype: "BF16",
-                    shape: vec![batch_seqs, seq_len, cols_dim],
-                    bytes: slice_as_le_bytes(eng14_sl),
-                },
-                SafetensorSpec {
-                    name: "teacher_topk_ids",
-                    dtype: "I32",
-                    shape: vec![batch_seqs, seq_len, tk],
-                    bytes: slice_as_le_bytes(top_ids_sl),
-                },
-                SafetensorSpec {
-                    name: "teacher_topk_logprobs",
-                    dtype: "F32",
-                    shape: vec![batch_seqs, seq_len, tk],
-                    bytes: slice_as_le_bytes(top_lps_sl),
-                },
-            ],
-        )?;
-        shard_records.push(TapShardRecord {
-            filename: f40_name,
-            kind: "full40".into(),
-            batch_idx: b,
-            split: split.into(),
-            seq_start: b * batch_seqs,
-            n_seqs: batch_seqs,
-            seq_len,
-            bytes: f40_bytes,
-            sha256: f40_sha,
-        });
+        b0 = b1;
     }
+
+    drop(engine);
+    unsafe {
+        std::env::remove_var("AIRIG_DISABLE_HAREX");
+    }
+    println!(
+        "dsv41-tap: captured {} tokens total in {:.2}s ({:.1} tok/s, wall {:.2}s incl. disk) | eval_tail_logits parity: {}/{} Top-1 (max |Δlogp| = {:.5})",
+        n_seqs * seq_len,
+        cap_secs,
+        (n_seqs * seq_len) as f64 / cap_secs.max(1e-6),
+        t_cap.elapsed().as_secs_f64(),
+        parity_top1_matches,
+        parity_checked,
+        parity_max_logprob_diff,
+    );
 
     let manifest = Dsv41TapManifest {
         format_version: 1,
@@ -1987,13 +2041,14 @@ pub fn capture_dsv41_teacher_bundles_with_opts(
         n_seqs,
         seq_len,
         batch_seqs,
+        tap_start_layer: opts.tap_start_layer,
         train_batches,
         val_batches,
         top_k_logits: tk,
         engram_cols_dim: cols_dim,
-        parity_top1_matches: tap.parity_top1_matches,
-        parity_checked: tap.parity_checked,
-        parity_max_logprob_diff: tap.parity_max_logprob_diff,
+        parity_top1_matches,
+        parity_checked,
+        parity_max_logprob_diff,
         capture_wall_seconds: cap_secs,
         shards: shard_records,
     };

@@ -3,12 +3,7 @@ import * as path from "node:path";
 import type { BenchTrialMetrics } from "./gates.ts";
 import { type AutopilotGoalsConfig, loadGoalsConfig } from "./goals.ts";
 import type { ExperimentRecord } from "./intel/knowledge.ts";
-import {
-	loadSprintState,
-	runKnowledgeConsolidation,
-	runToolRlSprintIteration,
-	shouldRunToolRlTonight,
-} from "./learning_runner.ts";
+import { runKnowledgeConsolidation } from "./learning_runner.ts";
 import { type AutopilotEvent, type AutopilotPhase, runAutopilotIteration } from "./loop.ts";
 import { runAdvisoryModelScoutScan } from "./model_scout.ts";
 
@@ -146,7 +141,9 @@ export class NightlyAutopilotScheduler {
 		if (this.timer) return;
 		this.timer = setInterval(() => {
 			this.tick().catch((err) => {
-				this.onEvent({ message: `[scheduler] Tick error: ${err instanceof Error ? err.message : String(err)}` });
+				const msg = `[scheduler] Tick error: ${err instanceof Error ? err.message : String(err)}`;
+				console.error(msg);
+				this.onEvent({ message: msg });
 			});
 		}, 60_000);
 		this.timer.unref();
@@ -184,55 +181,6 @@ export class NightlyAutopilotScheduler {
 		});
 		this.recordsTonight.push(out.record);
 		return out;
-	}
-
-	public async triggerToolRlSprint(): Promise<void> {
-		if (this.running) {
-			throw new Error("An Autopilot iteration is already in progress");
-		}
-		const goals = loadGoalsConfig(this.repoRoot);
-		const now = new Date();
-		const dateKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-		await this.executeToolRlSprint(goals, dateKey);
-	}
-
-	private async executeToolRlSprint(goals: AutopilotGoalsConfig, dateKey: string): Promise<void> {
-		this.running = true;
-		this.abortController = new AbortController();
-		try {
-			// Refresh fast-layer repo tasks & learned skills right before RLVR rollouts (zero GPU)
-			if (goals.learning.consolidateKnowledgeNightly && this.lastConsolidationDateKey !== dateKey) {
-				this.lastConsolidationDateKey = dateKey;
-				const consol = await runKnowledgeConsolidation({
-					repoRoot: this.repoRoot,
-					lookbackDays: goals.learning.lookbackDays,
-					onEvent: this.onEvent,
-					abortSignal: this.abortController.signal,
-				}).catch((err) => {
-					this.onEvent({
-						message: `[learning] Pre-RL knowledge consolidation failed: ${err instanceof Error ? err.message : String(err)}`,
-					});
-					return null;
-				});
-				if (consol?.record) this.recordsTonight.push(consol.record);
-			}
-			const out = await runToolRlSprintIteration({
-				repoRoot: this.repoRoot,
-				goals,
-				dateKey,
-				onEvent: this.onEvent,
-				abortSignal: this.abortController.signal,
-			});
-			this.recordsTonight.push(out.record);
-			if (out.promoted) {
-				this.consecutiveFailuresTonight = 0;
-			}
-		} finally {
-			this.lastAutopilotFinishMs = Date.now();
-			this.running = false;
-			this.abortController = null;
-			this.phase = "IDLE";
-		}
 	}
 
 	private async checkServerIdleForNightly(goals: AutopilotGoalsConfig): Promise<boolean> {
@@ -351,24 +299,9 @@ export class NightlyAutopilotScheduler {
 		const isIdle = await this.checkServerIdleForNightly(goals);
 		if (!isIdle) return;
 
-		// Unified mode selector: run bounded `tool_rl` sprint (at most 1/night until >= 9/10 or cap),
-		// then hand remaining nightly iterations back to `engine_perf`.
-		const rlDecision = shouldRunToolRlTonight(goals, loadSprintState(), dateKey);
-		if (rlDecision.shouldRun) {
-			this.iterationsTonight += 1;
-			this.onEvent({
-				message: `[scheduler] Nightly window active & idle — running unified tool_rl sprint (${rlDecision.reason})`,
-			});
-			await this.executeToolRlSprint(goals, dateKey);
-			return;
-		}
-		if (goals.learning.mode === "tool_rl") {
-			return;
-		}
-
 		this.iterationsTonight += 1;
 		this.onEvent({
-			message: `[scheduler] Nightly window active & :8091 idle >= ${goals.schedule.minIdleMinutes}m — launching engine_perf iteration ${this.iterationsTonight}/${goals.schedule.maxIterationsPerNight} (tool_rl skipped: ${rlDecision.reason})`,
+			message: `[scheduler] Nightly window active & :8091 idle >= ${goals.schedule.minIdleMinutes}m — launching engine_perf iteration ${this.iterationsTonight}/${goals.schedule.maxIterationsPerNight}`,
 		});
 		await this.executeSingleIteration(goals, false);
 	}

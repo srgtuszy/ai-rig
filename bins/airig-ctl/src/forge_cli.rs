@@ -659,6 +659,11 @@ fn run_dsv41_tap(args: &[String]) -> Result<(), String> {
                     args[i + 1].parse().map_err(|_| "invalid --val-batches")?;
                 i += 2;
             }
+            "--tap-start-layer" if i + 1 < args.len() => {
+                tap_opts.tap_start_layer =
+                    args[i + 1].parse().map_err(|_| "invalid --tap-start-layer")?;
+                i += 2;
+            }
             other => return Err(format!("unknown forge dsv41-tap argument: {other}")),
         }
     }

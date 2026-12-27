@@ -106,7 +106,7 @@ export async function defaultHealthAndChatProbe(
 	goals: AutopilotGoalsConfig,
 ): Promise<{ ok: boolean; reason?: string }> {
 	const origin = baseUrl.replace(/\/+$/, "");
-	const deadline = Date.now() + 90_000;
+	const deadline = Date.now() + 180_000;
 	let statusJson: any = null;
 
 	while (Date.now() < deadline) {

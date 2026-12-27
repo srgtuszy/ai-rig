@@ -10,7 +10,6 @@ import { defaultGoalsConfig, loadGoalsConfig } from "../src/goals.ts";
 import { acquireGpuLease } from "../src/gpu_lease.ts";
 import { diffHsacoReports, findLatestHsaco, inspectHsaco } from "../src/intel/hsaco.ts";
 import { loadExperimentHistory, searchRigKnowledge } from "../src/intel/knowledge.ts";
-import { shouldRunToolRlTonight } from "../src/learning_runner.ts";
 import { computePhaseASteerMessage, runAutopilotIteration } from "../src/loop.ts";
 import { inspectBinaryLineage, promoteCandidateRelease } from "../src/promoter.ts";
 import { isServerIdleForAutopilot, isWithinLocalWindow } from "../src/scheduler.ts";
@@ -598,41 +597,56 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 		}
 	});
 
-	it("enforces bounded tool_rl sprint handoff and parses [learning] config", () => {
+	it("defaults [learning] to knowledge_only and enforces PHASE A READ-LOCK until first edit", async () => {
 		const goals = loadGoalsConfig(REPO_ROOT);
-		assert.equal(goals.learning.mode, "unified");
+		assert.equal(goals.learning.mode, "knowledge_only");
 		assert.equal(goals.learning.consolidateKnowledgeNightly, true);
-		assert.equal(goals.learning.toolRlMaxNights, 5);
-		assert.equal(goals.learning.toolRlTargetPassRate, 0.9);
+		assert.equal(goals.sandbox.maxTurnsPerPhase, 24);
+		assert.equal(defaultGoalsConfig().learning.mode, "knowledge_only");
 
-		const fresh = {
-			nightsRun: 0,
-			lastRunDate: "",
-			lastPassRate: 0.7,
-			bestPassRate: 0.7,
-			lastVerdict: "NONE",
-			activeAdapter: null,
-			completedReason: null,
+		const state: AutopilotToolSessionState = {
+			lastCpuChecksPassed: false,
+			lastCpuCheckSummary: "",
+			compileAttempts: 0,
+			editsApplied: 0,
+			readCalls: 14,
+			submitted: null,
+			recordedLesson: null,
 		};
-		assert.equal(shouldRunToolRlTonight(goals, fresh, "2026-12-22").shouldRun, true);
-		// Same night -> do not re-run tool_rl twice in one night
-		assert.equal(
-			shouldRunToolRlTonight(goals, { ...fresh, lastRunDate: "2026-12-22" }, "2026-12-22").shouldRun,
-			false,
+		const tools = buildAutopilotTools(
+			{
+				repoRoot: REPO_ROOT,
+				worktreeDir: REPO_ROOT,
+				expId: "exp-readlock-test",
+				sharedCargoTargetDir: path.join(REPO_ROOT, "target"),
+				airigBaseUrl: "http://127.0.0.1:8091",
+				goals,
+				getTurnContext: () => ({ turnCount: 15, maxTurns: 24 }),
+				onCandidateSubmitted: () => {},
+			},
+			state,
 		);
-		// Target >= 90% met -> hand back to engine_perf
-		assert.equal(
-			shouldRunToolRlTonight(goals, { ...fresh, bestPassRate: 0.9 }, "2026-12-23").shouldRun,
-			false,
+		const codeIntel = tools.find((t) => t.name === "code_intel");
+		assert.ok(codeIntel);
+		const lockedOut = await codeIntel.execute(
+			"t1",
+			{ action: "rg_search", target: "PinnedPool" },
+			undefined,
+			undefined,
+			{} as any,
 		);
-		// Sprint cap reached -> hand back to engine_perf
-		assert.equal(
-			shouldRunToolRlTonight(goals, { ...fresh, nightsRun: 5 }, "2026-12-23").shouldRun,
-			false,
+		const lockedText = String((lockedOut.content[0] as any)?.text ?? "");
+		assert.match(lockedText, /PHASE A READ-LOCK/);
+
+		state.editsApplied = 1;
+		const unlockedOut = await codeIntel.execute(
+			"t2",
+			{ action: "rg_search", target: "PinnedPool", path_filter: "crates/airig-cpu/**" },
+			undefined,
+			undefined,
+			{} as any,
 		);
-		// engine_perf mode -> never runs tool_rl
-		const engOnly = defaultGoalsConfig();
-		engOnly.learning.mode = "engine_perf";
-		assert.equal(shouldRunToolRlTonight(engOnly, fresh, "2026-12-23").shouldRun, false);
+		const unlockedText = String((unlockedOut.content[0] as any)?.text ?? "");
+		assert.doesNotMatch(unlockedText, /PHASE A READ-LOCK/);
 	});
 });

@@ -50,7 +50,7 @@ no_builtin_bash = true
 cargo_offline_locked = true
 max_files_changed = 4
 max_lines_changed = 300
-max_turns_per_phase = 18
+max_turns_per_phase = 24
 max_compile_retries = 4
 
 writable_globs = [
@@ -124,19 +124,10 @@ watched_orgs = ["deepseek-ai", "Qwen", "THUDM", "zai-org", "moonshotai", "MiniMa
 min_coding_focus = true
 
 [learning]
-# Unified Nightly Learning Mode inside :8092 Autopilot:
-#   "unified"        -> Fast-layer daily skill/memory consolidation + bounded tool_rl sprint -> engine_perf handoff
-#   "engine_perf"    -> Engine/kernel self-improvement only
-#   "tool_rl"        -> Bounded DeepSeek-V4.1 RLVR LoRA sprint only
-#   "knowledge_only" -> Zero-GPU daytime Pi session & git consolidation into ~/.agents/skills/airig-learned-*
-mode = "unified"
+# Nightly Learning Mode inside :8092 Autopilot:
+#   "knowledge_only" -> Default zero-GPU daytime Pi session & git consolidation into ~/.agents/skills/airig-learned-* (0 :8091 downtime, 0 Colab burn)
+#   "engine_perf"    -> Opt-in 3-phase sandboxed engine/kernel self-improvement during idle sleep window
+mode = "knowledge_only"
 consolidate_knowledge_nightly = true
 consolidation_local = "05:35"   # Zero-GPU fast-layer skill & episodic memory distillation
 lookback_days = 14
-tool_rl_enabled = true
-tool_rl_max_nights = 5          # Bounded sprint cap so Colab units never burn endlessly
-tool_rl_target_pass_rate = 0.90 # Auto-hand back to engine_perf once frozen Pi T1..T10 >= 9/10
-tool_rl_colab_gpu = "A100"
-tool_rl_epochs = 3
-tool_rl_lora_rank = 32
-tool_rl_max_val_kl = 0.025

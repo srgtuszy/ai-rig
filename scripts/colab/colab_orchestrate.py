@@ -606,7 +606,7 @@ def upload_code_and_taps(
 ) -> None:
     items: list[tuple[Path, str, str | None]] = []
     scripts_dir = repo_root / "scripts/colab"
-    for sname in ("gguf_io.py", "dsv41_pytorch.py", "train_dspark_h100.py", "train_phase_b_window_h100.py", "train_rl_lora_h100.py"):
+    for sname in ("gguf_io.py", "dsv41_pytorch.py", "train_dspark_h100.py", "train_phase_b_window_h100.py"):
         sp = scripts_dir / sname
         if sp.is_file():
             items.append((sp, f"/content/forge/scripts/{sname}", None))
@@ -792,85 +792,9 @@ for ext in ('.log', '.pid', '.rc'):
             time.sleep(5.0)
 
 
-def run_rl_lora_job(args: argparse.Namespace) -> None:
-    ensure_session(args.session, args.gpu)
-    upload_code_and_taps(args.session, args.repo_root, args.taps_dir, tap_kind="rl_pilot", upload_arex=True)
-
-    cmd_list = [
-        "python3",
-        "-u",
-        "/content/forge/scripts/train_rl_lora_h100.py",
-        "--mode",
-        args.rl_mode,
-        "--taps-dir",
-        "/content/forge/taps",
-        "--arex-ranks",
-        "/content/forge/expert_rank_deepseek41_coding.bin",
-        "--work-dir",
-        "/content/rl_lora_work",
-        "--out-adapter",
-        "/content/rl_lora_work/adapter_model.safetensors",
-        "--adapter-name",
-        args.out_name or ("dsv41-openfrontier-sft-dpo" if args.rl_mode == "sft-dpo" else "dsv41-pi-tool-rl"),
-        "--rank",
-        str(args.lora_rank),
-        "--alpha",
-        str(args.lora_alpha),
-        "--epochs",
-        str(args.epochs),
-        "--lr",
-        str(args.lr),
-        "--beta-kl",
-        str(args.beta_kl),
-        "--beta-dpo",
-        str(args.beta_dpo),
-        "--dpo-nll-weight",
-        str(args.dpo_nll_weight),
-        "--sft-weight",
-        str(args.sft_weight),
-        "--dpo-weight",
-        str(args.dpo_weight),
-        "--think-weight",
-        str(args.think_weight),
-        "--replay-kl-weight",
-        str(args.replay_kl_weight),
-        "--seqs-per-step",
-        str(args.seqs_per_step),
-        "--max-val-kl",
-        str(args.max_delta_kl),
-    ]
-    if args.init_adapter and args.init_adapter.is_file():
-        remote_init = "/content/rl_lora_work/init_adapter.safetensors"
-        upload_batch_verified(args.session, [(args.init_adapter, remote_init, None)])
-        cmd_list.extend(["--init-adapter", remote_init])
-    if args.train_lm_head:
-        cmd_list.append("--train-lm-head")
-
-    run_detached_remote_job(
-        args.session,
-        cmd_list,
-        "/content/rl_lora_work",
-        "rl_lora_train",
-    )
-
-    out_dir = args.out_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
-    rep_local = out_dir / "rl_report.json"
-    download_verified(args.session, "/content/rl_lora_work/rl_report.json", rep_local)
-    rep = json.loads(rep_local.read_text())
-    adapter_local = out_dir / "adapter_model.safetensors"
-    download_verified(
-        args.session,
-        "/content/rl_lora_work/adapter_model.safetensors",
-        adapter_local,
-        expected_sha=rep["sha256"],
-    )
-    print(f"[colab-cli] Verified RL LoRA safetensors adapter: {adapter_local} (sha256={rep['sha256'][:16]})", flush=True)
-
-
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("job", choices=["dspark", "pilot", "full40", "rl-lora", "stop"])
+    ap.add_argument("job", choices=["dspark", "pilot", "full40", "stop"])
     ap.add_argument("--session", type=str, default="airig-dsv41-h100")
     ap.add_argument("--gpu", type=str, default="H100")
     ap.add_argument("--repo-root", type=Path, default=Path.cwd())
@@ -885,19 +809,6 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--lambda-tier", type=float, default=0.06)
     ap.add_argument("--max-delta-kl", type=float, default=0.015)
-    ap.add_argument("--lora-rank", type=int, default=32)
-    ap.add_argument("--lora-alpha", type=float, default=32.0)
-    ap.add_argument("--rl-mode", choices=["grpo", "sft-dpo"], default="grpo")
-    ap.add_argument("--beta-kl", type=float, default=0.04)
-    ap.add_argument("--beta-dpo", type=float, default=0.15)
-    ap.add_argument("--dpo-nll-weight", type=float, default=0.10)
-    ap.add_argument("--sft-weight", type=float, default=1.0)
-    ap.add_argument("--dpo-weight", type=float, default=1.0)
-    ap.add_argument("--think-weight", type=float, default=0.35)
-    ap.add_argument("--replay-kl-weight", type=float, default=1.0)
-    ap.add_argument("--seqs-per-step", type=int, default=2)
-    ap.add_argument("--init-adapter", type=Path, default=None)
-    ap.add_argument("--train-lm-head", action="store_true")
     ap.add_argument("--stop-after", action="store_true")
     args = ap.parse_args()
 
@@ -911,8 +822,6 @@ def main() -> None:
         run_phase_b_job(args, "pilot")
     elif args.job == "full40":
         run_phase_b_job(args, "full40")
-    elif args.job == "rl-lora":
-        run_rl_lora_job(args)
 
     if args.stop_after:
         print(f"[colab-cli] Stopping session '{args.session}' to conserve compute units...", flush=True)

@@ -96,6 +96,7 @@ fn f32_to_bf16_bits_rne(v: f32) -> u16 {
 pub struct Dsv41CalibTapOut {
     pub n_seqs: usize,
     pub seq_len: usize,
+    pub tap_start_layer: usize,
     pub top_k_logits: usize,
     pub engram_cols_dim: usize,
     pub token_ids: Vec<i32>,
@@ -15966,8 +15967,8 @@ impl DeepSeekV41Engine {
                 active_ci.fill(true);
             }
 
-            if il == 36
-                && let Some((ref mut tap, base_tok_off)) = calib_tap
+            if let Some((ref mut tap, base_tok_off)) = calib_tap
+                && il == tap.tap_start_layer
             {
                 stream.synchronize()?;
                 tap.x_hc_36
@@ -19367,10 +19368,26 @@ impl DeepSeekV41Engine {
         seq_len: usize,
         top_k_logits: usize,
     ) -> Result<Dsv41CalibTapOut, ModelError> {
+        self.capture_calibration_slab_with_opts(seqs, seq_len, top_k_logits, 36, true)
+    }
+
+    pub fn capture_calibration_slab_with_opts(
+        &mut self,
+        seqs: &[Vec<u32>],
+        seq_len: usize,
+        top_k_logits: usize,
+        tap_start_layer: usize,
+        check_parity: bool,
+    ) -> Result<Dsv41CalibTapOut, ModelError> {
         if seqs.is_empty() || seq_len == 0 || (seq_len & 1) != 0 {
             return Err(ModelError::Format(
                 "capture_calibration_slab requires non-empty even seq_len".into(),
             ));
+        }
+        if !(21..=39).contains(&tap_start_layer) {
+            return Err(ModelError::Format(format!(
+                "tap_start_layer {tap_start_layer} must be in 21..=39 (post-L20 MLA KV boundary)"
+            )));
         }
         if seq_len > self.scratch.max_t {
             return Err(ModelError::Format(format!(
@@ -19403,6 +19420,7 @@ impl DeepSeekV41Engine {
         let mut tap = Dsv41CalibTapOut {
             n_seqs,
             seq_len,
+            tap_start_layer,
             top_k_logits: tk,
             engram_cols_dim: cols_dim,
             token_ids,
@@ -19464,40 +19482,42 @@ impl DeepSeekV41Engine {
         self.state_pool.release_session(sid);
         run_res?;
 
-        // Self-verify Sequence 0's trailing 16 tokens against standalone `eval_tail_logits`.
-        let k_chk = 16usize.min(seq_len);
-        let ref_logits = self.eval_tail_logits(&seqs[0], k_chk)?;
-        let vocab = self.vocab_size;
-        let mut matches = 0usize;
-        let mut max_diff = 0.0f32;
-        for r in 0..k_chk {
-            let row = &ref_logits[r * vocab..(r + 1) * vocab];
-            let mut max_v = f32::NEG_INFINITY;
-            let mut argmax = 0i32;
-            for (idx, &v) in row.iter().enumerate() {
-                if v.is_finite() && v > max_v {
-                    max_v = v;
-                    argmax = idx as i32;
+        if check_parity {
+            // Self-verify Sequence 0's trailing 16 tokens against standalone `eval_tail_logits`.
+            let k_chk = 16usize.min(seq_len);
+            let ref_logits = self.eval_tail_logits(&seqs[0], k_chk)?;
+            let vocab = self.vocab_size;
+            let mut matches = 0usize;
+            let mut max_diff = 0.0f32;
+            for r in 0..k_chk {
+                let row = &ref_logits[r * vocab..(r + 1) * vocab];
+                let mut max_v = f32::NEG_INFINITY;
+                let mut argmax = 0i32;
+                for (idx, &v) in row.iter().enumerate() {
+                    if v.is_finite() && v > max_v {
+                        max_v = v;
+                        argmax = idx as i32;
+                    }
                 }
-            }
-            let mut sum_exp = 0.0f64;
-            for &v in row {
-                if v.is_finite() {
-                    sum_exp += ((v - max_v) as f64).exp();
+                let mut sum_exp = 0.0f64;
+                for &v in row {
+                    if v.is_finite() {
+                        sum_exp += ((v - max_v) as f64).exp();
+                    }
                 }
+                let ref_lp = (max_v as f64 - ((max_v as f64) + sum_exp.max(1e-30).ln())) as f32;
+                let g_row = seq_len - k_chk + r;
+                let tap_id = tap.topk_ids[g_row * tk];
+                let tap_lp = tap.topk_logprobs[g_row * tk];
+                if tap_id == argmax {
+                    matches += 1;
+                }
+                max_diff = max_diff.max((tap_lp - ref_lp).abs());
             }
-            let ref_lp = (max_v as f64 - ((max_v as f64) + sum_exp.max(1e-30).ln())) as f32;
-            let g_row = seq_len - k_chk + r;
-            let tap_id = tap.topk_ids[g_row * tk];
-            let tap_lp = tap.topk_logprobs[g_row * tk];
-            if tap_id == argmax {
-                matches += 1;
-            }
-            max_diff = max_diff.max((tap_lp - ref_lp).abs());
+            tap.parity_top1_matches = matches;
+            tap.parity_checked = k_chk;
+            tap.parity_max_logprob_diff = max_diff;
         }
-        tap.parity_top1_matches = matches;
-        tap.parity_checked = k_chk;
-        tap.parity_max_logprob_diff = max_diff;
         Ok(tap)
     }
 

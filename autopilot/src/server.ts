@@ -540,7 +540,7 @@ export async function startControlPlaneServer(
 				return;
 			}
 
-			// Unified Nightly Learning Endpoints (Fast-Layer Knowledge Consolidation + Bounded Tool-RL Sprint)
+			// Fast-Layer Knowledge Consolidation Endpoints (Zero GPU, Zero Downtime)
 			if (req.method === "GET" && p === "/api/learning/status") {
 				sendJson(res, 200, getLearningStatus(opts.repoRoot));
 				return;
@@ -548,20 +548,6 @@ export async function startControlPlaneServer(
 			if (req.method === "POST" && p === "/api/learning/consolidate") {
 				const out = await scheduler.triggerKnowledgeConsolidation();
 				sendJson(res, 200, { ok: true, report: out.report });
-				return;
-			}
-			if (req.method === "POST" && p === "/api/learning/tool-rl") {
-				if (scheduler.getState().running) {
-					sendJson(res, 409, { error: "Autopilot iteration already running" });
-					return;
-				}
-				scheduler.triggerToolRlSprint().catch((err) => {
-					broadcastSse("autopilot_event", {
-						phase: "IDLE",
-						message: `[tool_rl error] ${err instanceof Error ? err.message : String(err)}`,
-					});
-				});
-				sendJson(res, 202, { ok: true, started: true });
 				return;
 			}
 

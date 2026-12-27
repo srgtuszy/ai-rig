@@ -84,7 +84,7 @@ Because `deepseek-v4.1-flash-1214-harex-h100-v1` occupies `~32.1 GiB` of the R97
 ### Phase A — Pre-Flight `layer_timeline` Baseline, Brain Online Diagnosis & Worktree Authoring (`:8091` Live)
 1. **Fresh Baseline Capture (Iteration 1 of Each Night)**: When no baseline is cached yet for tonight, `loop.ts` calls `captureLiveBaselineBench` against the already-warm `:8091` server (`trace_level = layer_timeline`, `1` warmup + `N=3` measured `airig-ctl bench --profile --json --tag baseline` trials, then restores `step_summary`). Those fresh full 6-lane trajectory IDs are injected straight into DeepSeek's opening prompt and reused across subsequent iterations and Phase B (even if an earlier iteration exits Phase A without submitting) with zero duplicate benchmarking.
 2. Creates an isolated git worktree at `.airig-lab/worktrees/<exp_id>` on branch `autopilot/exp-<exp_id>` (overlaying only uncommitted files inside `writableGlobs` and never copying `immutableDenylist` files such as `knowledge/experiments.jsonl`).
-3. Launches an embedded Pi SDK `AgentSession` (`createAgentSession` with `noTools: "builtin"`, MCP/extensions disabled, frozen `knowledge/tier0_core.md` system prefix for `~1.5 s` Radix KV cache reuse, and persistent JSONL transcripts written to `.airig-lab/logs/<exp_id>/`). Mid-phase turn-budget steering (`computePhaseASteerMessage`) and read-tool budget nudges enforce transitioning from diagnosis to `edit_worktree_file` by the halfway turn (`turn 9/18`) and record accurate `ABORTED_TURN_BUDGET`, `REJECTED_UNSUBMITTED`, or `REJECTED_POLICY` verdicts when Phase A exits early.
+3. Launches an embedded Pi SDK `AgentSession` (`createAgentSession` with `noTools: "builtin"`, MCP/extensions disabled, frozen `knowledge/tier0_core.md` system prefix for `~1.5 s` Radix KV cache reuse, and persistent JSONL transcripts written to `.airig-lab/logs/<exp_id>/`). Mid-phase turn-budget steering (`computePhaseASteerMessage`, `max_turns_per_phase = 24`) and hard exploration locking (`checkReadBudgetLock`, which returns `PHASE A READ-LOCK` once `readCalls >= 14` or `turn >= 15 && readCalls >= 6` while `editsApplied == 0`, and unlocks automatically after the first edit) enforce transitioning from diagnosis to `edit_worktree_file` by `turn 12/24` and record accurate `ABORTED_TURN_BUDGET`, `REJECTED_UNSUBMITTED`, or `REJECTED_POLICY` verdicts when Phase A exits early.
 4. DeepSeek uses strictly typed custom tools (`autopilot/src/tools.ts`):
    - `inspect_trajectories` & `query_trajectory_detail` (6-lane `SOL%`, bottlenecks, slowest layers, daytime workload shapes).
    - `search_rig_knowledge` (searches `knowledge/*.md` playbooks and value-ranked `knowledge/experiments.jsonl`, surfacing `REJECTED_*` dead-end warnings automatically).
@@ -108,7 +108,7 @@ Because `deepseek-v4.1-flash-1214-harex-h100-v1` occupies `~32.1 GiB` of the R97
 - **If Candidate Beats All Gates (`auto_promote`)**:
   1. Snapshots the previous production binary into `~/.local/share/ai-rig/releases/` and updates `~/.local/share/ai-rig/bin/last_known_good`.
   2. Atomically swaps `~/.local/share/ai-rig/bin/current` and the live `airig-serve` binary via POSIX temp-copy + `rename()`, commits the winning diff onto local branch `autopilot/staging` (never mutating `main` or running `git push`), and restarts `ai-rig-serve.service`.
-  3. Runs `/health` + `/v1/status` quant floor check + a 1-turn live chat completion probe. **If any check fails, `rollbackToLastKnownGood()` automatically restores the prior binary and restarts `ai-rig-serve.service`.**
+  3. Runs `/health` + `/v1/status` quant floor check (`180 s` post-swap readiness deadline covering cold `190 GiB` shard boot) + a 1-turn live chat completion probe. **If any check fails, `rollbackToLastKnownGood()` automatically restores the prior binary and restarts `ai-rig-serve.service`.**
 - **If Rejected**: Restores production `ai-rig-serve.service` immediately.
 - Appends a structured, value-scored (`value_score`) record to `knowledge/experiments.jsonl` and deletes the ephemeral worktree.
 
@@ -166,15 +166,17 @@ node scripts/airig-tools.mjs search-knowledge "hipHostRegister GTT fork stall"
 
 ---
 
-## 6. Unified Nightly Learning inside `:8092` Autopilot (Fast Skills + Bounded Tool-RL Sprint)
+## 6. Nightly Learning Modes (`knowledge_only` Default + Opt-In `engine_perf`)
 
-All nightly self-improvement is consolidated under the single `:8092` Autopilot control plane (`sys/ai-rig-dashboard.service`, configured via `[learning]` in `config/autopilot_goals.toml`, sharing `/tmp/airig-gpu0.lease.json`, the `01:00–06:00` sleep window, and the `>= 15 min` user-idle guard):
+All nightly self-improvement runs inside the single `:8092` Autopilot control plane (`sys/ai-rig-dashboard.service`, configured via `[learning]` in `config/autopilot_goals.toml`):
 
-1. **Fast Layer — Daily Knowledge & Skill Consolidation (`scripts/rl/consolidate_knowledge.py`, `POST /api/learning/consolidate`, zero GPU)**: Scans daytime Pi sessions (`~/.pi/agent/sessions/*/*.jsonl`), git commits, and `knowledge/experiments.jsonl`, then distills empirically verified commands, error recoveries, and dead ends into compact auto-discovered Agent Skills (`~/.agents/skills/airig-learned-<repo>/SKILL.md`) plus sandbox-verified repo RLVR tasks (`repo_tasks.jsonl`).
-2. **Medium Layer — Bounded Tool-Calling RLVR Sprint (`autopilot/src/learning_runner.ts`, `scripts/rl/rl_nightly_sdk.py`, `POST /api/learning/tool-rl`)**:
-   - **Curriculum & Replay (`scripts/rl/build_datasets.py`, `scripts/rl/rollout_harness.py`)**: Merges consolidated repo tasks + optional Google Antigravity SDK synthetic tasks, runs `G = 4` KV-reusing rollouts (`session_id` + `/v1/swarm/release`) against `:8091`, grades deterministic RLVR rewards (`schema + tool discipline + concise <think> + compiler/test pass`), mixes verified Pi-session and public DSML replay traces (plus optional filtered `aimar00/OpenFrontier-10K` SFT + `preferences_clean` DPO pairs via `--openfrontier`, keeping every DPO pair batch-aligned on even/odd slots and reserving a stratified validation tail), and captures `L36..L39` `rl_batch_*.safetensors` taps via `airig-ctl forge dsv41-tap --rollouts-jsonl`.
-   - **Colab GRPO / SFT+DPO LoRA (`scripts/colab/colab_orchestrate.py rl-lora --rl-mode grpo|sft-dpo --stop-after`)**: Trains either clipped GRPO (`--mode grpo`) or length-normalized SFT+DPO (`--mode sft-dpo`, with CPO/RPO chosen-NLL anchor and sparse Top-64 replay KL preservation) + Schulman k3 KL-anchored BF16 LoRA (`attn_output_b`, `ffn_gate_inp`, `ffn_down_shexp`, `ffn_res`) with constant effective batch size (`grad_accum`), quadratic KL trust-region backtracking, and Step-0 R9700 tap parity check; exports standard `adapter_model.safetensors`, verifies SHA-256, and stops the VM.
-   - **4-Layer Promotion Gate & Auto-Handoff (`pi-extension/scripts/eval-live.ts --adapter=...`, `POST /v1/adapters/load`)**: Gates on frozen held-out live Pi tasks (`T1..T10`), schema errors, loop-guard blocks, `0` KV leaks, and `val_kl <= 0.025`, hot-activating winners with zero server restart. Once `T1..T10 >= 9/10` (`tool_rl_target_pass_rate = 0.90`) or `tool_rl_max_nights = 5` is met, Autopilot automatically hands remaining nights back to `engine_perf`.
-3. **Unified CLI & Control Endpoints (`:8092`)**:
-   - `GET /api/learning/status`, `POST /api/learning/consolidate`, `POST /api/learning/tool-rl`
-   - `(cd autopilot && node --experimental-strip-types src/cli.ts consolidate)` / `tool-rl`
+1. **Default Mode — Zero-Downtime Knowledge & Skill Consolidation (`mode = "knowledge_only"`, zero GPU, zero cloud spend)**:
+   - Runs `scripts/rl/consolidate_knowledge.py` every morning at `05:35` local time (`POST /api/learning/consolidate`) and the advisory Frontier Model Scout at `05:45`.
+   - Scans recent local Pi sessions (`~/.pi/agent/sessions/*/*.jsonl`), git commits, and `knowledge/experiments.jsonl`, then distills empirically verified build/test commands, error recoveries, and dead-end warnings into compact auto-discovered Agent Skills (`~/.agents/skills/airig-learned-<repo>/SKILL.md`).
+   - Preserves `100%` of `DSpark-36E-V2` speculative draft acceptance (`0` weight drift vs `L37..L39` draft taps) and keeps `:8091` online `24/7`.
+2. **Opt-In Bare-Metal Engine & HIP Kernel Mode (`mode = "engine_perf"`)**:
+   - Enables the `01:00–05:30` 3-Phase isolated git-worktree optimization loop (`>= 15 min` `:8091` user-idle guard, `/tmp/airig-gpu0.lease.json` exclusive GPU-0 lease, `N = 3` profiled `airig-ctl bench --profile` trials, and atomic auto-rollback) in addition to the `05:35` `SKILL.md` consolidation.
+   - Pairs directly with the bundled `.agents/skills/rdna4-gfx1201-hip-kernels/` skill (`scripts/verify_gfx1201_hip.py` + `scripts/selftest_gfx1201.py`) for deterministic `gfx1201` Wave32, `0`-spill, `<= 16,384 B` LDS, and `hipEventElapsedTime` verification.
+3. **Control Endpoints & CLI (`:8092`)**:
+   - `GET /api/learning/status`, `POST /api/learning/consolidate`
+   - `(cd autopilot && node --experimental-strip-types src/cli.ts consolidate)`
