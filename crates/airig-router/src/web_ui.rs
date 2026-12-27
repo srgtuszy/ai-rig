@@ -13,6 +13,7 @@ pub struct WebAsset {
 const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
 const STYLES_CSS: &[u8] = include_bytes!("../web/styles.css");
 const APP_JS: &[u8] = include_bytes!("../web/app.js");
+const LIVE_JS: &[u8] = include_bytes!("../web/live.js");
 const DASHBOARD_JS: &[u8] = include_bytes!("../web/dashboard.js");
 const MARKDOWN_JS: &[u8] = include_bytes!("../web/markdown.js");
 const MANIFEST_JSON: &[u8] = include_bytes!("../web/manifest.webmanifest");
@@ -47,6 +48,7 @@ fn embedded_base_digest() -> [u8; 32] {
             INDEX_HTML,
             STYLES_CSS,
             APP_JS,
+            LIVE_JS,
             DASHBOARD_JS,
             MARKDOWN_JS,
             MANIFEST_JSON,
@@ -69,6 +71,7 @@ pub fn current_web_ui_version() -> String {
             ("index.html", INDEX_HTML),
             ("styles.css", STYLES_CSS),
             ("app.js", APP_JS),
+            ("live.js", LIVE_JS),
             ("dashboard.js", DASHBOARD_JS),
             ("markdown.js", MARKDOWN_JS),
             ("manifest.webmanifest", MANIFEST_JSON),
@@ -286,6 +289,12 @@ pub fn resolve_web_asset_from_theme_dir(
             extra_headers: "",
             body: stamp_ui_version(asset_bytes("app.js", APP_JS), &ui_ver),
         }),
+        "/live.js" => Some(WebAsset {
+            content_type: "application/javascript; charset=utf-8",
+            cache_control: "no-store, must-revalidate",
+            extra_headers: "",
+            body: stamp_ui_version(asset_bytes("live.js", LIVE_JS), &ui_ver),
+        }),
         "/dashboard.js" => Some(WebAsset {
             content_type: "application/javascript; charset=utf-8",
             cache_control: "no-store, must-revalidate",
@@ -390,6 +399,12 @@ pub fn infer_mime_type(explicit: Option<&str>, filename: &str) -> &'static str {
             "text/markdown" => return "text/markdown; charset=utf-8",
             "text/csv" => return "text/csv; charset=utf-8",
             "application/json" => return "application/json; charset=utf-8",
+            "audio/wav" | "audio/wave" | "audio/x-wav" => return "audio/wav",
+            "audio/webm" => return "audio/webm",
+            "audio/ogg" => return "audio/ogg",
+            "audio/mpeg" | "audio/mp3" => return "audio/mpeg",
+            "audio/mp4" | "audio/m4a" | "audio/x-m4a" => return "audio/mp4",
+            "audio/flac" => return "audio/flac",
             _ => {}
         }
     }
@@ -407,6 +422,12 @@ pub fn infer_mime_type(explicit: Option<&str>, filename: &str) -> &'static str {
         "tif" | "tiff" => "image/tiff",
         "svg" => "image/svg+xml",
         "pdf" => "application/pdf",
+        "wav" => "audio/wav",
+        "webm" => "audio/webm",
+        "ogg" | "opus" => "audio/ogg",
+        "mp3" => "audio/mpeg",
+        "m4a" | "mp4" => "audio/mp4",
+        "flac" => "audio/flac",
         "txt" | "rs" | "py" | "js" | "ts" | "toml" | "yaml" | "yml" | "sh" | "c" | "cpp" | "h" => {
             "text/plain; charset=utf-8"
         }

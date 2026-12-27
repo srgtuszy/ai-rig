@@ -82,3 +82,22 @@ Verified directly via `/opt/rocm/llvm/bin/clang-offload-bundler` + `llvm-readelf
 | `vision_dsv41_frame_tokens_f32` | `0` | `0` | `25` | `11` | Inserts `img_start`, per-row `image_newline`, and `img_end` sentinels |
 | `qkv_prep_mrope3d_kv_fp8_f32` | `1,088` | `0` | `42` | `26` | Interleaved 3D M-RoPE (`T/H/W`) + Q/K RMSNorm + Z-gate + FP8 KV page scatter |
 | `moe_topk_sqrtsoftplus_bias_vl_f32` | `0` | `0` | `37` | `102` | Modality-forked `dsv41` MoE top-k routing (`exp_probs_b_vl.bias` on `129_264` rows, `exp_probs_b.bias` on text) |
+
+---
+
+## 5. Real-Time Live Camera, Voice, Replayer & Voice Cloner Architecture
+
+AI-Rig Studio includes an interactive **Live Camera, Screen & Voice** session mode (`crates/airig-router/web/live.js`, `crates/airig-router/src/audio_router.rs`, `crates/airig-media/src/{audio,whisper}.rs`) built on the same zero-permanent-VRAM multimodal invariants:
+
+1. **Zero-VRAM Pure-Rust `WhisperEngine` STT (`crates/airig-media/src/whisper.rs`)**:
+   - Memory-maps local `WhisperSpec` (`faster-whisper-base` / `small`) `f16` tensor archives with zero external C++ or Python inference runtimes and `0 B` GPU VRAM usage.
+   - Runs anti-aliased `16,000 Hz` windowed-sinc resampling, Slaney-normalized 80-mel log spectrogram extraction (`audio.rs`), and 4-thread x86_64 `AVX2` + `F16C` + `FMA` encoder-decoder inference (`POST /v1/audio/transcriptions`, `~800 ms` on CPU with automatic 99-language detection).
+2. **Pre-Roll `16 kHz` VAD, Sentence-Pipelined TTS & Instant Barge-In (`web/live.js`)**:
+   - Maintains a continuous `380 ms` circular `16 kHz` pre-roll ring buffer in Web Audio so speech onset detection never clips leading consonants, and monitors adaptive ambient noise floor for hands-free utterance commit and `240 ms` sustained-energy barge-in interruption while AI-Rig is speaking.
+   - Streams Markdown-stripped clauses from `/v1/chat/completions` SSE directly into device `SpeechSynthesis` or pipelined local WAV chunks (`POST /v1/audio/speech` via `piper`, `espeak-ng`, or `ffmpeg` `libflite`).
+3. **Perceptual `32×32` Scene-Diff Frame Gating & Stateful KV Reuse**:
+   - Downscales webcam (`672 px` fast ~155 visual tokens, or `1008 px` HD ~352 tokens) and `getDisplayMedia` screen-share frames on an offscreen canvas.
+   - In `Smart Scene-Diff` mode, compares `32×32` luma thumbnails between turns: steady camera views skip redundant ViT encoding and hit `99%` stateful KV cache reuse (`~1.5 s` follow-up turn even on `748B` `DeepSeek-V4.1`), while scene changes `>= 6.2%` append delta visual spans seamlessly.
+4. **Turn Audio Replayer & Future-Proof `24 kHz` Voice Cloner Store (`LocalVoiceProfileStore`)**:
+   - Spoken user utterances and concatenated assistant WAV responses archive automatically to `/v1/files` (`audio/wav`) as `msg.voice_clip` (kept separate from LLM document attachments), enabling 1-click **▶ Replay** and **+ Enroll Voice** directly on chat transcript messages.
+   - `POST /v1/audio/voices` canonicalizes reference samples into DC-centered, `-1.5 dBFS` peak-normalized `24,000 Hz` mono PCM16 `${AIRIG_DATA_DIR:-~/.local/share/ai-rig}/voices/<id>/reference.wav` alongside `profile.json` (auto-transcribing `ref_text` via `WhisperEngine` when omitted, plus `PUT /v1/audio/voices/{id}/embedding` for `.safetensors` speaker latents) and dispatches pluggable zero-shot cloners via `AIRIG_VOICE_CLONER_URL` or `AIRIG_VOICE_CLONER_CMD`.

@@ -1,3 +1,4 @@
+use crate::audio_router::LocalAudioRuntime;
 use crate::auth::{PasskeyAuthStore, is_request_https};
 use crate::config::{ColabCircuitBreaker, LocalModelConfig, SwarmConfig};
 use crate::conversations::{ConversationRecord, LocalConversationStore};
@@ -441,6 +442,7 @@ pub struct RouterState {
     pub metrics: RouterMetrics,
     pub session_counter: AtomicU64,
     pub file_store: Arc<LocalFileStore>,
+    pub audio_runtime: Arc<LocalAudioRuntime>,
     pub conversation_store: Arc<LocalConversationStore>,
     pub auth_store: Arc<PasskeyAuthStore>,
     pub tool_registry: Arc<ToolRegistry>,
@@ -3548,6 +3550,7 @@ pub async fn serve_with_base_config(
         metrics: RouterMetrics::default(),
         session_counter: AtomicU64::new(1),
         file_store: Arc::new(LocalFileStore::from_env()),
+        audio_runtime: Arc::new(LocalAudioRuntime::from_env()),
         conversation_store: Arc::new(LocalConversationStore::from_env()),
         auth_store,
         tool_registry,
@@ -3669,6 +3672,7 @@ pub async fn serve_tools_only(config: SwarmConfig) -> std::io::Result<()> {
         metrics: RouterMetrics::default(),
         session_counter: AtomicU64::new(1),
         file_store: Arc::new(LocalFileStore::from_env()),
+        audio_runtime: Arc::new(LocalAudioRuntime::from_env()),
         conversation_store: Arc::new(LocalConversationStore::from_env()),
         auth_store,
         tool_registry,
@@ -3726,6 +3730,7 @@ pub async fn start_background(
         metrics: RouterMetrics::default(),
         session_counter: AtomicU64::new(1),
         file_store: Arc::new(LocalFileStore::from_env()),
+        audio_runtime: Arc::new(LocalAudioRuntime::from_env()),
         conversation_store: Arc::new(LocalConversationStore::from_env()),
         auth_store,
         tool_registry,
@@ -4946,6 +4951,7 @@ async fn handle_conn(
                     "cache_hits": est.vision_cache_hits,
                     "cache_misses": est.vision_cache_misses,
                 },
+                "audio": state.audio_runtime.status_json(),
                 "scheduler": {
                     "kv_pages_used": snap.kv_pages_used,
                     "kv_pages_total": snap.kv_pages_total,
@@ -5804,6 +5810,225 @@ async fn handle_conn(
         }
         ("POST", "/v1/detokenize" | "/detokenize") => {
             handle_detokenize(&mut stream, &state, &body).await?
+        }
+        ("GET", "/v1/audio/status") => {
+            let payload = state.audio_runtime.status_json();
+            write_http_response_with_headers(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                "Cache-Control: no-store\r\n",
+                payload.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", "/v1/audio/voices") => {
+            let payload = state.audio_runtime.voices_catalog_json();
+            write_http_response_with_headers(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                "Cache-Control: no-store\r\n",
+                payload.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("POST", "/v1/audio/voices") => {
+            match state
+                .audio_runtime
+                .handle_enroll_voice_profile(&headers, &body)
+                .await
+            {
+                Ok(profile) => {
+                    write_http_response_with_headers(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        "Cache-Control: no-store\r\n",
+                        serde_json::to_string(&profile).unwrap_or_default().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err((code, err_msg)) => {
+                    write_http_response(
+                        &mut stream,
+                        http_status_line(code),
+                        "application/json",
+                        json!({"error": err_msg}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/audio/voices/") && p.ends_with("/sample") => {
+            let vid = p
+                .trim_start_matches("/v1/audio/voices/")
+                .trim_end_matches("/sample")
+                .trim_end_matches('/');
+            let store = Arc::clone(&state.audio_runtime.voice_store);
+            let vid_owned = vid.to_owned();
+            let res = tokio::task::spawn_blocking(move || store.read_reference_wav(&vid_owned))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            match res {
+                Ok(wav_bytes) => {
+                    write_http_response_with_headers(
+                        &mut stream,
+                        "200 OK",
+                        "audio/wav",
+                        "Cache-Control: no-store\r\n",
+                        &wav_bytes,
+                    )
+                    .await?;
+                }
+                Err(err_msg) => {
+                    write_http_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json",
+                        json!({"error": err_msg}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/audio/voices/") => {
+            let vid = p["/v1/audio/voices/".len()..].trim_end_matches('/');
+            if let Some(prof) = state.audio_runtime.voice_store.get(vid) {
+                write_http_response_with_headers(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    "Cache-Control: no-store\r\n",
+                    serde_json::to_string(&prof).unwrap_or_default().as_bytes(),
+                )
+                .await?;
+            } else {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"error":"voice_profile_not_found"}"#,
+                )
+                .await?;
+            }
+        }
+        ("PUT", p) if p.starts_with("/v1/audio/voices/") && p.ends_with("/embedding") => {
+            let vid = p
+                .trim_start_matches("/v1/audio/voices/")
+                .trim_end_matches("/embedding")
+                .trim_end_matches('/')
+                .to_owned();
+            let ext = parse_query_param(query_str, "format").unwrap_or("safetensors").to_owned();
+            let hint = parse_query_param(query_str, "engine").map(ToOwned::to_owned);
+            let store = Arc::clone(&state.audio_runtime.voice_store);
+            let payload = body.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                store.attach_speaker_embedding(&vid, &payload, &ext, hint)
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            match res {
+                Ok(updated) => {
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        serde_json::to_string(&updated).unwrap_or_default().as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(err_msg) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": err_msg}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("DELETE", p) if p.starts_with("/v1/audio/voices/") => {
+            let vid = p["/v1/audio/voices/".len()..].trim_end_matches('/').to_owned();
+            let store = Arc::clone(&state.audio_runtime.voice_store);
+            let deleted = tokio::task::spawn_blocking(move || store.delete(&vid))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if deleted {
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    br#"{"deleted":true}"#,
+                )
+                .await?;
+            } else {
+                write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"error":"voice_profile_not_found"}"#,
+                )
+                .await?;
+            }
+        }
+        ("POST", "/v1/audio/transcriptions") => {
+            match state
+                .audio_runtime
+                .handle_transcribe(&headers, query_str, &body)
+                .await
+            {
+                Ok((ctype, bytes)) => {
+                    write_http_response_with_headers(
+                        &mut stream,
+                        "200 OK",
+                        ctype,
+                        "Cache-Control: no-store\r\n",
+                        &bytes,
+                    )
+                    .await?;
+                }
+                Err((code, err_msg)) => {
+                    write_http_response(
+                        &mut stream,
+                        http_status_line(code),
+                        "application/json",
+                        json!({"error": err_msg}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/v1/audio/speech") => {
+            match state.audio_runtime.handle_speech(&body).await {
+                Ok(out) => {
+                    let mut extra = format!(
+                        "Cache-Control: no-store\r\nX-Airig-Voice-Mode: {}\r\n",
+                        out.voice_mode
+                    );
+                    if let Some(ref pid) = out.profile_id {
+                        extra.push_str(&format!("X-Airig-Voice-Profile: {pid}\r\n"));
+                    }
+                    write_http_response_with_headers(
+                        &mut stream,
+                        "200 OK",
+                        "audio/wav",
+                        &extra,
+                        &out.wav_bytes,
+                    )
+                    .await?;
+                }
+                Err((code, err_msg)) => {
+                    write_http_response(
+                        &mut stream,
+                        http_status_line(code),
+                        "application/json",
+                        json!({"error": err_msg}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
         }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(&mut stream, state, &headers, &body).await?

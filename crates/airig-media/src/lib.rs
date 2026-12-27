@@ -1,15 +1,24 @@
+pub mod audio;
 pub mod office;
 pub mod pdf;
 pub mod preprocess;
+pub mod whisper;
 
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use thiserror::Error;
 
+pub use audio::{
+    CLONER_REF_SAMPLE_RATE, WHISPER_SAMPLE_RATE, canonicalize_voice_reference_wav,
+    compute_whisper_log_mel_80, decode_wav_to_mono_16khz, encode_pcm16_mono_wav, resample_mono,
+};
 pub use pdf::{PageRange, PdfIngestOptions, PdfMode};
 pub use preprocess::{
     PreprocessedImage, compute_media_span_sha256, estimate_image_llm_tokens,
     preprocess_image_for_mmproj,
+};
+pub use whisper::{
+    WhisperEngine, WhisperTranscribeOpts, WhisperTranscript, discover_whisper_model_dir,
 };
 
 #[derive(Debug, Error)]

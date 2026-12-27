@@ -1,5 +1,6 @@
 import { escapeHtml, renderMarkdown } from './markdown.js?v=__AIRIG_UI_VERSION__';
 import { createDashboardController } from './dashboard.js?v=__AIRIG_UI_VERSION__';
+import { cleanMarkdownForSpeech, createLiveController } from './live.js?v=__AIRIG_UI_VERSION__';
 
 const BOOT_UI_VERSION =
   document.getElementById('meta-ui-version')?.getAttribute('content') || '__AIRIG_UI_VERSION__';
@@ -114,6 +115,8 @@ const state = {
   workspaceView: 'chat',
   pendingUiVersion: null,
   reloadingUi: false,
+  replayingMsgIndex: null,
+  replayAudioEl: null,
   prefs: {
     theme: 'dark',
     sidebarCollapsed: false,
@@ -191,6 +194,7 @@ function toast(message, kind = 'info', durationMs = 3400) {
 // ============================================================
 
 const dashboardController = createDashboardController({ toast });
+let liveController = null;
 
 function loadPrefs() {
   try {
@@ -519,6 +523,7 @@ function startNewChat() {
 
 function isSafeToAutoReloadNow() {
   if (state.streaming || state.swappingModel) return false;
+  if (liveController && liveController.isActive()) return false;
   const draft = $('chat-input')?.value?.trim() || '';
   if (draft.length > 0) return false;
   if (state.stagedAttachments.some((a) => a.uploading)) return false;
@@ -606,6 +611,7 @@ async function pollStatus() {
     state.online = false;
   }
   dashboardController.syncEngineStatus(state.status, state.online);
+  liveController?.syncStatus();
   renderStatusUi();
 }
 
@@ -698,6 +704,7 @@ function renderStatusUi() {
     caps.push(`${Math.round(s.scheduler.max_context_tokens / 1024)}K Context`);
   }
   if (s.vision?.enabled) caps.push(`Vision (${s.vision.projector_type || 'mmproj'})`);
+  if (s.audio?.stt_enabled) caps.push(`Live Voice (${s.audio.stt_model || 'Whisper'})`);
   caps.push('PDF · Office · Images');
   if (s.speculative?.mtp_enabled) caps.push(`Speculative K=${s.speculative.default_spec_k}`);
   $('welcome-caps').innerHTML = caps.map((c) => `<span class="cap-pill">${escapeHtml(c)}</span>`).join('');
@@ -1336,6 +1343,12 @@ function buildMessageElement(msg, index, isStreamingThis = false) {
 
   if (msg.role === 'user') {
     const attHtml = renderMessageAttachmentsHtml(msg.attachments);
+    const hasVoiceClip = Boolean(msg.voice_clip?.file_id);
+    const isPlayingThis = state.replayingMsgIndex === index;
+    const durBadge =
+      hasVoiceClip && msg.voice_clip.duration_sec
+        ? ` (${Number(msg.voice_clip.duration_sec).toFixed(1)}s)`
+        : '';
     row.innerHTML = `
       <div class="msg-bubble-user">
         ${attHtml}
@@ -1343,6 +1356,8 @@ function buildMessageElement(msg, index, isStreamingThis = false) {
       </div>
       <div class="msg-footer">
         <div class="msg-actions">
+          ${hasVoiceClip ? `<button type="button" class="msg-act-btn ${isPlayingThis ? 'stat-accent' : ''}" data-msg-replay="${index}">${isPlayingThis ? '■ Stop' : `▶ Replay${escapeHtml(durBadge)}`}</button>` : ''}
+          ${hasVoiceClip ? `<button type="button" class="msg-act-btn" data-msg-clone="${index}" title="Enroll this recorded voice turn into Voice Profiles">+ Enroll Voice</button>` : ''}
           <button type="button" class="msg-act-btn" data-msg-copy="${index}">Copy</button>
           <button type="button" class="msg-act-btn" data-msg-edit="${index}">Edit</button>
           <button type="button" class="msg-act-btn" data-msg-fork="${index}">Fork</button>
@@ -1388,6 +1403,8 @@ function buildMessageElement(msg, index, isStreamingThis = false) {
   const toolsHtml = renderToolCallsHtml(msg.tool_calls, msg.tool_steps);
   const statsHtml = renderStatsHtml(msg);
   const showResume = !isStreamingThis && isAssistantResumable(msg, index);
+  const isPlayingThis = state.replayingMsgIndex === index;
+  const canReplayAsst = !isStreamingThis && (Boolean(msg.voice_clip?.file_id) || Boolean(msg.content && msg.content.trim()));
 
   row.innerHTML = `
     <div class="msg-asst-card">
@@ -1400,6 +1417,7 @@ function buildMessageElement(msg, index, isStreamingThis = false) {
       ${contentHtml ? `<div class="md-body">${contentHtml}</div>` : ''}
       <div class="msg-footer">
         <div class="msg-actions">
+          ${canReplayAsst ? `<button type="button" class="msg-act-btn ${isPlayingThis ? 'stat-accent' : ''}" data-msg-replay="${index}">${isPlayingThis ? '■ Stop' : msg.voice_clip?.file_id ? '▶ Replay WAV' : '▶ Speak'}</button>` : ''}
           <button type="button" class="msg-act-btn" data-msg-copy="${index}">Copy</button>
           ${showResume ? `<button type="button" class="msg-act-btn msg-act-resume" data-msg-resume="${index}">Resume</button>` : ''}
           <button type="button" class="msg-act-btn" data-msg-regen="${index}">Regenerate</button>
@@ -1786,6 +1804,16 @@ async function runAssistantTurn(conv, opts = {}) {
     return;
   }
 
+  if (opts.liveThinking === 'off') {
+    basePayload.enable_thinking = false;
+    basePayload.reasoning_effort = 'off';
+    basePayload.thinking_budget_tokens = 0;
+  } else if (opts.liveThinking === 'minimal') {
+    basePayload.enable_thinking = true;
+    basePayload.reasoning_effort = 'minimal';
+    basePayload.thinking_budget_tokens = 128;
+  }
+
   let asstMsg;
   let asstIndex;
   const seenToolCalls = new Set();
@@ -1838,6 +1866,7 @@ async function runAssistantTurn(conv, opts = {}) {
     conv.messages.push(asstMsg);
     asstIndex = conv.messages.length - 1;
   }
+  opts.liveHooks?.onAssistantMessageCreated?.(asstMsg.id);
 
   setStreamingUi(true);
   renderChatView(true);
@@ -2049,6 +2078,14 @@ async function runAssistantTurn(conv, opts = {}) {
                 }
                 if (chunk.usage) asstMsg.usage = chunk.usage;
                 if (chunk.airig_stats) asstMsg.stats = chunk.airig_stats;
+                if (opts.liveHooks) {
+                  if (delta?.reasoning_content) {
+                    opts.liveHooks.onReasoningUpdate?.(asstMsg.reasoning);
+                  }
+                  if (delta?.content || chunk.airig_stats) {
+                    opts.liveHooks.onContentUpdate?.(asstMsg.content, asstMsg.stats);
+                  }
+                }
                 scheduleUpdate();
               }
             }
@@ -2279,9 +2316,196 @@ async function runAssistantTurn(conv, opts = {}) {
     state.abortController = null;
     setStreamingUi(false);
     renderChatView(false);
+    opts.liveHooks?.onFinish?.(asstMsg.content, asstMsg.stats);
     await saveConversation(conv);
     pollStatus();
   }
+}
+
+async function uploadLiveMediaBlob(blob, filename, purpose = 'user_data', durationSec = null) {
+  const form = new FormData();
+  form.append('file', blob, filename);
+  form.append('purpose', purpose);
+  const res = await fetch('/v1/files', { method: 'POST', body: form });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
+  refreshFileLibrary();
+  return {
+    file_id: data.id,
+    filename: data.filename || filename,
+    mime_type: data.mime_type || blob.type || 'application/octet-stream',
+    bytes: data.bytes || blob.size || 0,
+    duration_sec: durationSec,
+  };
+}
+
+async function attachAssistantVoiceClip(msgId, clip) {
+  const conv = state.activeConv;
+  if (!conv || !Array.isArray(conv.messages)) return;
+  const msg = conv.messages.find((m) => m.id === msgId);
+  if (!msg) return;
+  msg.voice_clip = clip;
+  renderChatView(false);
+  await saveConversation(conv);
+}
+
+function stopChatMessageReplay() {
+  if (state.replayAudioEl) {
+    try {
+      state.replayAudioEl.pause();
+    } catch {
+      // ignore
+    }
+    state.replayAudioEl = null;
+  }
+  if (window.speechSynthesis && state.replayingMsgIndex !== null) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
+  }
+  if (state.replayingMsgIndex !== null) {
+    state.replayingMsgIndex = null;
+    renderChatView(false);
+  }
+}
+
+async function toggleReplayChatMessage(index) {
+  if (state.replayingMsgIndex === index) {
+    stopChatMessageReplay();
+    return;
+  }
+  stopChatMessageReplay();
+  const msg = state.activeConv?.messages?.[index];
+  if (!msg) return;
+
+  state.replayingMsgIndex = index;
+  renderChatView(false);
+
+  const onEnded = () => {
+    if (state.replayingMsgIndex === index) {
+      state.replayingMsgIndex = null;
+      state.replayAudioEl = null;
+      renderChatView(false);
+    }
+  };
+
+  // 1. Archived exact WAV turn replay (`/v1/files/{id}/content`)
+  if (msg.voice_clip?.file_id) {
+    const audio = new Audio(`/v1/files/${encodeURIComponent(msg.voice_clip.file_id)}/content`);
+    state.replayAudioEl = audio;
+    audio.onended = onEnded;
+    audio.onerror = () => {
+      toast('Stored audio clip unavailable', 'error', 2800);
+      onEnded();
+    };
+    await audio.play().catch((err) => {
+      toast(`Audio replay blocked: ${err.message}`, 'error', 3200);
+      onEnded();
+    });
+    return;
+  }
+
+  // 2. On-demand TTS replay for text messages
+  const cleanText = cleanMarkdownForSpeech(msg.content || '');
+  if (!cleanText) {
+    onEnded();
+    return;
+  }
+  const voices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
+  if (voices && voices.length > 0 && !String(liveController?.getPreferredServerVoice() || '').startsWith('voice_')) {
+    const utt = new SpeechSynthesisUtterance(cleanText);
+    utt.rate = liveController?.getPreferredSpeed() || 1.05;
+    utt.onend = onEnded;
+    utt.onerror = onEnded;
+    window.speechSynthesis.speak(utt);
+    return;
+  }
+  if (state.status?.audio?.tts_enabled) {
+    try {
+      const res = await fetch('/v1/audio/speech', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          input: cleanText.slice(0, 2200),
+          voice: liveController?.getPreferredServerVoice() || 'slt',
+          speed: liveController?.getPreferredSpeed() || 1.05,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      state.replayAudioEl = audio;
+      audio.onended = () => {
+        URL.revokeObjectURL(url);
+        onEnded();
+      };
+      audio.onerror = () => {
+        URL.revokeObjectURL(url);
+        onEnded();
+      };
+      await audio.play();
+      return;
+    } catch (err) {
+      toast(`Voice replay failed: ${err.message}`, 'error', 3500);
+    }
+  }
+  onEnded();
+}
+
+async function runLiveConversationTurn({
+  text,
+  attachment,
+  userVoiceClip,
+  liveThinking,
+  onAssistantMessageCreated,
+  onContentUpdate,
+  onReasoningUpdate,
+  onFinish,
+}) {
+  if (state.swappingModel) {
+    throw new Error('Model hot-swap in progress.');
+  }
+  if (!state.activeConv) {
+    state.activeConv = makeFreshConversation();
+  }
+  const conv = state.activeConv;
+  conv.model = state.status?.model || conv.model || 'default';
+
+  // Ensure new live conversations include concise spoken-dialogue guidance from Turn 0 so KV prefix never resets
+  if (conv.messages.length === 0) {
+    const baseSys = (conv.system_prompt || DEFAULT_SYSTEM_PROMPT).trim();
+    if (!baseSys.includes('[Live Voice & Vision Session]')) {
+      conv.system_prompt = `${baseSys}\n\n[Live Voice & Vision Session] The user is speaking aloud in real time and may include live camera or screen frames. Respond naturally, directly, and concisely in spoken prose (1-4 short sentences unless asked for detail or code).`;
+      $('param-system').value = conv.system_prompt;
+    }
+  }
+
+  const userMsg = {
+    id: uid('msg'),
+    role: 'user',
+    content: text,
+    attachments: attachment ? [attachment] : [],
+    voice_clip: userVoiceClip || undefined,
+    created_at: Date.now(),
+  };
+
+  if (conv.messages.length === 0 || conv.title === 'New Conversation') {
+    conv.title = `Live: ${text.replace(/\s+/g, ' ').slice(0, 60)}`;
+  }
+
+  conv.messages.push(userMsg);
+  await runAssistantTurn(conv, {
+    liveThinking,
+    liveHooks: {
+      onAssistantMessageCreated,
+      onContentUpdate,
+      onReasoningUpdate,
+      onFinish,
+    },
+  });
 }
 
 // ============================================================
@@ -2777,6 +3001,31 @@ function setupEvents() {
     const lb = e.target.closest('[data-lightbox-src]');
     if (lb) {
       openLightbox(lb.dataset.lightboxSrc, lb.dataset.lightboxName);
+      return;
+    }
+    const replayBtn = e.target.closest('[data-msg-replay]');
+    if (replayBtn) {
+      await toggleReplayChatMessage(Number(replayBtn.dataset.msgReplay));
+      return;
+    }
+    const cloneBtn = e.target.closest('[data-msg-clone]');
+    if (cloneBtn) {
+      const msg = state.activeConv?.messages[Number(cloneBtn.dataset.msgClone)];
+      if (msg?.voice_clip?.file_id && liveController) {
+        const name = prompt('Voice Profile name for this recorded turn:', 'My Voice');
+        if (name && name.trim()) {
+          try {
+            const prof = await liveController.enrollVoiceFromStoredFile(
+              msg.voice_clip.file_id,
+              name.trim(),
+              msg.content || ''
+            );
+            toast(`Enrolled voice profile "${prof.name}" (${prof.duration_sec.toFixed(1)}s @ 24 kHz)`, 'ok', 3600);
+          } catch (err) {
+            toast(`Voice enrollment failed: ${err.message}`, 'error', 4200);
+          }
+        }
+      }
       return;
     }
     const copyMsg = e.target.closest('[data-msg-copy]');
@@ -3871,6 +4120,16 @@ async function boot() {
       .catch(() => {});
   }
   dashboardController.init();
+  liveController = createLiveController({
+    getStatus: () => state.status,
+    isStreaming: () => state.streaming,
+    stopGeneration,
+    uploadMediaBlob: uploadLiveMediaBlob,
+    attachAssistantVoiceClip,
+    runLiveTurn: runLiveConversationTurn,
+    toast,
+  });
+  liveController.init();
   loadPrefs();
   setupEvents();
   registerServiceWorker();

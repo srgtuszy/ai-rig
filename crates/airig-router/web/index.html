@@ -238,6 +238,10 @@
             </p>
             <div class="welcome-caps" id="welcome-caps"></div>
             <div class="welcome-dash-cta">
+              <button type="button" class="btn-welcome-live" id="btn-welcome-live">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2.5"/><path d="M6 10v4"/><path d="M9 8.5v7"/><path d="M12 10.5v3"/></svg>
+                <span>Start Live Camera &amp; Voice Session</span>
+              </button>
               <button type="button" class="btn-welcome-dash" id="btn-welcome-dashboard">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
                 <span>Open Live Silicon, 6-Lane Trajectory &amp; Autopilot Dashboard</span>
@@ -330,6 +334,10 @@
 
               <div class="composer-right">
                 <span class="session-badge hide-sm" id="composer-session-badge" title="Stateful KV session affinity for fast prefix reuse">KV: Auto</span>
+                <button type="button" class="btn-live-launch" id="btn-live-mode" title="Start Live Camera &amp; Voice Session (Ctrl+Shift+L)" aria-label="Start Live Camera and Voice Session">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2.5"/><path d="M6 10v4"/><path d="M9.5 8.5v7"/></svg>
+                  <span>Live</span>
+                </button>
                 <button type="button" class="btn-send" id="btn-send" title="Send message (Enter)" aria-label="Send message">
                   <svg id="icon-send" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
                   <svg id="icon-stop" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
@@ -1049,6 +1057,210 @@
       </div>
     </div>
   </div>
+
+  <!-- AI-RIG LIVE CAMERA, SCREEN & VOICE STUDIO OVERLAY (Full Stage + Floating PiP) -->
+  <section class="live-overlay hidden" id="live-overlay" data-phase="idle" role="dialog" aria-label="AI-Rig Live Camera and Voice Studio">
+    <div class="live-shell">
+      <!-- Top HUD -->
+      <header class="live-topbar">
+        <div class="live-status-group">
+          <span class="live-phase-badge">
+            <span class="live-phase-dot" id="live-phase-dot"></span>
+            <span id="live-phase-label">Ready</span>
+          </span>
+          <div class="live-engine-pills" id="live-engine-pills"></div>
+        </div>
+        <div class="live-top-actions">
+          <button type="button" class="icon-btn" id="btn-live-settings" title="Live Voice, Vision &amp; Voice Profile Settings" aria-label="Live Settings">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
+          <button type="button" class="icon-btn" id="btn-live-pip" title="Dock / Expand Picture-in-Picture over Chat" aria-label="Toggle Picture in Picture">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="18" rx="2"/><rect x="12" y="12" width="8" height="7" rx="1" fill="currentColor"/></svg>
+          </button>
+          <button type="button" class="icon-btn" id="btn-live-close" title="End Live Session (Esc)" aria-label="End Live Session">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Main Visual + Reactive Audio Orb Viewport -->
+      <div class="live-body">
+        <div class="live-video-stage" id="live-video-stage">
+          <video id="live-video" class="live-video mirrored" autoplay playsinline muted></video>
+          <div class="live-orb-wrap">
+            <canvas id="live-orb-canvas" class="live-orb-canvas" width="320" height="320"></canvas>
+          </div>
+          <div class="live-frame-badge hidden" id="live-frame-badge"></div>
+          <div class="live-pinned-snap hidden" id="live-pinned-snap">
+            <img id="live-pinned-img" alt="Pinned snapshot" />
+            <span>Pinned view</span>
+            <button type="button" id="btn-live-clear-snap" aria-label="Clear pinned snapshot">✕</button>
+          </div>
+        </div>
+
+        <!-- Inline Settings & Voice Cloner / Profile Lab Drawer -->
+        <aside class="live-settings-drawer hidden" id="live-settings-drawer" aria-label="Live Voice and Vision Settings">
+          <div class="live-settings-grid">
+            <label class="field-stack">
+              <span>Speech Recognition (STT)</span>
+              <select id="live-stt-mode">
+                <option value="auto">Auto (Local Pure-Rust Whisper → Browser)</option>
+                <option value="whisper">Local Pure-Rust Whisper (/v1/audio/transcriptions)</option>
+                <option value="browser">Browser Web Speech API</option>
+              </select>
+            </label>
+            <label class="field-stack">
+              <span>Voice Output (TTS / Cloner)</span>
+              <select id="live-tts-mode">
+                <option value="auto">Auto (Device Voice / Active Profile)</option>
+                <option value="server">Local Server / Voice Profile (/v1/audio/speech)</option>
+                <option value="browser">Device Browser Voice</option>
+                <option value="off">Muted (Text Captions Only)</option>
+              </select>
+            </label>
+            <label class="field-stack">
+              <span>Spoken Language</span>
+              <select id="live-lang">
+                <option value="auto">Auto-Detect (Multilingual)</option>
+                <option value="en">English (en)</option>
+                <option value="pl">Polski (pl)</option>
+                <option value="de">Deutsch (de)</option>
+                <option value="es">Español (es)</option>
+                <option value="fr">Français (fr)</option>
+                <option value="ja">日本語 (ja)</option>
+                <option value="zh">中文 (zh)</option>
+              </select>
+            </label>
+            <label class="field-stack">
+              <span>Camera Source</span>
+              <select id="live-camera-device">
+                <option value="">Auto (Front / Rear)</option>
+              </select>
+            </label>
+            <label class="field-stack">
+              <span>Visual Frame Policy</span>
+              <select id="live-frame-policy">
+                <option value="smart">Smart Scene-Diff (100% KV Reuse When Steady)</option>
+                <option value="always">Every Spoken Turn</option>
+                <option value="manual">Manual Snap Only</option>
+              </select>
+            </label>
+            <label class="field-stack">
+              <span>Visual Resolution</span>
+              <select id="live-resolution">
+                <option value="fast">Fast Live (672p · ~155 visual tokens)</option>
+                <option value="hd">HD Detail (1008p · ~352 visual tokens)</option>
+              </select>
+            </label>
+            <label class="field-stack">
+              <span>Live Reasoning Latency</span>
+              <select id="live-thinking-mode">
+                <option value="off">Instant Spoken Reply (Think: Off)</option>
+                <option value="minimal">Quick Reasoning (Minimal 128 tok)</option>
+                <option value="inherit">Use Chat Parameter Drawer Setting</option>
+              </select>
+            </label>
+            <label class="field-stack">
+              <span>Speaking Speed (<span id="live-speed-lbl">1.06×</span>)</span>
+              <input type="range" id="live-speed" min="0.75" max="1.5" step="0.02" value="1.06" />
+            </label>
+            <label class="field-stack">
+              <span>Local Server Voice / Enrolled Profile</span>
+              <select id="live-server-voice"></select>
+            </label>
+            <label class="field-stack">
+              <span>Device Browser Voice</span>
+              <select id="live-browser-voice"></select>
+            </label>
+          </div>
+
+          <div class="live-toggles-row">
+            <label class="toggle-row">
+              <span>Auto Barge-In (Interrupt AI-Rig when you start talking)</span>
+              <input type="checkbox" id="live-barge-in" checked />
+            </label>
+            <label class="toggle-row">
+              <span>Archive Turn WAV Audio for Chat Replay &amp; Voice Cloning</span>
+              <input type="checkbox" id="live-archive-audio" checked />
+            </label>
+          </div>
+
+          <!-- Future-Proof Voice Profile & Cloner Reference Studio -->
+          <div class="live-voices-lab" id="live-voices-section">
+            <div class="live-voices-hdr">
+              <div>
+                <h3>Voice Profiles &amp; Cloner Reference Lab</h3>
+                <p class="muted" style="margin:2px 0 0;font-size:11.5px">Enrolls canonical 24 kHz mono PCM16 reference samples + Whisper transcripts in <code>~/.local/share/ai-rig/voices/</code></p>
+              </div>
+              <span class="live-pill" id="live-cloner-badge">24 kHz Reference Store Ready</span>
+            </div>
+            <div class="live-voice-enroll-row">
+              <input type="text" id="voice-profile-name" placeholder="Profile name (e.g. Studio Narrator)" maxlength="64" />
+              <input type="text" id="voice-profile-ref-text" placeholder="Optional reference transcript (blank = auto Whisper)" />
+            </div>
+            <div class="live-voice-btn-row">
+              <button type="button" class="btn-subtle btn-xs" id="btn-voice-rec-sample">● Record 5–12s Sample</button>
+              <button type="button" class="btn-subtle btn-xs" id="btn-voice-upload-sample">Upload Audio</button>
+              <input type="file" id="voice-upload-input" accept="audio/*" hidden />
+              <button type="button" class="btn-subtle btn-xs hidden" id="btn-voice-preview-staged">▶ Replay Staged</button>
+              <button type="button" class="btn-primary btn-xs" id="btn-voice-save-profile" disabled>Save Voice Profile</button>
+              <span class="mono muted" id="voice-staged-meta" style="font-size:11px"></span>
+            </div>
+            <div class="live-voice-profiles-list" id="live-voice-profiles-list"></div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Live Captions + Optional Silent Text Prompt -->
+      <div class="live-captions-wrap">
+        <div class="live-caption-user hidden" id="live-caption-user"></div>
+        <div class="live-caption-asst" id="live-caption-asst">Point your camera or ask anything aloud.</div>
+        <form class="live-quick-form" id="live-quick-form" autocomplete="off">
+          <input type="text" id="live-quick-input" placeholder="Or type a question about the live camera view…" aria-label="Ask about live camera view" />
+          <button type="submit" class="btn-subtle btn-xs">Ask</button>
+        </form>
+      </div>
+
+      <!-- Bottom Control Dock -->
+      <footer class="live-dock">
+        <button type="button" class="live-dock-btn" id="btn-live-mic" title="Mute / Unmute Microphone" aria-label="Toggle microphone">
+          <svg id="live-mic-on-ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="8" y1="21" x2="16" y2="21"/></svg>
+          <svg id="live-mic-off-ic" class="hidden" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+          <span>Mic</span>
+        </button>
+
+        <button type="button" class="live-dock-btn" id="btn-live-cam" title="Turn Camera On / Off" aria-label="Toggle camera">
+          <svg id="live-cam-on-ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+          <svg id="live-cam-off-ic" class="hidden" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+          <span>Camera</span>
+        </button>
+
+        <button type="button" class="live-dock-btn" id="btn-live-flip" title="Switch Front / Rear Camera" aria-label="Switch camera">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          <span>Flip</span>
+        </button>
+
+        <button type="button" class="live-dock-btn" id="btn-live-screen" title="Share Screen or Window" aria-label="Share screen">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          <span>Screen</span>
+        </button>
+
+        <button type="button" class="live-dock-btn" id="btn-live-snap" title="Pin current camera snapshot for next question" aria-label="Pin frame snapshot">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span>Snap</span>
+        </button>
+
+        <button type="button" class="live-ctl-btn ptt" id="btn-live-action" title="Hold Spacebar or Hold Button to Talk · Tap to Interrupt / Send Now">
+          <span id="live-action-label">Hold Space / Talk</span>
+        </button>
+
+        <button type="button" class="live-dock-btn end" id="btn-live-end-dock" title="End Live Session" aria-label="End Live">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          <span>End</span>
+        </button>
+      </footer>
+    </div>
+  </section>
 
   <!-- Image Lightbox Modal -->
   <div class="modal-overlay hidden" id="lightbox-modal" role="dialog" aria-modal="true" aria-label="Image preview">

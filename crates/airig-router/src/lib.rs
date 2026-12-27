@@ -1,3 +1,4 @@
+pub mod audio_router;
 pub mod auth;
 pub mod browser;
 pub mod config;
@@ -12,6 +13,7 @@ pub mod tls;
 pub mod tools;
 pub mod web_ui;
 
+pub use audio_router::{LocalAudioRuntime, LocalVoiceProfileStore, VoiceProfile};
 pub use auth::{PasskeyAuthStore, PasskeyPublicInfo};
 pub use config::{ColabCircuitBreaker, GatewayConfig, LocalModelConfig, NodeConfig, SwarmConfig};
 pub use conversations::{ConversationRecord, ConversationSummary, LocalConversationStore};

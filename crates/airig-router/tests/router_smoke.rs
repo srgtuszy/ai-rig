@@ -1887,3 +1887,146 @@ async fn test_unified_dashboard_assets_auth_and_control_proxy() {
 
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn test_live_camera_voice_ui_assets_and_audio_cloner_http_routes() {
+    use airig_media::encode_pcm16_mono_wav;
+    use airig_router::server::serve_tools_only;
+    use airig_router::web_ui::{current_web_ui_version, infer_mime_type, resolve_web_asset};
+    use base64::Engine as _;
+
+    let ui_ver = current_web_ui_version();
+    let live_asset = resolve_web_asset("/live.js").expect("resolve /live.js");
+    assert_eq!(live_asset.content_type, "application/javascript; charset=utf-8");
+    let live_js = std::str::from_utf8(&live_asset.body).expect("utf-8 live.js");
+    assert!(!live_js.contains("__AIRIG_UI_VERSION__"));
+    assert!(live_js.contains(&format!("./markdown.js?v={ui_ver}")));
+    assert!(live_js.contains("createLiveController"));
+    assert!(live_js.contains("mergePcm16WavBuffers"));
+    assert!(live_js.contains("/v1/audio/voices"));
+
+    let root_asset = resolve_web_asset("/").unwrap();
+    let index_html = std::str::from_utf8(&root_asset.body).unwrap();
+    assert!(index_html.contains("id=\"btn-live-mode\""));
+    assert!(index_html.contains("id=\"live-overlay\""));
+    assert!(index_html.contains("id=\"live-voices-section\""));
+
+    assert_eq!(infer_mime_type(None, "voice_user_01.wav"), "audio/wav");
+    assert_eq!(infer_mime_type(Some("audio/x-wav"), "clip"), "audio/wav");
+    assert_eq!(infer_mime_type(None, "clip.ogg"), "audio/ogg");
+
+    // Spin up live HTTP router on ephemeral port and verify /v1/audio/* + /v1/files WAV replay
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let mut cfg = SwarmConfig::load_toml(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../config/nodes.example.toml"
+    ))
+    .expect("load example config");
+    cfg.gateway.listen = format!("127.0.0.1:{port}");
+    cfg.gateway.auth_passkey_enabled = false;
+
+    let srv_task = tokio::spawn(async move {
+        let _ = serve_tools_only(cfg).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let st_res = client
+        .get(format!("{base}/v1/audio/status"))
+        .send()
+        .await
+        .expect("GET /v1/audio/status");
+    assert_eq!(st_res.status().as_u16(), 200);
+    let st_json: serde_json::Value = st_res.json().await.unwrap();
+    assert!(st_json.get("voice_cloner").is_some());
+    assert_eq!(st_json["voice_cloner"]["ref_sample_rate"], json!(24000));
+
+    // Synthesize a deterministic 1.0s 16 kHz sine WAV for enrollment + file-store replay verification
+    let pcm: Vec<i16> = (0..16_000)
+        .map(|i| (((i as f32) * 2.0 * std::f32::consts::PI * 330.0 / 16_000.0).sin() * 14000.0) as i16)
+        .collect();
+    let wav_bytes = encode_pcm16_mono_wav(&pcm, 16_000);
+
+    // 1. Store turn WAV in /v1/files and verify Content-Type: audio/wav for Chat Replayer
+    let file_up = client
+        .post(format!("{base}/v1/files"))
+        .header("Content-Type", "audio/wav")
+        .header("X-File-Name", "turn_replay.wav")
+        .header("X-File-Purpose", "voice_turn_user")
+        .body(wav_bytes.clone())
+        .send()
+        .await
+        .expect("POST /v1/files wav");
+    assert_eq!(file_up.status().as_u16(), 200);
+    let file_meta: serde_json::Value = file_up.json().await.unwrap();
+    let fid = file_meta["id"].as_str().unwrap().to_owned();
+
+    let replay_res = client
+        .get(format!("{base}/v1/files/{fid}/content"))
+        .send()
+        .await
+        .expect("GET /v1/files/{id}/content");
+    assert_eq!(replay_res.status().as_u16(), 200);
+    assert_eq!(
+        replay_res.headers().get("content-type").unwrap().to_str().unwrap(),
+        "audio/wav"
+    );
+    let _ = client.delete(format!("{base}/v1/files/{fid}")).send().await;
+
+    // 2. Enroll custom 24 kHz VoiceProfile, fetch /sample, attach speaker.safetensors, and delete
+    let enroll_res = client
+        .post(format!("{base}/v1/audio/voices"))
+        .json(&json!({
+            "name": "HTTP Cloner Test Voice",
+            "audio": base64::engine::general_purpose::STANDARD.encode(&wav_bytes),
+            "ref_text": "Reference test tone sample.",
+            "language": "en",
+        }))
+        .send()
+        .await
+        .expect("POST /v1/audio/voices");
+    assert_eq!(enroll_res.status().as_u16(), 200);
+    let prof: serde_json::Value = enroll_res.json().await.unwrap();
+    let vid = prof["id"].as_str().unwrap().to_owned();
+    assert!(vid.starts_with("voice_"));
+    assert_eq!(prof["sample_rate"], json!(24000));
+    assert_eq!(prof["ref_text"], json!("Reference test tone sample."));
+
+    let sample_res = client
+        .get(format!("{base}/v1/audio/voices/{vid}/sample"))
+        .send()
+        .await
+        .expect("GET /v1/audio/voices/{id}/sample");
+    assert_eq!(sample_res.status().as_u16(), 200);
+    assert_eq!(
+        sample_res.headers().get("content-type").unwrap().to_str().unwrap(),
+        "audio/wav"
+    );
+    let sample_bytes = sample_res.bytes().await.unwrap();
+    assert_eq!(&sample_bytes[0..4], b"RIFF");
+
+    let emb_res = client
+        .put(format!("{base}/v1/audio/voices/{vid}/embedding?format=safetensors&engine=f5-tts"))
+        .body(b"SAFETENSORS_SPEAKER_VECTOR".to_vec())
+        .send()
+        .await
+        .expect("PUT /v1/audio/voices/{id}/embedding");
+    assert_eq!(emb_res.status().as_u16(), 200);
+    let emb_prof: serde_json::Value = emb_res.json().await.unwrap();
+    assert_eq!(emb_prof["speaker_embedding_file"], json!("speaker.safetensors"));
+    assert_eq!(emb_prof["cloner_engine_hint"], json!("f5-tts"));
+
+    let del_res = client
+        .delete(format!("{base}/v1/audio/voices/{vid}"))
+        .send()
+        .await
+        .expect("DELETE /v1/audio/voices/{id}");
+    assert_eq!(del_res.status().as_u16(), 200);
+
+    srv_task.abort();
+}
