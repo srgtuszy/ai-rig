@@ -45,7 +45,7 @@ General-purpose local engines still hit a wall on a **32 GB GPU + 64 GB RAM** de
 - **Branches parallel coding agents in under a millisecond** — Multiple agents working on the same codebase share prompt memory (Copy-on-Write) and fork in **0.3–0.65 ms**.
 - **Reads images, PDFs, and Office files natively** — Understands screenshots, diagrams, PDFs, Word, PowerPoint, and Excel documents with **zero permanent GPU memory overhead** when you return to text chat.
 
-On top sits `airig-serve`, a drop-in local HTTP/SSE server (`127.0.0.1:8091`) compatible with OpenAI and Anthropic clients — complete with a **built-in responsive Chat Web UI (installable PWA)**, streaming tool calls, adjustable reasoning effort, strict JSON-schema outputs, and live model hot-swapping.
+On top sits `airig-serve`, a drop-in local HTTP/SSE server (`127.0.0.1:8091`) compatible with OpenAI, Anthropic, and vLLM clients — complete with a **built-in responsive Chat Web UI (installable PWA)**, `183–459×` faster parallel BPE tokenization (`/v1/tokenize`, `/v1/detokenize`), zero-stall `Expect: 100-continue` uploads, flat intrusive `O(1)` wide-copy drafting (`5 -> 11 -> 15` tokens/pass), streaming tool calls, incremental `O(L)` stop sequences, adjustable reasoning effort, strict JSON-schema outputs, and live model hot-swapping.
 
 > [!NOTE]
 > **Security & Passkey Auth:** `airig-serve` supports **Passkey-only (WebAuthn / FIDO2)** authentication (`auth_passkey_enabled = true`) and **native SSL/TLS** (`tls_listen = "0.0.0.0:8443"` or HTTPS via `tailscale serve`), while keeping direct local loopback (`127.0.0.1` with no proxy headers) frictionless for `pi` and `airig-ctl`. If you run with authentication disabled, keep `airig-serve` bound to `127.0.0.1` or an isolated private LAN/VPN only.

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # AI-Rig host hardware & kernel tuner for Zen 4 / AVX-512 + AMD RDNA4 (gfx1201).
 # Modes:
-#   --check     Read-only audit of all 9 tuning domains (no root required)
+#   --check     Read-only audit of all 11 tuning domains (no root required)
 #   --dry-run   Print exact sysfs/sysctl/IRQ changes without modifying system
 #   --apply     Apply all runtime tunings (requires root)
 
@@ -308,8 +308,40 @@ handle_vm_nvme() {
         else
             report_status "WARN" "9. NVMe I/O scheduler" "${nvme_desc# }"
         fi
+
+        local iostats_ok=1 pm_ok=1 nvme_ll_desc="" dev_name io_val pm_val
+        for iof in /sys/block/nvme*/queue/iostats; do
+            [[ -e "$iof" ]] || continue
+            dev_name="$(basename "$(dirname "$(dirname "$iof")")")"
+            io_val="$(tr -d '[:space:]' < "$iof" 2>/dev/null || echo 'N/A')"
+            [[ "$io_val" == "0" ]] || iostats_ok=0
+            nvme_ll_desc="${nvme_ll_desc} ${dev_name}:iostats=${io_val}"
+        done
+        for pmf in /sys/class/nvme/nvme*/device/power/control; do
+            [[ -e "$pmf" ]] || continue
+            dev_name="$(basename "$(dirname "$(dirname "$(dirname "$pmf")")")")"
+            pm_val="$(tr -d '[:space:]' < "$pmf" 2>/dev/null || echo 'N/A')"
+            [[ "$pm_val" == "on" ]] || pm_ok=0
+            nvme_ll_desc="${nvme_ll_desc} ${dev_name}:pm=${pm_val}"
+        done
+        if [[ "$iostats_ok" -eq 1 && "$pm_ok" -eq 1 ]]; then
+            report_status "PASS" "10. NVMe low-latency queue/PM" "${nvme_ll_desc# }"
+        else
+            report_status "WARN" "10. NVMe low-latency queue/PM" "${nvme_ll_desc# } (target: iostats=0, pm=on)"
+        fi
+
+        local aspm_file="/sys/module/pcie_aspm/parameters/policy"
+        if [[ -r "$aspm_file" ]]; then
+            local aspm_val
+            aspm_val="$(tr '\n' ' ' < "$aspm_file" 2>/dev/null | xargs || echo 'N/A')"
+            if [[ "$aspm_val" == *"[performance]"* ]]; then
+                report_status "PASS" "11. PCIe ASPM policy" "${aspm_val}"
+            else
+                report_status "WARN" "11. PCIe ASPM policy" "${aspm_val} (target: [performance])"
+            fi
+        fi
     else
-        echo "=== VM, THP, Hugepages & NVMe Schedulers ==="
+        echo "=== VM, THP, Hugepages, NVMe Low-Latency Queues & PCIe ASPM ==="
         write_sysfs "/proc/sys/vm/nr_hugepages" "0"
         write_sysfs "/sys/kernel/mm/transparent_hugepage/enabled" "madvise"
         write_sysfs "/sys/kernel/mm/transparent_hugepage/defrag" "defer"
@@ -322,6 +354,21 @@ handle_vm_nvme() {
         for sched in /sys/block/nvme*/queue/scheduler; do
             [[ -e "$sched" ]] && write_sysfs "$sched" "none"
         done
+        for iof in /sys/block/nvme*/queue/iostats; do
+            [[ -e "$iof" ]] && write_sysfs "$iof" "0"
+        done
+        for pmf in /sys/class/nvme/nvme*/device/power/control; do
+            [[ -e "$pmf" ]] && write_sysfs "$pmf" "on"
+        done
+        if [[ -e /sys/module/pcie_aspm/parameters/policy ]]; then
+            if [[ "$MODE" == "--dry-run" ]]; then
+                write_sysfs "/sys/module/pcie_aspm/parameters/policy" "performance"
+            else
+                if ! printf 'performance' > /sys/module/pcie_aspm/parameters/policy 2>/dev/null; then
+                    echo "  [note] pcie_aspm policy is kernel-locked at runtime; run sys/install-root.sh & reboot for pcie_aspm.policy=performance"
+                fi
+            fi
+        fi
     fi
 }
 

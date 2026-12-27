@@ -31,8 +31,15 @@ def update_cmdline(m: re.Match[str]) -> str:
         if not t.startswith("amdgpu.gttsize=")
         and not t.startswith("ttm.pages_limit=")
         and not t.startswith("ttm.page_pool_size=")
+        and not t.startswith("pcie_aspm.policy=")
+        and not t.startswith("nvme_core.default_ps_max_latency_us=")
     ]
-    tokens.extend(["ttm.pages_limit=14155776", "ttm.page_pool_size=14155776"])
+    tokens.extend([
+        "ttm.pages_limit=14155776",
+        "ttm.page_pool_size=14155776",
+        "pcie_aspm.policy=performance",
+        "nvme_core.default_ps_max_latency_us=2000",
+    ])
     return f'GRUB_CMDLINE_LINUX_DEFAULT="{" ".join(tokens)}"'
 
 new_text, count = re.subn(r'^GRUB_CMDLINE_LINUX_DEFAULT="(.*)"$', update_cmdline, text, flags=re.MULTILINE)

@@ -10,9 +10,9 @@ On Ubuntu 24.04 with AMD Ryzen 7 7700 + Radeon AI PRO R9700 (`gfx1201`), default
 
 ### Audit & Install
 ```bash
-./sys/rig-tune.sh --check     # Read-only audit across all 9 domains
+./sys/rig-tune.sh --check     # Read-only audit across all 11 domains
 ./sys/rig-tune.sh --dry-run   # Print changes without modifying system
-sudo ./sys/install-root.sh    # Install 54 GiB TTM, sysctl, limits & ai-rig-tune.service (reboot once for TTM)
+sudo ./sys/install-root.sh    # Install 54 GiB TTM, PCIe ASPM, NVMe APST cap, sysctl, limits & ai-rig-tune.service
 ```
 
 Key tuned domains:
@@ -22,7 +22,7 @@ Key tuned domains:
 4. **GPU IRQ Isolation**: Pins `amdgpu` PCI interrupts to `CPU 8` (SMT sibling of Core 0) so physical cores `1..=7` stay dedicated to AVX-512 MoE workers.
 5. **THP & VM Sysctls** (`sys/99-ai-rig.sysctl.conf`): `vm.nr_hugepages=0`, `transparent_hugepage=madvise` (`defrag=defer`), `vm.swappiness=1`, `vm.compaction_proactiveness=0`, `vm.vfs_cache_pressure=50`, `vm.min_free_kbytes=65536`.
 6. **RLIMITs** (`sys/99-ai-rig.limits.conf`): `memlock unlimited`, `rtprio 90`, `nice -20` for `@render` / `@video`.
-7. **NVMe Scheduler**: `none` on `/sys/block/nvme*/queue/scheduler`.
+7. **NVMe Scheduler, Low-Latency Queue & PCIe ASPM**: `none` on `/sys/block/nvme*/queue/scheduler`, `0` on `/sys/block/nvme*/queue/iostats` (eliminating per-I/O block accounting overhead on `6+2` worker `io_uring` `O_DIRECT` reads), `on` on `/sys/class/nvme/nvme*/device/power/control`, `nvme_core.default_ps_max_latency_us=2000` (blocking deep >2 ms APST PS4 sleep transitions), and `performance` on `/sys/module/pcie_aspm/parameters/policy` (`pcie_aspm.policy=performance` in GRUB).
 
 ---
 

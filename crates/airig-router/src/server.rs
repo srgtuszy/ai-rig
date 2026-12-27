@@ -447,6 +447,7 @@ pub struct RouterState {
     pub tls_info: TlsRuntimeInfo,
     pub tls_ca_pem: Option<String>,
     pub media_ingest_sem: Arc<Semaphore>,
+    pub active_tokenizer: Arc<RwLock<Option<Arc<airig_gguf::BpeTokenizer>>>>,
     cmd_tx: mpsc::Sender<EngineCmd>,
     pub telemetry: Arc<RwLock<TelemetrySnapshot>>,
     pub trace_store: Arc<airig_trace::TrajectoryStore>,
@@ -490,11 +491,17 @@ fn spawn_engine_worker(
     init_engine_cfg: EngineConfig,
     trace_store: Arc<airig_trace::TrajectoryStore>,
     sse_tx: broadcast::Sender<String>,
-) -> (mpsc::Sender<EngineCmd>, Arc<RwLock<TelemetrySnapshot>>) {
+) -> (
+    mpsc::Sender<EngineCmd>,
+    Arc<RwLock<TelemetrySnapshot>>,
+    Arc<RwLock<Option<Arc<airig_gguf::BpeTokenizer>>>>,
+) {
     let init_stats = engine.stats();
     let init_snap = TelemetrySnapshot::from_engine(&engine, &init_model_id, None, init_stats, 0);
     let telemetry = Arc::new(RwLock::new(init_snap));
     let telem_worker = Arc::clone(&telemetry);
+    let active_tok = Arc::new(RwLock::new(Some(Arc::new(engine.tokenizer().clone()))));
+    let tok_worker = Arc::clone(&active_tok);
     let (tx, rx) = mpsc::channel::<EngineCmd>();
 
     std::thread::Builder::new()
@@ -506,13 +513,14 @@ fn spawn_engine_worker(
                 init_engine_cfg,
                 rx,
                 telem_worker,
+                tok_worker,
                 trace_store,
                 sse_tx,
             )
         })
         .expect("failed to spawn airig-engine-worker");
 
-    (tx, telemetry)
+    (tx, telemetry, active_tok)
 }
 
 const PENALTY_WINDOW_TOKENS: usize = 256;
@@ -2487,6 +2495,7 @@ fn engine_worker_loop(
     init_engine_cfg: EngineConfig,
     rx: mpsc::Receiver<EngineCmd>,
     telem: Arc<RwLock<TelemetrySnapshot>>,
+    active_tok: Arc<RwLock<Option<Arc<airig_gguf::BpeTokenizer>>>>,
     trace_store: Arc<airig_trace::TrajectoryStore>,
     sse_tx: broadcast::Sender<String>,
 ) {
@@ -2676,6 +2685,9 @@ fn engine_worker_loop(
                                 st.mtp_enabled,
                             );
                             refresh_telemetry(&new_eng, &cur_loaded_model, None, &telem, 0, false);
+                            if let Ok(mut wt) = active_tok.write() {
+                                *wt = Some(Arc::new(new_eng.tokenizer().clone()));
+                            }
                             eng_opt = Some(new_eng);
                             state_mutated = false;
                             let _ = reply.send(Ok(cur_loaded_model.clone()));
@@ -2702,6 +2714,9 @@ fn engine_worker_loop(
                                     0,
                                     true,
                                 );
+                                if let Ok(mut wt) = active_tok.write() {
+                                    *wt = Some(Arc::new(restored.tokenizer().clone()));
+                                }
                                 eng_opt = Some(restored);
                             } else if let Ok(mut w) = telem.write() {
                                 w.swapping_to = None;
@@ -3518,7 +3533,7 @@ pub async fn serve_with_base_config(
     let trace_store = Arc::new(airig_trace::TrajectoryStore::default());
     let (sse_tx, _) = broadcast::channel(512);
     spawn_hw_sampler_task(Arc::clone(&trace_store), sse_tx.clone());
-    let (cmd_tx, telemetry) = spawn_engine_worker(
+    let (cmd_tx, telemetry, active_tokenizer) = spawn_engine_worker(
         engine,
         init_model_id,
         init_engine_cfg,
@@ -3539,6 +3554,7 @@ pub async fn serve_with_base_config(
         tls_info,
         tls_ca_pem,
         media_ingest_sem: Arc::new(Semaphore::new(MEDIA_INGEST_CONCURRENCY)),
+        active_tokenizer,
         cmd_tx,
         telemetry,
         trace_store,
@@ -3659,6 +3675,7 @@ pub async fn serve_tools_only(config: SwarmConfig) -> std::io::Result<()> {
         tls_info: TlsRuntimeInfo::default(),
         tls_ca_pem: None,
         media_ingest_sem: Arc::new(Semaphore::new(MEDIA_INGEST_CONCURRENCY)),
+        active_tokenizer: Arc::new(RwLock::new(None)),
         cmd_tx,
         telemetry,
         trace_store,
@@ -3687,7 +3704,7 @@ pub async fn start_background(
     let trace_store = Arc::new(airig_trace::TrajectoryStore::default());
     let (sse_tx, _) = broadcast::channel(512);
     spawn_hw_sampler_task(Arc::clone(&trace_store), sse_tx.clone());
-    let (cmd_tx, telemetry) = spawn_engine_worker(
+    let (cmd_tx, telemetry, active_tokenizer) = spawn_engine_worker(
         engine,
         init_model_id,
         init_engine_cfg,
@@ -3715,6 +3732,7 @@ pub async fn start_background(
         tls_info: TlsRuntimeInfo::default(),
         tls_ca_pem: None,
         media_ingest_sem: Arc::new(Semaphore::new(MEDIA_INGEST_CONCURRENCY)),
+        active_tokenizer,
         cmd_tx,
         telemetry,
         trace_store,
@@ -3782,7 +3800,9 @@ fn max_http_body_bytes() -> usize {
         .saturating_mul(1024 * 1024)
 }
 
-async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<HttpReadResult> {
+async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> std::io::Result<HttpReadResult> {
     let max_body = max_http_body_bytes();
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = vec![0u8; 64 * 1024];
@@ -3844,6 +3864,17 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Res
 
     if !is_chunked && content_len > max_body {
         return Ok(HttpReadResult::PayloadTooLarge(max_body));
+    }
+
+    // RFC 9110 Section 10.1.1 `Expect: 100-continue`: reply immediately after validating
+    // `Content-Length <= max_body` so `curl`, `httpx`, and SDK uploads avoid the 1,000 ms stall.
+    if headers
+        .get("expect")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("100-continue"))
+        && (is_chunked || buf.len().saturating_sub(header_end) < content_len)
+    {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        stream.flush().await?;
     }
 
     if is_chunked {
@@ -3913,7 +3944,7 @@ async fn write_http_response<W: AsyncWrite + Unpin>(
     body: &[u8],
 ) -> std::io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Airig-Trace-Tag, X-File-Name, X-File-Purpose\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Expect, X-Airig-Trace-Tag, X-File-Name, X-File-Purpose\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -3929,7 +3960,7 @@ async fn write_http_response_with_headers<W: AsyncWrite + Unpin>(
     body: &[u8],
 ) -> std::io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Airig-Trace-Tag, X-File-Name, X-File-Purpose\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Expect, X-Airig-Trace-Tag, X-File-Name, X-File-Purpose\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -4187,7 +4218,7 @@ async fn handle_control_plane_route(
 
     if method == "GET" && route_path == "/v1/control/stream" {
         let (mut rd, mut wr) = tokio::io::split(stream);
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n";
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n";
         wr.write_all(hdr.as_bytes()).await?;
 
         let upstream = client
@@ -5346,7 +5377,7 @@ async fn handle_conn(
         ("GET", "/v1/telemetry/stream") => {
             let mut rx = state.sse_tx.subscribe();
             let (mut rd, mut wr) = tokio::io::split(stream);
-            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\n\r\n";
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\n\r\n";
             wr.write_all(hdr.as_bytes()).await?;
             if let Some(hw) = state.trace_store.latest_hw_sample()
                 && let Ok(v) = serde_json::to_value(&hw)
@@ -5767,6 +5798,12 @@ async fn handle_conn(
                 )
                 .await?;
             }
+        }
+        ("POST", "/v1/tokenize" | "/tokenize") => {
+            handle_tokenize(&mut stream, &state, &body).await?
+        }
+        ("POST", "/v1/detokenize" | "/detokenize") => {
+            handle_detokenize(&mut stream, &state, &body).await?
         }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(&mut stream, state, &headers, &body).await?
@@ -6336,6 +6373,8 @@ async fn handle_chat_completions(
         .unwrap_or("live")
         .to_owned();
 
+    let stop_sequences = parse_openai_stop_sequences(&req);
+
     let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
     if state
         .cmd_tx
@@ -6353,7 +6392,7 @@ async fn handle_chat_completions(
             spec_k_override,
             sampling,
             grammar,
-            cancel,
+            cancel: Arc::clone(&cancel),
             event_tx,
         })
         .is_err()
@@ -6374,9 +6413,11 @@ async fn handle_chat_completions(
     tokio::pin!(disconnect);
 
     if is_stream {
-        const SSE_HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        const SSE_HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
         let mut headers_sent = false;
         let mut role_sent = false;
+        let mut stop_scanner = StopSequenceScanner::new(stop_sequences);
+        let mut stopped_by_stop_seq = false;
         let mut parser = rich_mode.then(|| {
             ActiveStreamParser::new(parser_kind, prompt_opens_think, &tools_for_parser, req_seq)
         });
@@ -6419,9 +6460,29 @@ async fn handle_chat_completions(
             };
             match ev {
                 ChatStreamEvent::Delta(delta) => {
+                    if stopped_by_stop_seq {
+                        continue;
+                    }
                     if let Some(ref mut p) = parser {
                         let parsed = p.push(&delta);
                         for item in parsed {
+                            if stopped_by_stop_seq {
+                                break;
+                            }
+                            let emit_item = match item {
+                                ParsedDelta::Content(c) => {
+                                    let (visible, hit_stop) = stop_scanner.push(&c);
+                                    if hit_stop {
+                                        stopped_by_stop_seq = true;
+                                        cancel.store(true, Ordering::Release);
+                                    }
+                                    if visible.is_empty() {
+                                        continue;
+                                    }
+                                    ParsedDelta::Content(visible)
+                                }
+                                other => other,
+                            };
                             if !headers_sent {
                                 wr.write_all(SSE_HEADERS).await?;
                                 headers_sent = true;
@@ -6431,7 +6492,7 @@ async fn handle_chat_completions(
                                 role_sent = true;
                                 delta_obj.insert("role".into(), json!("assistant"));
                             }
-                            match item {
+                            match emit_item {
                                 ParsedDelta::Reasoning(r) => {
                                     delta_obj.insert("reasoning_content".into(), json!(r));
                                 }
@@ -6451,15 +6512,23 @@ async fn handle_chat_completions(
                             keepalive.reset();
                         }
                     } else {
+                        let (visible, hit_stop) = stop_scanner.push(&delta);
+                        if hit_stop {
+                            stopped_by_stop_seq = true;
+                            cancel.store(true, Ordering::Release);
+                        }
+                        if visible.is_empty() {
+                            continue;
+                        }
                         if !headers_sent {
                             wr.write_all(SSE_HEADERS).await?;
                             headers_sent = true;
                         }
                         let delta_obj = if !role_sent {
                             role_sent = true;
-                            json!({"role": "assistant", "content": delta})
+                            json!({"role": "assistant", "content": visible})
                         } else {
-                            json!({"content": delta})
+                            json!({"content": visible})
                         };
                         wr.write_all(write_sse_delta(delta_obj).as_bytes()).await?;
                         wr.flush().await?;
@@ -6484,12 +6553,28 @@ async fn handle_chat_completions(
                     let mut tool_calls_emitted = 0usize;
                     if let Some(ref mut p) = parser {
                         for item in p.finish() {
+                            if stopped_by_stop_seq {
+                                break;
+                            }
+                            let emit_item = match item {
+                                ParsedDelta::Content(c) => {
+                                    let (visible, hit_stop) = stop_scanner.push(&c);
+                                    if hit_stop {
+                                        stopped_by_stop_seq = true;
+                                    }
+                                    if visible.is_empty() {
+                                        continue;
+                                    }
+                                    ParsedDelta::Content(visible)
+                                }
+                                other => other,
+                            };
                             let mut delta_obj = serde_json::Map::new();
                             if !role_sent {
                                 role_sent = true;
                                 delta_obj.insert("role".into(), json!("assistant"));
                             }
-                            match item {
+                            match emit_item {
                                 ParsedDelta::Reasoning(r) => {
                                     delta_obj.insert("reasoning_content".into(), json!(r));
                                 }
@@ -6508,6 +6593,19 @@ async fn handle_chat_completions(
                         }
                         tool_calls_emitted = p.tool_call_count();
                     }
+                    if !stopped_by_stop_seq {
+                        let tail_visible = stop_scanner.finish();
+                        if !tail_visible.is_empty() {
+                            let mut delta_obj = serde_json::Map::new();
+                            if !role_sent {
+                                role_sent = true;
+                                delta_obj.insert("role".into(), json!("assistant"));
+                            }
+                            delta_obj.insert("content".into(), json!(tail_visible));
+                            wr.write_all(write_sse_delta(Value::Object(delta_obj)).as_bytes())
+                                .await?;
+                        }
+                    }
                     if !role_sent {
                         wr.write_all(
                             write_sse_delta(json!({"role": "assistant", "content": ""})).as_bytes(),
@@ -6516,6 +6614,8 @@ async fn handle_chat_completions(
                     }
                     let finish_reason = if tool_calls_emitted > 0 {
                         "tool_calls"
+                    } else if stopped_by_stop_seq {
+                        "stop"
                     } else if !stopped_by_eos && max_tokens > 0 && stats.generated_tokens >= max_tokens
                     {
                         "length"
@@ -6604,13 +6704,15 @@ async fn handle_chat_completions(
                         .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
 
                     let (message_val, finish_reason) = if rich_mode {
-                        let parsed = ActiveStreamParser::parse_full(
+                        let mut parsed = ActiveStreamParser::parse_full(
                             parser_kind,
                             &full_text,
                             prompt_opens_think,
                             &tools_for_parser,
                             req_seq,
                         );
+                        let hit_stop =
+                            truncate_at_earliest_stop(&mut parsed.content, &stop_sequences);
                         let mut msg = serde_json::Map::new();
                         msg.insert("role".into(), json!("assistant"));
                         if parsed.content.is_empty() && !parsed.tool_calls.is_empty() {
@@ -6629,6 +6731,8 @@ async fn handle_chat_completions(
                                 .collect();
                             msg.insert("tool_calls".into(), Value::Array(tcs));
                             "tool_calls"
+                        } else if hit_stop {
+                            "stop"
                         } else if !stopped_by_eos
                             && max_tokens > 0
                             && stats.generated_tokens >= max_tokens
@@ -6639,7 +6743,11 @@ async fn handle_chat_completions(
                         };
                         (Value::Object(msg), fr)
                     } else {
-                        let fr = if !stopped_by_eos
+                        let mut text_out = full_text;
+                        let hit_stop = truncate_at_earliest_stop(&mut text_out, &stop_sequences);
+                        let fr = if hit_stop {
+                            "stop"
+                        } else if !stopped_by_eos
                             && max_tokens > 0
                             && stats.generated_tokens >= max_tokens
                         {
@@ -6647,7 +6755,7 @@ async fn handle_chat_completions(
                         } else {
                             "stop"
                         };
-                        (json!({"role": "assistant", "content": full_text}), fr)
+                        (json!({"role": "assistant", "content": text_out}), fr)
                     };
 
                     let resp = json!({
@@ -6897,6 +7005,328 @@ async fn handle_anthropic_messages(
     .await
 }
 
+fn parse_openai_stop_sequences(req: &Value) -> Vec<String> {
+    let raw = req.get("stop").or_else(|| req.get("stop_sequences"));
+    let mut out = Vec::new();
+    match raw {
+        Some(Value::String(s)) if !s.is_empty() => {
+            out.push(s.clone());
+        }
+        Some(Value::Array(arr)) => {
+            for v in arr.iter().take(8) {
+                if let Some(s) = v.as_str()
+                    && !s.is_empty()
+                    && !out.iter().any(|x| x == s)
+                {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+#[inline]
+fn floor_utf8_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+#[inline]
+fn find_earliest_stop_from(haystack: &str, stops: &[String], from_byte: usize) -> Option<usize> {
+    if stops.is_empty() || haystack.is_empty() {
+        return None;
+    }
+    let start = floor_utf8_boundary(haystack, from_byte);
+    let tail = &haystack[start..];
+    let mut best: Option<usize> = None;
+    for st in stops {
+        if let Some(rel) = tail.find(st.as_str()) {
+            let abs = start + rel;
+            best = Some(best.map_or(abs, |b| b.min(abs)));
+        }
+    }
+    best
+}
+
+fn truncate_at_earliest_stop(text: &mut String, stops: &[String]) -> bool {
+    if let Some(pos) = find_earliest_stop_from(text, stops, 0) {
+        text.truncate(pos);
+        true
+    } else {
+        false
+    }
+}
+
+/// UTF-8 boundary-safe incremental `O(L)` stop-sequence scanner for SSE token streaming.
+///
+/// Scans only across newly appended bytes (`prev_len - (max_stop_len - 1)`) instead of
+/// quadratically rescanning `0..L`, and holds back at most `max_stop_len - 1` trailing bytes
+/// aligned backward to a valid UTF-8 character boundary so partial stop prefixes or multi-byte
+/// UTF-8 codepoints never leak or panic.
+struct StopSequenceScanner {
+    stops: Vec<String>,
+    max_stop_len: usize,
+    accum: String,
+    flushed_len: usize,
+    stopped: bool,
+}
+
+impl StopSequenceScanner {
+    fn new(stops: Vec<String>) -> Self {
+        let max_stop_len = stops.iter().map(String::len).max().unwrap_or(0);
+        Self {
+            stops,
+            max_stop_len,
+            accum: String::new(),
+            flushed_len: 0,
+            stopped: false,
+        }
+    }
+
+    fn push(&mut self, delta: &str) -> (String, bool) {
+        if self.stopped || delta.is_empty() {
+            return (String::new(), self.stopped);
+        }
+        if self.stops.is_empty() {
+            return (delta.to_owned(), false);
+        }
+        let prev_len = self.accum.len();
+        self.accum.push_str(delta);
+        let lookback = self.max_stop_len.saturating_sub(1);
+        let search_from = prev_len.saturating_sub(lookback).max(self.flushed_len);
+        if let Some(hit_pos) = find_earliest_stop_from(&self.accum, &self.stops, search_from) {
+            self.stopped = true;
+            let emit = if hit_pos > self.flushed_len {
+                self.accum[self.flushed_len..hit_pos].to_owned()
+            } else {
+                String::new()
+            };
+            self.accum.truncate(hit_pos);
+            self.flushed_len = hit_pos;
+            return (emit, true);
+        }
+
+        let safe_raw = self.accum.len().saturating_sub(lookback);
+        let safe_end = floor_utf8_boundary(&self.accum, safe_raw);
+        if safe_end > self.flushed_len {
+            let emit = self.accum[self.flushed_len..safe_end].to_owned();
+            self.flushed_len = safe_end;
+            (emit, false)
+        } else {
+            (String::new(), false)
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        if self.stopped || self.stops.is_empty() || self.flushed_len >= self.accum.len() {
+            return String::new();
+        }
+        let emit = self.accum[self.flushed_len..].to_owned();
+        self.flushed_len = self.accum.len();
+        emit
+    }
+}
+
+async fn handle_tokenize(
+    stream: &mut RouterStream,
+    state: &Arc<RouterState>,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let req: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_http_response(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                json!({"error": e.to_string()}).to_string().as_bytes(),
+            )
+            .await;
+        }
+    };
+    let Some(tok) = state.active_tokenizer.read().unwrap().clone() else {
+        return write_http_response(
+            stream,
+            "503 Service Unavailable",
+            "application/json",
+            br#"{"error":"no model tokenizer loaded"}"#,
+        )
+        .await;
+    };
+    let snap = state.telemetry.read().unwrap().clone();
+    let max_model_len = snap.kv_pages_total * 16;
+    let add_special = req
+        .get("add_special_tokens")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let add_gen = req
+        .get("add_generation_prompt")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let return_token_strs = req
+        .get("return_token_strs")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let (text_to_encode, use_special) = if let Some(p) = req
+        .get("prompt")
+        .or_else(|| req.get("text"))
+        .and_then(Value::as_str)
+    {
+        (p.to_owned(), add_special)
+    } else if let Some(msgs_arr) = req.get("messages").and_then(Value::as_array) {
+        let mut msgs_val = msgs_arr.clone();
+        if req
+            .get("inject_skills")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            msgs_val = inject_skills_into_messages(msgs_val);
+        }
+        let has_grammar = req.get("response_format").is_some()
+            || req.get("compact_grammar").and_then(Value::as_bool) == Some(true);
+        let formatted = if snap.is_glm5 {
+            let opts = extract_glm_options(&req, has_grammar);
+            format_glm5_prompt(&msgs_val, &opts, add_gen)
+        } else if snap.is_deepseek41 {
+            let opts = extract_dsv41_options(&req, has_grammar);
+            format_dsv41_prompt(&msgs_val, &opts, add_gen)
+        } else if snap.is_qwen4 || is_rich_openai_request(&req) {
+            let opts = extract_qwen_options_for_model(&req, has_grammar, snap.is_qwen4);
+            if snap.is_qwen4 {
+                format_qwen4_prompt(&msgs_val, &opts, add_gen)
+            } else {
+                format_qwen38_prompt(&msgs_val, &opts, add_gen)
+            }
+        } else {
+            let legacy: Vec<ChatMessage> = msgs_val
+                .iter()
+                .map(|m| ChatMessage {
+                    role: m["role"].as_str().unwrap_or("user").to_owned(),
+                    content: render_message_text(m.get("content").unwrap_or(&Value::Null)),
+                })
+                .collect();
+            tok.format_chat_prompt(&legacy, add_gen)
+        };
+        (formatted, true)
+    } else {
+        return write_http_response(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            br#"{"error":"request must provide 'prompt', 'text', or 'messages'"}"#,
+        )
+        .await;
+    };
+
+    let (tokens, token_strs_opt) = if text_to_encode.len() >= 16 * 1024 {
+        let tok_bg = Arc::clone(&tok);
+        tokio::task::spawn_blocking(move || {
+            let ids = tok_bg.encode(&text_to_encode, use_special);
+            let strs = return_token_strs.then(|| {
+                ids.iter()
+                    .map(|&id| tok_bg.token_str(id).unwrap_or("").to_owned())
+                    .collect::<Vec<String>>()
+            });
+            (ids, strs)
+        })
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?
+    } else {
+        let ids = tok.encode(&text_to_encode, use_special);
+        let strs = return_token_strs.then(|| {
+            ids.iter()
+                .map(|&id| tok.token_str(id).unwrap_or("").to_owned())
+                .collect::<Vec<String>>()
+        });
+        (ids, strs)
+    };
+
+    let mut resp = serde_json::Map::new();
+    resp.insert("count".into(), json!(tokens.len()));
+    resp.insert("max_model_len".into(), json!(max_model_len));
+    resp.insert("tokens".into(), json!(tokens));
+    if let Some(strs) = token_strs_opt {
+        resp.insert("token_strs".into(), json!(strs));
+    }
+    write_http_response(
+        stream,
+        "200 OK",
+        "application/json",
+        Value::Object(resp).to_string().as_bytes(),
+    )
+    .await
+}
+
+async fn handle_detokenize(
+    stream: &mut RouterStream,
+    state: &Arc<RouterState>,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let req: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_http_response(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                json!({"error": e.to_string()}).to_string().as_bytes(),
+            )
+            .await;
+        }
+    };
+    let Some(tok) = state.active_tokenizer.read().unwrap().clone() else {
+        return write_http_response(
+            stream,
+            "503 Service Unavailable",
+            "application/json",
+            br#"{"error":"no model tokenizer loaded"}"#,
+        )
+        .await;
+    };
+    let Some(arr) = req.get("tokens").and_then(Value::as_array) else {
+        return write_http_response(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            br#"{"error":"request must provide integer array 'tokens'"}"#,
+        )
+        .await;
+    };
+    let mut ids = Vec::with_capacity(arr.len());
+    for v in arr {
+        let Some(n) = v.as_u64().and_then(|u| u32::try_from(u).ok()) else {
+            return write_http_response(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                br#"{"error":"all entries in 'tokens' must be valid u32 token IDs"}"#,
+            )
+            .await;
+        };
+        ids.push(n);
+    }
+    let skip_special = req
+        .get("skip_special_tokens")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let prompt = tok.decode(&ids, skip_special);
+    write_http_response(
+        stream,
+        "200 OK",
+        "application/json",
+        json!({"prompt": prompt}).to_string().as_bytes(),
+    )
+    .await
+}
+
 async fn forward_http_post(base_endpoint: &str, suffix: &str, body: &[u8]) -> Result<Vec<u8>, String> {
     let url = format!("{}{}", base_endpoint.trim_end_matches('/'), suffix);
     let rest = url
@@ -7097,5 +7527,72 @@ mod tests {
         let out_none = inject_skills_catalog_into_messages(msgs.clone(), None);
         assert_eq!(out_none.len(), 1);
         assert_eq!(out_none[0]["content"], "base prompt");
+    }
+
+    #[tokio::test]
+    async fn expect_100_continue_handshakes_immediately_before_body_upload() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let payload = b"{\"prompt\":\"hello expect 100-continue\"}";
+        let server_task = tokio::spawn(async move { read_http_request(&mut server).await });
+
+        let req_head = format!(
+            "POST /v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1:8091\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        );
+        client.write_all(req_head.as_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+
+        // Client waits for `HTTP/1.1 100 Continue` BEFORE sending a single byte of `payload`.
+        let mut interim = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_millis(200), client.read(&mut interim))
+            .await
+            .expect("server must emit 100 Continue without stalling")
+            .unwrap();
+        assert_eq!(&interim[..n], b"HTTP/1.1 100 Continue\r\n\r\n");
+
+        client.write_all(payload).await.unwrap();
+        client.flush().await.unwrap();
+
+        match server_task.await.unwrap().unwrap() {
+            HttpReadResult::Request((method, path, _hdrs, body)) => {
+                assert_eq!(method, "POST");
+                assert_eq!(path, "/v1/tokenize");
+                assert_eq!(body.as_slice(), payload);
+            }
+            other => panic!("expected parsed HTTP request, got unexpected variant: {}", match other {
+                HttpReadResult::BadRequest(r) => r,
+                HttpReadResult::PayloadTooLarge(_) => "413",
+                HttpReadResult::Eof => "eof",
+                HttpReadResult::Request(_) => unreachable!(),
+            }),
+        }
+    }
+
+    #[test]
+    fn incremental_stop_scanner_preserves_utf8_boundaries_and_earliest_match() {
+        let mut scanner = StopSequenceScanner::new(vec!["</stop>".into(), "END🚀".into()]);
+        let mut emitted = String::new();
+
+        // Multi-byte UTF-8 CJK/emoji straddling the holdback window without matching:
+        for chunk in ["Hello 世界", "🌍! Partial </st", "ill going ", "now E", "ND🚀after"] {
+            let (vis, hit) = scanner.push(chunk);
+            emitted.push_str(&vis);
+            if hit {
+                break;
+            }
+        }
+        emitted.push_str(&scanner.finish());
+        assert_eq!(emitted, "Hello 世界🌍! Partial </still going now ");
+
+        // Non-match tail flush must emit the entire held-back suffix intact:
+        let mut clean = StopSequenceScanner::new(vec!["STOP_HERE".into()]);
+        let mut out2 = String::new();
+        for chunk in ["alpha ", "beta 🚀", "STOP_NOPE"] {
+            let (vis, hit) = clean.push(chunk);
+            assert!(!hit);
+            out2.push_str(&vis);
+        }
+        out2.push_str(&clean.finish());
+        assert_eq!(out2, "alpha beta 🚀STOP_NOPE");
     }
 }

@@ -42,6 +42,13 @@ Hot-loads or clears a standard `.safetensors` LoRA adapter (`{"adapter": "<path|
 ### `GET /metrics`
 Non-blocking Prometheus text exposition (`airig_vram_*`, `airig_kv_pages_*`, `airig_active_*`, `airig_moe_*`, `airig_mtp_*`, `airig_requests_total`, `airig_tokens_generated_total`, `airig_forks_total`).
 
+### `POST /v1/tokenize` (`/tokenize`) and `POST /v1/detokenize` (`/detokenize`)
+Lock-free vLLM-compatible tokenization endpoints backed by `RouterState::active_tokenizer` (never queues behind active GPU prefill or decode batches):
+- **`POST /v1/tokenize` (`/tokenize`)**: Accepts `{"prompt": "..."}` / `{"text": "..."}` (with optional `"add_special_tokens": true`) or `{"messages": [...], "tools": [...], "reasoning_effort": "...", "add_generation_prompt": true}` formatted with the loaded model's exact chat template (`deepseek41`, `qwen4exp`, or `glm5-next`). Pass `"return_token_strs": true` to include token string pieces. Returns `{"count": N, "max_model_len": M, "tokens": [...], "token_strs": [...]}`.
+- **`POST /v1/detokenize` (`/detokenize`)**: Accepts `{"tokens": [u32...], "skip_special_tokens": false}` and returns `{"prompt": "..."}`.
+
+> **HTTP Upload & Proxy Streaming Note:** `airig-serve` implements RFC 9110 `Expect: 100-continue` (validating `Content-Length <= AIRIG_MAX_BODY_MB` before replying `HTTP/1.1 100 Continue`, eliminating the 1,000 ms upload stall from `curl` / `httpx` / Python SDKs) and emits `Cache-Control: no-cache, no-transform` + `X-Accel-Buffering: no` on all SSE streams.
+
 ### `POST /v1/files`, `GET /v1/files`, `GET /v1/files/{id}`, `GET /v1/files/{id}/content`, and `DELETE /v1/files/{id}`
 Content-addressed local attachment store (`file_<sha256>`) persisted under `${AIRIG_FILE_STORE_DIR:-~/.cache/ai-rig/files/}` (bounded by `AIRIG_FILE_STORE_MB`, default `2048 MiB`). Supports:
 - **`POST /v1/files`**: Accepts `multipart/form-data` (`file`, optional `purpose`), `application/json` (`{"filename": "...", "data": "<base64 or data: URI>", "purpose": "user_data", "mime_type": "..."}`), or raw binary uploads with `Content-Type` + optional `X-File-Name` / `X-File-Purpose` headers (up to `AIRIG_MAX_BODY_MB`, default `128 MiB`; oversized requests return `413 Payload Too Large`). Returns `{"id": "file_<sha256>", "object": "file", "bytes": N, "created_at": TS, "filename": "...", "purpose": "...", "mime_type": "..."}`.
@@ -60,6 +67,7 @@ Local HTTP/SSE chat completions endpoint supporting text and multimodal inputs (
 | `max_tokens` | `integer` | role-based | Max completion tokens (`0` = prefill-only leader priming) |
 | `temperature`, `top_k`, `top_p`, `min_p` | `number` | model defaults | Sampling parameters (`temperature = 0.0` = greedy) |
 | `presence_penalty`, `frequency_penalty`, `repetition_penalty` | `number` | `0.0 / 0.0 / 1.0` | On-GPU token penalties (`256`-token rolling window, per-token count capped at `6`, special/control tokens exempt) |
+| `stop` / `stop_sequences` | `string` / `array` | `null` | Up to 8 stop strings scanned incrementally in `O(L)` at UTF-8 character boundaries (halts GPU decode immediately on match) |
 | `reasoning_effort` / `thinking_budget_tokens` | `string` / `integer` | model default | Effort-aware `<think>` ceiling (`deepseek41`: `minimal: 128`, `low: 384`, `medium: 640`, `high: 2560` [env `AIRIG_DSV41_HIGH_THINK_CAP`, `0` = uncapped], `xhigh: 3072`, `max: 4096`; `0` disables thinking) |
 | `stream` | `boolean` | `false` | Live incremental UTF-8 SSE (`chat.completion.chunk` + `data: [DONE]`) |
 | `session_id` / `prompt_cache_key` | `string` | auto (`req-N`) | Stateful KV/recurrent session affinity |

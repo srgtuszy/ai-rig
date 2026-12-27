@@ -36,7 +36,7 @@ All decoding and rasterization is implemented in Pure Rust (`#0` Poppler / PDFiu
 
 ### 3.1 `DeepSeek-V4.1-Flash-1214` (`clip.projector_type = "deepseek41v"`)
 Discovered automatically from `~/models/deepseek-v4.1-flash-1214/mmproj-BF16.gguf` (`927.2 MiB`, `485M` params) whenever `projection_dim == 5120`:
-1. **Preprocessor (`preprocess_deepseek41v`)**: Dynamic tiling grid planner (`plan_grid`, `min_pixels = 12,096`, `max_pixels = 2,152,080`), aspect-preserving Pillow-exact bicubic resize, symmetric `ImageOps.pad(..., fill=127)`, `[0.5, 0.5, 0.5]` mean/std normalization, and IEEE BF16 round-to-nearest-even (`bf16` RTNE) simulation matching the Python reference.
+1. **Preprocessor (`preprocess_deepseek41v`)**: Dynamic tiling grid planner (`plan_grid`, `min_pixels = 12,096`, `max_pixels = 2,152,080`), aspect-preserving Zen 4 AVX-512 strip-mined Pillow-exact bicubic resize (`64.12 -> 8.54 ms` on `3840×2160` 4K, `7.51×` faster, `max_diff = 0`, L2-tiled without 62 MiB intermediate DRAM buffers), symmetric `ImageOps.pad(..., fill=127)`, and an L1-resident `3 × 256` `[0.5, 0.5, 0.5]` mean/std + IEEE BF16 round-to-nearest-even (`bf16` RTNE) LUT (`0`-ULP parity).
 2. **ViT Tower (`32` layers, `n_embd = 1024`, `n_head = 16`, `head_dim = 64`, `n_ff = 2816`)**:
    - Patch projection (`v.patch_embd.weight` + bias) via `vision_patch_linear_f32`.
    - `32` transformer blocks using RMSNorm (`1e-5`), independent `(row, col)` `GGML_ROPE_TYPE_VISION` (`theta = 10000.0`, `vision_qkv_split_rope2d_f32`), Wave32 BF16 WMMA non-causal FlashAttention (`vision_full_attn_wmma_gfx12`), and SwiGLU MLP.

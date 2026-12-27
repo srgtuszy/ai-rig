@@ -946,7 +946,17 @@ impl Qwen4ExpEngine {
         } else {
             cfg.spec_k.min(7)
         };
-        let max_snaps = eff_spec_k_default.clamp(4, 7);
+        let default_all_vram_qwen4 = hp.block_count <= 40 && hp.expert_count <= 256;
+        let max_snaps = if let Some(explicit) = std::env::var("AIRIG_MAX_SNAPS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            explicit.clamp(eff_spec_k_default.max(4), 15)
+        } else if default_all_vram_qwen4 {
+            eff_spec_k_default.max(11)
+        } else {
+            eff_spec_k_default.clamp(4, 7)
+        };
         let spec_snaps = SpecSnapBuffers::alloc(
             max_snaps,
             n_recr_layers,
@@ -6324,6 +6334,7 @@ impl Qwen4ExpEngine {
         let mut batch_step0_idxs = Vec::new();
         let mut copy_bypass_per_item: Vec<Option<Vec<u32>>> = vec![None; b_cnt];
         let mut copy_props_per_item: Vec<Vec<u32>> = vec![Vec::new(); b_cnt];
+        let mut used_copy_per_item: Vec<bool> = vec![false; b_cnt];
         let has_mtp = self.mtp.is_some();
         for (bi, item) in items.iter().enumerate() {
             head_mode = head_mode.merge(HeadOutMode::for_single(
@@ -6338,6 +6349,13 @@ impl Qwen4ExpEngine {
                 .min(max_drafts_by_rem)
                 .min(per_slot_cap.saturating_sub(1))
                 .min(snap_per_slot);
+            let wide_copy_cap = if b_cnt == 1 {
+                snap_per_slot
+                    .min(per_slot_cap.saturating_sub(1))
+                    .min(max_drafts_by_rem)
+            } else {
+                k_budget
+            };
             let sess_toks = &self
                 .state_pool
                 .get_session(&item.session_id)
@@ -6352,7 +6370,9 @@ impl Qwen4ExpEngine {
                     .entry(item.session_id.clone())
                     .or_default();
                 ng.sync_history(sess_toks);
-                let (cvec, gram_len) = ng.propose(sess_toks, item.anchor_tok, k_budget, |t| t == eos);
+                let copy_cap = ng.copy_draft_cap(k_budget, wide_copy_cap);
+                let (cvec, gram_len) =
+                    ng.propose(sess_toks, item.anchor_tok, copy_cap, |t| t == eos);
                 if !cvec.is_empty() {
                     copy_props_per_item[bi] = cvec.clone();
                     if ng.should_prefer_copy(cvec.len(), gram_len, has_mtp) {
@@ -6401,6 +6421,7 @@ impl Qwen4ExpEngine {
 
             let (mut dvec, mut d_dists, ran_step0) =
                 if let Some(cvec) = copy_bypass_per_item[bi].take() {
+                    used_copy_per_item[bi] = true;
                     let cdists = (item.temperature > 0.0)
                         .then(|| cvec.iter().map(|&t| TopKDist::point_mass(t)).collect());
                     (cvec, cdists, false)
@@ -6814,7 +6835,11 @@ impl Qwen4ExpEngine {
             if !copy_props_per_item[bi].is_empty()
                 && let Some(ng) = self.session_ngrams.get_mut(&item.session_id)
             {
-                ng.observe(&copy_props_per_item[bi], &emitted);
+                ng.observe_outcome(
+                    &copy_props_per_item[bi],
+                    &emitted,
+                    used_copy_per_item[bi],
+                );
             }
 
             self.stats.drafts_proposed += k_len as u64;

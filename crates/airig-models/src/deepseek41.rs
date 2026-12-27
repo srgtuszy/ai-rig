@@ -79,6 +79,7 @@ const DEFAULT_HOST_REGISTER_WARM_GIB: usize = 0;
 const SIDECAR_HOT_SKIP_RANKS: usize = 5600;
 const SIDECAR_MAGIC: &[u8; 8] = b"ARIGCS01";
 const MAX_SPEC_K: usize = 5;
+const MAX_VERIFY_K: usize = REGIME_B_MAX_T - 1;
 const DSPARK_TARGET_TAPS: usize = 3;
 const DSPARK_GPU_EXPERTS_PER_LAYER: usize = 128;
 const STAGING_BYTES: usize = 192 * 1024 * 1024;
@@ -4440,7 +4441,7 @@ impl Dsv41SessionPool {
             host_pinned_bytes += s.host_pinned_byte_len();
             slots.push(s);
         }
-        let snap_elems = COMP_REM_COUNT * (MAX_SPEC_K + 2) * COMP_DIM;
+        let snap_elems = COMP_REM_COUNT * (MAX_VERIFY_K + 2) * COMP_DIM;
         let mut verify_rem_ckv_snap = Vec::with_capacity(recr_slots);
         let mut verify_rem_cgate_snap = Vec::with_capacity(recr_slots);
         for _ in 0..recr_slots {
@@ -10484,7 +10485,7 @@ impl DeepSeekV41Engine {
                         let new_end = sl.start_pos + sl.nt;
                         if kv_prod.ratio == 2 {
                             if snap_rem_verify && kv_idx < COMP_REM_COUNT {
-                                let stride_b = (MAX_SPEC_K + 2) * COMP_DIM;
+                                let stride_b = (MAX_VERIFY_K + 2) * COMP_DIM;
                                 unsafe {
                                     hip_copy_d2d_f32(
                                         self.state_pool.verify_rem_ckv_snap[rslot]
@@ -10502,7 +10503,7 @@ impl DeepSeekV41Engine {
                                         COMP_DIM,
                                         stream,
                                     )?;
-                                    let save_rows = sl.nt.min(MAX_SPEC_K + 1);
+                                    let save_rows = sl.nt.min(MAX_VERIFY_K + 1);
                                     hip_copy_d2d_f32(
                                         self.state_pool.verify_rem_ckv_snap[rslot]
                                             .as_mut_ptr()
@@ -11814,7 +11815,7 @@ impl DeepSeekV41Engine {
                     let new_end = sl.start_pos + nt_mb;
                     if kv_prod.ratio == 2 {
                         if snap_rem_verify && kv_idx < COMP_REM_COUNT {
-                            let stride_b = (MAX_SPEC_K + 2) * COMP_DIM;
+                            let stride_b = (MAX_VERIFY_K + 2) * COMP_DIM;
                             unsafe {
                                 hip_copy_d2d_f32(
                                     state_pool.verify_rem_ckv_snap[rslot]
@@ -11832,7 +11833,7 @@ impl DeepSeekV41Engine {
                                     COMP_DIM,
                                     stream,
                                 )?;
-                                let save_rows = nt_mb.min(MAX_SPEC_K + 1);
+                                let save_rows = nt_mb.min(MAX_VERIFY_K + 1);
                                 hip_copy_d2d_f32(
                                     state_pool.verify_rem_ckv_snap[rslot]
                                         .as_mut_ptr()
@@ -18551,14 +18552,19 @@ impl DeepSeekV41Engine {
                 let pos0 = sess.tokens.len();
                 let dspark_inj_len = sess.dspark_inj_len;
                 let max_drafts_by_rem = item.max_new_tokens.saturating_sub(1);
-                let copy_cap = item
-                    .spec_k
-                    .max(4)
-                    .min(MAX_SPEC_K)
-                    .min(max_drafts_by_rem)
-                    .min(per_slot_cap.saturating_sub(1));
-                let (cc, glen, pref) = if item.spec_k > 0 && copy_cap > 0 {
+                let base_copy_k = item.spec_k.max(4).min(MAX_SPEC_K);
+                let wide_copy_max = if b_cnt == 1 {
+                    MAX_VERIFY_K
+                } else {
+                    base_copy_k
+                };
+                let (cc, glen, pref) = if item.spec_k > 0 && max_drafts_by_rem > 0 && per_slot_cap > 1 {
                     sess.ngram.sync_history(&sess.tokens);
+                    let copy_cap = sess
+                        .ngram
+                        .copy_draft_cap(base_copy_k, wide_copy_max)
+                        .min(max_drafts_by_rem)
+                        .min(per_slot_cap.saturating_sub(1));
                     let (cc, glen) = sess.ngram.propose(
                         &sess.tokens,
                         item.anchor_tok,
@@ -18651,14 +18657,24 @@ impl DeepSeekV41Engine {
             }
         }
 
+        let mut used_copy_per_item: Vec<bool> = Vec::with_capacity(b_cnt);
         for (bi, (item, (pos0, dspark_inj_len, copy_cand, prefer_copy, k_budget, allow_spec))) in
             items.iter().zip(item_meta.into_iter()).enumerate()
         {
+            let mut used_copy = false;
             let (drafts, draft_dists, draft_probs) = if let Some(res) = prefetched_dspark[bi].take()
             {
                 res
             } else if allow_spec && prefer_copy {
-                let dvec = copy_cand[..copy_cand.len().min(k_budget)].to_vec();
+                used_copy = true;
+                let copy_k_cap = if b_cnt == 1 {
+                    MAX_VERIFY_K
+                        .min(item.max_new_tokens.saturating_sub(1))
+                        .min(per_slot_cap.saturating_sub(1))
+                } else {
+                    k_budget
+                };
+                let dvec = copy_cand[..copy_cand.len().min(copy_k_cap)].to_vec();
                 let ddists = if item.temperature > 0.0 {
                     Some(dvec.iter().map(|&t| TopKDist::point_mass(t)).collect())
                 } else {
@@ -18727,6 +18743,7 @@ impl DeepSeekV41Engine {
             draft_dists_per_item.push(draft_dists);
             draft_probs_per_item.push(draft_probs);
             copy_cands_per_item.push(copy_cand);
+            used_copy_per_item.push(used_copy);
             tokens_per_item.push(vtoks);
         }
 
@@ -19012,7 +19029,7 @@ impl DeepSeekV41Engine {
 
             // Restore exact odd-token `(ckv, cgate)` remainder if speculative drafts were rejected
             if any_drafts && a < k_len && (new_len & 1) == 1 {
-                let stride_b = (MAX_SPEC_K + 2) * COMP_DIM;
+                let stride_b = (MAX_VERIFY_K + 2) * COMP_DIM;
                 let row_snap_off = accepted_n * COMP_DIM;
                 let slot = &mut self.state_pool.slots[recr_slot];
                 for ri in 0..COMP_REM_COUNT {
@@ -19057,7 +19074,11 @@ impl DeepSeekV41Engine {
             }
 
             let st = self.state_pool.sessions.get_mut(&item.session_id).unwrap();
-            st.ngram.observe(&copy_cands_per_item[bi], &emitted);
+            st.ngram.observe_outcome(
+                &copy_cands_per_item[bi],
+                &emitted,
+                used_copy_per_item[bi],
+            );
             st.tokens.extend_from_slice(&vtoks[..accepted_n]);
             st.dspark_inj_len = st.tokens.len();
 

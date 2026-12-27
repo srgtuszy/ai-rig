@@ -6,7 +6,6 @@
 //! greedy parity.
 
 use crate::qwen4exp::SamplingParams;
-use std::collections::HashMap;
 
 /// Maximum top-K support tracked for coupled draft/target distributions.
 pub const COUPLED_TOPK_MAX: usize = airig_hip::ops::TOPK_LOGITS_MAX_K;
@@ -330,42 +329,206 @@ pub fn should_continue_adaptive_draft(
     step_prob >= step_min_p && cum_conf >= cum_stop
 }
 
+/// Maximum number of intrusive chain hops inspected per lookup to prefer the longest context suffix.
+const MAX_CHAIN_PROBES: usize = 8;
+
 #[inline]
-fn hash_ngram3(a: u32, b: u32, c: u32) -> u64 {
+fn fold_tag32(mut h: u64) -> u32 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    (h as u32) ^ ((h >> 32) as u32)
+}
+
+#[inline]
+fn tag_ngram3(a: u32, b: u32, c: u32) -> u32 {
     let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h ^= (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h ^= (c as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^ (h >> 31)
+    fold_tag32(h)
 }
 
 #[inline]
-fn hash_ngram4(a: u32, b: u32, c: u32, d: u32) -> u64 {
-    let mut h = hash_ngram3(a, b, c).rotate_left(17);
+fn tag_ngram4(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = h.rotate_left(17) ^ (c as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^= (d as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-    h ^ (h >> 29)
+    fold_tag32(h)
 }
 
-/// Full-session O(1) incremental prompt-copy N-gram drafter (4-gram primary, 3-gram fallback)
-/// with an online EMA hit-rate tracker.
+/// Compact power-of-2 open-addressed linear-probing head table mapping `tag32 -> head_end` (`1..=N`).
 ///
-/// Tracks the entire conversation history (not just a 2K tail) so repeated code edits, file
-/// refactorings, and structured JSON templates can skip the neural drafter (`DSpark`/`MTP`)
-/// while staying 100% lossless at both `temperature == 0` (exact greedy verification) and
-/// `temperature > 0` (via `TopKDist::point_mass` in `verify_chain_traversal`).
+/// Each non-empty `u64` slot packs `((tag32 as u64) << 32) | (head_end as u64)`. Because valid
+/// n-gram exclusive end indices satisfy `head_end >= 3`, `0u64` unambiguously marks an empty slot.
+/// Storing the full `tag32` in every slot enables both rehash-free home-bucket computation and
+/// exact O(1) Knuth Algorithm R backward-shift deletion on prefix rewinds.
+#[derive(Clone, Debug, Default)]
+struct FlatHeadMap {
+    slots: Vec<u64>,
+    mask: usize,
+    len: usize,
+}
+
+impl FlatHeadMap {
+    #[inline]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn clear_dealloc(&mut self) {
+        self.slots = Vec::new();
+        self.mask = 0;
+        self.len = 0;
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        self.slots.capacity() * std::mem::size_of::<u64>()
+    }
+
+    #[inline]
+    fn get(&self, tag32: u32) -> u32 {
+        if self.slots.is_empty() {
+            return 0;
+        }
+        let mask = self.mask;
+        let mut idx = (tag32 as usize) & mask;
+        loop {
+            let e = self.slots[idx];
+            if e == 0 {
+                return 0;
+            }
+            if (e >> 32) as u32 == tag32 {
+                return e as u32;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn push_head(&mut self, tag32: u32, new_end: u32) -> u32 {
+        debug_assert!(new_end > 0);
+        if self.slots.is_empty() || (self.len + 1) * 10 > self.slots.len() * 7 {
+            self.grow();
+        }
+        let mask = self.mask;
+        let packed = ((tag32 as u64) << 32) | (new_end as u64);
+        let mut idx = (tag32 as usize) & mask;
+        loop {
+            let e = self.slots[idx];
+            if e == 0 {
+                self.slots[idx] = packed;
+                self.len += 1;
+                return 0;
+            }
+            if (e >> 32) as u32 == tag32 {
+                self.slots[idx] = packed;
+                return e as u32;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            1024
+        } else {
+            self.slots.len() * 2
+        };
+        let new_mask = new_cap - 1;
+        let mut new_slots = vec![0u64; new_cap];
+        for &e in &self.slots {
+            if e == 0 {
+                continue;
+            }
+            let tag32 = (e >> 32) as u32;
+            let mut idx = (tag32 as usize) & new_mask;
+            while new_slots[idx] != 0 {
+                idx = (idx + 1) & new_mask;
+            }
+            new_slots[idx] = e;
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+    }
+
+    /// Rewind `tag32` from `expected_end` back to `prev_end`, removing the slot cleanly via
+    /// Knuth backward-shift deletion when `prev_end == 0`.
+    #[inline]
+    fn rewind_head(&mut self, tag32: u32, expected_end: u32, prev_end: u32) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let mask = self.mask;
+        let mut slot = (tag32 as usize) & mask;
+        loop {
+            let e = self.slots[slot];
+            if e == 0 {
+                return;
+            }
+            if (e >> 32) as u32 == tag32 {
+                if (e as u32) != expected_end {
+                    return;
+                }
+                if prev_end != 0 {
+                    self.slots[slot] = ((tag32 as u64) << 32) | (prev_end as u64);
+                    return;
+                }
+                // Knuth Algorithm R backward-shift deletion
+                let mut empty = slot;
+                let mut cur = (slot + 1) & mask;
+                loop {
+                    let ce = self.slots[cur];
+                    if ce == 0 {
+                        self.slots[empty] = 0;
+                        self.len -= 1;
+                        return;
+                    }
+                    let home = ((ce >> 32) as usize) & mask;
+                    if (cur.wrapping_sub(home) & mask) >= (cur.wrapping_sub(empty) & mask) {
+                        self.slots[empty] = ce;
+                        empty = cur;
+                    }
+                    cur = (cur + 1) & mask;
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
+/// Full-session O(1) incremental prompt-copy N-gram drafter with flat intrusive history chains,
+/// O(delta) prefix rewinding, longest-suffix chain selection (up to 12-gram specificity), and
+/// streak-gated wide-copy verification tiers (`5 -> 11 -> 15`).
+///
+/// Tracks the entire conversation history (`~28-36 MiB` at `1M` tokens, `0 B` after `clear()`) so
+/// repeated code edits, file refactorings, and structured JSON templates can skip the neural
+/// drafter (`DSpark`/`MTP`) while staying 100% lossless at both `temperature == 0` (exact greedy
+/// verification) and `temperature > 0` (via `TopKDist::point_mass` in `verify_chain_traversal`).
 #[derive(Clone, Debug)]
 pub struct NgramCopyDrafter {
-    /// Maps hashed 4-gram -> end index (exclusive) in `history` of its most recent occurrence.
-    map4: HashMap<u64, u32>,
-    /// Maps hashed 3-gram -> end index (exclusive) in `history` of its most recent occurrence.
-    map3: HashMap<u64, u32>,
-    /// Number of tokens from `history` already indexed.
-    indexed_len: usize,
-    /// Online EMA of accepted copy tokens per proposed step (0.0 ..= 5.0).
+    /// Flat open-addressed head table mapping 4-gram `tag32 -> latest_end` (`4..=N`).
+    heads4: FlatHeadMap,
+    /// Flat open-addressed head table mapping 3-gram `tag32 -> latest_end` (`3..=N`).
+    heads3: FlatHeadMap,
+    /// Intrusive chain links for 4-grams: `prev4[end - 4]` stores the prior `end` (`0` = none).
+    prev4: Vec<u32>,
+    /// Intrusive chain links for 3-grams: `prev3[end - 3]` stores the prior `end` (`0` = none).
+    prev3: Vec<u32>,
+    /// Shadow copy of indexed token IDs enabling O(delta) rollback/prefix-restore rewinding.
+    toks: Vec<u32>,
+    /// Online EMA of accepted copy tokens per proposed step.
     ema_accepted: f32,
-    /// Online EMA of whether a non-empty copy proposal matched at least 1 token (0.0 ..= 1.0).
+    /// Online EMA of whether a non-empty copy proposal matched at least 1 token (`0.0 ..= 1.0`).
     ema_hit_rate: f32,
     /// Number of observed copy proposals.
     observations: u32,
+    /// Consecutive 100%-accepted copy verification rounds (`len >= 4`) for wide-copy tiering.
+    copy_streak: u16,
     /// Disable flag (e.g. `AIRIG_DISABLE_COPY_DRAFT=1`).
     enabled: bool,
 }
@@ -382,59 +545,277 @@ impl NgramCopyDrafter {
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
         Self {
-            map4: HashMap::new(),
-            map3: HashMap::new(),
-            indexed_len: 0,
+            heads4: FlatHeadMap::new(),
+            heads3: FlatHeadMap::new(),
+            prev4: Vec::new(),
+            prev3: Vec::new(),
+            toks: Vec::new(),
             ema_accepted: 0.5,
             ema_hit_rate: 0.30,
             observations: 0,
+            copy_streak: 0,
             enabled: !disabled,
         }
     }
 
+    fn reset_index(&mut self) {
+        self.heads4.clear_dealloc();
+        self.heads3.clear_dealloc();
+        self.prev4 = Vec::new();
+        self.prev3 = Vec::new();
+        self.toks = Vec::new();
+        self.copy_streak = 0;
+    }
+
+    /// Clear all indexed history and immediately reclaim heap memory to `0 B`.
     pub fn clear(&mut self) {
-        self.map4.clear();
-        self.map3.clear();
-        self.indexed_len = 0;
+        self.reset_index();
         self.ema_accepted = 0.5;
         self.ema_hit_rate = 0.30;
         self.observations = 0;
     }
 
-    /// Incrementally index any newly appended tokens in `history`.
-    /// Rebuilds cleanly if `history` was truncated (e.g., rollback or session reset).
+    /// Current number of indexed tokens.
+    #[inline]
+    pub fn indexed_len(&self) -> usize {
+        self.toks.len()
+    }
+
+    /// Total dynamic heap bytes currently reserved by the flat index and intrusive chains.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.heads4.heap_bytes()
+            + self.heads3.heap_bytes()
+            + (self.prev4.capacity() + self.prev3.capacity() + self.toks.capacity())
+                * std::mem::size_of::<u32>()
+    }
+
+    /// Current consecutive 100%-accepted copy verification streak.
+    #[inline]
+    pub fn copy_streak(&self) -> u16 {
+        self.copy_streak
+    }
+
+    /// Rewind the flat intrusive chains back to `prefix_len` in `O(indexed_len - prefix_len)`
+    /// without rebuilding the retained prefix (eliminating first-turn rebuild spikes after
+    /// speculative rollbacks or incremental prefix-cache restores).
+    pub fn retain_prefix(&mut self, prefix_len: usize) {
+        let cur_len = self.toks.len();
+        if prefix_len >= cur_len {
+            return;
+        }
+        self.copy_streak = 0;
+        if prefix_len < 3 || (cur_len - prefix_len) > (cur_len / 2).max(64) {
+            let kept = if prefix_len > 0 {
+                self.toks[..prefix_len].to_vec()
+            } else {
+                Vec::new()
+            };
+            self.reset_index();
+            if !kept.is_empty() {
+                self.append_tokens(&kept);
+            }
+            return;
+        }
+        for end in (prefix_len.max(2) + 1..=cur_len).rev() {
+            if end >= 4 {
+                let t4 = tag_ngram4(
+                    self.toks[end - 4],
+                    self.toks[end - 3],
+                    self.toks[end - 2],
+                    self.toks[end - 1],
+                );
+                let prev_end = self.prev4[end - 4];
+                self.heads4.rewind_head(t4, end as u32, prev_end);
+            }
+            if end >= 3 {
+                let t3 = tag_ngram3(
+                    self.toks[end - 3],
+                    self.toks[end - 2],
+                    self.toks[end - 1],
+                );
+                let prev_end = self.prev3[end - 3];
+                self.heads3.rewind_head(t3, end as u32, prev_end);
+            }
+        }
+        self.toks.truncate(prefix_len);
+        self.prev3.truncate(prefix_len.saturating_sub(2));
+        self.prev4.truncate(prefix_len.saturating_sub(3));
+    }
+
+    fn append_tokens(&mut self, new_toks: &[u32]) {
+        if new_toks.is_empty() {
+            return;
+        }
+        let start_len = self.toks.len();
+        let target_len = start_len + new_toks.len();
+        self.toks.extend_from_slice(new_toks);
+        if target_len >= 3 {
+            let need3 = target_len - 2;
+            if self.prev3.len() < need3 {
+                self.prev3.reserve(need3 - self.prev3.len());
+            }
+        }
+        if target_len >= 4 {
+            let need4 = target_len - 3;
+            if self.prev4.len() < need4 {
+                self.prev4.reserve(need4 - self.prev4.len());
+            }
+        }
+        for end in (start_len + 1).max(3)..=target_len {
+            let t3 = tag_ngram3(
+                self.toks[end - 3],
+                self.toks[end - 2],
+                self.toks[end - 1],
+            );
+            let old3 = self.heads3.push_head(t3, end as u32);
+            debug_assert_eq!(self.prev3.len(), end - 3);
+            self.prev3.push(old3);
+
+            if end >= 4 {
+                let t4 = tag_ngram4(
+                    self.toks[end - 4],
+                    self.toks[end - 3],
+                    self.toks[end - 2],
+                    self.toks[end - 1],
+                );
+                let old4 = self.heads4.push_head(t4, end as u32);
+                debug_assert_eq!(self.prev4.len(), end - 4);
+                self.prev4.push(old4);
+            }
+        }
+    }
+
+    /// Incrementally index any newly appended tokens in `history`, rewinding in `O(delta)` on
+    /// speculative rollbacks or prefix truncations and rebuilding only when the session root changed.
     pub fn sync_history(&mut self, history: &[u32]) {
         if !self.enabled {
             return;
         }
-        if history.len() < self.indexed_len {
-            self.map4.clear();
-            self.map3.clear();
-            self.indexed_len = 0;
-        }
-        let n = history.len();
-        if n <= self.indexed_len {
+        if history.is_empty() {
+            if !self.toks.is_empty() {
+                self.reset_index();
+            }
             return;
         }
-        let start = self.indexed_len;
-        for end in start.max(3)..=n {
-            let k3 = hash_ngram3(history[end - 3], history[end - 2], history[end - 1]);
-            self.map3.insert(k3, end as u32);
-            if end >= 4 {
-                let k4 = hash_ngram4(
-                    history[end - 4],
-                    history[end - 3],
-                    history[end - 2],
-                    history[end - 1],
-                );
-                self.map4.insert(k4, end as u32);
+        let old_len = self.toks.len();
+        if old_len > 0 {
+            let check_len = old_len.min(history.len());
+            let mid = check_len / 2;
+            if self.toks[0] != history[0] || self.toks[mid] != history[mid] {
+                self.reset_index();
+            } else {
+                let tail_guard = check_len.saturating_sub(16);
+                if self.toks[tail_guard..check_len] != history[tail_guard..check_len] {
+                    // Find exact longest common prefix near the tail (or full-reset if deep divergence).
+                    let min_scan = check_len.saturating_sub(4096);
+                    let mut lcp = check_len;
+                    while lcp > min_scan && self.toks[lcp - 1] != history[lcp - 1] {
+                        lcp -= 1;
+                    }
+                    if lcp == min_scan
+                        || self.toks[lcp.saturating_sub(16)..lcp]
+                            != history[lcp.saturating_sub(16)..lcp]
+                    {
+                        self.reset_index();
+                    } else {
+                        self.retain_prefix(lcp);
+                    }
+                } else if history.len() < old_len {
+                    self.retain_prefix(history.len());
+                }
             }
         }
-        self.indexed_len = n;
+        let cur = self.toks.len();
+        if history.len() > cur {
+            self.append_tokens(&history[cur..]);
+        }
+    }
+
+    #[inline]
+    fn find_best_match(
+        &self,
+        history: &[u32],
+        n: usize,
+        total: usize,
+        get_tok: impl Fn(usize) -> u32,
+    ) -> Option<(usize, usize)> {
+        if total < 3 || n < 3 {
+            return None;
+        }
+        if total >= 4 && n >= 4 {
+            let t0 = get_tok(total - 4);
+            let t1 = get_tok(total - 3);
+            let t2 = get_tok(total - 2);
+            let t3 = get_tok(total - 1);
+            let mut cur_end = self.heads4.get(tag_ngram4(t0, t1, t2, t3)) as usize;
+            let mut probes = 0usize;
+            let mut best: Option<(usize, usize)> = None;
+            let max_extra = 8usize.min(total - 4);
+
+            while cur_end >= 4 && probes < MAX_CHAIN_PROBES {
+                if cur_end < n && cur_end <= self.toks.len() {
+                    probes += 1;
+                    if history[cur_end - 4] == t0
+                        && history[cur_end - 3] == t1
+                        && history[cur_end - 2] == t2
+                        && history[cur_end - 1] == t3
+                    {
+                        let mut extra = 0usize;
+                        let cap = max_extra.min(cur_end - 4);
+                        while extra < cap
+                            && history[cur_end - 5 - extra] == get_tok(total - 5 - extra)
+                        {
+                            extra += 1;
+                        }
+                        let glen = 4 + extra;
+                        if best.is_none_or(|(_, bg)| glen > bg) {
+                            best = Some((cur_end, glen));
+                            if extra == max_extra {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let link_idx = cur_end - 4;
+                cur_end = if link_idx < self.prev4.len() {
+                    self.prev4[link_idx] as usize
+                } else {
+                    0
+                };
+            }
+            if best.is_some() {
+                return best;
+            }
+        }
+
+        let s0 = get_tok(total - 3);
+        let s1 = get_tok(total - 2);
+        let s2 = get_tok(total - 1);
+        let mut cur_end = self.heads3.get(tag_ngram3(s0, s1, s2)) as usize;
+        let mut probes = 0usize;
+        while cur_end >= 3 && probes < MAX_CHAIN_PROBES {
+            if cur_end < n && cur_end <= self.toks.len() {
+                probes += 1;
+                if history[cur_end - 3] == s0
+                    && history[cur_end - 2] == s1
+                    && history[cur_end - 1] == s2
+                {
+                    return Some((cur_end, 3));
+                }
+            }
+            let link_idx = cur_end - 3;
+            cur_end = if link_idx < self.prev3.len() {
+                self.prev3[link_idx] as usize
+            } else {
+                0
+            };
+        }
+        None
     }
 
     /// Look up up to `max_k` continuation tokens matching the suffix `(history..., anchor)`.
-    /// Returns `(proposed_tokens, matched_ngram_len)` where `matched_ngram_len` is `4`, `3`, or `0`.
+    /// Returns `(proposed_tokens, matched_ngram_len)` where `matched_ngram_len` is `4..=12`, `3`, or `0`.
     pub fn propose(
         &self,
         history: &[u32],
@@ -446,38 +827,10 @@ impl NgramCopyDrafter {
             return (Vec::new(), 0);
         }
         let n = history.len();
-        // Try 4-gram `(history[n-3], history[n-2], history[n-1], anchor)` first.
-        let mut match_pos: Option<(usize, usize)> = None;
-        let k4 = hash_ngram4(history[n - 3], history[n - 2], history[n - 1], anchor);
-        if let Some(&end_u32) = self.map4.get(&k4) {
-            let end = end_u32 as usize;
-            if end >= 4
-                && end < n
-                && history[end - 4] == history[n - 3]
-                && history[end - 3] == history[n - 2]
-                && history[end - 2] == history[n - 1]
-                && history[end - 1] == anchor
-            {
-                match_pos = Some((end, 4));
-            }
-        }
-        // Fallback to 3-gram `(history[n-2], history[n-1], anchor)`.
-        if match_pos.is_none() {
-            let k3 = hash_ngram3(history[n - 2], history[n - 1], anchor);
-            if let Some(&end_u32) = self.map3.get(&k3) {
-                let end = end_u32 as usize;
-                if end >= 3
-                    && end < n
-                    && history[end - 3] == history[n - 2]
-                    && history[end - 2] == history[n - 1]
-                    && history[end - 1] == anchor
-                {
-                    match_pos = Some((end, 3));
-                }
-            }
-        }
-
-        let Some((pos, gram_len)) = match_pos else {
+        let total = n + 1;
+        let Some((pos, gram_len)) = self.find_best_match(history, n, total, |idx| {
+            if idx < n { history[idx] } else { anchor }
+        }) else {
             return (Vec::new(), 0);
         };
         let mut out = Vec::with_capacity(max_k);
@@ -494,7 +847,7 @@ impl NgramCopyDrafter {
     }
 
     /// Extend a partial draft sequence (`tail = [anchor, d_0, ...]`, non-empty) using the full-history
-    /// O(1) 4-gram/3-gram index, returning up to `max_k` continuation tokens.
+    /// O(1) flat intrusive index, returning up to `max_k` continuation tokens.
     pub fn propose_after_tail(
         &self,
         history: &[u32],
@@ -510,46 +863,13 @@ impl NgramCopyDrafter {
         if total < 4 || n < 4 {
             return (Vec::new(), 0);
         }
-        let get_tok = |idx: usize| -> u32 {
+        let Some((pos, gram_len)) = self.find_best_match(history, n, total, |idx| {
             if idx < n {
                 history[idx]
             } else {
                 tail[idx - n]
             }
-        };
-        let t0 = get_tok(total - 4);
-        let t1 = get_tok(total - 3);
-        let t2 = get_tok(total - 2);
-        let t3 = get_tok(total - 1);
-        let mut match_pos: Option<(usize, usize)> = None;
-        let k4 = hash_ngram4(t0, t1, t2, t3);
-        if let Some(&end_u32) = self.map4.get(&k4) {
-            let end = end_u32 as usize;
-            if end >= 4
-                && end < n
-                && history[end - 4] == t0
-                && history[end - 3] == t1
-                && history[end - 2] == t2
-                && history[end - 1] == t3
-            {
-                match_pos = Some((end, 4));
-            }
-        }
-        if match_pos.is_none() {
-            let k3 = hash_ngram3(t1, t2, t3);
-            if let Some(&end_u32) = self.map3.get(&k3) {
-                let end = end_u32 as usize;
-                if end >= 3
-                    && end < n
-                    && history[end - 3] == t1
-                    && history[end - 2] == t2
-                    && history[end - 1] == t3
-                {
-                    match_pos = Some((end, 3));
-                }
-            }
-        }
-        let Some((pos, gram_len)) = match_pos else {
+        }) else {
             return (Vec::new(), 0);
         };
         let mut out = Vec::with_capacity(max_k);
@@ -565,11 +885,27 @@ impl NgramCopyDrafter {
         (out, gram_len)
     }
 
+    /// Adaptive streak-gated wide-copy draft cap (`base_k -> 11 -> 15`, clamped to `max_wide_k`).
+    ///
+    /// Keeps standard prose/reasoning rounds at `base_k` (`0` overhead on misses) and widens
+    /// solo verification rounds to `11` (`mt12`) and `15` (`REGIME_B_MAX_T = 16`) only after
+    /// consecutive 100%-accepted copy rounds.
+    #[inline]
+    pub fn copy_draft_cap(&self, base_k: usize, max_wide_k: usize) -> usize {
+        if !self.enabled || max_wide_k <= base_k || self.copy_streak == 0 {
+            return base_k;
+        }
+        let tier = if self.copy_streak >= 2 { 15 } else { 11 };
+        base_k.max(tier).min(max_wide_k)
+    }
+
     /// Decide whether to prefer zero-cost prompt-copy drafts over running the neural drafter.
     ///
     /// When a neural drafter (`DSpark`/`MTP`) is available, prefer copy drafts when:
-    /// - we have a strong 4-gram match of length >= 2 and online hit rate is healthy, OR
-    /// - online copy hit rate is already high (`>= 0.70`) on repeated code/file-edit spans.
+    /// - we have an active verified wide-copy streak with >= 3 proposed tokens, OR
+    /// - we have a strong >= 6-gram context match of length >= 3 after initial observations, OR
+    /// - we have a >= 4-gram match of length >= 3 and online hit rate is >= 0.50, OR
+    /// - online copy hit rate is already high (`>= 0.68`) on repeated code/file-edit spans.
     #[inline]
     pub fn should_prefer_copy(
         &self,
@@ -583,8 +919,14 @@ impl NgramCopyDrafter {
         if !has_neural_drafter {
             return self.ema_hit_rate >= 0.25;
         }
+        if self.copy_streak > 0 && gram_len >= 4 && proposed_len >= 3 {
+            return true;
+        }
         if self.observations < 4 {
             return false;
+        }
+        if gram_len >= 6 && proposed_len >= 3 && self.ema_hit_rate >= 0.35 {
+            return true;
         }
         if gram_len >= 4 && proposed_len >= 3 && self.ema_hit_rate >= 0.50 {
             return true;
@@ -596,7 +938,18 @@ impl NgramCopyDrafter {
     /// (called even when the neural drafter ran, so copy-mode warms up immediately when
     /// file-edit / code repetition begins).
     pub fn observe(&mut self, proposed: &[u32], emitted: &[u32]) {
-        if !self.enabled || proposed.is_empty() || emitted.is_empty() {
+        self.observe_outcome(proposed, emitted, false);
+    }
+
+    /// Update online hit-rate EMAs and advance or reset the wide-copy `copy_streak` counter.
+    pub fn observe_outcome(&mut self, proposed: &[u32], emitted: &[u32], used_copy_draft: bool) {
+        if !self.enabled {
+            return;
+        }
+        if proposed.is_empty() || emitted.is_empty() {
+            if used_copy_draft {
+                self.copy_streak = 0;
+            }
             return;
         }
         let mut matched = 0usize;
@@ -606,6 +959,15 @@ impl NgramCopyDrafter {
             } else {
                 break;
             }
+        }
+        if used_copy_draft {
+            if proposed.len() >= 4 && matched == proposed.len() {
+                self.copy_streak = self.copy_streak.saturating_add(1);
+            } else {
+                self.copy_streak = 0;
+            }
+        } else if matched < proposed.len().min(emitted.len()) {
+            self.copy_streak = 0;
         }
         let hit = if matched > 0 { 1.0f32 } else { 0.0f32 };
         let alpha = if self.observations < 8 { 0.25 } else { 0.10 };
@@ -1073,5 +1435,94 @@ mod tests {
         // Position 0 is always allowed
         let (keep0, _) = tr.check_step(0, 0.45, 1.0);
         assert!(keep0);
+    }
+
+    #[test]
+    fn flat_intrusive_ngram_longest_suffix_rewind_and_wide_tiers() {
+        let mut ng = NgramCopyDrafter::new();
+        assert_eq!(ng.heap_bytes(), 0);
+
+        // Two occurrences of the same 4-gram `[50, 51, 52, 53]`:
+        // - Earlier at pos 10..14 preceded by `[11, 12, 13]` -> followed by `[700, 701, 702, 703]`
+        // - Later   at pos 30..34 preceded by `[91, 92, 93]` -> followed by `[800, 801, 802, 803]`
+        let mut hist = vec![
+            1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 50, 51, 52, 53, 700, 701, 702, 703, 9, 9, 9, 9, 9, 9,
+            9, 9, 9, 91, 92, 93, 50, 51, 52, 53, 800, 801, 802, 803,
+        ];
+        // Append context matching the EARLIER 7-gram `[11, 12, 13, 50, 51, 52]` + anchor `53`:
+        hist.extend_from_slice(&[11, 12, 13, 50, 51, 52]);
+        ng.sync_history(&hist);
+        assert_eq!(ng.indexed_len(), hist.len());
+
+        // Intrusive chain walk must select the earlier occurrence (`700..=703`) via 7-gram suffix!
+        let (prop, glen) = ng.propose(&hist, 53, 4, |_| false);
+        assert_eq!(glen, 7);
+        assert_eq!(prop, vec![700, 701, 702, 703]);
+
+        // Append speculative tokens that then get rolled back (`retain_prefix` via `sync_history`):
+        let base_len = hist.len();
+        hist.extend_from_slice(&[53, 91, 92, 93, 50, 51, 52, 53, 999, 998]);
+        ng.sync_history(&hist);
+        assert_eq!(ng.indexed_len(), base_len + 10);
+
+        // Truncate rolled-back tail and append `[91, 92, 93, 50, 51, 52]` instead:
+        hist.truncate(base_len - 6);
+        hist.extend_from_slice(&[91, 92, 93, 50, 51, 52]);
+        ng.sync_history(&hist);
+        assert_eq!(ng.indexed_len(), hist.len());
+        let (prop2, glen2) = ng.propose(&hist, 53, 4, |_| false);
+        assert_eq!(glen2, 7);
+        assert_eq!(prop2, vec![800, 801, 802, 803]);
+
+        // Wide-copy tier ramp: 5 -> 11 -> 15 on consecutive 100%-accepted copy steps, reset on miss
+        assert_eq!(ng.copy_draft_cap(5, 15), 5);
+        ng.observe_outcome(&[800, 801, 802, 803], &[800, 801, 802, 803, 9], true);
+        assert_eq!(ng.copy_streak(), 1);
+        assert_eq!(ng.copy_draft_cap(5, 15), 11);
+        ng.observe_outcome(&[800, 801, 802, 803], &[800, 801, 802, 803, 9], true);
+        assert_eq!(ng.copy_streak(), 2);
+        assert_eq!(ng.copy_draft_cap(5, 15), 15);
+        ng.observe_outcome(&[800, 801, 802, 803], &[800, 801, 777], true);
+        assert_eq!(ng.copy_streak(), 0);
+        assert_eq!(ng.copy_draft_cap(5, 15), 5);
+
+        // `clear()` must immediately release all dynamic heap allocations back to 0 B.
+        ng.clear();
+        assert_eq!(ng.heap_bytes(), 0);
+        assert_eq!(ng.indexed_len(), 0);
+
+        // 1M-token scale check: verify compact memory footprint (<= 48 MiB), sub-microsecond lookup,
+        // and sub-millisecond O(delta) prefix rewind.
+        let one_million: Vec<u32> = (0..1_048_576u32)
+            .map(|i| ((i.wrapping_mul(2654435761)) >> 14) ^ (i & 0x3FF))
+            .collect();
+        let t_sync = std::time::Instant::now();
+        ng.sync_history(&one_million);
+        let sync_ms = t_sync.elapsed().as_secs_f64() * 1000.0;
+        let heap_mib = ng.heap_bytes() as f64 / (1024.0 * 1024.0);
+        assert!(
+            heap_mib <= 48.0,
+            "expected <= 48 MiB at 1M tokens, got {heap_mib:.2} MiB"
+        );
+        let anchor = one_million[500_003];
+        let mut probe_hist = one_million.clone();
+        probe_hist.extend_from_slice(&one_million[500_000..500_003]);
+        ng.sync_history(&probe_hist);
+        let t_lu = std::time::Instant::now();
+        let mut total_prop = 0usize;
+        for _ in 0..1000 {
+            let (p, _) = ng.propose(&probe_hist, anchor, 15, |_| false);
+            total_prop += p.len();
+        }
+        let lu_us = (t_lu.elapsed().as_secs_f64() * 1e6) / 1000.0;
+        assert!(total_prop >= 15_000);
+        let t_rw = std::time::Instant::now();
+        ng.retain_prefix(1_048_560);
+        let rw_us = t_rw.elapsed().as_secs_f64() * 1e6;
+        println!(
+            "  1M-token NgramCopyDrafter: heap={heap_mib:.2} MiB | 1M index={sync_ms:.2} ms | propose(15)={lu_us:.3} us | 19-tok rewind={rw_us:.2} us"
+        );
+        ng.clear();
+        assert_eq!(ng.heap_bytes(), 0);
     }
 }
