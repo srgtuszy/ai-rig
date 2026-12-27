@@ -237,7 +237,7 @@ pub fn workspace_tool_descriptors(is_on: impl Fn(&str) -> bool) -> Vec<ToolDescr
         },
         ToolDescriptor {
             name: "bash".into(),
-            description: "Execute a bash command in the workspace working directory. Captures combined stdout and stderr, kills child process groups on timeout, and offloads outputs over 20 KB to .pi/scratch/tool-outputs/.".into(),
+            description: "Execute a bash command in the workspace working directory. Captures combined stdout and stderr, kills child process groups on timeout, and offloads outputs over 20 KB to .pi/scratch/tool-outputs/. For web pages, SPAs, Shadow-DOM apps, or bot-protected sites, call `web_browse` instead of spawning manual Xvfb/Chromium CDP scripts.".into(),
             kind: ToolKind::Builtin,
             source: "builtin".into(),
             enabled: is_on("bash"),
@@ -1037,6 +1037,26 @@ fn kill_process_tree_and_group(root_pid: u32) {
     }
 }
 
+pub fn is_adhoc_raw_cdp_browser_launch(command: &str) -> bool {
+    if std::env::var("AIRIG_ALLOW_RAW_BROWSER_BASH")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return false;
+    }
+    let lc = command.to_ascii_lowercase();
+    if lc.contains("probe_browser.mjs") {
+        return false;
+    }
+    let has_browser_bin = lc.contains("chromium") || lc.contains("google-chrome");
+    let has_cdp_launch = lc.contains("--remote-debugging-port")
+        || (lc.contains("--user-data-dir") && lc.contains("devtoolsactiveport"))
+        || (lc.contains("page.navigate") && lc.contains("runtime.evaluate"));
+    let has_xvfb_cdp_runner =
+        lc.contains("xvfb :") && (lc.contains("cdp") || has_browser_bin);
+    (has_browser_bin && has_cdp_launch) || has_xvfb_cdp_runner
+}
+
 fn diagnose_bash_failure_hint(
     command: &str,
     output: &str,
@@ -1082,6 +1102,22 @@ pub async fn exec_bash(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| WorkspaceToolFailure::from("Missing required string parameter 'command'"))?;
+
+    if is_adhoc_raw_cdp_browser_launch(command) {
+        let redirect_hint = "[AI-RIG TOOL REDIRECT] Direct ad-hoc `Xvfb` / `chromium --remote-debugging-port` CDP scripts in `bash` are blocked by default because they duplicate AI-Rig's built-in stealth browser, trigger Snap `/tmp` confinement faults, or miss Web Component Shadow DOM.\nCall the built-in `web_browse` tool instead:\n- `web_browse` runs a real non-headless desktop Chromium session under Xvfb with anti-bot stealth (bypasses Cloudflare, DataDome, Turnstile), isolated Snap-safe profiles, SPA hydration wait, recursive Shadow-DOM text + interactive form-controls extraction, and live CDP JS `evaluate`.\n- Example: `{\"url\": \"https://example.com\", \"wait_ms\": 6000, \"wait_for_selector\": \"input\", \"evaluate\": \"document.title\"}`\n(Set `AIRIG_ALLOW_RAW_BROWSER_BASH=1` only when intentionally testing raw Chromium CLI flags.)";
+        let structured = build_bash_structured(redirect_hint, false, None, 2, 0.0);
+        return Err(WorkspaceToolFailure {
+            message: redirect_hint.to_owned(),
+            metadata: Some(json!({
+                "exit_code": 2,
+                "blocked_adhoc_browser_probe": true,
+                "wall_time_seconds": 0.0,
+                "truncated": false,
+                "recovery_hint": redirect_hint,
+                "structured_content": structured,
+            })),
+        });
+    }
 
     let timeout_secs = if let Some(v) = args.get("timeout") {
         let secs = v
@@ -1206,6 +1242,12 @@ pub async fn exec_bash(
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
+            #[cfg(unix)]
+            if child_pid > 1 {
+                unsafe {
+                    let _ = libc::kill(-(child_pid as i32), libc::SIGKILL);
+                }
+            }
             let exit_code = status.code().unwrap_or(1);
             let combined = combine_stdout_stderr(&stdout_b, &stderr_b);
             let (model_out, truncated, saved_path) = offload_large_bash_output(cwd, &combined);
@@ -1953,6 +1995,32 @@ mod tests {
                 "detached setsid child {dpid} should be killed on timeout"
             );
         }
+
+        // 9. Ad-hoc Xvfb / Chromium `--remote-debugging-port` CDP bash probes are intercepted immediately
+        //    and redirected to `web_browse`, while normal `ps | grep` or `probe_browser.mjs` commands pass.
+        let cdp_err = exec_bash(
+            &ws,
+            &json!({
+                "command": "Xvfb :95 -screen 0 1920x1080x24 & /usr/bin/chromium-browser --remote-debugging-port=0 --user-data-dir=/tmp/p about:blank"
+            }),
+        )
+        .await
+        .err()
+        .expect("ad-hoc cdp bash launch must redirect to web_browse");
+        assert!(cdp_err.message.contains("[AI-RIG TOOL REDIRECT]"));
+        assert!(cdp_err.message.contains("web_browse"));
+        assert_eq!(
+            cdp_err.metadata.unwrap()["blocked_adhoc_browser_probe"],
+            Value::Bool(true)
+        );
+        assert!(
+            !is_adhoc_raw_cdp_browser_launch("ps -ef | grep -iE 'chromium|Xvfb'"),
+            "diagnostic ps/grep must never be mistaken for a raw CDP launch"
+        );
+        assert!(
+            !is_adhoc_raw_cdp_browser_launch("node .agents/skills/web-browser-bot-bypass/scripts/probe_browser.mjs https://example.com"),
+            "sanctioned skill probe_browser.mjs must be allowed"
+        );
 
         let _ = std::fs::remove_dir_all(&ws);
     }

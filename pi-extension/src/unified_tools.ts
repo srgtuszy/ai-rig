@@ -500,7 +500,7 @@ export function registerUnifiedWorkspaceAndWebTools(
 		name: "bash",
 		label: "bash",
 		description:
-			"Execute a bash command in the current working directory. Captures combined stdout and stderr, kills child process groups on timeout, and offloads outputs over 20 KB to .pi/scratch/tool-outputs/.",
+			"Execute a bash command in the current working directory. Captures combined stdout and stderr, kills child process groups on timeout, and offloads outputs over 20 KB to .pi/scratch/tool-outputs/. Use web_browse instead of spawning manual Xvfb/Chromium CDP scripts.",
 		promptSnippet: "Execute bash commands (cargo, git, npm, uv, etc.)",
 		parameters: Type.Object({
 			command: Type.String({ description: "Shell command to execute" }),
@@ -639,8 +639,8 @@ export function registerUnifiedWorkspaceAndWebTools(
 		name: "web_browse",
 		label: "Stealth Web Browse (Chromium + Xvfb)",
 		description:
-			"Open a URL in AI-Rig's real non-headless desktop Chromium session under Xvfb (with CDP stealth, SPA hydration wait, Shadow-DOM/form-controls extraction, and isolated Snap-safe profile), and extract clean Markdown + interactive controls.",
-		promptSnippet: "Render JS-heavy SPAs or bot-protected pages via stealth Chromium under Xvfb",
+			"Built-in anti-bot stealth browser: open a URL in AI-Rig's real non-headless desktop Chromium session under Xvfb (bypasses Cloudflare, DataDome, and Turnstile headless detection; supports SPA hydration wait, recursive Web Component Shadow-DOM text and form-controls extraction, live CDP `evaluate`, and isolated Snap-safe profiles). Always prefer web_browse over manual Xvfb/Chromium scripts in bash.",
+		promptSnippet: "Bypass bot detection and render JS/Shadow-DOM SPAs via stealth Chromium under Xvfb",
 		parameters: Type.Object({
 			url: Type.String({ description: "The http:// or https:// URL to open in Chromium" }),
 			wait_ms: Type.Optional(Type.Number({ description: "Milliseconds for JS/SPA rendering to hydrate (500-20000, default 2500)" })),

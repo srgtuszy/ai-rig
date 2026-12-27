@@ -3246,7 +3246,7 @@ fn builtin_tool_descriptors_for_context(
         },
         ToolDescriptor {
             name: "web_browse".into(),
-            description: "Open a URL in a real desktop Chromium browser session under Xvfb (with JS execution, CDP stealth, SPA hydration wait, Shadow-DOM/form-controls extraction, and isolated Snap-safe profiles) and extract readable Markdown + interactive controls.".into(),
+            description: "Built-in anti-bot stealth browser: open a URL in a real non-headless desktop Chromium session under Xvfb (bypasses Cloudflare, DataDome, and Turnstile headless detection; supports JS SPA hydration, recursive Web Component Shadow-DOM text and form-controls extraction, live CDP `evaluate`, and isolated Snap-safe profiles). Always prefer `web_browse` over manual Xvfb/Chromium scripts in `bash`.".into(),
             kind: ToolKind::Builtin,
             source: "builtin".into(),
             enabled: is_on("web_browse"),

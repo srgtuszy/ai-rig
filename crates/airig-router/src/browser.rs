@@ -444,17 +444,33 @@ fn build_status_expression(selector: Option<&str>) -> String {
         || lcBody.includes('are you a robot')
         || lcBody.includes('access denied')
         || lcBody.includes('bot detection');
-      const controlsCount = document.querySelectorAll('input, button, select, textarea, [role="button"], iframe').length;
+      let shadowTextLen = 0;
+      let controlsCount = 0;
       let selectorFound = false;
-      if (sel) {{
-        try {{ selectorFound = Boolean(document.querySelector(sel)); }} catch (_) {{ selectorFound = false; }}
-      }}
+      const walkStatus = (root) => {{
+        if (!root || !root.querySelectorAll) return;
+        controlsCount += root.querySelectorAll('input, button, select, textarea, [role="button"], iframe').length;
+        if (sel && !selectorFound) {{
+          try {{ if (root.querySelector(sel)) selectorFound = true; }} catch (_) {{}}
+        }}
+        for (const el of root.querySelectorAll('*')) {{
+          if (el.shadowRoot) {{
+            for (const child of el.shadowRoot.children || []) {{
+              const ctag = (child.tagName || '').toLowerCase();
+              if (ctag === 'style' || ctag === 'script' || ctag === 'noscript' || ctag === 'template') continue;
+              shadowTextLen += ((child.innerText || child.textContent || '').trim()).length;
+            }}
+            walkStatus(el.shadowRoot);
+          }}
+        }}
+      }};
+      walkStatus(document);
       return {{
         title,
         url: href,
         readyState: ready,
         challenge,
-        textLen: bodyText.trim().length,
+        textLen: bodyText.trim().length + shadowTextLen,
         controlsCount,
         selectorFound,
       }};
@@ -549,13 +565,13 @@ fn run_chromium_session(
     let nav_start = Instant::now();
     let requested_wait = Duration::from_millis(opts.wait_ms);
     // When caller explicitly sets wait_ms > 2500 (e.g. 6000-10000ms for JS SPAs), honor it;
-    // for default wait_ms (<= 2500), allow fast exit once >=200 chars of DOM text have stabilized,
-    // while giving sparse <200-char SPA shells up to 4500ms to boot and hydrate controls.
+    // for default wait_ms (<= 2500), allow fast exit once >=200 chars of DOM/Shadow-DOM text or >=3
+    // interactive controls have stabilized, while giving sparse <200-char SPA shells up to 6500ms to hydrate.
     let explicit_long_wait = opts.wait_ms > 2500;
     let spa_hydration_budget = if explicit_long_wait {
         requested_wait
     } else {
-        requested_wait.max(Duration::from_millis(4500))
+        requested_wait.max(Duration::from_millis(6500))
     };
     let hard_deadline = nav_start + Duration::from_millis(opts.max_wait_ms);
     let mut prev_sig: Option<(u64, u64)> = None;

@@ -275,8 +275,12 @@ async function main() {
       if (document.body && document.body.innerText) textChunks.push(document.body.innerText);
       const controls = [];
       const seenCtrl = new Set();
+      let selectorFound = false;
       const collectRoot = (root) => {
         if (!root || !root.querySelectorAll) return;
+        if (sel && !selectorFound) {
+          try { if (root.querySelector(sel)) selectorFound = true; } catch {}
+        }
         for (const el of root.querySelectorAll('input, textarea, select, button, [role="button"], iframe')) {
           if (controls.length >= 30) break;
           const tag = (el.tagName || '').toLowerCase();
@@ -301,10 +305,6 @@ async function main() {
       };
       collectRoot(document);
       const fullVisible = textChunks.join('\\n').trim();
-      let selectorFound = false;
-      if (sel) {
-        try { selectorFound = Boolean(document.querySelector(sel)); } catch {}
-      }
       return {
         title,
         url: href,

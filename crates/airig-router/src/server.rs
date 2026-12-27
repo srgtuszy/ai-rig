@@ -6946,6 +6946,7 @@ Guidelines:
 - Operate like a ruthless staff engineer: verify every symbol, path, and claim against live files, git history, or tool output before acting.
 - Check <available_skills> before starting work. When a skill matches, call `skill` (or `read` on its <location>) on your first turn and follow it.
 - Reach for `code_intel` (`explore`, `call_graph`, `ast`, `symbols`, `outline`, `refs`) before blind grep/read when navigating source repositories, and use `tool_search` or `codemode` to discover and batch MCP server tools.
+- For web pages, JavaScript SPAs, Web Component Shadow-DOM apps, or bot-protected sites (Cloudflare, DataDome, Turnstile), call `web_browse` (`wait_ms`, `wait_for_selector`, `evaluate`) directly. `web_browse` runs AI-Rig's built-in non-headless stealth Chromium under Xvfb and pierces open Shadow DOM automatically; do not spawn manual `Xvfb` or `chromium --remote-debugging-port` scripts in `bash`.
 - Read target files before calling `edit`, use structured `edit` instead of `bash` text patching, batch independent reads, and run real build or test verification before reporting completion.
 - Write user-facing prose in ASD-STE100 Simplified Technical English: active voice, simple tense, short sentences (<=20-25 words), explicit subjects and verbs, and lists for 3+ items.";
 
@@ -8553,9 +8554,12 @@ fn canonical_server_tool_sig(name: &str, args: &Value) -> String {
 }
 
 fn is_adhoc_browser_probe_bash(cmd: &str) -> bool {
+    if crate::workspace_tools::is_adhoc_raw_cdp_browser_launch(cmd) {
+        return true;
+    }
     let lc = cmd.to_ascii_lowercase();
-    (lc.contains("chromium") || lc.contains("google-chrome") || lc.contains("xvfb") || lc.contains("devtoolsactiveport") || lc.contains("probe_browser.mjs"))
-        || (lc.contains("/tmp/") && (lc.contains("cdp") || lc.contains("websocket")))
+    (lc.contains("/tmp/") && (lc.contains("cdp_probe") || lc.contains("devtoolsactiveport")))
+        || (lc.contains("xvfb :") && lc.contains("websocket"))
 }
 
 async fn checkpoint_turn_conversation(
@@ -9299,7 +9303,7 @@ async fn run_server_conversation_turn(
                             .as_ref()
                             .and_then(|m| m.get("recovery_hint"))
                             .is_some_and(|v| !v.is_null());
-                        if is_adhoc_browser_probe_bash(cmd_str) && (!res.ok || has_hint) {
+                        if is_adhoc_browser_probe_bash(cmd_str) || (!res.ok && has_hint) {
                             round_had_browser_probe_issue = true;
                         }
                     }
