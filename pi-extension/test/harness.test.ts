@@ -49,6 +49,11 @@ import {
 	resolveAiRigOrigin,
 	stripReasoningScratchpads,
 } from "../src/telemetry.ts";
+import {
+	discoverUnifiedSkillRoots,
+	executeUnifiedAiRigTool,
+	prepareUnifiedEditArguments,
+} from "../src/unified_tools.ts";
 
 describe("pi-ai-rig telemetry & budgeting", () => {
 	it("resolves AI-Rig origin URLs cleanly", () => {
@@ -836,6 +841,71 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 			assert.equal(defaultMaxCharsForTool("read", false), 16_000);
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("normalizes edit args, prunes duplicate third-party web tools, discovers unified skill roots, and dispatches via unified /v1/tools/execute", async () => {
+		// 1. Edit argument normalization (JSON-stringified edits + legacy target/replacement)
+		const norm1 = prepareUnifiedEditArguments({
+			path: "src/lib.rs",
+			edits: JSON.stringify([{ oldText: "a", newText: "b" }]),
+		});
+		assert.deepEqual(norm1, { path: "src/lib.rs", edits: [{ oldText: "a", newText: "b" }] });
+
+		const norm2 = prepareUnifiedEditArguments({
+			path: "src/lib.rs",
+			target: "old_fn",
+			replacement: "new_fn",
+		});
+		assert.deepEqual(norm2, { path: "src/lib.rs", edits: [{ oldText: "old_fn", newText: "new_fn" }] });
+
+		// 2. Superseded third-party web tools are pruned while unified web_search/web_fetch/web_browse remain
+		const filtered = filterIrrelevantTools(
+			["read", "edit", "web_search", "web_fetch", "web_browse", "fetch_content", "get_search_content", "source_check"],
+			{ inAiRigRepo: false },
+		);
+		assert.deepEqual(filtered, ["read", "edit", "web_search", "web_fetch", "web_browse"]);
+
+		// 3. Unified skill discovery includes repo .agents/skills
+		const repoRoot = path.resolve(import.meta.dirname, "../..");
+		const roots = discoverUnifiedSkillRoots(repoRoot);
+		assert.ok(roots.some((r) => r.endsWith(path.join(".agents", "skills"))));
+
+		// 4. Unified HTTP tool bridge roundtrip
+		const http = await import("node:http");
+		let capturedBody: any = null;
+		const srv = http.createServer((req, res) => {
+			const chunks: Buffer[] = [];
+			req.on("data", (c: Buffer) => chunks.push(c));
+			req.on("end", () => {
+				capturedBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(
+					JSON.stringify({
+						ok: true,
+						tool: capturedBody.name,
+						output: "unified_ok",
+						duration_ms: 2,
+						truncated: false,
+						metadata: { cwd: capturedBody.cwd },
+					}),
+				);
+			});
+		});
+		await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+		try {
+			const addr = srv.address() as { port: number };
+			const out = await executeUnifiedAiRigTool(
+				"read",
+				{ path: "Cargo.toml", limit: 10 },
+				{ cwd: repoRoot, baseUrl: `http://127.0.0.1:${addr.port}/v1` },
+			);
+			assert.equal(out.ok, true);
+			assert.equal(out.output, "unified_ok");
+			assert.equal(capturedBody.name, "read");
+			assert.equal(capturedBody.cwd, repoRoot);
+		} finally {
+			await new Promise<void>((resolve) => srv.close(() => resolve()));
 		}
 	});
 });

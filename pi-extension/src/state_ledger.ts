@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { ensurePiGitignore } from "./offload.ts";
+import { executeUnifiedAiRigTool } from "./unified_tools.ts";
 
 export const MAX_WORKING_STATE_BYTES = 2048;
 
@@ -167,7 +168,19 @@ export function registerWorkingStateTool(pi: ExtensionAPI): void {
 		description:
 			"Update the compact <=2 KB working state ledger (.pi/state.md) with goal, confirmed facts, ruled-out dead ends, and next step. Preserved across compactions and automatically shared with subagents.",
 		parameters: UpdateStateParams,
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const unified = await executeUnifiedAiRigTool("update_state", params as Record<string, unknown>, {
+				cwd: ctx.cwd,
+				baseUrl: ctx.model?.baseUrl,
+				headers: ctx.model?.headers,
+				signal,
+			});
+			if (unified.ok) {
+				return {
+					content: [{ type: "text", text: unified.output }],
+					details: unified.metadata ?? {},
+				};
+			}
 			const res = writeWorkingState(ctx.cwd, {
 				goal: params.goal,
 				confirmed: params.confirmed,

@@ -41,6 +41,7 @@ import {
 	registerAiRigIntelTools,
 } from "../src/rig_intel_tools.ts";
 import { registerAiRigSubagentTool, type SubagentDetails } from "../src/subagent.ts";
+import { registerUnifiedWorkspaceAndWebTools } from "../src/unified_tools.ts";
 import {
 	completeOneShotSummary,
 	AIRIG_TOKENS_PER_KV_PAGE,
@@ -919,7 +920,8 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// 8. Register Working State Ledger + AI-Rig Engineering Intel + Telemetry-Driven Swarm Tools
+	// 8. Register Unified Workspace/Coding/Web/Skill/Custom Tools + Working State Ledger + Intel + Swarm
+	registerUnifiedWorkspaceAndWebTools(pi, { isSubagent });
 	if (!isSubagent) {
 		registerWorkingStateTool(pi);
 	}

@@ -15,6 +15,8 @@ pub struct ConversationRecord {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     #[serde(default)]
     pub session_id: String,
     #[serde(default)]
@@ -37,6 +39,8 @@ pub struct ConversationSummary {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub session_id: String,
     pub pinned: bool,
     pub created_at: u64,
@@ -207,6 +211,7 @@ impl LocalConversationStore {
                     id: rec.id,
                     title: rec.title,
                     model: rec.model,
+                    cwd: rec.cwd,
                     session_id: rec.session_id,
                     pinned: rec.pinned,
                     created_at: rec.created_at,

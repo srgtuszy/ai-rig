@@ -33,10 +33,14 @@ const OFFLOAD_INSPECTED_TOOLS = new Set([
 	"bash",
 	"powershell",
 	"web_search",
+	"web_fetch",
+	"web_browse",
 	"fetch_content",
 	"source_check",
 	"codemode",
 	"grep",
+	"find",
+	"ls",
 	"read",
 ]);
 
@@ -167,7 +171,11 @@ export function offloadLargeObservation(rawText: string, opts: OffloadOptions): 
 	const maxChars = opts.maxChars ?? (Number.isFinite(envCap) && envCap >= 4000 ? envCap : DEFAULT_MAX_CHARS);
 	const originalChars = rawText.length;
 
-	if (originalChars <= maxChars) {
+	if (
+		originalChars <= maxChars ||
+		rawText.includes("lines omitted to protect context window") ||
+		rawText.includes("bytes omitted. Full output saved to")
+	) {
 		return {
 			offloaded: false,
 			text: rawText,

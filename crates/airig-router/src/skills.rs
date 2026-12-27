@@ -1,9 +1,9 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SkillEntry {
     pub name: String,
     pub description: String,
@@ -21,11 +21,15 @@ struct SkillFrontmatter {
 }
 
 pub fn default_skill_roots() -> Vec<PathBuf> {
+    default_skill_roots_for_cwd(None)
+}
+
+pub fn default_skill_roots_for_cwd(cwd: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(explicit) = std::env::var("AIRIG_SKILLS_DIR") {
         for part in explicit.split(':') {
             let p = PathBuf::from(part.trim());
-            if !p.as_os_str().is_empty() {
+            if !p.as_os_str().is_empty() && p.is_dir() {
                 roots.push(p);
             }
         }
@@ -44,8 +48,11 @@ pub fn default_skill_roots() -> Vec<PathBuf> {
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        let mut cur = Some(cwd.as_path());
+    let start_dir = cwd
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+    if let Some(base) = start_dir {
+        let mut cur = Some(base.as_path());
         while let Some(dir) = cur {
             for rel in [".agents/skills", ".opencode/skills", ".pi/skills"] {
                 let p = dir.join(rel);
@@ -65,7 +72,11 @@ pub fn default_skill_roots() -> Vec<PathBuf> {
 }
 
 pub fn discover_skills() -> Vec<SkillEntry> {
-    let roots = default_skill_roots();
+    discover_skills_for_cwd(None)
+}
+
+pub fn discover_skills_for_cwd(cwd: Option<&Path>) -> Vec<SkillEntry> {
+    let roots = default_skill_roots_for_cwd(cwd);
     discover_skills_from_roots(&roots)
 }
 
@@ -176,13 +187,17 @@ pub fn is_valid_skill_name(name: &str) -> bool {
 }
 
 pub fn available_skills_block() -> Option<String> {
-    let skills = discover_skills();
+    available_skills_block_for_cwd(None)
+}
+
+pub fn available_skills_block_for_cwd(cwd: Option<&Path>) -> Option<String> {
+    let skills = discover_skills_for_cwd(cwd);
     if skills.is_empty() {
         return None;
     }
     let mut out = String::new();
     out.push_str(
-        "The following Agent Skills are installed on this host. Each entry gives only the routing description. When a user request matches one, call the `skill` tool with {\"name\":\"<skill name>\"} to read its full SKILL.md before acting. Supporting files inside the skill directory can be loaded by passing a relative path in the `file` parameter.\n\n<available_skills>\n",
+        "The following Agent Skills are installed on this host. Each entry gives only the routing description. When a user request matches one, call the `skill` tool with {\"name\":\"<skill name>\"} (or `read` on its <location>) to read its full SKILL.md before acting. Supporting files inside the skill directory can be loaded by passing a relative path in the `file` parameter.\n\n<available_skills>\n",
     );
     for s in &skills {
         out.push_str("<skill>\n");
@@ -210,7 +225,15 @@ fn xml_escape(s: &str) -> String {
 }
 
 pub fn load_skill_file(name: &str, file: Option<&str>) -> Result<(String, bool), String> {
-    let skills = discover_skills();
+    load_skill_file_for_cwd(name, file, None)
+}
+
+pub fn load_skill_file_for_cwd(
+    name: &str,
+    file: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<(String, bool), String> {
+    let skills = discover_skills_for_cwd(cwd);
     let entry = skills
         .iter()
         .find(|s| s.name == name)
@@ -273,7 +296,11 @@ pub fn skill_tool_descriptor() -> Value {
 }
 
 pub fn skill_metadata(name: &str) -> Option<Value> {
-    let skills = discover_skills();
+    skill_metadata_for_cwd(name, None)
+}
+
+pub fn skill_metadata_for_cwd(name: &str, cwd: Option<&Path>) -> Option<Value> {
+    let skills = discover_skills_for_cwd(cwd);
     let entry = skills.iter().find(|s| s.name == name)?;
     Some(json!({
         "skill": entry.name,

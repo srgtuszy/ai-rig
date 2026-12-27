@@ -4083,6 +4083,33 @@ fn parse_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+fn percent_decode_query_val(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(v) = u8::from_str_radix(&raw[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_param_decoded(query: &str, key: &str) -> Option<String> {
+    parse_query_param(query, key).map(percent_decode_query_val)
+}
+
 fn is_unauthenticated_route(method: &str, route_path: &str) -> bool {
     if method == "OPTIONS" {
         return true;
@@ -4802,9 +4829,24 @@ async fn handle_conn(
             .await?;
         }
         ("GET", "/v1/tools") => {
+            let cwd_param = parse_query_param_decoded(query_str, "cwd");
+            let eff_cwd = state.tool_registry.effective_cwd(cwd_param.as_deref());
+            let tools_list = state
+                .tool_registry
+                .list_tools_for_cwd(cwd_param.as_deref())
+                .await;
+            let mcp_servers = state
+                .tool_registry
+                .mcp_manager()
+                .status_snapshot(Some(&eff_cwd), false)
+                .await;
+            let skills_count = crate::skills::discover_skills_for_cwd(Some(&eff_cwd)).len();
             let resp = json!({
                 "object": "list",
-                "data": state.tool_registry.list_tools(),
+                "cwd": eff_cwd.display().to_string(),
+                "data": tools_list,
+                "mcp_servers": mcp_servers,
+                "skills_count": skills_count,
                 "settings": state.tool_registry.settings_public_json(),
             });
             write_http_response(
@@ -4816,6 +4858,15 @@ async fn handle_conn(
             .await?;
         }
         ("POST", "/v1/tools") => {
+            if let Err(reason) = verify_same_origin_post(&headers) {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    json!({"error": reason}).to_string().as_bytes(),
+                )
+                .await;
+            }
             let def: CustomToolDef = match serde_json::from_slice(&body) {
                 Ok(d) => d,
                 Err(e) => {
@@ -4860,6 +4911,15 @@ async fn handle_conn(
             .await?;
         }
         ("PUT", "/v1/tools/settings") => {
+            if let Err(reason) = verify_same_origin_post(&headers) {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    json!({"error": reason}).to_string().as_bytes(),
+                )
+                .await;
+            }
             let patch: Value = match serde_json::from_slice(&body) {
                 Ok(v) => v,
                 Err(e) => {
@@ -4894,6 +4954,15 @@ async fn handle_conn(
             }
         }
         ("POST", "/v1/tools/execute") => {
+            if let Err(reason) = verify_same_origin_post(&headers) {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    json!({"error": reason}).to_string().as_bytes(),
+                )
+                .await;
+            }
             let req: Value = match serde_json::from_slice(&body) {
                 Ok(v) => v,
                 Err(e) => {
@@ -4924,7 +4993,15 @@ async fn handle_conn(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let res = state.tool_registry.execute_tool(name, &args).await;
+            let req_cwd = req
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let res = state
+                .tool_registry
+                .execute_tool_in_cwd(name, &args, req_cwd)
+                .await;
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -4934,16 +5011,34 @@ async fn handle_conn(
             .await?;
         }
         ("POST", p) if p.starts_with("/v1/tools/") && p.ends_with("/test") => {
+            if let Err(reason) = verify_same_origin_post(&headers) {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    json!({"error": reason}).to_string().as_bytes(),
+                )
+                .await;
+            }
             let name = p
                 .trim_start_matches("/v1/tools/")
                 .trim_end_matches("/test")
                 .trim_end_matches('/');
             let req: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let req_cwd = req
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let args = req
                 .get("arguments")
                 .cloned()
                 .unwrap_or(req);
-            let res = state.tool_registry.execute_tool(name, &args).await;
+            let res = state
+                .tool_registry
+                .execute_tool_in_cwd(name, &args, req_cwd.as_deref())
+                .await;
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -4953,6 +5048,15 @@ async fn handle_conn(
             .await?;
         }
         ("DELETE", p) if p.starts_with("/v1/tools/") => {
+            if let Err(reason) = verify_same_origin_post(&headers) {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    json!({"error": reason}).to_string().as_bytes(),
+                )
+                .await;
+            }
             let name = p["/v1/tools/".len()..].trim();
             match state.tool_registry.delete_custom_tool(name) {
                 Ok(true) => {
@@ -4980,6 +5084,281 @@ async fn handle_conn(
                         "400 Bad Request",
                         "application/json",
                         json!({"error": e}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("GET", "/v1/mcp") => {
+            let cwd_param = parse_query_param_decoded(query_str, "cwd");
+            let discover = matches!(
+                parse_query_param(query_str, "discover"),
+                Some("1" | "true" | "yes")
+            );
+            let eff_cwd = state.tool_registry.effective_cwd(cwd_param.as_deref());
+            let mcp_mgr = state.tool_registry.mcp_manager();
+            let servers = mcp_mgr.status_snapshot(Some(&eff_cwd), discover).await;
+            let cfg_path = mcp_mgr
+                .global_config_write_path()
+                .ok()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let resp = json!({
+                "object": "list",
+                "cwd": eff_cwd.display().to_string(),
+                "config_path": cfg_path,
+                "data": servers,
+            });
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                resp.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("POST", "/v1/mcp") => {
+            if let Err(reason) = verify_same_origin_post(&headers) {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    json!({"error": reason}).to_string().as_bytes(),
+                )
+                .await;
+            }
+            let req: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": format!("Invalid JSON: {e}")}).to_string().as_bytes(),
+                    )
+                    .await;
+                }
+            };
+            let name = req
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let scope = req
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("global");
+            let cwd_opt = req.get("cwd").and_then(Value::as_str);
+            let eff_cwd = state.tool_registry.effective_cwd(cwd_opt);
+            let cfg_val = req.get("config").cloned().unwrap_or(Value::Null);
+            let parsed_cfg: crate::mcp::McpServerConfig = match serde_json::from_value(cfg_val) {
+                Ok(c) => c,
+                Err(e) => {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": format!("Invalid MCP server config: {e}")})
+                            .to_string()
+                            .as_bytes(),
+                    )
+                    .await;
+                }
+            };
+            let mcp_mgr = state.tool_registry.mcp_manager();
+            let target_path = if scope == "project" {
+                eff_cwd.join(".pi").join("mcp.json")
+            } else {
+                match mcp_mgr.global_config_write_path() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return write_http_response(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            "application/json",
+                            json!({"error": e}).to_string().as_bytes(),
+                        )
+                        .await;
+                    }
+                }
+            };
+            match crate::mcp::upsert_mcp_server_in_file(&target_path, &name, &parsed_cfg) {
+                Ok(()) => {
+                    mcp_mgr.invalidate_server(&name).await;
+                    let servers = mcp_mgr.status_snapshot(Some(&eff_cwd), false).await;
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "ok": true,
+                            "name": name,
+                            "saved_to": target_path.display().to_string(),
+                            "data": servers,
+                        })
+                        .to_string()
+                        .as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": e}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/mcp/") && p.ends_with("/reconnect") => {
+            if let Err(reason) = verify_same_origin_post(&headers) {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    json!({"error": reason}).to_string().as_bytes(),
+                )
+                .await;
+            }
+            let name = p
+                .trim_start_matches("/v1/mcp/")
+                .trim_end_matches("/reconnect")
+                .trim_end_matches('/');
+            let req: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let eff_cwd = state
+                .tool_registry
+                .effective_cwd(req.get("cwd").and_then(Value::as_str));
+            let mcp_mgr = state.tool_registry.mcp_manager();
+            mcp_mgr.invalidate_server(name).await;
+            let servers = mcp_mgr.status_snapshot(Some(&eff_cwd), true).await;
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                json!({ "ok": true, "name": name, "data": servers })
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await?;
+        }
+        ("DELETE", p) if p.starts_with("/v1/mcp/") => {
+            if let Err(reason) = verify_same_origin_post(&headers) {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    json!({"error": reason}).to_string().as_bytes(),
+                )
+                .await;
+            }
+            let name = p["/v1/mcp/".len()..].trim();
+            let scope = parse_query_param(query_str, "scope").unwrap_or("global");
+            let cwd_param = parse_query_param_decoded(query_str, "cwd");
+            let eff_cwd = state.tool_registry.effective_cwd(cwd_param.as_deref());
+            let mcp_mgr = state.tool_registry.mcp_manager();
+            let target_path = if scope == "project" {
+                eff_cwd.join(".pi").join("mcp.json")
+            } else {
+                mcp_mgr
+                    .global_config_write_path()
+                    .unwrap_or_else(|_| eff_cwd.join(".pi").join("mcp.json"))
+            };
+            match crate::mcp::remove_mcp_server_from_file(&target_path, name) {
+                Ok(true) => {
+                    mcp_mgr.invalidate_server(name).await;
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        json!({ "deleted": true, "name": name }).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+                Ok(false) => {
+                    write_http_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json",
+                        br#"{"error":"mcp_server_not_found"}"#,
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": e}).to_string().as_bytes(),
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("GET", "/v1/skills") => {
+            let cwd_param = parse_query_param_decoded(query_str, "cwd");
+            let eff_cwd = state.tool_registry.effective_cwd(cwd_param.as_deref());
+            let roots: Vec<String> = crate::skills::default_skill_roots_for_cwd(Some(&eff_cwd))
+                .into_iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            let list = crate::skills::discover_skills_for_cwd(Some(&eff_cwd));
+            let resp = json!({
+                "object": "list",
+                "cwd": eff_cwd.display().to_string(),
+                "roots": roots,
+                "data": list,
+            });
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                resp.to_string().as_bytes(),
+            )
+            .await?;
+        }
+        ("POST", "/v1/skills/read") => {
+            if let Err(reason) = verify_same_origin_post(&headers) {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    json!({"error": reason}).to_string().as_bytes(),
+                )
+                .await;
+            }
+            let req: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let name = req.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            let file = req.get("file").and_then(Value::as_str);
+            let eff_cwd = state
+                .tool_registry
+                .effective_cwd(req.get("cwd").and_then(Value::as_str));
+            match crate::skills::load_skill_file_for_cwd(name, file, Some(&eff_cwd)) {
+                Ok((content, truncated)) => {
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "ok": true,
+                            "name": name,
+                            "content": content,
+                            "truncated": truncated,
+                            "metadata": crate::skills::skill_metadata_for_cwd(name, Some(&eff_cwd)),
+                        })
+                        .to_string()
+                        .as_bytes(),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    write_http_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json",
+                        json!({ "ok": false, "error": e }).to_string().as_bytes(),
                     )
                     .await?;
                 }
@@ -6342,8 +6721,69 @@ async fn ingest_and_encode_request_media(
     Ok((norm_msgs, encoded))
 }
 
+const UNIFIED_TOOL_GUIDELINES_BLOCK: &str = "\
+Guidelines:
+- Operate like a ruthless staff engineer: verify every symbol, path, and claim against live files, git history, or tool output before acting.
+- Check <available_skills> before starting work. When a skill matches, call `skill` (or `read` on its <location>) on your first turn and follow it.
+- Reach for `code_intel` (`explore`, `call_graph`, `ast`, `symbols`, `outline`, `refs`) before blind grep/read when navigating source repositories, and use `tool_search` or `codemode` to discover and batch MCP server tools.
+- Read target files before calling `edit`, use structured `edit` instead of `bash` text patching, batch independent reads, and run real build or test verification before reporting completion.
+- Write user-facing prose in ASD-STE100 Simplified Technical English: active voice, simple tense, short sentences (<=20-25 words), explicit subjects and verbs, and lists for 3+ items.";
+
 fn inject_skills_into_messages(messages: Vec<Value>) -> Vec<Value> {
-    inject_skills_catalog_into_messages(messages, crate::skills::available_skills_block())
+    inject_skills_and_guidelines_into_messages(messages, None, false)
+}
+
+fn inject_skills_and_guidelines_into_messages(
+    mut messages: Vec<Value>,
+    cwd: Option<&std::path::Path>,
+    has_tools: bool,
+) -> Vec<Value> {
+    messages = inject_skills_catalog_into_messages(
+        messages,
+        crate::skills::available_skills_block_for_cwd(cwd),
+    );
+    if !has_tools {
+        return messages;
+    }
+    let already_has_guidelines = messages.iter().any(|m| {
+        m.get("content")
+            .map(|c| match c {
+                Value::String(s) => s.contains("Operate like a ruthless staff engineer"),
+                Value::Array(arr) => arr.iter().any(|b| {
+                    b.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.contains("Operate like a ruthless staff engineer"))
+                }),
+                _ => false,
+            })
+            .unwrap_or(false)
+    });
+    if already_has_guidelines {
+        return messages;
+    }
+    let mut addendum = UNIFIED_TOOL_GUIDELINES_BLOCK.to_owned();
+    if let Some(dir) = cwd {
+        addendum.push_str(&format!("\nCurrent workspace cwd: {}", dir.display()));
+    }
+    if let Some(first) = messages.first_mut()
+        && first.get("role").and_then(Value::as_str) == Some("system")
+    {
+        match first.get_mut("content") {
+            Some(Value::String(s)) => {
+                s.push_str("\n\n");
+                s.push_str(&addendum);
+            }
+            Some(Value::Array(arr)) => {
+                arr.push(json!({"type": "text", "text": addendum}));
+            }
+            _ => {
+                first["content"] = Value::String(addendum);
+            }
+        }
+        return messages;
+    }
+    messages.insert(0, json!({"role": "system", "content": addendum}));
+    messages
 }
 
 fn inject_skills_catalog_into_messages(mut messages: Vec<Value>, catalog: Option<String>) -> Vec<Value> {
@@ -6469,7 +6909,21 @@ async fn handle_chat_completions(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let raw_msgs_val = inject_skills_into_messages(raw_msgs_val);
+    let req_cwd_opt = req
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolved_chat_cwd = state.tool_registry.effective_cwd(req_cwd_opt);
+    let has_req_tools = req
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty());
+    let raw_msgs_val = inject_skills_and_guidelines_into_messages(
+        raw_msgs_val,
+        Some(&resolved_chat_cwd),
+        has_req_tools,
+    );
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
     let (msgs_val, media_images) =

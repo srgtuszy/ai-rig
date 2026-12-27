@@ -102,6 +102,11 @@ const state = {
   passkeys: [],
   tools: [],
   toolsSettings: null,
+  mcpServers: [],
+  mcpConfigPath: '',
+  skills: [],
+  skillsRoots: [],
+  effectiveCwd: '',
   models: [],
   files: [],
   summaries: [],
@@ -363,6 +368,14 @@ function writeLocalConvCache(map) {
   }
 }
 
+function activeConversationCwd(conv = state.activeConv) {
+  const c = (conv?.cwd || '').trim();
+  if (c) return c;
+  const d = (state.toolsSettings?.default_cwd || '').trim();
+  if (d) return d;
+  return (state.effectiveCwd || state.toolsSettings?.effective_cwd || '').trim();
+}
+
 function makeFreshConversation(modelId = null) {
   const id = uid('conv');
   const now = Date.now();
@@ -370,6 +383,8 @@ function makeFreshConversation(modelId = null) {
     id,
     title: 'New Conversation',
     model: modelId || state.status?.model || null,
+    cwd: (state.toolsSettings?.default_cwd || '').trim() || undefined,
+    loaded_mcp_tools: [],
     session_id: `chat-${id}`,
     pinned: false,
     created_at: now,
@@ -450,6 +465,7 @@ async function loadConversationById(id) {
   state.resetKvNextTurn = false;
   if (state.workspaceView !== 'chat') setWorkspaceView('chat');
   syncParamsUiFromConv();
+  fetchTools();
   renderChatView();
   renderConversationList();
   if (isMobileWidth()) closeAllOverlays();
@@ -1159,13 +1175,30 @@ function updateComposerPills() {
   }
 
   const enabledRegistryTools = (state.tools || []).filter((t) => t.enabled).length;
+  const mcpCount = (state.mcpServers || []).filter((m) => m.enabled).length;
   const compToolsLbl = $('composer-tools-label');
   if (compToolsLbl) {
-    compToolsLbl.textContent = enabledRegistryTools > 0 ? `Tools · ${enabledRegistryTools}` : 'Tools';
+    const mcpSuffix = mcpCount > 0 ? ` + ${mcpCount} MCP` : '';
+    compToolsLbl.textContent =
+      enabledRegistryTools > 0 ? `Tools · ${enabledRegistryTools}${mcpSuffix}` : 'Tools';
   }
   const compToolsBtn = $('btn-composer-tools');
   if (compToolsBtn) {
     compToolsBtn.classList.toggle('active', enabledRegistryTools > 0);
+  }
+
+  const cwdLbl = $('composer-cwd-label');
+  const cwdBtn = $('btn-composer-cwd');
+  if (cwdLbl && cwdBtn) {
+    const fullCwd = activeConversationCwd();
+    if (fullCwd) {
+      const parts = fullCwd.replace(/\/+$/, '').split('/').filter(Boolean);
+      const shortCwd = parts.length > 1 ? `${parts[parts.length - 2]}/${parts[parts.length - 1]}` : fullCwd;
+      cwdLbl.textContent = shortCwd;
+      cwdBtn.title = `Workspace cwd: ${fullCwd} (click to change)`;
+    } else {
+      cwdLbl.textContent = 'cwd';
+    }
   }
 
   $('composer-session-badge').textContent = s.stateful_kv
@@ -1194,10 +1227,33 @@ function renderMessageAttachmentsHtml(attachments) {
     .join('')}</div>`;
 }
 
+function renderUnifiedDiffHtml(diffText) {
+  if (!diffText || typeof diffText !== 'string') return '';
+  return `<pre class="tool-step-pre tool-diff-pre">${diffText
+    .split('\n')
+    .map((line) => {
+      const esc = escapeHtml(line);
+      if (line.startsWith('@@')) return `<span class="diff-line-hunk">${esc}</span>`;
+      if (line.startsWith('+') && !line.startsWith('+++')) return `<span class="diff-line-add">${esc}</span>`;
+      if (line.startsWith('-') && !line.startsWith('---')) return `<span class="diff-line-del">${esc}</span>`;
+      return esc;
+    })
+    .join('\n')}</pre>`;
+}
+
 function renderToolStepsHtml(toolSteps) {
   if (!toolSteps || !toolSteps.length) return '';
   return `<div class="tool-steps-list">${toolSteps
     .map((step) => {
+      const rawName = String(step.name || 'tool').replace(/^tools\./, '');
+      const isMcp = rawName.startsWith('mcp__');
+      let mcpBadge = '';
+      if (isMcp) {
+        const segs = rawName.slice(5).split('__');
+        if (segs.length >= 2) {
+          mcpBadge = `<span class="kind-badge mcp">MCP · ${escapeHtml(segs[0])}</span>`;
+        }
+      }
       let prettyArgs = step.arguments_raw || '';
       if (step.arguments && typeof step.arguments === 'object') {
         prettyArgs = JSON.stringify(step.arguments, null, 2);
@@ -1210,26 +1266,48 @@ function renderToolStepsHtml(toolSteps) {
       }
       let argPreview = '';
       if (step.arguments && typeof step.arguments === 'object') {
-        const firstVal = Object.values(step.arguments)[0];
-        if (firstVal != null) argPreview = String(firstVal);
+        if (rawName === 'bash' && step.arguments.command) {
+          argPreview = `$ ${step.arguments.command}`;
+        } else if (step.arguments.path) {
+          argPreview = String(step.arguments.path);
+        } else if (step.arguments.target || step.arguments.query || step.arguments.pattern || step.arguments.url) {
+          argPreview = String(
+            step.arguments.target || step.arguments.query || step.arguments.pattern || step.arguments.url,
+          );
+        } else {
+          const firstVal = Object.values(step.arguments)[0];
+          if (firstVal != null) {
+            argPreview = typeof firstVal === 'string' ? firstVal : JSON.stringify(firstVal);
+          }
+        }
       } else if (typeof step.arguments_raw === 'string') {
         argPreview = step.arguments_raw;
       }
       const st = step.status || 'ok';
+      const exitCode = step.metadata?.exit_code;
+      const exitNote =
+        rawName === 'bash' && typeof exitCode === 'number' && exitCode !== 0 ? ` (exit ${exitCode})` : '';
       const badgeText =
         st === 'running'
           ? 'Running…'
           : st === 'skipped'
             ? 'Skipped'
             : st === 'error'
-              ? `Error${step.duration_ms ? ` · ${step.duration_ms}ms` : ''}`
+              ? `Error${exitNote}${step.duration_ms ? ` · ${step.duration_ms}ms` : ''}`
               : `Done${step.duration_ms ? ` · ${step.duration_ms}ms` : ''}`;
       const outputText = step.output || (st === 'running' ? 'Executing tool…' : '(empty output)');
+      const diffHtml =
+        rawName === 'edit' && step.metadata?.diff ? renderUnifiedDiffHtml(step.metadata.diff) : '';
+      const imgHtml =
+        step.metadata?.kind === 'image' && step.metadata?.data_base64 && step.metadata?.mime_type
+          ? `<div style="margin-top:6px"><img src="data:${escapeHtml(step.metadata.mime_type)};base64,${step.metadata.data_base64}" style="max-width:340px;max-height:240px;border-radius:8px;border:1px solid var(--border)" alt="Tool image result"/></div>`
+          : '';
       return `
         <details class="tool-step-card" ${st === 'running' ? 'open' : ''}>
           <summary>
             <span class="tool-step-left">
-              <span class="tool-step-name">${escapeHtml(step.name || 'tool')}</span>
+              <span class="tool-step-name">${escapeHtml(rawName)}</span>
+              ${mcpBadge}
               ${argPreview ? `<span class="tool-step-arg-preview">${escapeHtml(argPreview)}</span>` : ''}
             </span>
             <span class="tool-step-status ${escapeHtml(st)}">${escapeHtml(badgeText)}</span>
@@ -1241,7 +1319,8 @@ function renderToolStepsHtml(toolSteps) {
             </div>
             <div>
               <div class="sub-lbl">Result${step.truncated ? ' (truncated)' : ''}</div>
-              <pre class="tool-step-pre">${escapeHtml(outputText)}</pre>
+              ${diffHtml || `<pre class="tool-step-pre">${escapeHtml(outputText)}</pre>`}
+              ${imgHtml}
             </div>
           </div>
         </details>
@@ -1530,7 +1609,7 @@ function buildApiMessages(conv, limitCount = null) {
   return out;
 }
 
-function activeOpenAiTools(settings) {
+function activeOpenAiTools(settings, conv = state.activeConv) {
   const merged = [];
   const seen = new Set();
   for (const t of state.tools || []) {
@@ -1544,6 +1623,16 @@ function activeOpenAiTools(settings) {
         parameters: t.parameters || { type: 'object', properties: {} },
       },
     });
+  }
+  // Include deferred MCP tools dynamically loaded during this conversation via `tool_search`
+  if (Array.isArray(conv?.loaded_mcp_tools)) {
+    for (const item of conv.loaded_mcp_tools) {
+      const fnName = item?.function?.name || item?.name;
+      if (fnName && !seen.has(fnName)) {
+        seen.add(fnName);
+        merged.push(item);
+      }
+    }
   }
   const rawTools = (settings.tools_json || '').trim();
   if (rawTools) {
@@ -1628,10 +1717,14 @@ function buildChatPayload(conv, limitCount = null) {
     };
   }
 
-  // Enabled built-in + custom registry tools + optional ad-hoc tools JSON
-  const toolsList = activeOpenAiTools(s);
+  // Enabled built-in + custom + loaded MCP tools + optional ad-hoc tools JSON
+  const toolsList = activeOpenAiTools(s, conv);
   if (toolsList.length) {
     payload.tools = toolsList;
+  }
+  const convCwd = activeConversationCwd(conv);
+  if (convCwd) {
+    payload.cwd = convCwd;
   }
 
   return payload;
@@ -1746,15 +1839,17 @@ function sleepAbortable(ms, signal) {
   });
 }
 
-async function executeToolWithRetry(name, parsedArgs, signal) {
+async function executeToolWithRetry(name, parsedArgs, signal, cwd = '') {
   const maxAttempts = 2;
   let lastErr = null;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
+      const reqBody = { name, arguments: parsedArgs };
+      if (cwd) reqBody.cwd = cwd;
       const tRes = await fetch('/v1/tools/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, arguments: parsedArgs }),
+        body: JSON.stringify(reqBody),
         signal,
       });
       if (tRes.status === 401) {
@@ -1938,7 +2033,18 @@ async function runAssistantTurn(conv, opts = {}) {
 
   const maxRounds = Math.max(1, Math.min(24, Number(state.toolsSettings?.max_tool_rounds) || 10));
   const MAX_STREAM_RETRIES = 2;
+  const turnCwd = activeConversationCwd(conv);
   const registeredToolNames = new Set((state.tools || []).map((t) => t.name));
+  if (Array.isArray(conv.loaded_mcp_tools)) {
+    for (const lt of conv.loaded_mcp_tools) {
+      const fnName = lt?.function?.name || lt?.name;
+      if (fnName) registeredToolNames.add(fnName);
+    }
+  }
+  const isServerExecutableTool = (rawName) => {
+    const clean = String(rawName || '').replace(/^tools\./, '');
+    return registeredToolNames.has(clean) || clean.startsWith('mcp__');
+  };
   let blockedDupRounds = 0;
   let toolRoundsExecuted = 0;
   let forceSynthesis = false;
@@ -2124,9 +2230,9 @@ async function runAssistantTurn(conv, opts = {}) {
         }
       }
 
-      // Check whether any returned tool calls are executable by our server registry
+      // Check whether any returned tool calls are executable by our unified server registry or MCP manager
       const executable = roundToolCalls.filter((tc) =>
-        registeredToolNames.has(tc.function?.name || '')
+        isServerExecutableTool(tc.function?.name || '')
       );
       if (!executable.length) {
         asstMsg.tool_calls = [];
@@ -2138,7 +2244,7 @@ async function runAssistantTurn(conv, opts = {}) {
         id: tc.id || uid('call'),
         type: 'function',
         function: {
-          name: tc.function?.name || '',
+          name: String(tc.function?.name || '').replace(/^tools\./, ''),
           arguments:
             typeof tc.function?.arguments === 'string'
               ? tc.function.arguments
@@ -2233,16 +2339,40 @@ async function runAssistantTurn(conv, opts = {}) {
           step.status = 'error';
           step.output = `[AI-RIG WEB LOOP GUARD] Blocked duplicate '${tc.function.name}' call with identical arguments. Synthesize existing tool output instead of retrying.`;
           execOut = step.output;
-        } else if (registeredToolNames.has(tc.function.name)) {
+        } else if (isServerExecutableTool(tc.function.name)) {
           roundBlockedAll = false;
-          const tData = await executeToolWithRetry(tc.function.name, parsedArgs, ac.signal);
+          const tData = await executeToolWithRetry(tc.function.name, parsedArgs, ac.signal, turnCwd);
           step.status = tData.ok ? 'ok' : 'error';
           step.output = tData.output || '';
           step.duration_ms = tData.duration_ms || 0;
           step.truncated = Boolean(tData.truncated);
+          step.metadata = tData.metadata || null;
           execOut = step.output;
           if (tData.ok) {
             seenToolCalls.add(callSig);
+            // Reset read/probe duplicate signatures after file mutations so re-reading/re-testing works cleanly
+            if (tc.function.name === 'edit' || tc.function.name === 'write' || tc.function.name === 'bash') {
+              seenToolCalls.clear();
+            }
+            // Dynamically activate deferred MCP tools returned by `tool_search` for subsequent rounds!
+            if (
+              tc.function.name === 'tool_search' &&
+              Array.isArray(tData.metadata?.loaded_definitions)
+            ) {
+              if (!Array.isArray(conv.loaded_mcp_tools)) conv.loaded_mcp_tools = [];
+              if (!Array.isArray(basePayload.tools)) basePayload.tools = [];
+              for (const def of tData.metadata.loaded_definitions) {
+                const fnName = def?.function?.name;
+                if (!fnName) continue;
+                registeredToolNames.add(fnName);
+                if (!conv.loaded_mcp_tools.some((d) => d?.function?.name === fnName)) {
+                  conv.loaded_mcp_tools.push(def);
+                }
+                if (!basePayload.tools.some((d) => d?.function?.name === fnName)) {
+                  basePayload.tools.push(def);
+                }
+              }
+            }
           }
         } else {
           roundBlockedAll = false;
@@ -3266,9 +3396,10 @@ function setupEvents() {
     if (rev) await revokePasskey(rev.dataset.revokePk);
   });
 
-  // Tools Studio Modal
+  // Tools Studio Modal & Workspace cwd pill
   $('btn-tools-modal').addEventListener('click', openToolsModal);
   $('btn-composer-tools').addEventListener('click', openToolsModal);
+  $('btn-composer-cwd')?.addEventListener('click', promptWorkspaceCwd);
   $('btn-close-tools-modal').addEventListener('click', () => $('tools-modal').classList.add('hidden'));
   $('tools-modal').addEventListener('click', (e) => {
     if (e.target === $('tools-modal')) $('tools-modal').classList.add('hidden');
@@ -3285,6 +3416,11 @@ function setupEvents() {
   $('btn-save-tool-settings').addEventListener('click', saveToolSettingsFromForm);
   $('tools-registry-list').addEventListener('click', handleToolsListClick);
   $('tools-registry-list').addEventListener('change', handleToolsListChange);
+  $('mcp-transport')?.addEventListener('change', syncMcpTransportFields);
+  $('btn-mcp-save')?.addEventListener('click', saveMcpServerFromForm);
+  $('btn-mcp-discover-all')?.addEventListener('click', () => fetchMcpServers(true));
+  $('mcp-servers-list')?.addEventListener('click', handleMcpServersClick);
+  $('skills-registry-list')?.addEventListener('click', handleSkillsListClick);
 
   // Global keyboard shortcuts
   window.addEventListener('keydown', (e) => {
@@ -3684,19 +3820,55 @@ async function signOutPasskey() {
 }
 
 // ============================================================
-// Tools Studio (Web Search, Web Fetch, Web Browse + Custom Tools)
+// Unified Tools, MCP & Skills Studio
 // ============================================================
+
+async function promptWorkspaceCwd() {
+  if (!state.activeConv) state.activeConv = makeFreshConversation();
+  const current = state.activeConv.cwd || activeConversationCwd(state.activeConv) || '';
+  const next = prompt(
+    'Set workspace directory (cwd) for this conversation (leave empty to inherit server default):',
+    current,
+  );
+  if (next === null) return;
+  const trimmed = next.trim();
+  state.activeConv.cwd = trimmed || undefined;
+  await saveConversation(state.activeConv);
+  await fetchTools();
+  updateComposerPills();
+  toast(
+    trimmed
+      ? `Workspace cwd set to ${trimmed}`
+      : `Using default server workspace (${activeConversationCwd()})`,
+    'ok',
+    2400,
+  );
+}
 
 async function fetchTools() {
   try {
-    const res = await fetch('/v1/tools', { cache: 'no-store' });
+    const cwd = activeConversationCwd();
+    const qs = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
+    const res = await fetch(`/v1/tools${qs}`, { cache: 'no-store' });
     if (!res.ok) return;
     const data = await res.json();
     state.tools = Array.isArray(data.data) ? data.data : [];
     state.toolsSettings = data.settings || null;
+    if (data.cwd) state.effectiveCwd = data.cwd;
+    if (Array.isArray(data.mcp_servers)) state.mcpServers = data.mcp_servers;
+    const mcpTabBtn = $('tab-btn-mcp');
+    if (mcpTabBtn) {
+      const cnt = (state.mcpServers || []).length;
+      mcpTabBtn.textContent = cnt > 0 ? `MCP Servers (${cnt})` : 'MCP Servers';
+    }
+    const skillsTabBtn = $('tab-btn-skills');
+    if (skillsTabBtn && typeof data.skills_count === 'number') {
+      skillsTabBtn.textContent = data.skills_count > 0 ? `Skills (${data.skills_count})` : 'Skills';
+    }
     updateComposerPills();
     if (!$('tools-modal').classList.contains('hidden')) {
       renderToolsList();
+      renderMcpServersList();
       syncToolSettingsUi();
     }
   } catch {
@@ -3704,24 +3876,84 @@ async function fetchTools() {
   }
 }
 
+async function fetchMcpServers(discover = false) {
+  try {
+    const btn = $('btn-mcp-discover-all');
+    if (btn && discover) {
+      btn.disabled = true;
+      btn.textContent = 'Probing MCP servers…';
+    }
+    const cwd = activeConversationCwd();
+    const params = new URLSearchParams();
+    if (cwd) params.set('cwd', cwd);
+    if (discover) params.set('discover', '1');
+    const res = await fetch(`/v1/mcp?${params.toString()}`, { cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json();
+      state.mcpServers = Array.isArray(data.data) ? data.data : [];
+      state.mcpConfigPath = data.config_path || '';
+      renderMcpServersList();
+      if (discover) await fetchTools();
+    }
+  } catch (err) {
+    toast(`MCP query failed: ${err.message}`, 'error');
+  } finally {
+    const btn = $('btn-mcp-discover-all');
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Probe & Discover Tools';
+    }
+  }
+}
+
+async function fetchSkills() {
+  try {
+    const cwd = activeConversationCwd();
+    const qs = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
+    const res = await fetch(`/v1/skills${qs}`, { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    state.skills = Array.isArray(data.data) ? data.data : [];
+    state.skillsRoots = Array.isArray(data.roots) ? data.roots : [];
+    renderSkillsList();
+  } catch {
+    // ignore
+  }
+}
+
 function switchToolsTab(tab) {
   document.querySelectorAll('[data-tools-tab]').forEach((b) => {
     b.classList.toggle('active', b.dataset.toolsTab === tab);
   });
-  ['list', 'builder', 'settings'].forEach((t) => {
-    $(`tools-panel-${t}`).classList.toggle('active', t === tab);
+  ['list', 'mcp', 'skills', 'builder', 'settings'].forEach((t) => {
+    const el = $(`tools-panel-${t}`);
+    if (el) el.classList.toggle('active', t === tab);
   });
+  if (tab === 'mcp') fetchMcpServers(false);
+  if (tab === 'skills') fetchSkills();
 }
 
 async function openToolsModal() {
-  await fetchTools();
+  await Promise.all([fetchTools(), fetchSkills()]);
   renderToolsList();
+  renderMcpServersList();
+  renderSkillsList();
+  syncMcpTransportFields();
   syncToolSettingsUi();
   switchToolsTab('list');
   $('tools-modal').classList.remove('hidden');
 }
 
 function defaultTestArgsForTool(tool) {
+  if (tool.name === 'read') return JSON.stringify({ path: 'Cargo.toml', offset: 1, limit: 25 }, null, 2);
+  if (tool.name === 'ls') return JSON.stringify({ limit: 40 }, null, 2);
+  if (tool.name === 'find') return JSON.stringify({ pattern: '*.toml', limit: 20 }, null, 2);
+  if (tool.name === 'grep') return JSON.stringify({ pattern: 'ToolRegistry', path: 'crates/airig-router/src', limit: 15 }, null, 2);
+  if (tool.name === 'bash') return JSON.stringify({ command: 'git status -sb', timeout: 10 }, null, 2);
+  if (tool.name === 'code_intel') return JSON.stringify({ action: 'symbols', target: 'ToolRegistry' }, null, 2);
+  if (tool.name === 'tool_search') return JSON.stringify({ query: 'decompile binary', limit: 6 }, null, 2);
+  if (tool.name === 'codemode') return JSON.stringify({ code: 'const listing = await tools.ls({ limit: 5 });\nreturn listing;' }, null, 2);
+  if (tool.name === 'skill') return JSON.stringify({ name: state.skills?.[0]?.name || 'asd-ste100' }, null, 2);
   if (tool.name === 'web_search') return JSON.stringify({ query: 'Rust tokio release notes', max_results: 4 }, null, 2);
   if (tool.name === 'web_fetch') return JSON.stringify({ url: 'https://example.com', max_chars: 4000 }, null, 2);
   if (tool.name === 'web_browse') return JSON.stringify({ url: 'https://example.com', wait_ms: 1500 }, null, 2);
@@ -3733,53 +3965,303 @@ function defaultTestArgsForTool(tool) {
   return JSON.stringify(sample, null, 2);
 }
 
+function classifyToolCategory(t) {
+  if (t.kind === 'mcp' || String(t.source || '').startsWith('mcp:')) return 'MCP Server Tools (Direct & Discovered)';
+  if (t.source === 'custom') return 'Custom HTTP & CLI Tools';
+  if (['read', 'write', 'edit', 'bash', 'grep', 'find', 'ls', 'update_state'].includes(t.name)) {
+    return 'Workspace, Code Editing & Shell';
+  }
+  if (['code_intel', 'subagent', 'inspect_trajectories', 'search_rig_knowledge', 'inspect_hsaco'].includes(t.name)) {
+    return 'Tree-sitter Code Intel, Subagent Swarm & Silicon';
+  }
+  if (['web_search', 'web_fetch', 'web_browse'].includes(t.name)) {
+    return 'Web Search & Stealth Chromium Browser';
+  }
+  return 'Agent Skills, MCP Discovery & Codemode';
+}
+
 function renderToolsList() {
   const list = $('tools-registry-list');
   if (!state.tools.length) {
     list.innerHTML = '<div class="muted">No tools available.</div>';
     return;
   }
-  list.innerHTML = state.tools
-    .map((t) => {
-      const kindCls = t.kind === 'http' ? 'http' : t.kind === 'command' ? 'command' : '';
-      const kindLbl = t.kind === 'builtin' ? 'Built-in' : t.kind === 'http' ? 'HTTP' : 'CLI';
-      const customBtns =
-        t.source === 'custom'
-          ? `<button type="button" class="btn-subtle btn-xs" data-tool-edit="${escapeHtml(t.name)}">Edit</button>
-             <button type="button" class="btn-danger btn-xs" data-tool-delete="${escapeHtml(t.name)}">Delete</button>`
-          : '';
+  const order = [
+    'Workspace, Code Editing & Shell',
+    'Tree-sitter Code Intel, Subagent Swarm & Silicon',
+    'Agent Skills, MCP Discovery & Codemode',
+    'Web Search & Stealth Chromium Browser',
+    'MCP Server Tools (Direct & Discovered)',
+    'Custom HTTP & CLI Tools',
+  ];
+  const groups = new Map(order.map((o) => [o, []]));
+  for (const t of state.tools) {
+    const cat = classifyToolCategory(t);
+    if (!groups.has(cat)) groups.set(cat, []);
+    groups.get(cat).push(t);
+  }
+
+  const renderCard = (t) => {
+    const isMcp = t.kind === 'mcp' || String(t.source || '').startsWith('mcp:');
+    const kindCls = t.kind === 'http' ? 'http' : t.kind === 'command' ? 'command' : isMcp ? 'mcp' : '';
+    const kindLbl = isMcp
+      ? String(t.source || 'mcp').replace(/^mcp:/, 'MCP: ')
+      : t.kind === 'builtin'
+        ? 'Unified'
+        : t.kind === 'http'
+          ? 'HTTP'
+          : 'CLI';
+    const customBtns =
+      t.source === 'custom'
+        ? `<button type="button" class="btn-subtle btn-xs" data-tool-edit="${escapeHtml(t.name)}">Edit</button>
+           <button type="button" class="btn-danger btn-xs" data-tool-delete="${escapeHtml(t.name)}">Delete</button>`
+        : '';
+    const toggleHtml = isMcp
+      ? ''
+      : `<label class="toggle-row" style="gap:6px;margin:0">
+           <input type="checkbox" data-tool-enable="${escapeHtml(t.name)}" ${t.enabled ? 'checked' : ''} />
+         </label>`;
+    return `
+      <div class="studio-item" data-tool-card="${escapeHtml(t.name)}">
+        <div class="studio-item-top">
+          <div class="studio-item-title">
+            <span class="mono">${escapeHtml(t.name)}</span>
+            <span class="kind-badge ${kindCls}">${escapeHtml(kindLbl)}</span>
+          </div>
+          <div class="studio-item-actions">
+            <button type="button" class="btn-subtle btn-xs" data-tool-toggle-test="${escapeHtml(t.name)}">Test</button>
+            ${customBtns}
+            ${toggleHtml}
+          </div>
+        </div>
+        <div class="studio-item-desc">${escapeHtml(t.description)}</div>
+        <div class="tool-test-drawer hidden" id="tool-test-${escapeHtml(t.name)}">
+          <textarea class="mono-input" rows="3" id="tool-test-args-${escapeHtml(t.name)}">${escapeHtml(defaultTestArgsForTool(t))}</textarea>
+          <div class="studio-item-actions">
+            <button type="button" class="btn-primary btn-xs" data-tool-run-test="${escapeHtml(t.name)}">Run Tool Test</button>
+            <span class="mono muted" id="tool-test-meta-${escapeHtml(t.name)}"></span>
+          </div>
+          <div class="tool-test-output hidden" id="tool-test-out-${escapeHtml(t.name)}"></div>
+        </div>
+      </div>
+    `;
+  };
+
+  let html = '';
+  for (const [cat, items] of groups.entries()) {
+    if (!items.length) continue;
+    html += `<div class="tool-category-hdr">${escapeHtml(cat)} <span class="muted">(${items.length})</span></div>`;
+    html += items.map(renderCard).join('');
+  }
+  list.innerHTML = html;
+
+  const dir = state.toolsSettings?.tools_dir || '~/.config/ai-rig/tools.d';
+  const cwd = activeConversationCwd();
+  $('tools-dir-hint').innerHTML =
+    `Active workspace <code>cwd</code>: <code>${escapeHtml(cwd || '.')}</code> · Custom manifests in <code>${escapeHtml(dir)}</code> are automatically shared with <strong>Pi</strong>.`;
+}
+
+function renderMcpServersList() {
+  const el = $('mcp-servers-list');
+  if (!el) return;
+  const hint = $('mcp-config-hint');
+  if (hint && state.mcpConfigPath) {
+    hint.innerHTML = `Shared with Pi via <code>${escapeHtml(state.mcpConfigPath)}</code> and project <code>.pi/mcp.json</code>.`;
+  }
+  const servers = state.mcpServers || [];
+  if (!servers.length) {
+    el.innerHTML = '<div class="muted">No MCP servers configured yet. Add one below or in <code>~/.pi/agent/mcp.json</code>.</div>';
+    return;
+  }
+  el.innerHTML = servers
+    .map((srv) => {
+      const stateCls =
+        srv.state === 'connected' ? 'ok' : srv.state === 'failed' ? 'err' : srv.state === 'disabled' ? 'off' : 'idle';
+      const cmdSummary =
+        srv.transport === 'http'
+          ? srv.config?.url || ''
+          : `${srv.config?.command || ''} ${(srv.config?.args || []).join(' ')}`.trim();
       return `
-        <div class="studio-item" data-tool-card="${escapeHtml(t.name)}">
+        <div class="studio-item">
           <div class="studio-item-top">
             <div class="studio-item-title">
-              <span class="mono">${escapeHtml(t.name)}</span>
-              <span class="kind-badge ${kindCls}">${kindLbl}</span>
+              <span class="mcp-status-dot ${stateCls}"></span>
+              <span class="mono">${escapeHtml(srv.name)}</span>
+              <span class="kind-badge mcp">${escapeHtml(srv.transport)} · ${escapeHtml(srv.exposure)}</span>
+              <span class="muted" style="font-size:11.5px">${escapeHtml(srv.scope)} · ${srv.tool_count || 0} tools (${escapeHtml(srv.state)})</span>
             </div>
             <div class="studio-item-actions">
-              <button type="button" class="btn-subtle btn-xs" data-tool-toggle-test="${escapeHtml(t.name)}">Test</button>
-              ${customBtns}
-              <label class="toggle-row" style="gap:6px;margin:0">
-                <input type="checkbox" data-tool-enable="${escapeHtml(t.name)}" ${t.enabled ? 'checked' : ''} />
-              </label>
+              <button type="button" class="btn-subtle btn-xs" data-mcp-reconnect="${escapeHtml(srv.name)}">Probe / Reconnect</button>
+              <button type="button" class="btn-danger btn-xs" data-mcp-delete="${escapeHtml(srv.name)}" data-mcp-scope="${escapeHtml(srv.scope)}">Remove</button>
             </div>
           </div>
-          <div class="studio-item-desc">${escapeHtml(t.description)}</div>
-          <div class="tool-test-drawer hidden" id="tool-test-${escapeHtml(t.name)}">
-            <textarea class="mono-input" rows="3" id="tool-test-args-${escapeHtml(t.name)}">${escapeHtml(defaultTestArgsForTool(t))}</textarea>
-            <div class="studio-item-actions">
-              <button type="button" class="btn-primary btn-xs" data-tool-run-test="${escapeHtml(t.name)}">Run Tool Test</button>
-              <span class="mono muted" id="tool-test-meta-${escapeHtml(t.name)}"></span>
-            </div>
-            <div class="tool-test-output hidden" id="tool-test-out-${escapeHtml(t.name)}"></div>
-          </div>
+          <div class="studio-item-desc mono" style="font-size:11.5px">${escapeHtml(cmdSummary)}</div>
+          ${srv.instructions ? `<div class="field-hint">${escapeHtml(srv.instructions)}</div>` : ''}
+          ${srv.error ? `<div class="validation-msg">${escapeHtml(srv.error)}</div>` : ''}
         </div>
       `;
     })
     .join('');
+}
 
-  const dir = state.toolsSettings?.tools_dir || '~/.config/ai-rig/tools.d';
-  $('tools-dir-hint').innerHTML =
-    `Drop custom <code>*.json</code> tool manifests directly into <code>${escapeHtml(dir)}</code> or create them in the <strong>+ Roll Your Own</strong> tab.`;
+function syncMcpTransportFields() {
+  const tr = $('mcp-transport')?.value || 'stdio';
+  $('mcp-stdio-fields')?.classList.toggle('hidden', tr !== 'stdio');
+  $('mcp-http-fields')?.classList.toggle('hidden', tr !== 'http');
+}
+
+async function saveMcpServerFromForm() {
+  const errEl = $('mcp-error');
+  errEl.classList.add('hidden');
+  try {
+    const name = $('mcp-name').value.trim();
+    if (!name) throw new Error('Server name is required.');
+    const tr = $('mcp-transport').value;
+    const exposure = $('mcp-exposure').value;
+    const scope = $('mcp-scope').value;
+    const config = { enabled: true, exposure };
+    if (tr === 'http') {
+      const url = $('mcp-url').value.trim();
+      if (!url) throw new Error('MCP Endpoint URL is required.');
+      const headers = JSON.parse($('mcp-headers').value.trim() || '{}');
+      config.type = 'http';
+      config.url = url;
+      config.headers = headers;
+    } else {
+      const command = $('mcp-command').value.trim();
+      if (!command) throw new Error('Command is required for stdio MCP server.');
+      const args = JSON.parse($('mcp-args').value.trim() || '[]');
+      if (!Array.isArray(args)) throw new Error('Arguments must be a JSON string array.');
+      const env = JSON.parse($('mcp-env').value.trim() || '{}');
+      config.type = 'stdio';
+      config.command = command;
+      config.args = args;
+      config.env = env;
+    }
+    const res = await fetch('/v1/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, scope, cwd: activeConversationCwd(), config }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    state.mcpServers = Array.isArray(data.data) ? data.data : state.mcpServers;
+    renderMcpServersList();
+    await fetchTools();
+    toast(`Saved MCP server "${name}" (${scope})`, 'ok');
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+  }
+}
+
+async function handleMcpServersClick(e) {
+  const recBtn = e.target.closest('[data-mcp-reconnect]');
+  if (recBtn) {
+    const name = recBtn.dataset.mcpReconnect;
+    recBtn.disabled = true;
+    recBtn.textContent = 'Connecting…';
+    try {
+      const res = await fetch(`/v1/mcp/${encodeURIComponent(name)}/reconnect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cwd: activeConversationCwd() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      state.mcpServers = Array.isArray(data.data) ? data.data : state.mcpServers;
+      renderMcpServersList();
+      await fetchTools();
+      toast(`Connected MCP server "${name}"`, 'ok');
+    } catch (err) {
+      toast(`Reconnect failed: ${err.message}`, 'error');
+    } finally {
+      recBtn.disabled = false;
+      recBtn.textContent = 'Probe / Reconnect';
+    }
+    return;
+  }
+
+  const delBtn = e.target.closest('[data-mcp-delete]');
+  if (delBtn) {
+    const name = delBtn.dataset.mcpDelete;
+    const scope = delBtn.dataset.mcpScope || 'global';
+    if (!confirm(`Remove MCP server "${name}" from ${scope} mcp.json?`)) return;
+    const qs = new URLSearchParams({ scope, cwd: activeConversationCwd() });
+    const res = await fetch(`/v1/mcp/${encodeURIComponent(name)}?${qs.toString()}`, { method: 'DELETE' });
+    if (res.ok) {
+      toast(`Removed MCP server "${name}"`, 'info');
+      await fetchMcpServers(false);
+      await fetchTools();
+    } else {
+      const d = await res.json().catch(() => ({}));
+      toast(d.error || 'Remove failed', 'error');
+    }
+  }
+}
+
+function renderSkillsList() {
+  const el = $('skills-registry-list');
+  const hint = $('skills-roots-hint');
+  if (!el) return;
+  if (hint) {
+    const roots = (state.skillsRoots || []).map((r) => `<code>${escapeHtml(r)}</code>`).join(', ');
+    hint.innerHTML = roots
+      ? `Discovered from unified roots: ${roots}`
+      : 'Scanning unified Agent Skill directories…';
+  }
+  if (!state.skills || !state.skills.length) {
+    el.innerHTML = '<div class="muted">No Agent Skills discovered for this workspace.</div>';
+    return;
+  }
+  el.innerHTML = state.skills
+    .map(
+      (sk) => `
+      <div class="studio-item">
+        <div class="studio-item-top">
+          <div class="studio-item-title">
+            <span class="mono">${escapeHtml(sk.name)}</span>
+            <span class="kind-badge">SKILL.md</span>
+          </div>
+          <div class="studio-item-actions">
+            <button type="button" class="btn-subtle btn-xs" data-skill-preview="${escapeHtml(sk.name)}">View SKILL.md</button>
+          </div>
+        </div>
+        <div class="studio-item-desc">${escapeHtml(sk.description)}</div>
+        <div class="field-hint mono">${escapeHtml(sk.skill_md || '')}</div>
+        <pre class="tool-test-output skill-preview-pre hidden" id="skill-preview-${escapeHtml(sk.name)}"></pre>
+      </div>
+    `,
+    )
+    .join('');
+}
+
+async function handleSkillsListClick(e) {
+  const btn = e.target.closest('[data-skill-preview]');
+  if (!btn) return;
+  const name = btn.dataset.skillPreview;
+  const pre = $(`skill-preview-${name}`);
+  if (!pre) return;
+  if (!pre.classList.contains('hidden')) {
+    pre.classList.add('hidden');
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const res = await fetch('/v1/skills/read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, cwd: activeConversationCwd() }),
+    });
+    const data = await res.json();
+    pre.textContent = data.ok ? data.content : data.error || 'Failed to read SKILL.md';
+    pre.classList.remove('hidden');
+  } catch (err) {
+    pre.textContent = err.message;
+    pre.classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function handleToolsListChange(e) {
@@ -3851,7 +4333,7 @@ async function handleToolsListClick(e) {
       const res = await fetch(`/v1/tools/${encodeURIComponent(name)}/test`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ arguments: parsed }),
+        body: JSON.stringify({ arguments: parsed, cwd: activeConversationCwd() }),
       });
       const data = await res.json();
       metaEl.textContent = `${data.ok ? 'OK' : 'ERROR'} · ${data.duration_ms || 0}ms`;
@@ -4025,6 +4507,14 @@ function syncToolSettingsProviderFields() {
 function syncToolSettingsUi() {
   const s = state.toolsSettings;
   if (!s) return;
+  if ($('ts-conv-cwd')) {
+    $('ts-conv-cwd').value = state.activeConv?.cwd || '';
+    $('ts-conv-cwd').placeholder = `Inherit default (${s.effective_cwd || '.'})`;
+  }
+  if ($('ts-default-cwd')) {
+    $('ts-default-cwd').value = s.default_cwd || '';
+    $('ts-default-cwd').placeholder = s.effective_cwd || 'Server working directory';
+  }
   $('ts-provider').value = s.search_provider || 'duckduckgo';
   $('ts-url').value = s.search_url || '';
   $('ts-key').value = '';
@@ -4034,6 +4524,8 @@ function syncToolSettingsUi() {
   $('ts-max-rounds').value = String(s.max_tool_rounds || 10);
   $('ts-persist-profile').checked = Boolean(s.browser_persist_profile);
   $('ts-browser-status').innerHTML =
+    `<strong>Effective Workspace (<code>cwd</code>):</strong> <code>${escapeHtml(activeConversationCwd() || s.effective_cwd || '.')}</code><br/>` +
+    `<strong>Shared MCP Config:</strong> <code>${escapeHtml(s.mcp_config_path || '~/.pi/agent/mcp.json')}</code><br/>` +
     `<strong>Chromium Renderer:</strong> ${s.chromium_available ? 'Detected (ready for <code>web_browse</code>)' : 'Not found (falls back to fast HTTP <code>web_fetch</code>)'}<br/>` +
     `<strong>Custom Tools Directory:</strong> <code>${escapeHtml(s.tools_dir || '')}</code>`;
   syncToolSettingsProviderFields();
@@ -4043,6 +4535,7 @@ async function saveToolSettingsFromForm() {
   const patch = {
     search_provider: $('ts-provider').value,
     search_url: $('ts-url').value.trim(),
+    default_cwd: ($('ts-default-cwd')?.value || '').trim(),
     max_tool_rounds: Math.max(1, Math.min(24, parseInt($('ts-max-rounds').value, 10) || 10)),
     browser_persist_profile: $('ts-persist-profile').checked,
   };
@@ -4057,8 +4550,16 @@ async function saveToolSettingsFromForm() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     state.toolsSettings = data;
+    if ($('ts-conv-cwd')) {
+      if (!state.activeConv) state.activeConv = makeFreshConversation();
+      const convCwd = $('ts-conv-cwd').value.trim();
+      state.activeConv.cwd = convCwd || undefined;
+      await saveConversation(state.activeConv);
+    }
+    await fetchTools();
     syncToolSettingsUi();
-    toast('Tools settings saved', 'ok');
+    updateComposerPills();
+    toast('Workspace & Tools settings saved', 'ok');
   } catch (err) {
     toast(`Save failed: ${err.message}`, 'error');
   }

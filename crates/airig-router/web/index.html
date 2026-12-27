@@ -261,13 +261,13 @@
                 <span class="starter-title">Deep Reasoning</span>
                 <span class="starter-desc">Explore architecture trade-offs with collapsible thinking</span>
               </button>
-              <button type="button" class="starter-card" data-preset-json="1" data-prompt="Return a clean JSON object listing 4 benchmark metrics for evaluating local LLM inference engines, with name, unit, and why_it_matters.">
-                <span class="starter-title">Structured JSON</span>
-                <span class="starter-desc">SchemaDfa grammar-constrained JSON output</span>
+              <button type="button" class="starter-card" data-prompt="Use code_intel and read to map the main crates and HTTP endpoints in this workspace, then summarize the architecture in ASD-STE100 style.">
+                <span class="starter-title">Workspace &amp; Code Intel</span>
+                <span class="starter-desc">Explore AST call graphs, read/edit files, and run cargo/git</span>
               </button>
             </div>
             <p class="welcome-note" id="welcome-note">
-              Private local inference with built-in web tools, custom tools, SSL, and Passkey authentication.
+              Unified coding tools, Tree-sitter Code Intel, MCP servers, Agent Skills, stealth browser, SSL, and Passkey auth — identical to Pi.
             </p>
           </section>
 
@@ -323,9 +323,14 @@
                   </select>
                 </label>
 
-                <button type="button" class="tool-btn" id="btn-composer-tools" title="Configure Web Search, Web Fetch, Web Browse, and custom tools">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                <button type="button" class="tool-btn" id="btn-composer-tools" title="Unified Coding, Code Intel, MCP, Agent Skills, Web &amp; Custom Tools Studio">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
                   <span id="composer-tools-label">Tools</span>
+                </button>
+
+                <button type="button" class="tool-btn cwd-pill-btn" id="btn-composer-cwd" title="Active workspace directory (cwd) for coding tools, skills, and project MCPs — click to change">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                  <span class="mono" id="composer-cwd-label">cwd</span>
                 </button>
 
                 <button type="button" class="tool-pill hidden" id="pill-format-active" title="Structured output format active — click to edit"></button>
@@ -907,13 +912,13 @@
     </div>
   </div>
 
-  <!-- TOOLS STUDIO MODAL -->
-  <div class="modal-overlay hidden" id="tools-modal" role="dialog" aria-modal="true" aria-label="Tools Studio">
+  <!-- UNIFIED TOOLS, MCP & SKILLS STUDIO MODAL -->
+  <div class="modal-overlay hidden" id="tools-modal" role="dialog" aria-modal="true" aria-label="Unified Tools, MCP and Skills Studio">
     <div class="studio-modal studio-modal-wide">
       <div class="studio-modal-hdr">
         <div>
-          <h2>Tools Studio</h2>
-          <p class="studio-modal-sub">Built-in web browsing/fetch + custom HTTP webhook &amp; CLI tools</p>
+          <h2>Unified Tools, MCP &amp; Skills Studio</h2>
+          <p class="studio-modal-sub">Shared Rust implementation across Web UI &amp; Pi: coding/edit/bash, Code Intel, MCP servers, Agent Skills &amp; stealth browser</p>
         </div>
         <button type="button" class="icon-btn" id="btn-close-tools-modal" aria-label="Close">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -921,9 +926,11 @@
       </div>
 
       <div class="studio-tabs" role="tablist">
-        <button type="button" class="seg-tab active" data-tools-tab="list">Tools Registry</button>
-        <button type="button" class="seg-tab" data-tools-tab="builder">+ Roll Your Own</button>
-        <button type="button" class="seg-tab" data-tools-tab="settings">Search &amp; Browser</button>
+        <button type="button" class="seg-tab active" data-tools-tab="list">Tools</button>
+        <button type="button" class="seg-tab" data-tools-tab="mcp" id="tab-btn-mcp">MCP Servers</button>
+        <button type="button" class="seg-tab" data-tools-tab="skills" id="tab-btn-skills">Skills</button>
+        <button type="button" class="seg-tab" data-tools-tab="builder">+ Custom Tool</button>
+        <button type="button" class="seg-tab" data-tools-tab="settings">Workspace &amp; Search</button>
       </div>
 
       <div class="studio-modal-body">
@@ -931,6 +938,85 @@
         <div class="tools-tab-panel active" id="tools-panel-list">
           <div class="studio-list" id="tools-registry-list"></div>
           <div class="tools-dir-hint" id="tools-dir-hint"></div>
+        </div>
+
+        <!-- Tab 2: Shared MCP Servers (~/.pi/agent/mcp.json + project .pi/mcp.json) -->
+        <div class="tools-tab-panel" id="tools-panel-mcp">
+          <div class="studio-footer-bar" style="margin-top:0;margin-bottom:10px;justify-content:space-between">
+            <span class="field-hint" id="mcp-config-hint">Shared with Pi via <code>~/.pi/agent/mcp.json</code> and <code>&lt;cwd&gt;/.pi/mcp.json</code>.</span>
+            <button type="button" class="btn-subtle btn-xs" id="btn-mcp-discover-all">Probe &amp; Discover Tools</button>
+          </div>
+          <div class="studio-list" id="mcp-servers-list"></div>
+
+          <div class="sub-box" style="margin-top:12px">
+            <div class="sub-lbl" style="margin-bottom:8px">Add or Update MCP Server (Shared with Pi)</div>
+            <div class="builder-grid">
+              <div class="field-stack">
+                <label for="mcp-name">Server Name</label>
+                <input type="text" id="mcp-name" class="mono-input" placeholder="e.g. filesystem or sentry" />
+              </div>
+              <div class="field-stack">
+                <label for="mcp-transport">Transport</label>
+                <select id="mcp-transport">
+                  <option value="stdio">Stdio (local command)</option>
+                  <option value="http">Streamable HTTP (URL)</option>
+                </select>
+              </div>
+            </div>
+            <div class="builder-grid">
+              <div class="field-stack">
+                <label for="mcp-exposure">Tool Exposure</label>
+                <select id="mcp-exposure">
+                  <option value="deferred">deferred (loaded on demand via tool_search)</option>
+                  <option value="codemode">codemode (callable via codemode &amp; tool_search)</option>
+                  <option value="direct">direct (declared upfront on every turn)</option>
+                </select>
+              </div>
+              <div class="field-stack">
+                <label for="mcp-scope">Config Scope</label>
+                <select id="mcp-scope">
+                  <option value="global">Global (~/.pi/agent/mcp.json)</option>
+                  <option value="project">Project (&lt;cwd&gt;/.pi/mcp.json)</option>
+                </select>
+              </div>
+            </div>
+            <div id="mcp-stdio-fields">
+              <div class="builder-grid">
+                <div class="field-stack">
+                  <label for="mcp-command">Command</label>
+                  <input type="text" id="mcp-command" class="mono-input" placeholder="npx" />
+                </div>
+                <div class="field-stack">
+                  <label for="mcp-args">Arguments (JSON array)</label>
+                  <input type="text" id="mcp-args" class="mono-input" placeholder='["-y", "@modelcontextprotocol/server-filesystem", "."]' />
+                </div>
+              </div>
+              <div class="field-stack">
+                <label for="mcp-env">Environment JSON (supports <code>${VAR}</code>)</label>
+                <input type="text" id="mcp-env" class="mono-input" value="{}" />
+              </div>
+            </div>
+            <div id="mcp-http-fields" class="hidden">
+              <div class="field-stack">
+                <label for="mcp-url">MCP Endpoint URL</label>
+                <input type="text" id="mcp-url" class="mono-input" placeholder="https://example.com/mcp" />
+              </div>
+              <div class="field-stack">
+                <label for="mcp-headers">Headers JSON (supports <code>${VAR}</code>)</label>
+                <input type="text" id="mcp-headers" class="mono-input" value="{}" />
+              </div>
+            </div>
+            <div class="validation-msg hidden" id="mcp-error"></div>
+            <div class="studio-footer-bar">
+              <button type="button" class="btn-primary btn-xs" id="btn-mcp-save">Save MCP Server</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Unified Agent Skills (<available_skills>) -->
+        <div class="tools-tab-panel" id="tools-panel-skills">
+          <div class="field-hint" id="skills-roots-hint" style="margin-bottom:10px"></div>
+          <div class="studio-list" id="skills-registry-list"></div>
         </div>
 
         <!-- Tab 2: Custom Tool Builder -->
@@ -1021,8 +1107,17 @@
           </div>
         </div>
 
-        <!-- Tab 3: Search & Browser Settings -->
+        <!-- Tab 5: Workspace, Search & Browser Settings -->
         <div class="tools-tab-panel" id="tools-panel-settings">
+          <div class="field-stack">
+            <label for="ts-conv-cwd">Active Conversation Workspace Directory (<code>cwd</code>)</label>
+            <input type="text" id="ts-conv-cwd" class="mono-input" placeholder="Leave blank to inherit Default Workspace below" />
+            <div class="field-hint">Used by <code>read</code>, <code>write</code>, <code>edit</code>, <code>bash</code>, <code>grep</code>, <code>find</code>, <code>ls</code>, <code>code_intel</code>, repo skills, and <code>.pi/mcp.json</code>.</div>
+          </div>
+          <div class="field-stack">
+            <label for="ts-default-cwd">Default Server Workspace Directory (<code>default_cwd</code>)</label>
+            <input type="text" id="ts-default-cwd" class="mono-input" placeholder="Defaults to airig-serve working directory" />
+          </div>
           <div class="field-stack">
             <label for="ts-provider">Web Search Provider</label>
             <select id="ts-provider">

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { resolveAiRigOrigin } from "./telemetry.ts";
+import { executeUnifiedAiRigTool, SUPERSEDED_THIRD_PARTY_WEB_TOOLS } from "./unified_tools.ts";
 
 const EXTENSION_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const CODE_INTEL_SCRIPT = path.join(EXTENSION_REPO_ROOT, "scripts", "code-intel.mjs");
@@ -45,6 +46,7 @@ export function filterIrrelevantTools(
 ): string[] {
 	return selectedTools.filter((name) => {
 		if (name.startsWith("codegraph_")) return false;
+		if (SUPERSEDED_THIRD_PARTY_WEB_TOOLS.has(name)) return false;
 		if (!opts.inAiRigRepo && AIRIG_ONLY_INTEL_TOOL_NAMES.has(name)) return false;
 		return true;
 	});
@@ -229,7 +231,16 @@ export function registerAiRigIntelTools(pi: ExtensionAPI): void {
 			file_filter: Type.Optional(Type.String({ description: "Optional file substring (`explore`/`symbols`/`call_graph`) or glob (`refs`)" })),
 			project_path: Type.Optional(Type.String({ description: "Optional repository/directory path (defaults to cwd)" })),
 		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const unified = await executeUnifiedAiRigTool("code_intel", params as Record<string, unknown>, {
+				cwd: ctx.cwd,
+				baseUrl: ctx.model?.baseUrl,
+				headers: ctx.model?.headers,
+				signal,
+			});
+			if (unified.ok) {
+				return { content: [{ type: "text", text: unified.output }], details: unified.metadata ?? {} };
+			}
 			const targetDir = params.project_path ? path.resolve(ctx.cwd, params.project_path) : ctx.cwd;
 			const cmdMap: Record<string, string> = {
 				bridge_kernel: "bridge-kernel",

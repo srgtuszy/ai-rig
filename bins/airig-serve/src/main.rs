@@ -34,6 +34,10 @@ async fn main() {
     let mut config_path = PathBuf::from("config/nodes.toml");
     let mut calibrate_out: Option<PathBuf> = None;
     let mut tools_only = false;
+    let mut tool_list_cli = false;
+    let mut tool_exec_name: Option<String> = None;
+    let mut tool_cli_cwd: Option<String> = None;
+    let mut tool_cli_args: Option<String> = None;
     let mut eng_cfg = EngineConfig::default();
     let mut explicit_shards = std::env::var("AIRIG_MODEL_SHARDS")
         .ok()
@@ -136,6 +140,22 @@ async fn main() {
                 tools_only = true;
                 i += 1;
             }
+            "--tool-list" => {
+                tool_list_cli = true;
+                i += 1;
+            }
+            "--tool-exec" if i + 1 < args.len() => {
+                tool_exec_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--cwd" if i + 1 < args.len() => {
+                tool_cli_cwd = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--args" if i + 1 < args.len() => {
+                tool_cli_args = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--shard" if i + 1 < args.len() => {
                 if !explicit_shards || args.iter().take(i).all(|a| a != "--shard") {
                     eng_cfg.model_shards.clear();
@@ -219,7 +239,10 @@ async fn main() {
                        --spec-min-p <P>             Speculative draft confidence threshold (default model-specific)\n\
                        --no-mtp                     Disable Multi-Token Prediction drafting\n\
                        --calibrate-experts <OUT>    Run offline AREX expert calibration and write binary table\n\
-                       --tools-only                 Serve only /v1/tools* without loading a model (offline tool/skill checks)"
+                       --tools-only                 Serve only /v1/tools* without loading a model (offline tool/skill checks)\n\
+                       --tool-list [--cwd <DIR>]    Print unified ToolRegistry JSON catalog and exit (no GPU load)\n\
+                       --tool-exec <NAME> [--cwd <DIR>] [--args <JSON>]\n\
+                                                    Execute one unified tool directly (reads JSON from stdin if --args omitted)"
                 );
                 return;
             }
@@ -303,6 +326,34 @@ async fn main() {
         } else {
             swarm_cfg.gateway.default_model = m_id.clone();
         }
+    }
+
+    if tool_list_cli {
+        println!("{}", airig_router::tools::run_cli_tool_list(tool_cli_cwd.as_deref()).await);
+        return;
+    }
+
+    if let Some(ref tname) = tool_exec_name {
+        use std::io::Read;
+        let raw_args = match tool_cli_args {
+            Some(s) => s,
+            None => {
+                let mut stdin_buf = String::new();
+                let _ = std::io::stdin().read_to_string(&mut stdin_buf);
+                if stdin_buf.trim().is_empty() {
+                    "{}".to_owned()
+                } else {
+                    stdin_buf
+                }
+            }
+        };
+        let (valid_json, json_out) =
+            airig_router::tools::run_cli_tool_exec(tname, &raw_args, tool_cli_cwd.as_deref()).await;
+        println!("{json_out}");
+        if !valid_json {
+            std::process::exit(1);
+        }
+        return;
     }
 
     if tools_only {

@@ -1154,6 +1154,7 @@ fn test_local_conversation_store_crud_and_limits() {
         id: id.to_owned(),
         title: title.to_owned(),
         model: Some("deepseek-v4.1-flash-1214-harex-h100-v1".to_owned()),
+        cwd: None,
         session_id: format!("chat-{id}"),
         pinned,
         created_at: ts,
@@ -2037,4 +2038,217 @@ async fn test_live_camera_voice_ui_assets_and_audio_cloner_http_routes() {
     assert_eq!(del_res.status().as_u16(), 200);
 
     srv_task.abort();
+}
+
+#[tokio::test]
+async fn test_unified_workspace_coding_mcp_tool_search_codemode_and_skills() {
+    use airig_router::ToolRegistry;
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("airig_unified_e2e_{}_{}", std::process::id(), ts));
+    let ws = tmp.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // Create a project-local skill and a project-local stdio MCP server inside `ws/.pi/`
+    let skill_dir = ws.join(".agents").join("skills").join("proj-check");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: proj-check\ndescription: Project-local verification skill.\n---\n\n# Project Check\nAlways verify diffs.\n",
+    )
+    .unwrap();
+
+    let mock_mcp = tmp.join("proj_mcp.py");
+    std::fs::write(
+        &mock_mcp,
+        r#"import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        resp = {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "calc-srv", "version": "1.0.0"}
+        }
+    elif method == "tools/list":
+        resp = {
+            "tools": [
+                {
+                    "name": "multiply_pair",
+                    "description": "Multiply two numbers x and y via MCP.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                        "required": ["x", "y"]
+                    }
+                }
+            ]
+        }
+    elif method == "tools/call":
+        a = params.get("arguments") or {}
+        prod = int(a.get("x", 0)) * int(a.get("y", 0))
+        resp = {"content": [{"type": "text", "text": f"product={prod}"}], "isError": False}
+    else:
+        resp = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": resp}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(ws.join(".pi")).unwrap();
+    std::fs::write(
+        ws.join(".pi").join("mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "calc-srv": {
+                    "type": "stdio",
+                    "command": "python3",
+                    "args": ["-u", mock_mcp.display().to_string()],
+                    "exposure": "deferred"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let reg = ToolRegistry::with_paths(
+        tmp.join("tools.d"),
+        tmp.join("tools_settings.json"),
+        tmp.join("browser"),
+    );
+    let ws_str = ws.display().to_string();
+
+    // 1. Unified catalog outside ai-rig repo includes coding, web, skill, code_intel, tool_search, codemode,
+    //    and omits AIRIG_ONLY tools (`inspect_hsaco`).
+    let tools = reg.list_tools_for_cwd(Some(&ws_str)).await;
+    for expected in [
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "grep",
+        "find",
+        "ls",
+        "update_state",
+        "code_intel",
+        "subagent",
+        "web_search",
+        "web_fetch",
+        "web_browse",
+        "skill",
+        "tool_search",
+        "codemode",
+        "list_mcp_resources",
+    ] {
+        assert!(
+            tools.iter().any(|t| t.name == expected),
+            "missing unified tool '{expected}'"
+        );
+    }
+    assert!(
+        !tools.iter().any(|t| t.name == "inspect_hsaco"),
+        "inspect_hsaco should be omitted outside ai-rig repo"
+    );
+
+    // 2. Write + Edit + Code Intel + Skill in workspace `cwd`
+    let w_res = reg
+        .execute_tool_in_cwd(
+            "write",
+            &json!({
+                "path": "src/calc.rs",
+                "content": "pub fn compute_sum(a: i32, b: i32) -> i32 {\n    a + b\n}\n"
+            }),
+            Some(&ws_str),
+        )
+        .await;
+    assert!(w_res.ok, "write failed: {:?}", w_res.error);
+
+    let e_res = reg
+        .execute_tool_in_cwd(
+            "edit",
+            &json!({
+                "path": "src/calc.rs",
+                "edits": [{ "oldText": "    a + b", "newText": "    a.saturating_add(b)" }]
+            }),
+            Some(&ws_str),
+        )
+        .await;
+    assert!(e_res.ok, "edit failed: {:?}", e_res.error);
+    assert!(e_res.output.contains("+    a.saturating_add(b)"));
+
+    let ci_res = reg
+        .execute_tool_in_cwd(
+            "code_intel",
+            &json!({ "action": "symbols", "target": "compute_sum" }),
+            Some(&ws_str),
+        )
+        .await;
+    assert!(ci_res.ok, "code_intel failed: {:?}", ci_res.error);
+    assert!(ci_res.output.contains("compute_sum"));
+
+    let sk_res = reg
+        .execute_tool_in_cwd("skill", &json!({ "name": "proj-check" }), Some(&ws_str))
+        .await;
+    assert!(sk_res.ok, "skill failed: {:?}", sk_res.error);
+    assert!(sk_res.output.contains("Always verify diffs."));
+
+    // 3. `tool_search` discovers deferred project MCP tool `mcp__calc_srv__multiply_pair` and returns its schema
+    let ts_res = reg
+        .execute_tool_in_cwd(
+            "tool_search",
+            &json!({ "query": "multiply numbers", "limit": 4 }),
+            Some(&ws_str),
+        )
+        .await;
+    assert!(ts_res.ok, "tool_search failed: {:?}", ts_res.error);
+    assert!(ts_res.output.contains("mcp__calc_srv__multiply_pair"));
+    let loaded_defs = ts_res.metadata.as_ref().unwrap()["loaded_definitions"]
+        .as_array()
+        .unwrap();
+    assert!(
+        loaded_defs
+            .iter()
+            .any(|d| d["function"]["name"] == "mcp__calc_srv__multiply_pair")
+    );
+
+    // 4. Direct MCP execution + Codemode script chaining `tools.read` + `tools.calc_srv.multiply_pair`
+    let mcp_res = reg
+        .execute_tool_in_cwd(
+            "mcp__calc_srv__multiply_pair",
+            &json!({ "x": 6, "y": 7 }),
+            Some(&ws_str),
+        )
+        .await;
+    assert!(mcp_res.ok, "mcp call failed: {:?}", mcp_res.error);
+    assert_eq!(mcp_res.output, "product=42");
+
+    let cm_res = reg
+        .execute_tool_in_cwd(
+            "codemode",
+            &json!({
+                "code": "const [src, mcpOut] = await Promise.all([tools.read({ path: 'src/calc.rs' }), tools.calc_srv.multiply_pair({ x: 9, y: 8 })]);\nreturn `${src.includes('saturating_add')}:${mcpOut.structuredContent ? JSON.stringify(mcpOut) : JSON.stringify(mcpOut)}`;"
+            }),
+            Some(&ws_str),
+        )
+        .await;
+    assert!(cm_res.ok, "codemode failed: {:?}", cm_res.error);
+    assert!(cm_res.output.contains("Script completed"));
+    assert!(cm_res.output.contains("true:"));
+    assert!(cm_res.output.contains("product=72"));
+
+    reg.mcp_manager().invalidate_server("calc-srv").await;
+    let _ = std::fs::remove_dir_all(&tmp);
 }
