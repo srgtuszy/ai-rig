@@ -125,9 +125,9 @@ min_coding_focus = true
 
 [learning]
 # Nightly Learning Mode inside :8092 Autopilot:
-#   "knowledge_only" -> Default zero-GPU daytime Pi session & git consolidation into ~/.agents/skills/airig-learned-* (0 :8091 downtime, 0 Colab burn)
-#   "engine_perf"    -> Opt-in 3-phase sandboxed engine/kernel self-improvement during idle sleep window
-mode = "knowledge_only"
+#   "engine_perf"    -> Active 3-phase sandboxed engine/kernel self-improvement during idle 01:00-05:30 sleep window + 05:35 SKILL.md consolidation
+#   "knowledge_only" -> Zero-GPU daytime Pi session & git consolidation into ~/.agents/skills/airig-learned-* only (0 :8091 downtime)
+mode = "engine_perf"
 consolidate_knowledge_nightly = true
 consolidation_local = "05:35"   # Zero-GPU fast-layer skill & episodic memory distillation
 lookback_days = 14

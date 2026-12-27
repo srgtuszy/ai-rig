@@ -46,7 +46,43 @@ function defaultNodesConfigPath(repoRoot: string): string {
 	return path.join(os.homedir(), "projects", "ai-rig", "config", "nodes.toml");
 }
 
-async function waitForHealth(origin: string, timeoutMs = 120_000): Promise<any> {
+/**
+ * Parses `systemctl --user show <unit> --property=Environment --value` output
+ * (supports space-separated `KEY=VAL` and `"KEY=VAL WITH SPACES"` tokens) so
+ * candidate `airig-serve` inherits production `AIRIG_*` flags (e.g. `AIRIG_DSV41_PSR=balanced`).
+ */
+export function parseSystemdEnvironmentLine(raw: string): Record<string, string> {
+	const out: Record<string, string> = {};
+	const re = /"([^"]+)"|(\S+)/g;
+	for (const m of raw.matchAll(re)) {
+		const token = m[1] ?? m[2] ?? "";
+		const eq = token.indexOf("=");
+		if (eq <= 0) continue;
+		const k = token.slice(0, eq).trim();
+		const v = token.slice(eq + 1);
+		if (k.startsWith("AIRIG_") || k === "ROCM_PATH" || k === "LD_LIBRARY_PATH") {
+			out[k] = v;
+		}
+	}
+	return out;
+}
+
+function readProductionServiceEnv(serviceName = "ai-rig-serve.service"): Record<string, string> {
+	try {
+		const res = spawnSync("systemctl", ["--user", "show", serviceName, "--property=Environment", "--value"], {
+			encoding: "utf8",
+			timeout: 5_000,
+		});
+		if (res.status === 0 && res.stdout) {
+			return parseSystemdEnvironmentLine(res.stdout.trim());
+		}
+	} catch {
+		// ignore when running without systemd
+	}
+	return {};
+}
+
+async function waitForHealth(origin: string, timeoutMs = 180_000): Promise<any> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		try {
@@ -403,23 +439,35 @@ export async function runPhaseBMetalGauntlet(opts: PhaseBOptions): Promise<Phase
 			};
 		}
 
-		// 5. Boot candidate airig-serve in isolated process group
+		// 5. Boot candidate airig-serve in isolated process group with production AIRIG_* env parity
 		const nodesCfg = opts.nodesConfigPath ?? defaultNodesConfigPath(opts.repoRoot);
-		opts.onLog?.(`[phase-b] Booting candidate airig-serve (${opts.expId}) with ${nodesCfg}...`);
+		const prodEnv = readProductionServiceEnv("ai-rig-serve.service");
+		const rocmPath = prodEnv.ROCM_PATH || process.env.ROCM_PATH || "/opt/rocm";
+		const ldPath = [prodEnv.LD_LIBRARY_PATH, `${rocmPath}/lib`, process.env.LD_LIBRARY_PATH]
+			.filter(Boolean)
+			.join(":");
+		const airigEnvSummary = Object.entries(prodEnv)
+			.filter(([k]) => k.startsWith("AIRIG_"))
+			.map(([k, v]) => `${k}=${v}`)
+			.join(" ");
+		opts.onLog?.(
+			`[phase-b] Booting candidate airig-serve (${opts.expId}) with ${nodesCfg}${airigEnvSummary ? ` [${airigEnvSummary}]` : ""}...`,
+		);
 		const child = spawn(candidateServe, ["--config", nodesCfg], {
 			cwd: opts.repoRoot,
 			detached: true,
 			stdio: "ignore",
 			env: {
 				...process.env,
-				ROCM_PATH: process.env.ROCM_PATH || "/opt/rocm",
-				LD_LIBRARY_PATH: `/opt/rocm/lib:${process.env.LD_LIBRARY_PATH || ""}`,
+				...prodEnv,
+				ROCM_PATH: rocmPath,
+				LD_LIBRARY_PATH: ldPath,
 			},
 		});
 		candidateChildPid = child.pid;
 		child.unref();
 
-		const candStatus = await waitForHealth(origin, 120_000);
+		const candStatus = await waitForHealth(origin, 180_000);
 
 		// 6. Run warmup + N=3 profiled benchmark trials
 		const candRun = await runBenchTrialsAgainstLiveServer({
@@ -456,7 +504,7 @@ export async function runPhaseBMetalGauntlet(opts: PhaseBOptions): Promise<Phase
 
 		// 9. Evaluate HSACO diff + Goal Contract Gates
 		const baseHsaco = findLatestHsaco(opts.repoRoot);
-		const candHsaco = findLatestHsaco(path.dirname(opts.sharedCargoTargetDir));
+		const candHsaco = findLatestHsaco(opts.sharedCargoTargetDir) ?? findLatestHsaco(opts.worktreeDir);
 		const hsacoDiff =
 			opts.diffAudit.touchesHipKernels && baseHsaco && candHsaco
 				? diffHsacoReports(
@@ -496,7 +544,7 @@ export async function runPhaseBMetalGauntlet(opts: PhaseBOptions): Promise<Phase
 		if (productionStopped) {
 			opts.onLog?.("[phase-b] Restoring production ai-rig-serve.service...");
 			spawnSync("systemctl", ["--user", "start", "ai-rig-serve.service"], { encoding: "utf8", timeout: 30_000 });
-			await waitForHealth(origin, 120_000);
+			await waitForHealth(origin, 180_000);
 			productionStopped = false;
 		}
 
@@ -518,7 +566,7 @@ export async function runPhaseBMetalGauntlet(opts: PhaseBOptions): Promise<Phase
 		}
 		if (productionStopped) {
 			spawnSync("systemctl", ["--user", "start", "ai-rig-serve.service"], { encoding: "utf8", timeout: 30_000 });
-			await waitForHealth(origin, 120_000).catch(() => {});
+			await waitForHealth(origin, 180_000).catch(() => {});
 		}
 		lease.release();
 	}

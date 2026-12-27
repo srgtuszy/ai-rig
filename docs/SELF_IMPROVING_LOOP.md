@@ -98,7 +98,7 @@ Because `deepseek-v4.1-flash-1214-harex-h100-v1` occupies `~32.1 GiB` of the R97
 1. Acquires the atomic GPU-0 hardware lease (`/tmp/airig-gpu0.lease.json`, stale-PID-safe) and checks R9700 thermals (`edge < 95 °C`, `VRAM < 92 °C`).
 2. Reuses tonight's cached `layer_timeline` baseline (or captures one if absent), drains sessions (`POST /v1/swarm/release {"all":true}`), stops `ai-rig-serve.service`, and verifies `USED_VRAM < 200 MB`.
 3. Runs trusted GPU kernel & CoW scheduler tests (`airig-hip`, `airig-scheduler`).
-4. Boots the candidate `airig-serve` in an isolated process group, runs `1` warmup + `N=3` measured `airig-ctl bench --profile --json` trials (plus a live Rust codegen fidelity probe when kernel/model files changed), hard-kills the candidate process group, and verifies `USED_VRAM < 200 MB`.
+3. Boots the candidate `airig-serve` in an isolated process group inheriting production `ai-rig-serve.service` `AIRIG_*` environment flags (e.g. `AIRIG_DSV41_PSR=balanced`, ensuring 100% apples-to-apples comparison against the live baseline), runs `1` warmup + `N=3` measured `airig-ctl bench --profile --json` trials (plus a live Rust codegen fidelity probe when kernel/model files changed), hard-kills the candidate process group, and verifies `USED_VRAM < 200 MB`.
 5. Evaluates `evaluateCandidateGates` (`autopilot/src/gates.ts`):
    - **Strongest-Quant Preservation Floor**: `dense_q8_intact == true` (`>= 7,500 MiB`), `bank_a_mxfp4_experts >= max(380, baseline)`, `screened_head_top512 == true`. Any quant downgrade is rejected even if faster.
    - **Hardware & Fidelity Floors**: `free_vram_mb >= 512`, `vm_swap_kb == 0`, `fork_latency_us < 2000`, `0` KV/session leaks after `release --all`, `0` new HSACO LDS (`<= 16,384 B`) or scratch spill violations, and Rust codegen pass.
@@ -106,7 +106,7 @@ Because `deepseek-v4.1-flash-1214-harex-h100-v1` occupies `~32.1 GiB` of the R97
 
 ### Phase C — Atomic Auto Hot-Swap, Instant Rollback & Episodic Memory (`autopilot/src/promoter.ts`)
 - **If Candidate Beats All Gates (`auto_promote`)**:
-  1. Snapshots the previous production binary into `~/.local/share/ai-rig/releases/` and updates `~/.local/share/ai-rig/bin/last_known_good`.
+  1. Snapshots the actual live production binary on disk (verified by SHA-256 so interactive daytime `cargo build --release` binaries are always preserved) into `~/.local/share/ai-rig/releases/` and updates `~/.local/share/ai-rig/bin/last_known_good`.
   2. Atomically swaps `~/.local/share/ai-rig/bin/current` and the live `airig-serve` binary via POSIX temp-copy + `rename()`, commits the winning diff onto local branch `autopilot/staging` (never mutating `main` or running `git push`), and restarts `ai-rig-serve.service`.
   3. Runs `/health` + `/v1/status` quant floor check (`180 s` post-swap readiness deadline covering cold `190 GiB` shard boot) + a 1-turn live chat completion probe. **If any check fails, `rollbackToLastKnownGood()` automatically restores the prior binary and restarts `ai-rig-serve.service`.**
 - **If Rejected**: Restores production `ai-rig-serve.service` immediately.
@@ -166,17 +166,15 @@ node scripts/airig-tools.mjs search-knowledge "hipHostRegister GTT fork stall"
 
 ---
 
-## 6. Nightly Learning Modes (`knowledge_only` Default + Opt-In `engine_perf`)
+## 6. Nightly Learning Modes (`engine_perf` + Daily `SKILL.md` Consolidation, or `knowledge_only`)
 
 All nightly self-improvement runs inside the single `:8092` Autopilot control plane (`sys/ai-rig-dashboard.service`, configured via `[learning]` in `config/autopilot_goals.toml`):
 
-1. **Default Mode — Zero-Downtime Knowledge & Skill Consolidation (`mode = "knowledge_only"`, zero GPU, zero cloud spend)**:
-   - Runs `scripts/rl/consolidate_knowledge.py` every morning at `05:35` local time (`POST /api/learning/consolidate`) and the advisory Frontier Model Scout at `05:45`.
-   - Scans recent local Pi sessions (`~/.pi/agent/sessions/*/*.jsonl`), git commits, and `knowledge/experiments.jsonl`, then distills empirically verified build/test commands, error recoveries, and dead-end warnings into compact auto-discovered Agent Skills (`~/.agents/skills/airig-learned-<repo>/SKILL.md`).
-   - Preserves `100%` of `DSpark-36E-V2` speculative draft acceptance (`0` weight drift vs `L37..L39` draft taps) and keeps `:8091` online `24/7`.
-2. **Opt-In Bare-Metal Engine & HIP Kernel Mode (`mode = "engine_perf"`)**:
-   - Enables the `01:00–05:30` 3-Phase isolated git-worktree optimization loop (`>= 15 min` `:8091` user-idle guard, `/tmp/airig-gpu0.lease.json` exclusive GPU-0 lease, `N = 3` profiled `airig-ctl bench --profile` trials, and atomic auto-rollback) in addition to the `05:35` `SKILL.md` consolidation.
+1. **Active Bare-Metal Engine & HIP Kernel Mode (`mode = "engine_perf"`, default)**:
+   - Runs the `01:00–05:30` 3-Phase isolated git-worktree optimization loop (`>= 15 min` `:8091` user-idle guard, `/tmp/airig-gpu0.lease.json` exclusive GPU-0 lease, `AIRIG_*` production systemd env parity, `N = 3` profiled `airig-ctl bench --profile` trials, and SHA-256 `last_known_good` auto-rollback) plus the `05:35` `SKILL.md` consolidation and `05:45` advisory Model Scout.
    - Pairs directly with the bundled `.agents/skills/rdna4-gfx1201-hip-kernels/` skill (`scripts/verify_gfx1201_hip.py` + `scripts/selftest_gfx1201.py`) for deterministic `gfx1201` Wave32, `0`-spill, `<= 16,384 B` LDS, and `hipEventElapsedTime` verification.
+2. **Zero-Downtime Knowledge-Only Mode (`mode = "knowledge_only"`, zero GPU, zero `:8091` restarts)**:
+   - Skips the `01:00–05:30` Phase A/B/C GPU benchmark loop and runs only `scripts/rl/consolidate_knowledge.py` at `05:35` (`POST /api/learning/consolidate`) + the `05:45` advisory Model Scout, distilling recent Pi sessions, git commits, and `knowledge/experiments.jsonl` into `~/.agents/skills/airig-learned-<repo>/SKILL.md` while keeping `:8091` online `24/7`.
 3. **Control Endpoints & CLI (`:8092`)**:
    - `GET /api/learning/status`, `POST /api/learning/consolidate`
    - `(cd autopilot && node --experimental-strip-types src/cli.ts consolidate)`

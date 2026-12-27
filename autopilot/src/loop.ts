@@ -296,7 +296,10 @@ export async function runAutopilotIteration(
 				disabledBuiltinExtensions: ["mcp"],
 				noPromptTemplates: true,
 				noThemes: true,
-				additionalSkillPaths: [path.join(opts.repoRoot, ".pi", "skills")],
+				additionalSkillPaths: [
+					path.join(opts.repoRoot, ".pi", "skills"),
+					path.join(opts.repoRoot, ".agents", "skills"),
+				],
 				systemPrompt: frozenPrompt,
 			});
 			await loader.reload();

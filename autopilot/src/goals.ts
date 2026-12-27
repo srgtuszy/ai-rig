@@ -98,7 +98,7 @@ export function defaultGoalsConfig(): AutopilotGoalsConfig {
 			requireLiveChatProbe: true,
 		},
 		invariants: {
-			targetModel: "deepseek-v4.1-flash-1214-harex-q8",
+			targetModel: "deepseek-v4.1-flash-1214-harex-h100-v1",
 			requireQ8DenseTrunk: true,
 			minDenseVramMb: 7500,
 			minBankAMxfp4Experts: 380,
@@ -198,7 +198,7 @@ export function defaultGoalsConfig(): AutopilotGoalsConfig {
 			watchedOrgs: ["deepseek-ai", "Qwen", "THUDM", "zai-org", "moonshotai", "MiniMaxAI", "unsloth"],
 		},
 		learning: {
-			mode: "knowledge_only",
+			mode: "engine_perf",
 			consolidateKnowledgeNightly: true,
 			consolidationLocal: "05:35",
 			lookbackDays: 14,

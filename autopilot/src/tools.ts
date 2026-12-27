@@ -300,8 +300,8 @@ export function buildAutopilotTools(
 		async execute(_id, params) {
 			const baseHsaco = findLatestHsaco(ctx.repoRoot);
 			const candHsaco =
-				findLatestHsaco(ctx.worktreeDir) ??
-				findLatestHsaco(path.dirname(ctx.sharedCargoTargetDir));
+				findLatestHsaco(ctx.sharedCargoTargetDir) ??
+				findLatestHsaco(ctx.worktreeDir);
 			const activeHsaco = candHsaco ?? baseHsaco;
 			if (!activeHsaco) {
 				return textResult("No compiled gfx1201_ops.hsaco found yet. Run `run_cpu_checks` to build one.");

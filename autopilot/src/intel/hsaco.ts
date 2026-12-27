@@ -124,10 +124,12 @@ function resolveRocmRoot(): string {
 	return "/opt/rocm-7.2.4";
 }
 
-export function findLatestHsaco(repoRoot: string): string | null {
+export function findLatestHsaco(repoOrTargetRoot: string): string | null {
 	const candidatesRoots = [
-		path.join(repoRoot, "target", "release", "build"),
-		path.join(repoRoot, "target", "debug", "build"),
+		path.join(repoOrTargetRoot, "target", "release", "build"),
+		path.join(repoOrTargetRoot, "release", "build"),
+		path.join(repoOrTargetRoot, "target", "debug", "build"),
+		path.join(repoOrTargetRoot, "debug", "build"),
 	];
 
 	let bestPath: string | null = null;

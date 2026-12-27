@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parseSystemdEnvironmentLine } from "../src/bench_runner.ts";
 import { type BenchTrialMetrics, evaluateCandidateGates } from "../src/gates.ts";
 import { defaultGoalsConfig, loadGoalsConfig } from "../src/goals.ts";
 import { acquireGpuLease } from "../src/gpu_lease.ts";
@@ -597,12 +598,20 @@ describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {
 		}
 	});
 
-	it("defaults [learning] to knowledge_only and enforces PHASE A READ-LOCK until first edit", async () => {
+	it("enables [learning] engine_perf + systemd AIRIG_* parity and enforces PHASE A READ-LOCK until first edit", async () => {
 		const goals = loadGoalsConfig(REPO_ROOT);
-		assert.equal(goals.learning.mode, "knowledge_only");
+		assert.equal(goals.learning.mode, "engine_perf");
 		assert.equal(goals.learning.consolidateKnowledgeNightly, true);
 		assert.equal(goals.sandbox.maxTurnsPerPhase, 24);
-		assert.equal(defaultGoalsConfig().learning.mode, "knowledge_only");
+		assert.equal(defaultGoalsConfig().learning.mode, "engine_perf");
+
+		const parsedEnv = parseSystemdEnvironmentLine(
+			'LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm-7.2.4/lib AIRIG_DSV41_PSR=balanced UNRELATED_VAR=1 "AIRIG_STAGE_THREADS=1"',
+		);
+		assert.equal(parsedEnv.AIRIG_DSV41_PSR, "balanced");
+		assert.equal(parsedEnv.AIRIG_STAGE_THREADS, "1");
+		assert.equal(parsedEnv.LD_LIBRARY_PATH, "/opt/rocm/lib:/opt/rocm-7.2.4/lib");
+		assert.equal(parsedEnv.UNRELATED_VAR, undefined);
 
 		const state: AutopilotToolSessionState = {
 			lastCpuChecksPassed: false,

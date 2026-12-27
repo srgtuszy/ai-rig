@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -198,9 +199,9 @@ function recordWinningDiffOnStagingBranch(
 				env: {
 					...process.env,
 					GIT_AUTHOR_NAME: "AI-Rig Autopilot",
-					GIT_AUTHOR_EMAIL: "autopilot@gigachad.local",
+					GIT_AUTHOR_EMAIL: "autopilot@ai-rig.local",
 					GIT_COMMITTER_NAME: "AI-Rig Autopilot",
-					GIT_COMMITTER_EMAIL: "autopilot@gigachad.local",
+					GIT_COMMITTER_EMAIL: "autopilot@ai-rig.local",
 				},
 			},
 		);
@@ -235,10 +236,21 @@ export async function promoteCandidateRelease(opts: PromotionOptions): Promise<P
 	const currentLink = path.join(binDir, "current");
 	const lkgLink = path.join(binDir, "last_known_good");
 
-	// 1. Ensure we have an immutable baseline snapshot in `last_known_good` before touching liveBin
+	// 1. Ensure `last_known_good` always matches the actual `liveBin` on disk before overwriting it
+	// (protects interactive daytime `cargo build --release` binaries from rolling back to an older release).
+	const sha256File = (p: string): string | null => {
+		try {
+			if (!fs.existsSync(p)) return null;
+			return crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+		} catch {
+			return null;
+		}
+	};
 	let prevGoodDir = readSymlinkTargetOrNull(currentLink) ?? readSymlinkTargetOrNull(lkgLink);
-	if (!prevGoodDir && fs.existsSync(liveBin)) {
-		const snapDir = path.join(releasesDir, `baseline-${Date.now()}`);
+	const liveSha = sha256File(liveBin);
+	const prevSha = prevGoodDir ? sha256File(path.join(prevGoodDir, "airig-serve")) : null;
+	if (liveSha && (!prevGoodDir || liveSha !== prevSha)) {
+		const snapDir = path.join(releasesDir, `baseline-pre-${opts.expId}-${Date.now()}`);
 		fs.mkdirSync(snapDir, { recursive: true });
 		atomicCopyExecutable(liveBin, path.join(snapDir, "airig-serve"));
 		atomicSymlinkSwap(snapDir, lkgLink);
