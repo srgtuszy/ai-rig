@@ -1,5 +1,7 @@
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 pub struct WebAsset {
     pub content_type: &'static str,
@@ -35,6 +37,76 @@ fn asset_bytes(rel_name: &str, embedded: &'static [u8]) -> Cow<'static, [u8]> {
     } else {
         Cow::Borrowed(embedded)
     }
+}
+
+fn embedded_base_digest() -> [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        let mut h = Sha256::new();
+        for chunk in [
+            INDEX_HTML,
+            STYLES_CSS,
+            APP_JS,
+            DASHBOARD_JS,
+            MARKDOWN_JS,
+            MANIFEST_JSON,
+            SW_JS,
+        ] {
+            h.update((chunk.len() as u64).to_le_bytes());
+            h.update(chunk);
+        }
+        h.finalize().into()
+    })
+}
+
+pub fn current_web_ui_version() -> String {
+    let mut h = Sha256::new();
+    let has_dev_dir = std::env::var("AIRIG_WEB_DIR")
+        .ok()
+        .is_some_and(|d| !d.trim().is_empty());
+    if has_dev_dir {
+        for (name, emb) in [
+            ("index.html", INDEX_HTML),
+            ("styles.css", STYLES_CSS),
+            ("app.js", APP_JS),
+            ("dashboard.js", DASHBOARD_JS),
+            ("markdown.js", MARKDOWN_JS),
+            ("manifest.webmanifest", MANIFEST_JSON),
+            ("sw.js", SW_JS),
+        ] {
+            let b = asset_bytes(name, emb);
+            h.update((b.len() as u64).to_le_bytes());
+            h.update(b.as_ref());
+        }
+    } else {
+        h.update(embedded_base_digest());
+    }
+    if let Some(theme_dir) = resolve_custom_theme_dir()
+        && let Ok(meta) = std::fs::metadata(theme_dir.join("custom.css"))
+    {
+        h.update(meta.len().to_le_bytes());
+        if let Ok(mtime) = meta.modified()
+            && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+        {
+            h.update(dur.as_nanos().to_le_bytes());
+        }
+    }
+    let digest: [u8; 32] = h.finalize().into();
+    let mut hex = String::with_capacity(12);
+    for &b in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn stamp_ui_version(raw: Cow<'static, [u8]>, ver: &str) -> Cow<'static, [u8]> {
+    if let Ok(text) = std::str::from_utf8(raw.as_ref())
+        && text.contains("__AIRIG_UI_VERSION__")
+    {
+        return Cow::Owned(text.replace("__AIRIG_UI_VERSION__", ver).into_bytes());
+    }
+    raw
 }
 
 const MAX_CUSTOM_CSS_BYTES: u64 = 2 * 1024 * 1024;
@@ -190,37 +262,39 @@ pub fn resolve_web_asset_from_theme_dir(
     host: Option<&str>,
     theme_dir: Option<&std::path::Path>,
 ) -> Option<WebAsset> {
+    let route_path = route_path.split('?').next().unwrap_or(route_path);
     if route_path.starts_with("/custom/") {
         return resolve_custom_web_asset_from_dir(route_path, theme_dir);
     }
+    let ui_ver = current_web_ui_version();
     match route_path {
         "/" | "/index.html" | "/chat" | "/chat/" | "/dashboard" | "/dashboard/" => Some(WebAsset {
             content_type: "text/html; charset=utf-8",
-            cache_control: "no-cache",
+            cache_control: "no-store, must-revalidate",
             extra_headers: "",
-            body: asset_bytes("index.html", INDEX_HTML),
+            body: stamp_ui_version(asset_bytes("index.html", INDEX_HTML), &ui_ver),
         }),
         "/styles.css" => Some(WebAsset {
             content_type: "text/css; charset=utf-8",
-            cache_control: "no-cache",
+            cache_control: "no-store, must-revalidate",
             extra_headers: "",
             body: asset_bytes("styles.css", STYLES_CSS),
         }),
         "/app.js" => Some(WebAsset {
             content_type: "application/javascript; charset=utf-8",
-            cache_control: "no-cache",
+            cache_control: "no-store, must-revalidate",
             extra_headers: "",
-            body: asset_bytes("app.js", APP_JS),
+            body: stamp_ui_version(asset_bytes("app.js", APP_JS), &ui_ver),
         }),
         "/dashboard.js" => Some(WebAsset {
             content_type: "application/javascript; charset=utf-8",
-            cache_control: "no-cache",
+            cache_control: "no-store, must-revalidate",
             extra_headers: "",
             body: asset_bytes("dashboard.js", DASHBOARD_JS),
         }),
         "/markdown.js" => Some(WebAsset {
             content_type: "application/javascript; charset=utf-8",
-            cache_control: "no-cache",
+            cache_control: "no-store, must-revalidate",
             extra_headers: "",
             body: asset_bytes("markdown.js", MARKDOWN_JS),
         }),
@@ -230,16 +304,16 @@ pub fn resolve_web_asset_from_theme_dir(
                 .unwrap_or_else(|| asset_bytes("manifest.webmanifest", MANIFEST_JSON));
             Some(WebAsset {
                 content_type: "application/manifest+json; charset=utf-8",
-                cache_control: "no-cache",
+                cache_control: "no-store, must-revalidate",
                 extra_headers: "",
                 body,
             })
         }
         "/sw.js" => Some(WebAsset {
             content_type: "application/javascript; charset=utf-8",
-            cache_control: "no-cache",
+            cache_control: "no-store, must-revalidate",
             extra_headers: "Service-Worker-Allowed: /\r\n",
-            body: asset_bytes("sw.js", SW_JS),
+            body: stamp_ui_version(asset_bytes("sw.js", SW_JS), &ui_ver),
         }),
         "/icon.svg" | "/favicon.ico" => {
             if let Some(bytes) = load_host_brand_override(theme_dir, host, "icon.svg") {
