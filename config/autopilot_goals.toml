@@ -52,8 +52,8 @@ no_builtin_bash = true
 cargo_offline_locked = true
 max_files_changed = 4
 max_lines_changed = 300
-max_turns_per_phase = 24
-max_compile_retries = 4
+max_turns_per_phase = 36
+max_compile_retries = 6
 
 writable_globs = [
     "crates/airig-models/src/**",

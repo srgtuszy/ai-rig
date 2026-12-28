@@ -23,7 +23,9 @@ use crate::qwen_chat::{
     is_think_quote_byte, render_message_text, tool_call_to_openai_json,
 };
 use crate::tls::{RouterStream, TlsRuntimeInfo, prepare_tls};
-use crate::tools::{CustomToolDef, ToolRegistry};
+use crate::tools::{
+    CustomToolDef, MAX_CONFIGURABLE_TOOL_ROUNDS, ToolRegistry, UNLIMITED_TOOL_ROUNDS_CEILING,
+};
 use crate::web_ui::{
     current_web_ui_version, infer_mime_type, resolve_web_asset, resolve_web_asset_for_host,
 };
@@ -6944,6 +6946,7 @@ async fn ingest_and_encode_request_media(
 const UNIFIED_TOOL_GUIDELINES_BLOCK: &str = "\
 Guidelines:
 - Operate like a ruthless staff engineer: verify every symbol, path, and claim against live files, git history, or tool output before acting.
+- Execute multi-step tasks autonomously end-to-end: continue calling tools across rounds to implement, test, debug, and verify until the user's requested outcome is complete or genuinely blocked on missing external credentials or destructive confirmation. Do not stop mid-task just to announce your next step.
 - Check <available_skills> before starting work. When a skill matches, call `skill` (or `read` on its <location>) on your first turn and follow it.
 - Reach for `code_intel` (`explore`, `call_graph`, `ast`, `symbols`, `outline`, `refs`) before blind grep/read when navigating source repositories, and use `tool_search` or `codemode` to discover and batch MCP server tools.
 - For web pages, JavaScript SPAs, Web Component Shadow-DOM apps, or bot-protected sites (Cloudflare, DataDome, Turnstile), call `web_browse` (`wait_ms`, `wait_for_selector`, `evaluate`) directly. `web_browse` runs AI-Rig's built-in non-headless stealth Chromium under Xvfb and pierces open Shadow DOM automatically; do not spawn manual `Xvfb` or `chromium --remote-debugging-port` scripts in `bash`.
@@ -8511,12 +8514,22 @@ pub fn sanitize_messages_for_inference(messages: Vec<Value>) -> Vec<Value> {
                 obj.insert("content".into(), Value::String(cleaned_content.clone()));
             }
         }
-        if (had_ui_artifact || explicit_err) && cleaned_content.is_empty() && !has_tool_calls {
-            let prev_is_tool = out
-                .last()
-                .and_then(|m| m.get("role"))
-                .and_then(Value::as_str)
-                == Some("tool");
+        let prev_is_tool = out
+            .last()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            == Some("tool");
+        let is_incomplete = msg
+            .get("incomplete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_empty_post_tool =
+            cleaned_content.trim().is_empty() && !has_tool_calls && prev_is_tool;
+        if ((had_ui_artifact || explicit_err || is_incomplete)
+            && cleaned_content.is_empty()
+            && !has_tool_calls)
+            || is_empty_post_tool
+        {
             let next_role = messages
                 .get(idx + 1)
                 .and_then(|m| m.get("role"))
@@ -8992,6 +9005,111 @@ where
     }
 }
 
+const RECENT_DUP_TOOL_WINDOW: usize = 16;
+
+/// Resolves the effective automatic tool-round budget for a turn.
+/// `0` enables unlimited autonomous execution (bounded by `UNLIMITED_TOOL_ROUNDS_CEILING`),
+/// while `1..=MAX_CONFIGURABLE_TOOL_ROUNDS` enforces an explicit round limit.
+pub fn resolve_effective_max_tool_rounds(
+    requested: Option<u64>,
+    settings_default: usize,
+) -> (usize, bool) {
+    let raw = requested
+        .map(|n| (n as usize).min(MAX_CONFIGURABLE_TOOL_ROUNDS))
+        .unwrap_or_else(|| settings_default.min(MAX_CONFIGURABLE_TOOL_ROUNDS));
+    if raw == 0 {
+        (UNLIMITED_TOOL_ROUNDS_CEILING, true)
+    } else {
+        (raw, false)
+    }
+}
+
+/// Injects tool-call-opener stop sequences onto a forced-synthesis request WITHOUT removing
+/// `tools` from the payload so `<｜System｜>` stays byte-identical and hits 100% KV prefix cache.
+pub fn inject_tool_call_stop_sequences(req_obj: &mut serde_json::Map<String, Value>) {
+    const SYNTH_STOPS: &[&str] = &["<｜DSML｜", "<tool_call>", "<function="];
+    let mut merged = parse_openai_stop_sequences(&Value::Object(req_obj.clone()));
+    for &st in SYNTH_STOPS {
+        if !merged.iter().any(|existing| existing == st) {
+            merged.push(st.to_owned());
+        }
+    }
+    req_obj.insert(
+        "stop".into(),
+        Value::Array(merged.into_iter().map(Value::String).collect()),
+    );
+    let cur_think = req_obj
+        .get("thinking_budget_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if cur_think <= 0 || cur_think > 384 {
+        let thinking_off = req_obj
+            .get("enable_thinking")
+            .and_then(Value::as_bool)
+            == Some(false)
+            || req_obj
+                .get("reasoning_effort")
+                .and_then(Value::as_str)
+                .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "off" | "none"));
+        if !thinking_off {
+            req_obj.insert("thinking_budget_tokens".into(), json!(384));
+        }
+    }
+}
+
+/// Compacts stale historical tool outputs and old assistant `reasoning_content` ONLY when a long
+/// autonomous trajectory approaches the model's context ceiling, preserving 100% KV prefix hits
+/// on all normal rounds while preventing 256K context-overflow stalls on 50–100+ round runs.
+pub fn compact_messages_for_context_headroom(messages: &mut [Value], keep_recent_tail: usize) -> usize {
+    let len = messages.len();
+    let cutoff = len.saturating_sub(keep_recent_tail.max(4));
+    let mut chars_saved = 0usize;
+    for (idx, msg) in messages.iter_mut().enumerate() {
+        if idx == 0 || idx >= cutoff {
+            continue;
+        }
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "assistant" {
+            if let Some(obj) = msg.as_object_mut()
+                && let Some(prev_r) = obj.remove("reasoning_content")
+            {
+                chars_saved += prev_r.as_str().map(str::len).unwrap_or(0);
+            }
+        } else if role == "tool"
+            && let Some(raw) = msg.get("content").and_then(Value::as_str)
+            && raw.len() > 800
+        {
+            let head_end = floor_utf8_boundary(raw, 320);
+            let tail_start = {
+                let mut i = raw.len().saturating_sub(320);
+                while i < raw.len() && !raw.is_char_boundary(i) {
+                    i += 1;
+                }
+                i
+            };
+            if tail_start > head_end + 96 {
+                let omitted = tail_start - head_end;
+                let compacted = format!(
+                    "{}\n...[{} chars compacted from older tool output to preserve autonomous context window]...\n{}",
+                    &raw[..head_end],
+                    omitted,
+                    &raw[tail_start..],
+                );
+                chars_saved += raw.len().saturating_sub(compacted.len());
+                msg["content"] = Value::String(compacted);
+            }
+        }
+    }
+    chars_saved
+}
+
+fn is_state_mutating_or_exec_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "edit" | "write" | "bash" | "subagent" | "codemode" | "update_state"
+    ) || tool_name.starts_with("mcp__")
+}
+
 async fn run_server_conversation_turn(
     state: Arc<RouterState>,
     active: Arc<ActiveConvTurn>,
@@ -8999,6 +9117,7 @@ async fn run_server_conversation_turn(
     base_payload: Value,
     headers: HashMap<String, String>,
     max_rounds: usize,
+    is_unlimited_rounds: bool,
 ) {
     let asst_index = active.asst_index;
     let mut asst_msg = active.snapshot.lock().unwrap().clone();
@@ -9049,23 +9168,25 @@ async fn run_server_conversation_turn(
         }
     }
 
-    let mut seen_tool_calls: HashSet<String> = HashSet::new();
-    if let Some(steps) = asst_msg.get("tool_steps").and_then(Value::as_array) {
-        for st in steps {
-            if st.get("status").and_then(Value::as_str) == Some("ok")
-                && let Some(n) = st.get("name").and_then(Value::as_str)
-            {
-                let a = st.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                seen_tool_calls.insert(canonical_server_tool_sig(n, &a));
-            }
-        }
-    }
-
+    let prior_rounds_count = asst_msg
+        .get("tool_rounds")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let req_max_tokens = base_payload
+        .get("max_tokens")
+        .or_else(|| base_payload.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(4096);
+    let mut recent_tool_sigs: VecDeque<String> = VecDeque::with_capacity(RECENT_DUP_TOOL_WINDOW);
     let mut tool_rounds_executed = 0usize;
     let mut blocked_dup_rounds = 0usize;
     let mut consecutive_failed_rounds = 0usize;
     let mut browser_probe_streak = 0usize;
+    let mut empty_post_think_recoveries = 0usize;
+    let mut last_prompt_tokens = 0usize;
     let mut force_synthesis = false;
+    let mut halt_reason: Option<&'static str> = None;
     let mut last_clean_reasoning = asst_msg
         .get("reasoning")
         .and_then(Value::as_str)
@@ -9076,11 +9197,24 @@ async fn run_server_conversation_turn(
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
 
-    for round in 0..=(max_rounds + 1) {
+    for round in 0..=(max_rounds + 3) {
         if active.cancel.load(Ordering::Acquire) {
             asst_msg["incomplete"] = Value::Bool(true);
             asst_msg["in_progress"] = Value::Bool(false);
             break;
+        }
+
+        let max_ctx_tokens = state
+            .telemetry
+            .read()
+            .map(|t| t.kv_pages_total.saturating_mul(16))
+            .unwrap_or(0);
+        if last_prompt_tokens > 0
+            && max_ctx_tokens >= 16_384
+            && last_prompt_tokens.saturating_add(req_max_tokens).saturating_add(10_240)
+                >= max_ctx_tokens
+        {
+            compact_messages_for_context_headroom(&mut live_messages, 8);
         }
 
         let mut req_payload = base_payload.clone();
@@ -9089,12 +9223,13 @@ async fn run_server_conversation_turn(
             if round > 0 {
                 obj.remove("reset_session");
             }
-            if force_synthesis {
-                // Omit `tools` on the forced final-synthesis round so the model writes a complete
-                // final prose response instead of wasting budget on skipped tool invocations.
-                obj.remove("tools");
-            } else if !active_tools.is_empty() {
+            if !active_tools.is_empty() {
                 obj.insert("tools".into(), Value::Array(active_tools.clone()));
+            }
+            if force_synthesis {
+                // Keep `tools` intact in `<｜System｜>` so the KV prefix hits 100% cache, while
+                // stopping before any `<｜DSML｜` / `<tool_call>` block so prose summarizes cleanly.
+                inject_tool_call_stop_sequences(obj);
             }
         }
 
@@ -9184,6 +9319,11 @@ async fn run_server_conversation_turn(
             }
             last_clean_reasoning.push_str(&out.reasoning);
         }
+        last_prompt_tokens = out
+            .usage
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
         asst_msg["model"] = Value::String(out.model);
         asst_msg["reasoning"] = Value::String(last_clean_reasoning.clone());
         asst_msg["think_ms"] = json!(accum_think_ms);
@@ -9204,14 +9344,43 @@ async fn run_server_conversation_turn(
             .cloned()
             .collect();
 
+        if !force_synthesis
+            && executable_calls.is_empty()
+            && out.content.trim().is_empty()
+            && !out.reasoning.trim().is_empty()
+        {
+            if empty_post_think_recoveries < 2 && tool_rounds_executed < max_rounds {
+                empty_post_think_recoveries += 1;
+                live_messages.push(json!({
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": out.reasoning,
+                }));
+                live_messages.push(json!({
+                    "role": "user",
+                    "content": "[AI-RIG CONTINUATION: Your previous step ended after <think> without invoking a tool or writing a visible reply. Invoke the next tool call now to continue executing the task autonomously, or write your complete final response if the task is finished.]"
+                }));
+                publish_snapshot(&asst_msg, true);
+                continue;
+            }
+            halt_reason = Some("empty_response");
+        }
+
         if force_synthesis || executable_calls.is_empty() {
+            let was_halted_early = force_synthesis || halt_reason.is_some();
             asst_msg["content"] = Value::String(out.content);
             asst_msg["tool_calls"] = json!([]);
-            asst_msg["incomplete"] = Value::Bool(false);
+            asst_msg["incomplete"] = Value::Bool(was_halted_early);
+            if let Some(reason) = halt_reason {
+                asst_msg["halt_reason"] = Value::String(reason.into());
+            } else if let Some(obj) = asst_msg.as_object_mut() {
+                obj.remove("halt_reason");
+            }
             asst_msg["in_progress"] = Value::Bool(false);
             asst_msg.as_object_mut().map(|o| o.remove("error"));
             break;
         }
+        empty_post_think_recoveries = 0;
 
         let normalized_calls: Vec<Value> = out
             .tool_calls
@@ -9261,9 +9430,11 @@ async fn run_server_conversation_turn(
                 serde_json::from_str(&args_raw).unwrap_or_else(|_| json!({ "raw": args_raw }));
             let call_sig = canonical_server_tool_sig(&tool_name, &parsed_args);
 
+            let current_round_num = prior_rounds_count + tool_rounds_executed + 1;
             let running_step = json!({
                 "id": call_id,
                 "name": tool_name,
+                "round": current_round_num,
                 "arguments_raw": args_raw,
                 "arguments": parsed_args,
                 "status": "running",
@@ -9282,7 +9453,7 @@ async fn run_server_conversation_turn(
             publish_snapshot(&asst_msg, true);
 
             let (step_status, exec_out, dur_ms, truncated, meta_opt) =
-                if seen_tool_calls.contains(&call_sig) {
+                if recent_tool_sigs.iter().any(|s| s == &call_sig) {
                     let msg = format!(
                         "[AI-RIG LOOP GUARD] Blocked duplicate '{tool_name}' call with identical arguments. Use the output already gathered or try a different approach."
                     );
@@ -9298,21 +9469,34 @@ async fn run_server_conversation_turn(
                             .get("command")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        let has_hint = res
+                        let blocked_browser = res
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("blocked_adhoc_browser_probe"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let browser_hint = res
                             .metadata
                             .as_ref()
                             .and_then(|m| m.get("recovery_hint"))
-                            .is_some_and(|v| !v.is_null());
-                        if is_adhoc_browser_probe_bash(cmd_str) || (!res.ok && has_hint) {
+                            .and_then(Value::as_str)
+                            .is_some_and(|h| h.contains("web_browse"));
+                        if is_adhoc_browser_probe_bash(cmd_str) || blocked_browser || (!res.ok && browser_hint) {
                             round_had_browser_probe_issue = true;
                         }
                     }
                     if res.ok {
                         round_had_any_success = true;
-                        seen_tool_calls.insert(call_sig);
-                        if matches!(tool_name.as_str(), "edit" | "write") {
-                            seen_tool_calls.clear();
+                        if tool_name == "web_browse" {
+                            browser_probe_streak = 0;
                         }
+                        if is_state_mutating_or_exec_tool(&tool_name) {
+                            recent_tool_sigs.clear();
+                        }
+                        if recent_tool_sigs.len() >= RECENT_DUP_TOOL_WINDOW {
+                            recent_tool_sigs.pop_front();
+                        }
+                        recent_tool_sigs.push_back(call_sig);
                         if tool_name == "tool_search"
                             && let Some(defs) = res
                                 .metadata
@@ -9411,20 +9595,26 @@ async fn run_server_conversation_turn(
                 appended.push_str(
                     "\n\n[AI-RIG AGENT GUARD: Repeated ad-hoc Chromium/Xvfb bash probes failed. Stop writing `/tmp/*.mjs` CDP bash scripts immediately. Call `web_browse` (`wait_ms: 6000`, `wait_for_selector`, `evaluate`) or synthesize your answer from the evidence already gathered.]",
                 );
-            } else if consecutive_failed_rounds >= 3 && tool_rounds_executed < max_rounds {
+            } else if consecutive_failed_rounds >= 4 && tool_rounds_executed < max_rounds {
                 appended.push_str(
-                    "\n\n[AI-RIG AGENT GUARD: 3 consecutive tool rounds failed without recovery. Change strategy immediately or write a direct answer explaining the observed blocker.]",
+                    "\n\n[AI-RIG AGENT GUARD: 4 consecutive tool rounds failed without recovery. Diagnose the root cause and switch approach, or explain the observed external blocker.]",
                 );
             }
             if tool_rounds_executed >= max_rounds {
                 force_synthesis = true;
+                halt_reason = Some(if is_unlimited_rounds {
+                    "safety_ceiling"
+                } else {
+                    "max_rounds"
+                });
                 appended.push_str(&format!(
-                    "\n\n[AI-RIG NOTICE: Final automatic tool round ({tool_rounds_executed}/{max_rounds}) completed. Write your complete final answer now using all gathered evidence.]"
+                    "\n\n[AI-RIG NOTICE: Reached automatic tool round checkpoint ({tool_rounds_executed}/{max_rounds}). Do not invoke any tool on this step; write a concise checkpoint summary of completed actions, current state, and the next action so execution can resume cleanly.]"
                 ));
-            } else if blocked_dup_rounds >= 2 || browser_probe_streak >= 3 {
+            } else if blocked_dup_rounds >= 3 || browser_probe_streak >= 3 {
                 force_synthesis = true;
+                halt_reason = Some("loop_guard");
                 appended.push_str(
-                    "\n\n[AI-RIG NOTICE: Repeated unrecoverable tool loop stopped to preserve turn completion. Write your complete final answer now using the evidence already gathered.]",
+                    "\n\n[AI-RIG NOTICE: Repeated unrecoverable tool loop paused to preserve progress. Do not invoke any tool on this step; write a concise summary of completed work and the exact blocker.]",
                 );
             }
             last_res["content"] = Value::String(appended);
@@ -9653,17 +9843,17 @@ async fn handle_start_conversation_turn(
         .await;
     }
 
-    let max_rounds = req
-        .get("max_tool_rounds")
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, 24))
-        .unwrap_or_else(|| state.tool_registry.get_settings().max_tool_rounds.clamp(1, 24));
+    let (max_rounds, is_unlimited_rounds) = resolve_effective_max_tool_rounds(
+        req.get("max_tool_rounds").and_then(Value::as_u64),
+        state.tool_registry.get_settings().max_tool_rounds,
+    );
 
     let mut init_asst = conv.messages[asst_index].clone();
     init_asst["in_progress"] = Value::Bool(true);
     init_asst["incomplete"] = Value::Bool(false);
     if let Some(obj) = init_asst.as_object_mut() {
         obj.remove("error");
+        obj.remove("halt_reason");
     }
     let msg_id = init_asst
         .get("id")
@@ -9714,6 +9904,7 @@ async fn handle_start_conversation_turn(
         payload,
         headers.clone(),
         max_rounds,
+        is_unlimited_rounds,
     ));
 
     stream_active_turn_sse(stream, active).await

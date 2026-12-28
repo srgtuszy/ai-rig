@@ -1224,7 +1224,7 @@ fn test_pwa_web_ui_assets_and_manifest() {
     assert!(app_js.contains("isTransientNetworkError"));
     assert!(app_js.contains("executeToolWithRetry"));
     assert!(app_js.contains("resumeAssistantAt"));
-    assert!(app_js.contains("AI-RIG TOOL BUDGET REACHED"));
+    assert!(app_js.contains("Reached automatic tool round checkpoint"));
     assert!(app_js.contains("getPendingToolCalls"));
 
     // Local custom theme overlay: always serves /custom/theme.css cleanly and blocks path traversal.
@@ -1629,15 +1629,15 @@ async fn test_tools_registry_html_ssrf_and_custom_command() {
     assert!(base_tools.iter().any(|t| t.name == "web_search"));
     assert!(base_tools.iter().any(|t| t.name == "web_fetch"));
     assert!(base_tools.iter().any(|t| t.name == "web_browse"));
-    assert_eq!(reg.get_settings().max_tool_rounds, 10);
+    assert_eq!(reg.get_settings().max_tool_rounds, 128);
     let updated = reg
-        .update_settings(&json!({"max_tool_rounds": 99}))
+        .update_settings(&json!({"max_tool_rounds": 9999}))
         .expect("clamp max_tool_rounds");
-    assert_eq!(updated["max_tool_rounds"], 24);
-    let updated_low = reg
+    assert_eq!(updated["max_tool_rounds"], 512);
+    let updated_unlim = reg
         .update_settings(&json!({"max_tool_rounds": 0}))
-        .expect("clamp low max_tool_rounds");
-    assert_eq!(updated_low["max_tool_rounds"], 1);
+        .expect("allow 0 unlimited max_tool_rounds");
+    assert_eq!(updated_unlim["max_tool_rounds"], 0);
     let updated_exa = reg
         .update_settings(&json!({"search_provider": "exa"}))
         .expect("select exa provider");
@@ -2365,4 +2365,134 @@ fn test_trajectory_poison_sanitization_auto_cwd_and_spa_web_browse_schema() {
     assert!(wb.parameters["properties"]["evaluate"].is_object());
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_autonomous_round_budgets_prefix_safe_synthesis_and_context_compaction() {
+    use airig_router::dsv41_chat::{Dsv41PromptOptions, format_dsv41_prompt};
+    use airig_router::server::{
+        compact_messages_for_context_headroom, inject_tool_call_stop_sequences,
+        resolve_effective_max_tool_rounds, sanitize_messages_for_inference,
+    };
+    use airig_router::web_ui::resolve_web_asset;
+
+    // 1. Default 128 rounds, 0 -> unlimited (1024 safety ceiling), and 512 upper bound
+    assert_eq!(resolve_effective_max_tool_rounds(None, 128), (128, false));
+    assert_eq!(resolve_effective_max_tool_rounds(Some(0), 128), (1024, true));
+    assert_eq!(resolve_effective_max_tool_rounds(None, 0), (1024, true));
+    assert_eq!(resolve_effective_max_tool_rounds(Some(9999), 128), (512, false));
+    assert_eq!(resolve_effective_max_tool_rounds(Some(64), 128), (64, false));
+
+    // 2. Forced-synthesis keeps `tools` intact in `<｜System｜>` (100% KV prefix preservation)
+    //    while injecting tool-call-opener stop sequences and a compact 384-token think cap.
+    let mut req = json!({
+        "model": "deepseek-v4.1-flash-1214-harex-h100-v1",
+        "enable_thinking": true,
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": "Run shell command",
+                "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
+            }
+        }],
+        "stop": ["USER_CUSTOM_STOP"]
+    });
+    inject_tool_call_stop_sequences(req.as_object_mut().unwrap());
+    assert!(
+        req["tools"].as_array().is_some_and(|a| a.len() == 1),
+        "tools array must remain intact so <｜System｜> KV prefix stays 100% cached"
+    );
+    let stops: Vec<&str> = req["stop"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(stops.contains(&"USER_CUSTOM_STOP"));
+    assert!(stops.contains(&"<｜DSML｜"));
+    assert!(stops.contains(&"<tool_call>"));
+    assert_eq!(req["thinking_budget_tokens"], 384);
+
+    // 3. Sanitize silent empty post-tool assistant message (live msg[27] stall pattern)
+    let stalled_transcript = vec![
+        json!({"role": "user", "content": "Set up the demo pipeline"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "Let me run apkeep.",
+            "tool_calls": [{
+                "id": "call_27",
+                "type": "function",
+                "function": {"name": "bash", "arguments": "{\"command\":\"apkeep --version\"}"}
+            }]
+        }),
+        json!({
+            "role": "tool",
+            "tool_call_id": "call_27",
+            "name": "bash",
+            "content": "apkeep 0.17.0"
+        }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "Orphaned synthesis thought without content"
+        }),
+        json!({"role": "user", "content": "Continue from where you stopped"}),
+    ];
+    let healed = sanitize_messages_for_inference(stalled_transcript);
+    let prompt = format_dsv41_prompt(&healed, &Dsv41PromptOptions::default(), true);
+    assert!(prompt.contains("apkeep 0.17.0"));
+    assert!(!prompt.contains("Orphaned synthesis thought without content"));
+    assert!(prompt.contains("[Previous turn disconnected before final summary"));
+
+    // 4. Context-ceiling compaction trims stale tool outputs and old reasoning while preserving recent tail
+    let big_tool_out = format!("HEAD_MARKER_{}_TAIL_MARKER", "x".repeat(4000));
+    let mut long_msgs = vec![
+        json!({"role": "system", "content": "System instructions"}),
+        json!({"role": "user", "content": "Build project"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "OLD_ROUND_1_REASONING_SHOULD_BE_STRIPPED",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]
+        }),
+        json!({"role": "tool", "tool_call_id": "c1", "name": "bash", "content": big_tool_out}),
+    ];
+    for i in 2..=7 {
+        long_msgs.push(json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": format!("RECENT_REASONING_{i}"),
+            "tool_calls": [{"id": format!("c{i}"), "type": "function", "function": {"name": "ls", "arguments": "{}"}}]
+        }));
+        long_msgs.push(json!({
+            "role": "tool",
+            "tool_call_id": format!("c{i}"),
+            "name": "ls",
+            "content": format!("recent_out_{i}")
+        }));
+    }
+    let saved = compact_messages_for_context_headroom(&mut long_msgs, 6);
+    assert!(saved > 3000, "expected >3000 chars reclaimed, got {saved}");
+    assert!(long_msgs[2].get("reasoning_content").is_none());
+    let compacted_tool = long_msgs[3]["content"].as_str().unwrap();
+    assert!(compacted_tool.contains("HEAD_MARKER_"));
+    assert!(compacted_tool.contains("_TAIL_MARKER"));
+    assert!(compacted_tool.contains("compacted from older tool output"));
+    assert_eq!(
+        long_msgs[long_msgs.len() - 2]["reasoning_content"],
+        "RECENT_REASONING_7"
+    );
+
+    // 5. Web UI assets expose autonomous 0..512 round control, in-place patcher, and Reasoning Timeline modal
+    let index_asset = resolve_web_asset("/index.html").expect("index.html");
+    let index_html = String::from_utf8_lossy(&index_asset.body);
+    assert!(index_html.contains("id=\"think-inspector-modal\""));
+    assert!(index_html.contains("max=\"512\" value=\"128\""));
+    let app_asset = resolve_web_asset("/app.js").expect("app.js");
+    let app_js = String::from_utf8_lossy(&app_asset.body);
+    assert!(app_js.contains("patchAssistantMessageDom"));
+    assert!(app_js.contains("buildThinkingSegments"));
+    assert!(app_js.contains("chatFollowBottom"));
 }
