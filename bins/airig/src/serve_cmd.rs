@@ -1,8 +1,42 @@
 use airig_models::{EngineBackend, EngineConfig};
 use airig_router::SwarmConfig;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static PGO_TERM_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn pgo_sigterm_handler(_sig: libc::c_int) {
+    PGO_TERM_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+fn maybe_install_pgo_flush_watcher() {
+    if std::env::var("AIRIG_PGO_FLUSH_ON_TERM").ok().as_deref() != Some("1") {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            pgo_sigterm_handler as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            pgo_sigterm_handler as *const () as libc::sighandler_t,
+        );
+    }
+    let _ = std::thread::Builder::new()
+        .name("airig-pgo-exit".into())
+        .spawn(|| {
+            while !PGO_TERM_REQUESTED.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            std::process::exit(0);
+        });
+}
 
 pub async fn run_serve(args: Vec<String>) {
+    maybe_install_pgo_flush_watcher();
     let mut listen: Option<String> = None;
     let mut tls_listen: Option<String> = std::env::var("AIRIG_TLS_LISTEN")
         .ok()

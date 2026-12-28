@@ -47,7 +47,7 @@ Recalibrate on a model via `airig serve --calibrate-experts <OUT>`, blend/permut
 
 | Model ID | Aliases | `kv_pages` | `recr_slots` | `spec_k` | Context |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| `deepseek-v4.1-flash-1214-harex-h100-v1` | `deepseek-v4.1-harex-v1`, `dsv41-harex-v1` | `16384` | `2` (`1` for All-VRAM KV) | `4` (`min_p=0.0` `OASD-5`) | `2 × 256K` Concurrent Pinned-UVA (`1,790` GPU experts, `526 MiB` free, `773–802 µs` CoW fork, fused `mt12 + mb10` `spec_k=4` **`33.58–35.38 agg wall` / `43.26–46.01 agg decode tok/s`** at **`143.8 ms/step`**, **`3.30 TFLOP/s`**; opt-in `AIRIG_DSV41_PINGPONG=1` `34.10–35.04 agg wall` / `43.52–44.73 agg decode tok/s` at `53.4%` decode concurrency; solo `38–44.5 tok/s` warm `PSR=balanced`, `2,428–2,513 tok/s` `5.6K` prefill, `2.537` PPL) |
+| `deepseek-v4.1-flash-1214-harex-h100-v1` | `deepseek-v4.1-harex-v1`, `dsv41-harex-v1` | `16384` | `2` (`1` for All-VRAM KV) | `4` (`min_p=0.0` `OASD-5`) | `2 × 256K` Concurrent Pinned-UVA (`1,790` GPU experts, `526 MiB` free, `773–836 µs` CoW fork, fused `mt12 + mb10` `spec_k=4` **`34.61–40.52 agg wall` / `46.23–55.38 agg decode tok/s`** at **`143.8–150.1 ms/step`**, **`3.30–3.40 TFLOP/s`**; opt-in `AIRIG_DSV41_PINGPONG=1` `34.10–35.04 agg wall` / `43.52–44.73 agg decode tok/s` at `53.4%` decode concurrency; solo `39.1–45.4 tok/s` warm `PSR=balanced`, `9,086–9,482 tok/s` warm `5.8K` / `2,428–2,553 tok/s` cold `5.6K` prefill, `2.537` PPL) |
 | `deepseek-v4.1-flash-1214-harex-q8` | `deepseek-v4.1-harex`, `dsv41-harex` | `16384` | `1` | `4` (`min_p=0.0` `OASD-5`) | `256K` All-VRAM `100% Q8_0` Dense + `H-AREX` Dual-Bank (`22.98–28.98 tok/s`, `3.51–3.84` PPL) |
 | `deepseek-v4.1-flash-1214-arex-iq2` | `deepseek-v4.1-flash`, `dsv41` | `16384` | `1` | `4` (`min_p=0.30`) | `256K` All-VRAM (`27.90–30.32 tok/s`; `--kv-pages 65536` for `1M` Pinned-UVA) |
 | `qwen4-35b-a3b-abliterated-q5_k_xl` | `qwen4-35b-a3b`, `qwen4` | `14336` | `8` | `4` | `229K` (`100%` VRAM, `10,240/10,240` experts) |
@@ -87,6 +87,13 @@ journalctl --user -u ai-rig-serve.service -n 50 --no-pager
 systemctl --user stop ai-rig-serve.service   # (or pkill -KILL -x airig when running standalone)
 sleep 1 && amd-smi metric -g 0 -m            # Confirm USED_VRAM < 200 MB
 ```
+
+### Profile-Guided Optimization (PGO) Build (`scripts/build_pgo.sh`)
+```bash
+./scripts/build_pgo.sh              # 4-stage znver4 + Fat LTO + live :18091 LLVM PGO build (+3.6–5.9% throughput)
+./scripts/build_pgo.sh --offline    # CPU/tokenizer/GGUF/HSACO offline PGO build (no GPU required)
+```
+When stopping `ai-rig-serve.service` before starting a new instance on a 64 GiB RAM host, wait 2–3 s for `amd-smi metric -g 0 -m` `USED_VRAM < 250 MB` (`amdkfd` async GTT teardown) and evict stale `target/` build file-cache pages so `VmSwap` stays `0 KiB`.
 
 ### Profiling HIP Kernels with `rocprofv3`
 ```bash

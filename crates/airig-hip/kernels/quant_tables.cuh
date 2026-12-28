@@ -24,6 +24,18 @@ static const __device__ uint8_t D_KSIGNS_IQ2XS[128] = {
     120, 249, 250, 123, 252, 125, 126, 255,
 };
 
+// Exact 1-instruction RDNA4 VALU parity sign synthesis:
+// D_KSIGNS_IQ2XS[k7] == k7 | ((popcnt(k7) & 1) << 7) for all k7 in 0..127.
+__device__ __forceinline__ uint32_t ksigns_iq2xs_dev(uint32_t k7) {
+#if defined(__gfx12__) || defined(__gfx1200__) || defined(__gfx1201__)
+    uint32_t pop;
+    asm("v_bcnt_u32_b32 %0, %1, 0" : "=v"(pop) : "v"(k7));
+    return k7 | ((pop & 1u) << 7);
+#else
+    return k7 | (((uint32_t)__popc(k7) & 1u) << 7);
+#endif
+}
+
 static const __device__ int8_t D_KVALUES_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
     1, 13, 25, 38, 53, 69, 89, 113,

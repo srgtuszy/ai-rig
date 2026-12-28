@@ -53,7 +53,7 @@ On top sits `airig-serve`, a drop-in local HTTP/SSE server (`127.0.0.1:8091`) co
 | At a Glance *(1× 32 GB AMD GPU + 8-Core Ryzen CPU + 64 GB RAM)* | Measured Result |
 | :--- | :--- |
 | **Fastest daily coding (`35B` MoE, 100% in GPU)** | **`180.6 – 181.9 tokens/s`** solo &bull; **`251.3 tokens/s`** across 4 parallel agents &bull; **`4,020 – 8,919 tokens/s`** prefill |
-| **Largest frontier model (`748B` MoE, zero pruned experts)** | **`45.4 tok/s`** balanced solo (`12/18` parity) &bull; **`55.3 tok/s`** turbo solo &bull; **`46.2–60.8 agg decode tok/s`** 2-agent (`3.40–3.82 TFLOP/s`) &bull; **`485 tok/s`** cold `20.7K` prefill (`2,553` warm `5.6K`) |
+| **Largest frontier model (`748B` MoE, zero pruned experts)** | **`45.4 tok/s`** balanced solo (`12/18` parity) &bull; **`55.3 tok/s`** turbo solo &bull; **`49.1–60.8 agg decode tok/s`** 2-agent (`3.40–3.82 TFLOP/s`) &bull; **`485 tok/s`** cold `20.7K` prefill (`9,482` warm `5.8K`) |
 | **Maximum context window** | **`256,000` tokens** in GPU memory *(or **`2 × 256,000` concurrent** / up to **`1,000,000` tokens** Pinned-UVA)* |
 | **Cloning a live session for a sub-agent** | **`0.26 – 0.80 ms`** *(shared Copy-on-Write memory)* |
 | **Built-in image & document support** | **PNG, JPEG, WebP, SVG, PDF, DOCX, PPTX, XLSX, EPUB** |
@@ -82,7 +82,7 @@ Even workstations with **503 GiB of 8-channel server RAM and 24 CPU cores** top 
 | Operating Mode (`1× R9700 32 GB + 64 GB DDR5`) | Live `:8091` `bench` (`256`-tok Cold → Warm) | Live `:8091` `<think>` Rust (`256`-tok Cold → Warm) | 2-Agent Concurrent Swarm (`2 × 256K` UVA) | 18-Task 6-Pillar Avg & Quality *(`0` LLM-as-Judge)* |
 | :--- | :---: | :---: | :---: | :---: |
 | **Strict `0`-ULP Exact (`AIRIG_DSV41_PSR=off`)** | `16.5 → 18.4 tok/s` *(`34.0` Oracle)* | `12.5 → 16.5 tok/s` | — | `18.1 tok/s` (`1.28×`) &bull; **`12 / 18` (`67%`)** *(matches teacher)* |
-| **`AIRIG_DSV41_PSR=balanced`** *(recommended)* | **`28.3–40.2 → 44.3–45.4 tok/s` (`2.47×`)** | **`25.9 → 29.9 tok/s` (`2.1×`)** | **`46.2 agg decode`** (`35.6` wall, **`3.40 TFLOP/s`**, `3.22 GHz` boost, fused `DSpark` + `mt12/mb10`) &bull; **`43.5–44.7`** (`53.4%` conc, `A/B` ping-pong) | **`27.0 tok/s`** (`1.92×`) &bull; **`12 / 18` (`67%`) — Full parity** |
+| **`AIRIG_DSV41_PSR=balanced`** *(recommended)* | **`28.3–40.2 → 43.1–45.4 tok/s` (`2.47×`)** | **`25.9–31.1 → 29.9 tok/s` (`2.1×`)** | **`49.1–55.4 agg decode`** (`35.0–40.5` wall, **`3.40 TFLOP/s`**, `3.22 GHz` boost, fused `DSpark` + `mt12/mb10`) &bull; **`43.5–44.7`** (`53.4%` conc, `A/B` ping-pong) | **`27.0 tok/s`** (`1.92×`) &bull; **`12 / 18` (`67%`) — Full parity** |
 | **`AIRIG_DSV41_PSR=turbo`** *(max speed, `J=0`)* | **`54.2 → 55.3 tok/s` (`3.01×`, `70.9 ms/st`, `274 GB/s`)** | **`31.4 → 33.6 tok/s` (`2.5×`)** | **`60.7–60.8 agg decode`** (`40.1–42.8` wall, `119.2 ms/st`, **`3.82 TFLOP/s`**, `3.23 GHz` peak, `65°C`) | **`32.7 tok/s`** (`2.32×`) &bull; **`11 / 18` (`61%`)** *(5 of 6 pillars)* |
 
 <details>
@@ -111,9 +111,9 @@ Comparing three local configurations of the same 748B model:
 | **Peak / coding & 2-agent decode** | **`34.01 tok/s`** exact Oracle (`86.2%` accept) &bull; **`55.33 tok/s`** `PSR=turbo` solo (`70.9 ms/st`, `274.4 GB/s` GDDR6) &bull; **`46.23` balanced (`3.40 TFLOP/s`) / `60.75 agg decode tok/s` `turbo` (`3.82 TFLOP/s`, `42.76` wall)** 2-agent (`2 × 256K` UVA) | `27.1 – 29.0 tok/s` | `6.15 – 7.57 tok/s` |
 | **18-task 6-pillar quality score** | **`12 / 18` (`67%`)** *(both exact & `PSR=balanced` match full 6-pillar parity; `PSR=turbo` scores `11 / 18`)* | `12 / 18` (`67%`) | Reference teacher |
 | **Held-out perplexity *(lower is better)*** | **`2.537`** (`37/48` Top-1) | `3.512 – 3.865` (`34/48`) | `3.129` (`38/48`) |
-| **Cold prompt prefill (`20.7K` / `27K` tok)** | **`485.3 tok/s`** (`20.7K` light-cone + 8-core pack) / **`309.3 – 332.1 tok/s`** *(warm `5.6K` Phase 1b: **`2,455–2,553 tok/s`**)* | `332.1 tok/s` | — |
+| **Cold prompt prefill (`20.7K` / `27K` tok)** | **`485.3 tok/s`** (`20.7K` light-cone + 8-core pack) / **`309.3 – 332.1 tok/s`** *(warm `5.8K` Phase 1b: **`9,086–9,482 tok/s`**; cold `5.6K`: `2,455–2,553 tok/s`)* | `332.1 tok/s` | — |
 | **SSD-cached prompt resume (`16.5K` tok)** | **`1.55 s`** across restarts (**`10,642 effective tok/s`**) | `1.55 s` | — |
-| **`gfx1201` kernel & concurrency profile (`PSR=balanced`)** | Unified single-launch multi-bank resident MoE (`Bank B + Bank A MXFP4 + Lent`, `-240` launches/step, `MC_CHUNK=6` solo + `mb10` `MC_CHUNK=10/8` for `nt > 6`), zero-spill `mt12` (`Q8_0`/`F32` 4-token-prefetched + `gemm_splitk_f32_mt12` + `batched_head_gemm_q8_0_mt12` + `shexp_*_mt12`, **`3.30 TFLOP/s`** 2-agent peak), Split-K FP16-WMMA MLA + fused inverse RoPE (`2.5–5.5×`, `2..=6 => 4`), fused `rmsnorm+rope+store_kv` (`3 -> 1`), `IQ2_XXS`/`IQ2_S` L0 LDS bypass (`1.04–1.07×`, `0 B` LDS), `float4` F32 GEMM (`2.11×`), 8-core `quantize_hq_range >= 4` (`27.5–29.9 GB/s` AVX-512), concurrent SMT Core 8 `AsyncStageRunner` + pipelined 2-stage GPU `gate+up`/`down` (`42.1%` solo concurrency, `99%` PCIe overlap) + opt-in staggered `A/B` half-layer ping-pong (**`53.4%`** 2-agent decode concurrency, **`268.3 GB/s`** GDDR6, **`96–100%`** NVMe overlap), `POSIX_FADV_WILLNEED` Engram (`17.3 µs`), **`363/363`** `0`-spill HSACO | — | — |
+| **`gfx1201` kernel, PGO & concurrency profile (`PSR=balanced`)** | `znver4` + Fat LTO + LLVM PGO (`host_core0` `-7.8%`, `SchemaDfa` `11.4 µs`), unified single-launch multi-bank resident MoE (`Bank B + Bank A MXFP4 + Lent`, `-240` launches/step, `v_bcnt_u32_b32` `ksigns_iq2xs_dev` + single-load 2-row activation reuse, `MC_CHUNK=6` solo + `mb10` `MC_CHUNK=10/8` for `nt > 6`), zero-spill `mt12` (`Q8_0`/`F32` 4-token-prefetched + `gemm_splitk_f32_mt12` + `batched_head_gemm_q8_0_mt12` + `shexp_*_mt12`, **`3.30–3.40 TFLOP/s`** 2-agent peak), branchless zero-padded LDS Split-K FP16-WMMA MLA + fused inverse RoPE (`2.5–5.5×`, `2..=6 => 4`), fused `rmsnorm+rope+store_kv` (`3 -> 1`), `IQ2_XXS`/`IQ2_S` L0 LDS bypass (`1.04–1.07×`, `0 B` LDS), `float4` F32 GEMM (`2.11×`), 8-core `quantize_hq_range >= 4` (`27.5–29.9 GB/s` AVX-512), concurrent SMT Core 8 `AsyncStageRunner` + pipelined 2-stage GPU `gate+up`/`down` (`42.1%` solo concurrency, `99%` PCIe overlap) + opt-in staggered `A/B` half-layer ping-pong (**`53.4%`** 2-agent decode concurrency, **`268.3 GB/s`** GDDR6, **`96–100%`** NVMe overlap), `POSIX_FADV_WILLNEED` Engram (`17.3 µs`), **`363/363`** `0`-VGPR-spill HSACO | — | — |
 
 *(A lighter `142.4 GiB` `AREX-IQ2_TIERED` profile with 4-bit attention is also supported for `28.95–32.13 tok/s` smoke decode when disk space is tight.)*
 
@@ -208,7 +208,12 @@ export LD_LIBRARY_PATH="$ROCM_PATH/lib:${LD_LIBRARY_PATH:-}"
 
 ### 2. Build & Run Tests
 ```bash
+# Standard Zen 4 (-C target-cpu=znver4) + Fat LTO release build
+# (on non-Zen-4/5 x86_64 hosts, pass: RUSTFLAGS="-C target-cpu=native")
 cargo build --release --workspace
+
+# Optional: 4-stage LLVM Profile-Guided Optimization (PGO) build (+3.6–5.9% throughput)
+./scripts/build_pgo.sh              # Offline + live GPU/CPU/NVMe training (--offline if no GPU)
 
 # Fast unit, code-intel, autopilot & router tests (no GPU required)
 cargo test --release -p airig-media -p airig-gguf -p airig-cpu -p airig-grammar -p airig-intel -p airig-autopilot -p airig-router -p airig

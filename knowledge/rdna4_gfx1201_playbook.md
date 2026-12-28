@@ -51,6 +51,12 @@ $$\text{col} = l \bmod 16, \qquad \text{row}(j) = \left\lfloor \frac{l}{16} \rig
    - Official ROCm `gfx1201` reports show multi-stream fork/join HIP Graph replays can suffer 3–4× queue-collision jitter unless hardware queues are bounded (`GPU_MAX_HW_QUEUES=2`) and dynamic device scalars (seq_len, pos) are updated synchronously or via graph kernel-node param updates rather than racing `hipMemcpyAsync`.
 5. **Coherent vs Non-Coherent Host Pinned Memory (`hipHostMalloc`)**:
    - `HIP_HOST_MALLOC_DEFAULT` allocates coherent fine-grained host memory. For bulk GPU-read-only or boundary-synchronized streaming buffers (`hipHostMallocNonCoherent`), ROCm allows GPU L2 caching between synchronization points — verify carefully with parity tests if experimenting on UVA/GTT read buffers.
+6. **1-Cycle VALU `v_bcnt_u32_b32` Parity vs `D_KSIGNS_IQ2XS` L0 Byte Gathers**:
+   - Every entry `k7` (`0..127`) of `D_KSIGNS_IQ2XS[128]` equals `k7 | ((popcnt(k7) & 1) << 7)`. Computing `ksigns_iq2xs_dev(k7)` via inline `asm("v_bcnt_u32_b32 %0, %1, 0")` in `quant_tables.cuh` replaces uncoalesced per-lane L0 byte gathers across `IQ2_XXS`, `IQ2_XS`, and `IQ3_XXS`, frees `s_getpc_b64` table-pointer SGPRs, and eliminated SGPR spills (`107 -> 92/102` SGPRs, `0` spills) in `moe_gate_up_bkt_mb10_iq2{xxs,s}` with `0.00e0` GPU parity.
+7. **Single-Load 2-Row Activation Reuse Across `MC_CHUNK` in Bucketed Decode MoE**:
+   - In `moe_gate_up_bucketed_core` and `moe_down_bucketed_write_core` (`m >= 3`), unpack both output rows (`dr = 0, 1`) into registers *before* iterating over `mi < m` so each token activation (`x` or `hidden_buf`) is loaded from global memory once per token instead of twice (`-50%` activation global loads and `s_wait_loadcnt` stalls).
+8. **AMDGPU VGPR-Array Unrolling & Branchless Zero-Padded LDS in `dsv41_mla_attn_512_fp8_wmma*`**:
+   - Never use partial `#pragma unroll 2` on loops indexing register arrays (`q_reg[dt]`, `o_acc[dt]`) or tighten `__launch_bounds__(128, 2)` to `(128, 4)` — dynamic array indices or a `96`-VGPR clamp force Clang to spill `q_reg`/`o_acc` into `320 B` of private scratch (`71–74` VGPR spills). Instead, keep `__launch_bounds__(128, 2)` + full `#pragma unroll`, zero-pad invalid `j >= tile_cnt` LDS rows during Phase 1 `sh_k.fp16` load to eliminate 64 divergent `s_cbranch_vccnz` + `s_wait_dscnt 0` barriers in `P*V`/`K*Q`, and place `if ((dt & 1) == 1) asm volatile("" ::: "memory");` inside the unrolled loop to bound live scratch VGPRs (`192 -> 184` VGPRs, `0` spills, `-3.6%` live `mla_swa_indexer_attn` latency).
 
 ---
 

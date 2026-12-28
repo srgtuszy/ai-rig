@@ -70,6 +70,7 @@ This guide walks through what happens inside AI-Rig (`v0.1.0`) from process star
 4. **Rejection Sampling, Rollback & Streaming**:
    - 2-stage GPU `topk_logits` (`< 1 KB` D2H) drives greedy verification or exact residual rejection sampling (`sample_or_verify_topk`); `CompiledGrammar` masks invalid logits (`22.6 µs` cached) when JSON schema mode is active.
    - Rejected drafts roll back KV pages and recurrent/DSpark state snapshots cleanly, keeping exact greedy parity with `spec_k = 0`. At `temperature > 0.0` (unconstrained sampling), both `MtpDraftEngine` and `DSparkDraftEngine` sample coupled top-K draft distributions `Q_i` via `head_topk_512` and verify the full chain bottom-up with **Exact Block / Traversal Verification** (`spec_verify.rs`, `arXiv 2505.12398`), strictly increasing accepted prefix length over token-wise rejection sampling while preserving the exact target distribution.
+   - `CompiledGrammar` masks invalid logits (`11.4 µs` cached under `znver4` + Fat LTO) when JSON schema mode is active.
    - When `stream: true`, incremental valid UTF-8 deltas flush immediately as SSE chunks; when `stream: false`, `tokenizer.decode` runs once on completion.
    - Ephemeral sessions auto-release KV/state immediately on exit.
 
