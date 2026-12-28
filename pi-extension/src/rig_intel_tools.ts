@@ -8,7 +8,19 @@ import { resolveAiRigOrigin } from "./telemetry.ts";
 import { executeUnifiedAiRigTool, SUPERSEDED_THIRD_PARTY_WEB_TOOLS } from "./unified_tools.ts";
 
 const EXTENSION_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const CODE_INTEL_SCRIPT = path.join(EXTENSION_REPO_ROOT, "scripts", "code-intel.mjs");
+
+function resolveAirigBinary(repoHint?: string): string {
+	const candidates = [
+		process.env.AIRIG_BIN,
+		repoHint ? path.join(repoHint, "target", "release", "airig") : undefined,
+		path.join(EXTENSION_REPO_ROOT, "target", "release", "airig"),
+		"airig",
+	].filter((x): x is string => Boolean(x && x.trim()));
+	for (const cand of candidates) {
+		if (cand === "airig" || fs.existsSync(cand)) return cand;
+	}
+	return "airig";
+}
 
 /**
  * AI-Rig-specific hardware/profiler tools pruned outside `ai-rig` workspaces.
@@ -24,7 +36,7 @@ export function findAiRigRepoRoot(startCwd: string): string | null {
 	let cur = path.resolve(startCwd);
 	while (true) {
 		if (
-			fs.existsSync(path.join(cur, "scripts", "airig-tools.mjs")) &&
+			fs.existsSync(path.join(cur, "Cargo.toml")) &&
 			fs.existsSync(path.join(cur, "knowledge", "tier0_core.md"))
 		) {
 			return cur;
@@ -53,21 +65,22 @@ export function filterIrrelevantTools(
 }
 
 function runAiRigCliTool(repoRoot: string, args: string[]): string {
-	const script = path.join(repoRoot, "scripts", "airig-tools.mjs");
-	const res = spawnSync(process.execPath, ["--experimental-strip-types", script, ...args], {
+	const bin = resolveAirigBinary(repoRoot);
+	const res = spawnSync(bin, args, {
 		cwd: repoRoot,
 		encoding: "utf8",
 		timeout: 30_000,
 		maxBuffer: 8 * 1024 * 1024,
 	});
 	if (res.status !== 0) {
-		return `airig-tools error (exit ${res.status}): ${(res.stderr || res.stdout || "").trim()}`;
+		return `airig error (exit ${res.status}): ${(res.stderr || res.stdout || "").trim()}`;
 	}
 	return (res.stdout || "").trim();
 }
 
 function runUniversalCodeIntel(projectDir: string, args: string[]): string {
-	const res = spawnSync(process.execPath, ["--experimental-strip-types", CODE_INTEL_SCRIPT, ...args, "--project", projectDir], {
+	const bin = resolveAirigBinary(findAiRigRepoRoot(projectDir) ?? undefined);
+	const res = spawnSync(bin, ["code-intel", ...args, "--project", projectDir], {
 		cwd: projectDir,
 		encoding: "utf8",
 		timeout: 30_000,

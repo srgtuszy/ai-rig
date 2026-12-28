@@ -1045,7 +1045,7 @@ pub fn is_adhoc_raw_cdp_browser_launch(command: &str) -> bool {
         return false;
     }
     let lc = command.to_ascii_lowercase();
-    if lc.contains("probe_browser.mjs") {
+    if lc.contains("probe_browser.mjs") || (lc.contains("airig") && lc.contains("browser-probe")) {
         return false;
     }
     let has_browser_bin = lc.contains("chromium") || lc.contains("google-chrome");
@@ -2020,6 +2020,10 @@ mod tests {
         assert!(
             !is_adhoc_raw_cdp_browser_launch("node .agents/skills/web-browser-bot-bypass/scripts/probe_browser.mjs https://example.com"),
             "sanctioned skill probe_browser.mjs must be allowed"
+        );
+        assert!(
+            !is_adhoc_raw_cdp_browser_launch("./target/release/airig browser-probe https://example.com"),
+            "native airig browser-probe must be allowed"
         );
 
         let _ = std::fs::remove_dir_all(&ws);

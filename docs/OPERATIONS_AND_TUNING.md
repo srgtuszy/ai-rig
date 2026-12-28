@@ -37,7 +37,7 @@ AI-Rig packs the highest-value `(layer, expert)` slices across every MoE layer i
 Experts are scored by activation density per byte:
 $$\text{score}(l, e) = \frac{\text{activations}(l, e) + 0.25 \cdot \sum \text{router\_weight}(l, e)}{\text{expert\_bytes}(l)}$$
 
-Recalibrate on a model via `airig-serve --calibrate-experts <OUT>`, blend/permute DeepSeek-V4.1 shards with `airig-dsv41-quant` (`--blend-arex`, `--sort-experts-by-arex`, `--rig-tiered`, `--arex-lossless-q8`, `--path1-hybrid`, `--path1-fast`) and `scripts/fetch_and_pack_dsv41_path1.sh`, or merge 40-layer hardware-aware Phase B `.safetensors` deltas into a self-contained `H-AREX` pack via `airig-dsv41-quant --apply-phase-b-deltas <deltas_dir> --base-arex config/expert_rank_deepseek41_coding.bin --emit-self-contained-harex 64`. When the input pack is already `deepseek41.arex_sorted = true`, `airig-dsv41-quant` hardlinks unchanged `MXFP4` expert shards in O(1) (`0` extra disk bytes) and re-encodes only modified dense shards (`14.0 s` for `AREX-MXFP4_Q8_DENSE`).
+Recalibrate on a model via `airig serve --calibrate-experts <OUT>`, blend/permute DeepSeek-V4.1 shards with `airig dsv41-quant` (`--blend-arex`, `--sort-experts-by-arex`, `--rig-tiered`, `--arex-lossless-q8`, `--path1-hybrid`, `--path1-fast`) and `scripts/fetch_and_pack_dsv41_path1.sh`, or merge 40-layer hardware-aware Phase B `.safetensors` deltas into a self-contained `H-AREX` pack via `airig dsv41-quant --apply-phase-b-deltas <deltas_dir> --base-arex config/expert_rank_deepseek41_coding.bin --emit-self-contained-harex 64`. When the input pack is already `deepseek41.arex_sorted = true`, `airig dsv41-quant` hardlinks unchanged `MXFP4` expert shards in O(1) (`0` extra disk bytes) and re-encodes only modified dense shards (`14.0 s` for `AREX-MXFP4_Q8_DENSE`).
 
 ---
 
@@ -76,7 +76,7 @@ Optional secondary/remote `[[nodes]]` entries in `config/nodes.toml` are disable
 amd-smi metric -g 0 -m
 
 # Non-blocking server health & Prometheus metrics
-./target/release/airig-ctl status
+./target/release/airig status
 curl -fsS http://127.0.0.1:8091/metrics
 
 # Systemd service management
@@ -84,8 +84,8 @@ systemctl --user status ai-rig-serve.service
 journalctl --user -u ai-rig-serve.service -n 50 --no-pager
 
 # Standalone shutdown & VRAM verify
-pkill -KILL -x airig-serve
-sleep 1 && amd-smi metric -g 0 -m   # Confirm USED_VRAM < 200 MB
+systemctl --user stop ai-rig-serve.service   # (or pkill -KILL -x airig when running standalone)
+sleep 1 && amd-smi metric -g 0 -m            # Confirm USED_VRAM < 200 MB
 ```
 
 ### Profiling HIP Kernels with `rocprofv3`

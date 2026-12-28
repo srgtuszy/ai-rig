@@ -170,7 +170,7 @@ export function createDashboardController({ toast }) {
     if (cpBadge) {
       cpBadge.className = `dash-badge ${dState.controlPlaneOnline ? 'ok' : 'warn'}`;
       cpBadge.textContent = dState.controlPlaneOnline
-        ? 'Autopilot :8092 ONLINE'
+        ? 'Autopilot ONLINE · Native :8091'
         : 'Autopilot Offline · Direct :8091';
     }
 
@@ -189,7 +189,7 @@ export function createDashboardController({ toast }) {
         btn.disabled = !dState.controlPlaneOnline;
         btn.title = dState.controlPlaneOnline
           ? ''
-          : 'Requires ai-rig-dashboard.service (:8092) running on host';
+          : 'Native Autopilot control plane unreachable';
       }
     }
   }
@@ -1206,7 +1206,7 @@ export function createDashboardController({ toast }) {
     });
 
     $('dash-btn-rollback-prod')?.addEventListener('click', async () => {
-      if (!confirm('Roll back live airig-serve binary to last_known_good?')) return;
+      if (!confirm('Roll back live airig binary to last_known_good?')) return;
       try {
         const res = await apiJson('/v1/control/autopilot/rollback', { method: 'POST' });
         if ($('dash-binary-lineage')) {

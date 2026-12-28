@@ -1,5 +1,5 @@
 # AI-Rig Autonomous Self-Improving Loop — Goal Contract & Sandbox Policy
-# Consumed by `autopilot/` (:8092) and displayed/edited via the unified AI-Rig Studio UI (:8091/dashboard).
+# Consumed natively in-process by `crates/airig-autopilot` (`:8091/v1/control/*`) and displayed/edited via AI-Rig Studio (`:8091/dashboard`).
 # NOTE: This file is on the Autopilot immutable denylist — the LLM agent cannot edit its own goals or gates.
 
 active_profile = "max_speed_preserve_quant"
@@ -74,6 +74,8 @@ immutable_denylist = [
     "crates/*/tests/**",
     "bins/**",
     "autopilot/**",
+    "crates/airig-autopilot/**",
+    "crates/airig-intel/**",
     "dashboard/**",
     "crates/airig-router/web/**",
     "crates/airig-router/src/web_ui.rs",

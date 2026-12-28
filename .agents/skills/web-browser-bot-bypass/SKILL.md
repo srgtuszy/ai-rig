@@ -17,8 +17,8 @@ The goal is to load the real rendered page in a real desktop browser session.
   - Single-page application (SPA) or Shadow-DOM login view: `{"url":"https://xstation5.xtb.com/?branch=pl","wait_for_selector":"input[type=password]"}` (or with `"evaluate":"..."`)
   `web_browse` automatically handles `Xvfb`, anti-bot stealth (DataDome, Cloudflare, Turnstile), Snap-safe isolated profiles, SPA hydration waits, recursive Shadow-DOM visible text, Shadow-DOM `wait_for_selector`, interactive form controls, and optional JS evaluation — do **not** write ad-hoc `/tmp/cdp_*.mjs` bash scripts (`bash` blocks manual `Xvfb` / `chromium --remote-debugging-port` scripts by default and redirects to `web_browse`).
 - Note on `chrome-devtools` MCP: the local `chrome-devtools` MCP server runs `--headless` Chrome (for unprotected localhost/dev apps). For external or bot-protected sites and Shadow-DOM SPAs, use `web_browse` (non-headless Chromium under Xvfb).
-- For standalone CLI probing, run `node scripts/probe_browser.mjs <url> [--wait-ms 6000] [--selector "input"] [--eval "<js>"]` from this skill directory.
-  The script uses an isolated per-run Snap-safe profile (even if `HOME` is overridden) and prints JSON with `title`, `url`, `bodyLen`, `htmlLen`, `challenge`, `controls`, and `textPreview`.
+- For standalone CLI probing, run `airig browser-probe <url> [--wait-ms 6000] [--selector "input"] [--eval "<js>"]`.
+  The command uses an isolated per-run Snap-safe profile (even if `HOME` is overridden) and prints JSON with `title`, `url`, `bodyLen`, `htmlLen`, `challenge`, `controls`, and `textPreview`.
 
 ## Core technique
 

@@ -40,7 +40,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, mpsc};
+use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -499,6 +499,7 @@ pub struct RouterState {
     pub telemetry: Arc<RwLock<TelemetrySnapshot>>,
     pub trace_store: Arc<airig_trace::TrajectoryStore>,
     pub sse_tx: broadcast::Sender<String>,
+    pub autopilot: Arc<airig_autopilot::scheduler::NightlyAutopilotScheduler>,
 }
 
 pub struct RouterHandle {
@@ -3746,6 +3747,23 @@ pub async fn serve_with_base_config(
         Arc::clone(&trace_store),
         sse_tx.clone(),
     );
+    let autopilot = airig_autopilot::scheduler::NightlyAutopilotScheduler::new(
+        resolve_repo_root_hint(),
+        format!("http://{}", config.gateway.listen),
+        true,
+    );
+    autopilot.start_background_ticker();
+    {
+        let mut ap_rx = autopilot.subscribe_events();
+        let sse_fwd = sse_tx.clone();
+        tokio::spawn(async move {
+            while let Ok(ev) = ap_rx.recv().await {
+                if let Ok(val) = serde_json::to_value(&ev) {
+                    emit_sse_packet(&sse_fwd, "autopilot_event", &val);
+                }
+            }
+        });
+    }
     let state = Arc::new(RouterState {
         config,
         base_engine_cfg,
@@ -3767,6 +3785,7 @@ pub async fn serve_with_base_config(
         telemetry,
         trace_store,
         sse_tx,
+        autopilot,
     });
 
     if let Some((tls_addr, prep)) = prepared_tls {
@@ -3870,6 +3889,11 @@ pub async fn serve_tools_only(config: SwarmConfig) -> std::io::Result<()> {
     let (sse_tx, _) = broadcast::channel(512);
     let (cmd_tx, _rx) = mpsc::channel::<EngineCmd>();
     let telemetry = Arc::new(RwLock::new(dummy_telemetry_snapshot()));
+    let autopilot = airig_autopilot::scheduler::NightlyAutopilotScheduler::new(
+        resolve_repo_root_hint(),
+        format!("http://{}", config.gateway.listen),
+        true,
+    );
     let state = Arc::new(RouterState {
         config,
         base_engine_cfg: EngineConfig::default(),
@@ -3891,6 +3915,7 @@ pub async fn serve_tools_only(config: SwarmConfig) -> std::io::Result<()> {
         telemetry,
         trace_store,
         sse_tx,
+        autopilot,
     });
     loop {
         let (stream, peer_addr) = listener.accept().await?;
@@ -3929,6 +3954,11 @@ pub async fn start_background(
         None,
     ));
     let tool_registry = Arc::new(ToolRegistry::from_env());
+    let autopilot = airig_autopilot::scheduler::NightlyAutopilotScheduler::new(
+        resolve_repo_root_hint(),
+        format!("http://{}", local_addr),
+        true,
+    );
     let state = Arc::new(RouterState {
         config,
         base_engine_cfg,
@@ -3950,6 +3980,7 @@ pub async fn start_background(
         telemetry,
         trace_store,
         sse_tx,
+        autopilot,
     });
     let st_loop = Arc::clone(&state);
     let join = tokio::spawn(async move {
@@ -4261,25 +4292,6 @@ fn infer_request_origin(headers: &HashMap<String, String>, is_native_tls: bool) 
     format!("{scheme}://{host}")
 }
 
-fn control_plane_http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_millis(1200))
-            .build()
-            .expect("build control-plane reqwest client")
-    })
-}
-
-fn resolve_control_plane_base_url() -> String {
-    std::env::var("AIRIG_CONTROL_PLANE_URL")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:8092".to_owned())
-}
-
 pub fn verify_same_origin_post(headers: &HashMap<String, String>) -> Result<(), &'static str> {
     if let Some(origin) = headers.get("origin") {
         let trimmed = origin.trim();
@@ -4322,50 +4334,13 @@ fn http_status_line(code: u16) -> &'static str {
 }
 
 fn resolve_repo_root_hint() -> PathBuf {
-    if let Ok(raw) = std::env::var("AIRIG_REPO_ROOT") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir()
-        && cwd.join("knowledge").is_dir()
-    {
-        return cwd;
-    }
-    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if manifest_root.join("knowledge").is_dir() {
-        return manifest_root;
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    airig_autopilot::resolve_autopilot_repo_root(None)
 }
 
-fn load_repo_knowledge_fallback() -> (Vec<Value>, Value) {
-    let root = resolve_repo_root_hint();
-    let exp_path = root.join("knowledge").join("experiments.jsonl");
-    let mut experiments = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(&exp_path) {
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty()
-                && let Ok(v) = serde_json::from_str::<Value>(trimmed)
-            {
-                experiments.push(v);
-            }
-        }
-    }
-    let mw_path = root.join("knowledge").join("model_watch.json");
-    let model_watch = std::fs::read_to_string(&mw_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .unwrap_or_else(|| json!({ "candidates": [], "lastScanTimestamp": null }));
-    (experiments, model_watch)
-}
-
-fn build_local_control_bootstrap_fallback(state: &RouterState) -> Value {
+fn build_control_status_json(state: &RouterState) -> Value {
     let snap = state.telemetry.read().unwrap().clone();
     let est = &snap.estats;
-    let status = json!({
+    json!({
         "status": "ok",
         "engine": "ai-rig",
         "model": snap.loaded_model,
@@ -4408,28 +4383,6 @@ fn build_local_control_bootstrap_fallback(state: &RouterState) -> Value {
         },
         "quant_integrity": snap.quant,
         "trace_level": airig_trace::trace_level().as_str(),
-    });
-    let (experiments, model_watch) = load_repo_knowledge_fallback();
-    json!({
-        "controlPlaneOnline": false,
-        "airigOnline": true,
-        "airigMode": "online",
-        "status": status,
-        "hwSamples": state.trace_store.recent_hw_samples(120),
-        "trajectories": state.trace_store.list_summaries(40, None),
-        "workloadShapes": state.trace_store.summarize_workload_shapes(100),
-        "experiments": experiments,
-        "modelWatch": model_watch,
-        "goals": Value::Null,
-        "autopilotState": {
-            "phase": "OFFLINE",
-            "running": false,
-            "recentLogs": [
-                "Autopilot control-plane daemon (:8092) is offline.",
-                "Live Silicon, 6-Lane Trajectories, and Event Stream remain active directly from airig-serve (:8091).",
-                "Start ai-rig-dashboard.service on the host to enable nightly Autopilot runs and Model Scout scans."
-            ]
-        }
     })
 }
 
@@ -4453,177 +4406,81 @@ async fn handle_control_plane_route(
         .await;
     }
 
-    let cp_base = resolve_control_plane_base_url();
-    let client = control_plane_http_client();
-
     if method == "GET" && route_path == "/v1/control/stream" {
         let (mut rd, mut wr) = tokio::io::split(stream);
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n";
         wr.write_all(hdr.as_bytes()).await?;
-
-        let upstream = client
-            .get(format!("{cp_base}/api/stream"))
-            .header("Accept", "text/event-stream")
-            .send()
-            .await;
-        let Ok(mut resp) = upstream else {
-            let _ = wr
-                .write_all(b"event: control_plane_status\ndata: {\"online\":false}\n\n")
-                .await;
-            let _ = wr.flush().await;
-            return Ok(());
-        };
-        if !resp.status().is_success() {
-            let _ = wr
-                .write_all(b"event: control_plane_status\ndata: {\"online\":false}\n\n")
-                .await;
-            let _ = wr.flush().await;
-            return Ok(());
-        }
         wr.write_all(b"event: control_plane_status\ndata: {\"online\":true}\n\n")
+            .await?;
+        let init_status = json!({
+            "online": true,
+            "mode": "online",
+            "status": build_control_status_json(state),
+        });
+        wr.write_all(format!("event: airig_status\ndata: {init_status}\n\n").as_bytes())
             .await?;
         wr.flush().await?;
 
+        let mut sse_rx = state.sse_tx.subscribe();
         let disconnect = wait_client_disconnect_io(&mut rd);
         tokio::pin!(disconnect);
         loop {
             tokio::select! {
                 biased;
                 _ = &mut disconnect => break,
-                chunk_res = resp.chunk() => match chunk_res {
-                    Ok(Some(chunk)) => {
-                        if wr.write_all(&chunk).await.is_err() || wr.flush().await.is_err() {
+                msg_res = sse_rx.recv() => match msg_res {
+                    Ok(pkt) => {
+                        if wr.write_all(pkt.as_bytes()).await.is_err() || wr.flush().await.is_err() {
                             break;
                         }
                     }
-                    Ok(None) | Err(_) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         }
         return Ok(());
     }
 
-    if method == "GET" && route_path == "/v1/control/health" {
-        if let Ok(resp) = client
-            .get(format!("{cp_base}/health"))
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-            && resp.status().is_success()
-            && let Ok(mut v) = resp.json::<Value>().await
-        {
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert("controlPlaneOnline".into(), Value::Bool(true));
-            }
-            return write_http_response(
-                &mut stream,
-                "200 OK",
-                "application/json",
-                v.to_string().as_bytes(),
-            )
-            .await;
-        }
-        return write_http_response(
-            &mut stream,
-            "200 OK",
-            "application/json",
-            br#"{"ok":false,"controlPlaneOnline":false}"#,
-        )
-        .await;
-    }
-
     if method == "GET" && route_path == "/v1/control/bootstrap" {
-        if let Ok(resp) = client
-            .get(format!("{cp_base}/api/bootstrap"))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            && resp.status().is_success()
-            && let Ok(mut v) = resp.json::<Value>().await
-        {
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert("controlPlaneOnline".into(), Value::Bool(true));
-            }
-            return write_http_response_with_headers(
-                &mut stream,
-                "200 OK",
-                "application/json",
-                "Cache-Control: no-store\r\n",
-                v.to_string().as_bytes(),
-            )
-            .await;
-        }
-        let fallback = build_local_control_bootstrap_fallback(state);
+        let payload = airig_autopilot::build_in_process_bootstrap(
+            &state.autopilot,
+            build_control_status_json(state),
+            json!(state.trace_store.recent_hw_samples(120)),
+            json!(state.trace_store.list_summaries(40, None)),
+            json!(state.trace_store.summarize_workload_shapes(100)),
+        );
         return write_http_response_with_headers(
             &mut stream,
             "200 OK",
             "application/json",
             "Cache-Control: no-store\r\n",
-            fallback.to_string().as_bytes(),
+            payload.to_string().as_bytes(),
         )
         .await;
     }
 
-    let (upstream_path, timeout_secs) = match (method, route_path) {
-        ("GET", "/v1/control/goals") | ("POST", "/v1/control/goals") => ("/api/goals", 5),
-        ("POST", "/v1/control/autopilot/trigger") => ("/api/autopilot/trigger", 10),
-        ("POST", "/v1/control/autopilot/abort") => ("/api/autopilot/abort", 5),
-        ("POST", "/v1/control/autopilot/rollback") => ("/api/autopilot/rollback", 60),
-        ("GET", "/v1/control/learning/status") => ("/api/learning/status", 5),
-        ("POST", "/v1/control/learning/consolidate") => ("/api/learning/consolidate", 60),
-        ("GET", "/v1/control/model-watch") => ("/api/model-watch", 5),
-        ("POST", "/v1/control/model-watch/scan") => ("/api/model-watch/scan", 60),
-        ("POST", "/v1/control/model-watch/status") => ("/api/model-watch/status", 5),
-        _ => {
-            return write_http_response(
-                &mut stream,
-                "404 Not Found",
-                "application/json",
-                br#"{"error":"control_route_not_found"}"#,
-            )
-            .await;
-        }
-    };
+    if let Some((status_code, resp_json)) =
+        airig_autopilot::handle_in_process_control_action(&state.autopilot, method, route_path, body)
+            .await
+    {
+        return write_http_response_with_headers(
+            &mut stream,
+            http_status_line(status_code),
+            "application/json",
+            "Cache-Control: no-store\r\n",
+            resp_json.to_string().as_bytes(),
+        )
+        .await;
+    }
 
-    let req_method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut req_builder = client
-        .request(req_method, format!("{cp_base}{upstream_path}"))
-        .timeout(Duration::from_secs(timeout_secs));
-    if method == "POST" {
-        req_builder = req_builder
-            .header("Content-Type", "application/json")
-            .body(body.to_vec());
-    }
-    match req_builder.send().await {
-        Ok(resp) => {
-            let status = http_status_line(resp.status().as_u16());
-            let resp_bytes = resp
-                .bytes()
-                .await
-                .unwrap_or_else(|_| br#"{"error":"upstream_read_failed"}"#.as_slice().into());
-            write_http_response_with_headers(
-                &mut stream,
-                status,
-                "application/json",
-                "Cache-Control: no-store\r\n",
-                &resp_bytes,
-            )
-            .await
-        }
-        Err(_) => {
-            let err_json = json!({
-                "error": "Autopilot control-plane daemon (:8092) is offline. Start ai-rig-dashboard.service on the host.",
-                "controlPlaneOnline": false,
-            });
-            write_http_response(
-                &mut stream,
-                "503 Service Unavailable",
-                "application/json",
-                err_json.to_string().as_bytes(),
-            )
-            .await
-        }
-    }
+    write_http_response(
+        &mut stream,
+        "404 Not Found",
+        "application/json",
+        br#"{"error":"control_route_not_found"}"#,
+    )
+    .await
 }
 
 async fn handle_conn(

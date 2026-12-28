@@ -1,6 +1,7 @@
 pub mod audio_router;
 pub mod auth;
 pub mod browser;
+pub mod codemode;
 pub mod config;
 pub mod conversations;
 pub mod dsv41_chat;

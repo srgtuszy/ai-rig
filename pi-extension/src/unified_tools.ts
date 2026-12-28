@@ -118,9 +118,13 @@ export function findAiRigServeBinary(): string | null {
 	if (explicit && fs.existsSync(explicit)) return explicit;
 
 	const candidates = [
+		path.join(EXTENSION_REPO_ROOT, "target", "release", "airig"),
 		path.join(EXTENSION_REPO_ROOT, "target", "release", "airig-serve"),
+		path.join(os.homedir(), "projects", "ai-rig", "target", "release", "airig"),
 		path.join(os.homedir(), "projects", "ai-rig", "target", "release", "airig-serve"),
+		path.join(os.homedir(), ".cargo", "bin", "airig"),
 		path.join(os.homedir(), ".cargo", "bin", "airig-serve"),
+		path.join(os.homedir(), ".local", "bin", "airig"),
 		path.join(os.homedir(), ".local", "bin", "airig-serve"),
 	];
 	for (const cand of candidates) {
@@ -220,9 +224,9 @@ function execOfflineAiRigServeTool(
 
 /**
  * Executes a tool through AI-Rig's unified Rust `ToolRegistry`:
- * 1. Fast path: `POST http://127.0.0.1:8091/v1/tools/execute` on the live `airig-serve` gateway
+ * 1. Fast path: `POST http://127.0.0.1:8091/v1/tools/execute` on the live `airig serve` gateway
  *    (sharing warm search caches, stealth Chromium semaphore, file mutation locks, and MCP sessions with Web UI).
- * 2. Offline fallback: `airig-serve --tool-exec <name> --cwd <cwd>` zero-GPU CLI invocation of the exact same Rust `ToolRegistry`.
+ * 2. Offline fallback: `airig --tool-exec <name> --cwd <cwd>` zero-GPU CLI invocation of the exact same Rust `ToolRegistry`.
  */
 export async function executeUnifiedAiRigTool(
 	toolName: string,
@@ -284,7 +288,7 @@ export async function executeUnifiedAiRigTool(
 	return {
 		ok: false,
 		tool: toolName,
-		output: `Unified AI-Rig tool runtime unavailable (neither ${origin}/v1/tools/execute nor compiled airig-serve binary could be reached).`,
+		output: `Unified AI-Rig tool runtime unavailable (neither ${origin}/v1/tools/execute nor compiled airig binary could be reached).`,
 		duration_ms: 0,
 		truncated: false,
 		error: "Unified tool runtime unreachable",

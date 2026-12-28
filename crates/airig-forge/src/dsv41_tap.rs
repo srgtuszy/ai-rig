@@ -472,7 +472,7 @@ pub fn build_dsv41_calibration_sequences(
         ("crates/airig-models/src/lora.rs", "GpuLoraRegistry", 1, 55, "Low-rank GPU adapter upload and fused GEMM accumulation."),
         ("crates/airig-hip/src/runtime.rs", "PinnedHostBuffer", 1, 60, "Driver-owned ROCm GTT pinned memory wrapper."),
         ("crates/airig-hip/src/ops.rs", "HipKernels", 1, 60, "gfx1201 HSACO kernel function table and typed launch wrappers."),
-        ("bins/airig-serve/src/main.rs", "main", 1, 55, "Local HTTP/SSE inference gateway CLI entrypoint."),
+        ("bins/airig/src/serve_cmd.rs", "run_serve", 1, 55, "Local HTTP/SSE inference gateway CLI entrypoint."),
         ("docs/HOW_IT_WORKS.md", "Prefill", 1, 60, "End-to-end prefill, speculative verification, and CoW fork pipeline."),
         ("docs/OPERATIONS_AND_TUNING.md", "AREX", 1, 60, "Linux kernel, TTM, IRQ, and AREX rank calibration procedures."),
     ];

@@ -1,8 +1,8 @@
 # AI-Rig Local HTTP API & CLI Reference (`docs/API_AND_CLI.md`)
 
-Default local bind address: `http://127.0.0.1:8091` (configured via `[gateway].listen` in `config/nodes.toml` or `airig-serve --listen`).
+Default local bind address: `http://127.0.0.1:8091` (configured via `[gateway].listen` in `config/nodes.toml` or `airig serve --listen`).
 
-> **Security Note:** Enable `auth_passkey_enabled = true` in `config/nodes.toml` (or `--auth-passkey`) whenever exposing `airig-serve` over HTTPS (`tls_listen`, `tailscale serve`, or a reverse proxy). Direct local loopback requests (`127.0.0.1` / `::1` with no proxy forwarding headers) remain exempted for `pi`, `airig-ctl`, and the local `127.0.0.1:8092` Autopilot control plane.
+> **Security Note:** Enable `auth_passkey_enabled = true` in `config/nodes.toml` (or `--auth-passkey`) whenever exposing `airig serve` over HTTPS (`tls_listen`, `tailscale serve`, or a reverse proxy). Direct local loopback requests (`127.0.0.1` / `::1` with no proxy forwarding headers) remain exempted for `pi` and `airig` CLI subcommands.
 
 ---
 
@@ -14,8 +14,8 @@ Embedded zero-dependency responsive Progressive Web App served directly by `airi
 - **Silicon, 6-Lane Trajectory & Autopilot Dashboard (`/dashboard` or topbar `Chat | Dashboard` switcher / `Ctrl+Shift+D`)**: Live R9700/Zen 4/Dual-NVMe silicon telemetry, interactive 60fps 6-lane clock waterfall & trajectory diff/Perfetto exporter, 40-layer MoE stall heatmap, Autopilot goal contract & manual iteration/consolidation/rollback controls, live event stream, and suggestion-only Model Watch.
 
 ### `GET /v1/control/*` and `POST /v1/control/*`
-Passkey-authenticated (and `Origin == Host` CSRF-verified) gateway routes to the local headless `autopilot` control plane (`AIRIG_CONTROL_PLANE_URL`, default `http://127.0.0.1:8092`):
-- **`GET /v1/control/bootstrap`**, **`GET /v1/control/stream`** (SSE), **`GET /v1/control/health`**: Hydrates dashboard state and streams `autopilot_event` updates (falling back cleanly to local `airig-serve` telemetry, `knowledge/experiments.jsonl`, and `knowledge/model_watch.json` when `:8092` is stopped).
+Passkey-authenticated (and `Origin == Host` CSRF-verified) native in-process Autopilot control-plane routes (`crates/airig-autopilot::NightlyAutopilotScheduler` inside `airig serve` on `:8091`; optional external override via `AIRIG_CONTROL_PLANE_URL`):
+- **`GET /v1/control/bootstrap`**, **`GET /v1/control/stream`** (SSE), **`GET /v1/control/health`**: Hydrates dashboard state (`controlPlaneOnline: true`) and streams live `autopilot_event` updates directly from the in-process Rust scheduler, `knowledge/experiments.jsonl`, and `knowledge/model_watch.json`.
 - **`GET/POST /v1/control/goals`**, **`POST /v1/control/autopilot/{trigger,abort,rollback}`**, **`GET /v1/control/learning/status`**, **`POST /v1/control/learning/consolidate`**, **`GET /v1/control/model-watch`**, **`POST /v1/control/model-watch/{scan,status}`**: Manage Autopilot schedules, goal profiles, skill consolidation, binary rollback, and advisory Model Watch.
 
 ### `GET /v1/conversations`, `POST /v1/conversations`, `GET/PUT/DELETE /v1/conversations/{id}`, `POST /v1/conversations/{id}/turn`, `GET /v1/conversations/{id}/turn/stream`, `POST /v1/conversations/{id}/turn/stop`, `DELETE /v1/conversations`
@@ -100,12 +100,14 @@ Alternate local messages endpoint accepting `model`, `system` (string or multimo
 
 ---
 
-## 2. CLI Reference
+## 2. Unified Single-Binary CLI Reference (`bins/airig`)
 
-### `airig-serve` (`bins/airig-serve`)
+All server, control, benchmark, forge, Autopilot, Tree-sitter Code Intel + MCP, HSACO audit, stealth browser probe, and GGUF quantization tools ship inside **one pure-Rust binary** (`./target/release/airig`), with automatic `argv[0]` multi-call symlink dispatch when invoked as `airig-serve`, `airig-ctl`, `code-intel`, `airig-dsv41-quant`, or `airig-gguf-quant`.
+
+### `airig serve` (`bins/airig/src/serve_cmd.rs`)
 ```bash
 LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
-  ./target/release/airig-serve --config config/nodes.toml [OPTIONS]
+  ./target/release/airig serve --config config/nodes.toml [OPTIONS]
 ```
 
 | Flag | Default | Description |
@@ -137,10 +139,10 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 
 **Environment Variables**:
 - `AIRIG_DATA_DIR`, `AIRIG_MODEL_SHARDS`, `AIRIG_MTP_PATH`, `AIRIG_MMPROJ_PATH`, `AIRIG_DISABLE_VISION`, `AIRIG_DSPARK_PATH`, `AIRIG_ENGRAM_PATH`, `AIRIG_EXPERT_RANK_PATH`, `AIRIG_DSV41_DIR`: Shard/sidecar/`mmproj` discovery overrides.
-- `AIRIG_VISION_LRU_MB`, `AIRIG_FILE_STORE_DIR`, `AIRIG_FILE_STORE_MB`, `AIRIG_MAX_BODY_MB`, `AIRIG_MAX_PDF_VISUAL_PAGES`, `AIRIG_ALLOW_LOCAL_FILE_URLS`, `AIRIG_CONVERSATIONS_DIR`, `AIRIG_MAX_CONVERSATIONS`, `AIRIG_WEB_DIR`, `AIRIG_CONTROL_PLANE_URL`: Host BF16 vision embedding LRU size (`64` MiB), local `/v1/files` dir (`~/.cache/ai-rig/files`) & cap (`2048` MiB), HTTP upload cap (`128` MiB), default PDF visual page cap (`16`), opt-in `file://` URL reads (`1`), local `/v1/conversations` dir (`~/.cache/ai-rig/conversations`) & cap (`500`), optional dev override directory for the embedded Studio PWA assets, and local headless Autopilot base URL (`http://127.0.0.1:8092`).
+- `AIRIG_VISION_LRU_MB`, `AIRIG_FILE_STORE_DIR`, `AIRIG_FILE_STORE_MB`, `AIRIG_MAX_BODY_MB`, `AIRIG_MAX_PDF_VISUAL_PAGES`, `AIRIG_ALLOW_LOCAL_FILE_URLS`, `AIRIG_CONVERSATIONS_DIR`, `AIRIG_MAX_CONVERSATIONS`, `AIRIG_WEB_DIR`, `AIRIG_CONTROL_PLANE_URL`: Host BF16 vision embedding LRU size (`64` MiB), local `/v1/files` dir (`~/.cache/ai-rig/files`) & cap (`2048` MiB), HTTP upload cap (`128` MiB), default PDF visual page cap (`16`), opt-in `file://` URL reads (`1`), local `/v1/conversations` dir (`~/.cache/ai-rig/conversations`) & cap (`500`), optional dev override directory for the embedded Studio PWA assets, and optional remote Autopilot control-plane URL override (by default `/v1/control/*` is served natively in-process on `:8091`).
 - `AIRIG_WHISPER_DIR`, `AIRIG_WHISPER_MODEL`, `AIRIG_VOICES_DIR`, `AIRIG_PIPER_MODEL`, `AIRIG_PREFER_FLITE`, `AIRIG_VOICE_CLONER_URL`, `AIRIG_VOICE_CLONER_CMD`: Local Pure-Rust Whisper directory/tier override (`base` default), enrolled `24 kHz` Voice Profile store directory (`~/.local/share/ai-rig/voices`), optional Piper `.onnx` model path, and pluggable zero-shot neural voice cloner HTTP webhook or CLI executable (`AIRIG_TTS_TEXT_FILE`, `AIRIG_TTS_REF_WAV`, `AIRIG_TTS_REF_TEXT`, `AIRIG_TTS_SPEAKER_EMBEDDING`, `AIRIG_TTS_OUT_WAV`).
 - `AIRIG_TLS_LISTEN`, `AIRIG_TLS_CERT`, `AIRIG_TLS_KEY`, `AIRIG_TLS_DIR`, `AIRIG_AUTH_PASSKEY`, `AIRIG_AUTH_RP_IDS`: Native rustls HTTPS listener, PEM/local-CA directory (`~/.local/share/ai-rig/tls`), and WebAuthn Passkey-only auth overrides.
-- `AIRIG_TOOLS_DIR`, `AIRIG_WORKSPACE_CWD`, `AIRIG_MCP_CONFIG`, `AIRIG_NODE_BIN`, `AIRIG_SEARCH_PROVIDER`, `AIRIG_SEARCH_URL`, `AIRIG_SEARCH_API_KEY`, `AIRIG_CHROMIUM_BIN`, `AIRIG_XVFB_BIN`, `AIRIG_BROWSER_PROFILE_DIR`, `AIRIG_BROWSER_LOCALE`, `AIRIG_BROWSER_ACCEPT_LANG`, `AIRIG_BROWSER_WINDOW_SIZE`, `AIRIG_SKILLS_DIR`: Custom tool manifest directory (`~/.config/ai-rig/tools.d/*.json`), default workspace `cwd` for coding/MCP/skill tools, global MCP config override (defaults to `~/.pi/agent/mcp.json` + `~/.config/ai-rig/mcp.json` + `<cwd>/.pi/mcp.json`), Node v22+ binary override for `code_intel`/`codemode`, web search backend (`exa` | `duckduckgo` | `searxng` | `brave` | `tavily`), Chromium/Xvfb binary overrides for `web_browse`, stealth browser locale (`pl-PL`), accept-language (`pl-PL,pl,en-US,en`), window size (`1440,900`), persistent profile dir (`~/snap/chromium/common/airig-browser-profile` when snap-confined), and colon-separated Agent Skills roots (`AIRIG_SKILLS_DIR`; defaults also include `~/.agents/skills`, `~/.config/opencode/skills`, `~/.claude/skills`, `~/.pi/agent/skills`, and `<cwd>/.{agents,opencode,pi}/skills`).
+- `AIRIG_TOOLS_DIR`, `AIRIG_WORKSPACE_CWD`, `AIRIG_MCP_CONFIG`, `AIRIG_SEARCH_PROVIDER`, `AIRIG_SEARCH_URL`, `AIRIG_SEARCH_API_KEY`, `AIRIG_CHROMIUM_BIN`, `AIRIG_XVFB_BIN`, `AIRIG_BROWSER_PROFILE_DIR`, `AIRIG_BROWSER_LOCALE`, `AIRIG_BROWSER_ACCEPT_LANG`, `AIRIG_BROWSER_WINDOW_SIZE`, `AIRIG_SKILLS_DIR`: Custom tool manifest directory (`~/.config/ai-rig/tools.d/*.json`), default workspace `cwd` for coding/MCP/skill tools, global MCP config override (defaults to `~/.pi/agent/mcp.json` + `~/.config/ai-rig/mcp.json` + `<cwd>/.pi/mcp.json`; `code_intel` and `boa_engine` `codemode` run natively in-process in pure Rust with zero Node.js), web search backend (`exa` | `duckduckgo` | `searxng` | `brave` | `tavily`), Chromium/Xvfb binary overrides for `web_browse`, stealth browser locale (`pl-PL`), accept-language (`pl-PL,pl,en-US,en`), window size (`1440,900`), persistent profile dir (`~/snap/chromium/common/airig-browser-profile` when snap-confined), and colon-separated Agent Skills roots (`AIRIG_SKILLS_DIR`; defaults also include `~/.agents/skills`, `~/.config/opencode/skills`, `~/.claude/skills`, `~/.pi/agent/skills`, and `<cwd>/.{agents,opencode,pi}/skills`).
 - `AIRIG_CACHE_DIR`: Base cache dir (default `~/.cache/ai-rig`) storing `sessions/*.airs`, `dsv41_cold_v1_*.{bin,idx}`, and `dsv41_radix_kv_v1/*.{rkv,swa}`.
 - `AIRIG_RADIX_KV_DIR`: Override DeepSeek-V4.1 persistent NVMe Radix KV directory.
 - `AIRIG_DISK_CACHE_MB`: `.airs` LRU cap in MiB (default `16384`; `0` disables).
@@ -153,9 +155,14 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 - `AIRIG_HOST_REGISTER_GB`: Optional GiB cap for `hipHostRegisterReadOnly` (`userptr`) on DDR5-warm GGUF `mmap` slices (default `0`, relying on driver-owned GTT `Dsv41DecodeTailCache` to avoid KFD MMU-notifier latency on `munmap()`).
 - `AIRIG_DSV41_ORACLE`: Override path to `dsv41_oracle.json` for tests (defaults to vendored `crates/airig-gguf/tests/fixtures/dsv41_oracle.json`).
 
-### `airig-ctl` (`bins/airig-ctl`)
+### `airig <CTL_CMD>` / `airig ctl` (`bins/airig/src/ctl_cmd.rs`)
 ```bash
-./target/release/airig-ctl [--addr 127.0.0.1:8091] <status|models|upload|chat|auth|tools|fork|release|bench|repack-glm5|forge>
+./target/release/airig [--addr 127.0.0.1:8091] <status|models|load|upload|chat|auth|tools|fork|release|bench|repack-glm5|forge>
+./target/release/airig autopilot <run-once [--mock-gpu]|scout|consolidate|rollback|goals>
+./target/release/airig code-intel <explore|call-graph|ast|symbols|outline|refs|bridge-kernel|mcp> [ARGS]
+./target/release/airig inspect-hsaco [--filter F] [--disasm K] [--fresh]
+./target/release/airig search-knowledge <QUERY...>
+./target/release/airig browser-probe <URL> [--wait-ms 5000] [--selector "<css>"] [--eval "<js>"] [--profile <dir>]
 ```
 - `status`, `models`, `fork <PARENT> <CHILD>`, `release <--all | SESSION_ID>`, `repack-glm5`, and `bench [--profile] [--tag NAME]` (5-phase gated benchmark verifying placement, prefill, solo MTP decode, `SchemaDfa` JSON, `4×` CoW forks, 4-agent barrier swarm, SSE chunks, and zero-leak cleanup; `--profile` prints the saved trajectory's multi-engine rig concurrency, true GPU GDDR6 `GB/s`/`SOL%`/`TFLOP/s`, per-lane breakdown, and live `SysfsSampler` hardware summary).
 - `auth <status | invite [--label NAME] | list | revoke PASSKEY_ID [--force]>`: Inspect Passkey/TLS status, mint a single-use 10-minute enrollment code for a new device, list registered passkeys, or revoke a passkey and its sessions.
@@ -164,7 +171,7 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
 **Agent Skills & Stealth Browser**:
 - Built-in `skill` tool loads `SKILL.md` or a relative bundled file (`references/`, `scripts/`, `assets/`) from discovered Agent Skills. The catalog is injected as `<available_skills>` into OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` system prompts.
 - `web_browse` runs non-headless Chromium under Xvfb (`1920x1080`) with CDP control, `--disable-blink-features=AutomationControlled`, native user-agent, locale flags, recursive Shadow-DOM hydration/selector/form-control piercing, and isolated Snap-safe profiles (`bash` automatically redirects ad-hoc manual `Xvfb` / `chromium --remote-debugging-port` scripts onto `web_browse` unless `AIRIG_ALLOW_RAW_BROWSER_BASH=1`). Verified on `https://allegro.pl/` (`blocked_by_challenge = false`) and Shadow-DOM SPA `https://xstation5.xtb.com/?branch=pl`.
-- Bundled skill `.agents/skills/web-browser-bot-bypass/` includes `SKILL.md`, `scripts/probe_browser.mjs` (standalone Node CDP probe), `references/verification.md`, and `references/cdp-protocol.md`.
+- Bundled skill `.agents/skills/web-browser-bot-bypass/` includes `SKILL.md`, native `airig browser-probe` usage, `references/verification.md`, and `references/cdp-protocol.md`.
 - Bundled skill `.agents/skills/rdna4-gfx1201-hip-kernels/` includes `SKILL.md`, `scripts/verify_gfx1201_hip.py` (`hipcc --genco -O3 -Werror` + Wave32/zero-spill/`<= 16 KiB` LDS AMDGPU ELF gate + live R9700 `REL_L2`/`SPEEDUP` benchmark runner), `scripts/selftest_gfx1201.py` (6-kernel `HIP01..HIP06` RDNA4 self-test & template generator), and `references/gfx1201-patterns.md` (Wave32, XOR-LDS, FP8 E4M3, WMMA v2, and `amd/AIG-Datasets` `gfx942 -> gfx1201` porting guide).
 - `upload <FILE>`: Uploads a binary file to `POST /v1/files` (auto-detecting MIME from extension) and prints the `file_<sha256>` JSON receipt.
 - `chat [--image IMG] [--file DOC] [--pages RANGE] [--pdf-mode hybrid|vision|text] [--max-tokens N] <PROMPT...>`: Sends text or multimodal queries (`< 1 MiB` images inline via `data:` URI; `>= 1 MiB` images & `--file` documents uploaded once via `POST /v1/files`).
@@ -173,7 +180,7 @@ LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib:${LD_LIBRARY_PATH:-}" \
   - `forge eval [--baseline-dir <DIR> --save-baseline <JSON> | --baseline-cache <JSON>] [--forged-dir <DIR>] [--adapter <SAFETENSORS>] [--mtp-path <GGUF> | --no-mtp] [--kl-only] [--label <NAME>] --report-out <MD>`: Deterministic 2-layer quality & speed benchmark (`Layer 1`: 12 held-out multi-position `129,280`-vocab KL/JSD/Top-1/Top-5 probes; `Layer 2`: 18-task 6-pillar verifier across Reasoning, `rustc -Dwarnings` Rust Systems, `-O2` Stripped-ELF ASM RE & Security, `pi` Tool/`SchemaDfa` Harness, `10K` Long-Context, and STEM & World Knowledge with `0` LLM-as-judge).
   - `forge dsv41-tap --out-dir <DIR> --teacher-dir <DIR> [--mtp-path <GGUF>] [--n-seqs <N>] [--seq-len <N>] [--batch-seqs <N>] [--val-batches <N>] [--tap-start-layer <21..39>] [--keep-harex] [--dspark-only] [--on-policy] [--rollouts-jsonl <PATH>]`: Captures exact R9700 HIP calibration taps (`Dsv41CalibTapOut` `.safetensors` + SHA-256 `manifest.json`), streaming `<= 32,768`-token Mega-Slab super-chunks (`seq_len <= 4096`, `< 2.6 GiB` host RAM) for `DSpark` (`train_dspark_h100.py`) and `H-AREX` Phase B (`train_phase_b_h100.py`) distillation.
 
-### `airig-dsv41-quant` (`crates/airig-gguf/src/bin/airig-dsv41-quant.rs`) & `scripts/`
+### `airig dsv41-quant` & `airig gguf-quant` (`bins/airig/src/{dsv41_quant,gguf_quant}.rs`) & `scripts/`
 Offline DeepSeek-V4.1 tiered repacker, Phase B self-contained `H-AREX` delta merger, Path 1 / Option A streaming quantizer, and `AREX` tool:
 - `--dspark-compact <in.gguf> [--imatrix <path>] [--dspark-quant <mxfp4|iq2_s|iq2_xxs|q2_0|iq3_xxs|iq3_s>] [--dspark-keep-dense-q8] [--dspark-keep-spec <L0;L1;L2>] --out-file <out.gguf>`: Either `0`-ULP losslessly slices top-`K` routed `MXFP4` experts + `Q8_0` dense layers + `F32` router rows (`--dspark-quant mxfp4 --dspark-keep-dense-q8 --dspark-keep-spec`, forging `2.59 GiB` `DSpark-36E-V2-TrueMass-MXFP4` in `~2 s` with zero double-quantization) or single-pass re-quantizes `DSpark` (`Q8_0 → IQ2_S` `4.5 GiB` or `IQ2_XXS` `3.70 GiB`, with a 2-bit double-quantization guard) for 100%-VRAM fit.
 - `--apply-phase-b-deltas <deltas_dir> --shards <q8_dense_dir> [--fast-tail-shards <iq2_tiered_dir>] --base-arex <pre_arex.bin> [--imatrix <unsloth_imatrix>] --emit-self-contained-harex <k_hot> --out-dir <out_dir>`: Pure-Rust streaming Phase B `.safetensors` merger folding learned router rows, selection biases, `Q8_0` shared-expert heals, and Rank-64 LoRA deltas into top-`<k_hot>` `MXFP4` `blk.{il}.ffn_{gate,up,down}_exps_hot.weight` Bank A tensors and pre-AREX imatrix-weighted tiered `ffn_*_exps.weight` tensors while zero-double-quant copying cold `[k_hot..384)` slices (`190.34 GiB` `AREX-HAREX_H100_V1`).

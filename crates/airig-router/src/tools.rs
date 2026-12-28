@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
@@ -754,6 +754,18 @@ impl ToolRegistry {
                     metadata: fail.metadata,
                 }
             }
+        }
+    }
+
+    pub(crate) async fn execute_for_codemode(
+        &self,
+        name: &str,
+        arguments: &Value,
+        cwd: &Path,
+    ) -> Result<(String, Option<Value>), (String, Option<Value>)> {
+        match self.execute_non_codemode_tool(name, arguments, cwd).await {
+            Ok((output, _truncated, metadata)) => Ok((output, metadata)),
+            Err(fail) => Err((fail.message, fail.metadata)),
         }
     }
 
@@ -1824,14 +1836,16 @@ impl ToolRegistry {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("explore");
+            .unwrap_or("explore")
+            .to_owned();
         let target = args
             .get("target")
             .or_else(|| args.get("query"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or("Missing required string parameter 'target' (or 'query')")?;
+            .ok_or("Missing required string parameter 'target' (or 'query')")?
+            .to_owned();
 
         let project_dir = match args
             .get("project_path")
@@ -1844,104 +1858,60 @@ impl ToolRegistry {
             None => cwd.to_path_buf(),
         };
 
-        let scripts_root = find_airig_scripts_root(cwd)
-            .ok_or("Could not locate AI-Rig scripts/code-intel.mjs on this host")?;
-        let script_path = scripts_root.join("scripts").join("code-intel.mjs");
-        if !script_path.is_file() {
-            return Err(format!("Missing script {}", script_path.display()));
-        }
-        let node_bin = find_node_binary().ok_or("Node.js v22+ binary not found on host")?;
-
-        let sub_cmd = match action {
+        let sub_cmd = match action.as_str() {
             "bridge_kernel" | "bridge-kernel" => "bridge-kernel",
             "call_graph" | "call-graph" => "call-graph",
             "rg_search" => "refs",
             other => other,
+        }
+        .to_owned();
+
+        let params = airig_intel::code_intel::CodeIntelParams {
+            action: sub_cmd.clone(),
+            query: target.clone(),
+            project_path: Some(project_dir.clone()),
+            to_symbol: args
+                .get("to_symbol")
+                .or_else(|| args.get("toSymbol"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            direction: args
+                .get("direction")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            depth: args.get("depth").and_then(Value::as_u64).map(|n| n as usize),
+            lines: args
+                .get("lines")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            file_filter: args
+                .get("file_filter")
+                .or_else(|| args.get("fileFilter"))
+                .or_else(|| args.get("path_filter"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            max_symbols: args
+                .get("max_symbols")
+                .or_else(|| args.get("maxSymbols"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
         };
 
-        let mut cli_args: Vec<String> = vec![
-            "--experimental-strip-types".into(),
-            script_path.display().to_string(),
-            sub_cmd.into(),
-            target.to_owned(),
-            "--project".into(),
-            project_dir.display().to_string(),
-        ];
-
-        if let Some(to_sym) = args
-            .get("to_symbol")
-            .or_else(|| args.get("toSymbol"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cli_args.push("--to".into());
-            cli_args.push(to_sym.to_owned());
-        }
-        if let Some(dir) = args
-            .get("direction")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cli_args.push("--direction".into());
-            cli_args.push(dir.to_owned());
-        }
-        if let Some(depth) = args.get("depth").and_then(Value::as_u64) {
-            cli_args.push("--depth".into());
-            cli_args.push(depth.to_string());
-        }
-        if let Some(lines) = args
-            .get("lines")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cli_args.push("--lines".into());
-            cli_args.push(lines.to_owned());
-        }
-        if let Some(ff) = args
-            .get("file_filter")
-            .or_else(|| args.get("fileFilter"))
-            .or_else(|| args.get("path_filter"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cli_args.push(if sub_cmd == "refs" { "--glob" } else { "--file" }.into());
-            cli_args.push(ff.to_owned());
-        }
-        if let Some(ms) = args
-            .get("max_symbols")
-            .or_else(|| args.get("maxSymbols"))
-            .and_then(Value::as_u64)
-        {
-            cli_args.push("--max".into());
-            cli_args.push(ms.to_string());
-        }
-
-        let output = tokio::time::timeout(
-            Duration::from_secs(30),
-            Command::new(&node_bin)
-                .args(&cli_args)
-                .current_dir(&project_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .output(),
-        )
+        let raw = tokio::task::spawn_blocking(move || {
+            airig_intel::code_intel::run_code_intel_action(&params)
+        })
         .await
-        .map_err(|_| "code_intel timed out after 30s".to_owned())?
-        .map_err(|e| format!("spawn code-intel.mjs failed: {e}"))?;
+        .map_err(|e| format!("code_intel task error: {e}"))??;
 
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let out = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            return Err(if !err.is_empty() { err } else { out });
-        }
-        let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let (clipped, truncated) = truncate_str_chars(&raw, 48_000);
+        let (clipped, truncated) = truncate_str_chars(raw.trim(), 48_000);
         Ok((
             clipped,
             truncated,
@@ -2123,9 +2093,16 @@ impl ToolRegistry {
             .filter(|s| !s.is_empty())
             .ok_or("Missing required string parameter 'query'")?;
         let repo = find_airig_repo_root(cwd)
-            .or_else(|| find_airig_scripts_root(cwd))
             .ok_or("Not inside an AI-Rig repository containing knowledge/tier0_core.md")?;
-        run_airig_tools_cli(&repo, &["search-knowledge", query]).await
+        let query_owned = query.to_owned();
+        let res = tokio::task::spawn_blocking(move || {
+            airig_intel::knowledge::search_rig_knowledge(&repo, &query_owned, 6)
+        })
+        .await
+        .map_err(|e| format!("search_rig_knowledge task error: {e}"))?;
+        let raw = serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?;
+        let (clipped, truncated) = truncate_str_chars(&raw, 48_000);
+        Ok((clipped, truncated, None))
     }
 
     async fn exec_inspect_hsaco(
@@ -2133,29 +2110,46 @@ impl ToolRegistry {
         cwd: &Path,
         args: &Value,
     ) -> Result<(String, bool, Option<Value>), String> {
-        let repo = find_airig_repo_root(cwd)
-            .or_else(|| find_airig_scripts_root(cwd))
-            .ok_or("Not inside an AI-Rig repository")?;
-        let mut cli: Vec<&str> = vec!["inspect-hsaco"];
-        if let Some(kf) = args
+        let repo = find_airig_repo_root(cwd).ok_or("Not inside an AI-Rig repository")?;
+        let kf = args
             .get("kernel_filter")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            cli.push("--filter");
-            cli.push(kf);
-        }
-        if let Some(ds) = args
+            .map(str::to_owned);
+        let ds = args
             .get("disassemble_symbol")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            cli.push("--disasm");
-            cli.push(ds);
-        }
-        run_airig_tools_cli(&repo, &cli).await
+            .map(str::to_owned);
+        let raw = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let rep = airig_intel::hsaco::inspect_hsaco(airig_intel::hsaco::InspectHsacoOptions {
+                repo_root: &repo,
+                hsaco_path: None,
+                compile_fresh: false,
+                filter: kf.as_deref(),
+                disasm_kernel: ds.as_deref(),
+                max_lds_bytes: None,
+                disasm_max_lines: None,
+            })?;
+            let summary = json!({
+                "hsacoPath": rep.hsaco_path,
+                "totalKernels": rep.total_kernels,
+                "maxLdsLimitBytes": rep.max_lds_limit_bytes,
+                "ldsViolationCount": rep.lds_violations.len(),
+                "spillViolationCount": rep.spill_violations.len(),
+                "ldsViolations": rep.lds_violations,
+                "spillViolations": rep.spill_violations,
+                "matchingKernels": rep.kernels.into_iter().take(40).collect::<Vec<_>>(),
+                "disasm": rep.disasm,
+            });
+            serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("inspect_hsaco task error: {e}"))??;
+        let (clipped, truncated) = truncate_str_chars(&raw, 48_000);
+        Ok((clipped, truncated, None))
     }
 
     async fn exec_subagent(
@@ -2497,14 +2491,6 @@ impl ToolRegistry {
             .filter(|s| !s.trim().is_empty())
             .ok_or("Missing required string parameter 'code'")?;
 
-        let scripts_root = find_airig_scripts_root(cwd)
-            .ok_or("Could not locate AI-Rig scripts/codemode-runner.mjs on host")?;
-        let runner_script = scripts_root.join("scripts").join("codemode-runner.mjs");
-        if !runner_script.is_file() {
-            return Err(format!("Missing runner script {}", runner_script.display()));
-        }
-        let node_bin = find_node_binary().ok_or("Node.js v22+ binary not found on host")?;
-
         // Build full callable tool catalog (built-in + custom + all discovered MCP tools)
         let non_mcp = self.list_non_mcp_tools(Some(cwd));
         let mcp_tools = self.mcp.discover_all_tools(Some(cwd)).await;
@@ -2530,214 +2516,7 @@ impl ToolRegistry {
             }));
         }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("bind codemode callback socket: {e}"))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| format!("codemode socket addr: {e}"))?;
-        let rand_bytes: [u8; 16] = rand::random();
-        let token: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
-
-        crate::workspace_tools::ensure_pi_gitignore(cwd);
-        let store_path = cwd
-            .join(".pi")
-            .join("scratch")
-            .join("codemode-store.json");
-
-        let runner_input = json!({
-            "code": code,
-            "callbackUrl": format!("http://{addr}/call"),
-            "token": token,
-            "cwd": cwd.display().to_string(),
-            "storePath": store_path.display().to_string(),
-            "allTools": all_tools_json,
-        });
-        let runner_stdin = serde_json::to_vec(&runner_input).map_err(|e| e.to_string())?;
-
-        let mut child = Command::new(&node_bin)
-            .arg(&runner_script)
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("spawn codemode runner: {e}"))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&runner_stdin).await;
-            let _ = stdin.shutdown().await;
-        }
-        let mut child_stdout = child.stdout.take();
-        let mut child_stderr = child.stderr.take();
-        let out_task = tokio::spawn(async move {
-            let mut b = Vec::new();
-            if let Some(ref mut s) = child_stdout {
-                let _ = s.read_to_end(&mut b).await;
-            }
-            b
-        });
-        let err_task = tokio::spawn(async move {
-            let mut b = Vec::new();
-            if let Some(ref mut s) = child_stderr {
-                let _ = s.read_to_end(&mut b).await;
-            }
-            b
-        });
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => {
-                    let _ = child.kill().await;
-                    return Err("codemode script timed out after 90s".into());
-                }
-                status_res = child.wait() => {
-                    let _ = status_res.map_err(|e| format!("codemode wait error: {e}"))?;
-                    break;
-                }
-                accept_res = listener.accept() => {
-                    if let Ok((mut sock, _)) = accept_res {
-                        let _ = self.handle_codemode_callback_conn(&mut sock, &token, cwd).await;
-                    }
-                }
-            }
-        }
-
-        let stdout_bytes = out_task.await.unwrap_or_default();
-        let stderr_bytes = err_task.await.unwrap_or_default();
-        let parsed: Value = serde_json::from_slice(&stdout_bytes).map_err(|_| {
-            let err_txt = String::from_utf8_lossy(&stderr_bytes);
-            let out_txt = String::from_utf8_lossy(&stdout_bytes);
-            format!("codemode runner exited without JSON response: {err_txt} {out_txt}")
-        })?;
-
-        let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        let raw_out = parsed
-            .get("output")
-            .and_then(Value::as_str)
-            .unwrap_or("Script completed")
-            .to_owned();
-        let calls = parsed.get("calls").cloned().unwrap_or_else(|| json!([]));
-        let (clipped, truncated) = truncate_str_chars(&raw_out, 32_000);
-        if !ok {
-            return Err(clipped);
-        }
-        Ok((clipped, truncated, Some(json!({ "calls": calls }))))
-    }
-
-    async fn handle_codemode_callback_conn(
-        &self,
-        sock: &mut tokio::net::TcpStream,
-        expected_token: &str,
-        default_cwd: &Path,
-    ) -> Result<(), String> {
-        let mut buf = Vec::with_capacity(4096);
-        let mut tmp = [0u8; 4096];
-        let header_end;
-        let content_len;
-        loop {
-            let n = sock
-                .read(&mut tmp)
-                .await
-                .map_err(|e| format!("read callback socket: {e}"))?;
-            if n == 0 {
-                return Err("eof".into());
-            }
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                header_end = pos + 4;
-                let hdr_str = String::from_utf8_lossy(&buf[..pos]);
-                let mut auth_ok = false;
-                let mut clen = 0usize;
-                for line in hdr_str.lines() {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("authorization")
-                            && v.trim() == format!("Bearer {expected_token}")
-                        {
-                            auth_ok = true;
-                        } else if k.trim().eq_ignore_ascii_case("content-length") {
-                            clen = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                if !auth_ok {
-                    let _ = sock
-                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}")
-                        .await;
-                    return Err("unauthorized".into());
-                }
-                content_len = clen;
-                break;
-            }
-            if buf.len() > 64 * 1024 {
-                return Err("header too large".into());
-            }
-        }
-        while buf.len() < header_end + content_len {
-            let n = sock
-                .read(&mut tmp)
-                .await
-                .map_err(|e| format!("read body: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        let body = &buf[header_end..(header_end + content_len).min(buf.len())];
-        let req: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
-        let tname = req
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .strip_prefix("tools.")
-            .unwrap_or_else(|| req.get("name").and_then(Value::as_str).unwrap_or("").trim());
-        let targs = req.get("arguments").cloned().unwrap_or_else(|| json!({}));
-        let call_cwd = req
-            .get("cwd")
-            .and_then(Value::as_str)
-            .and_then(|s| resolve_workspace_path(s, default_cwd).ok())
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| default_cwd.to_path_buf());
-
-        let t0 = Instant::now();
-        let exec_res = if tname == CODEMODE_TOOL_NAME || tname.is_empty() {
-            Err(WorkspaceToolFailure::from("Nested codemode calls are not allowed"))
-        } else {
-            self.execute_non_codemode_tool(tname, &targs, &call_cwd).await
-        };
-        let duration_ms = t0.elapsed().as_millis() as u64;
-        let resp_obj = match exec_res {
-            Ok((output, truncated, metadata)) => ToolExecutionResult {
-                ok: true,
-                tool: tname.to_owned(),
-                output,
-                duration_ms,
-                truncated,
-                error: None,
-                metadata,
-            },
-            Err(fail) => ToolExecutionResult {
-                ok: false,
-                tool: tname.to_owned(),
-                output: fail.message.clone(),
-                duration_ms,
-                truncated: false,
-                error: Some(fail.message),
-                metadata: fail.metadata,
-            },
-        };
-        let resp_bytes = serde_json::to_vec(&resp_obj).unwrap_or_else(|_| b"{}".to_vec());
-        let http_hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            resp_bytes.len()
-        );
-        let _ = sock.write_all(http_hdr.as_bytes()).await;
-        let _ = sock.write_all(&resp_bytes).await;
-        let _ = sock.flush().await;
-        Ok(())
+        crate::codemode::execute_codemode_in_rust(self, cwd, code, all_tools_json).await
     }
 }
 
@@ -2751,8 +2530,8 @@ pub struct SearchResultItem {
 pub fn find_airig_repo_root(start_cwd: &Path) -> Option<PathBuf> {
     let mut cur = normalize_lexical_path(start_cwd);
     loop {
-        if cur.join("scripts").join("airig-tools.mjs").is_file()
-            && cur.join("knowledge").join("tier0_core.md").is_file()
+        if cur.join("knowledge").join("tier0_core.md").is_file()
+            && cur.join("Cargo.toml").is_file()
         {
             return Some(cur);
         }
@@ -2760,88 +2539,6 @@ pub fn find_airig_repo_root(start_cwd: &Path) -> Option<PathBuf> {
             return None;
         }
     }
-}
-
-fn find_airig_scripts_root(start_cwd: &Path) -> Option<PathBuf> {
-    let repo_root = find_airig_repo_root(start_cwd);
-    let explicit = std::env::var("AIRIG_REPO_ROOT")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| PathBuf::from(s.trim()));
-    let compile_root = normalize_lexical_path(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    let home_root = std::env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join("projects").join("ai-rig"));
-    let candidates: Vec<&PathBuf> = repo_root
-        .iter()
-        .chain(explicit.iter())
-        .chain(std::iter::once(&compile_root))
-        .chain(home_root.iter())
-        .collect();
-    for cand in &candidates {
-        if cand.join("scripts").join("code-intel.mjs").is_file()
-            && cand.join("autopilot").join("node_modules").is_dir()
-        {
-            return Some((*cand).clone());
-        }
-    }
-    if let Some(r) = repo_root {
-        return Some(r);
-    }
-    if let Some(p) = explicit {
-        if p.join("scripts").join("code-intel.mjs").is_file() {
-            return Some(p);
-        }
-    }
-    if compile_root.join("scripts").join("code-intel.mjs").is_file() {
-        return Some(compile_root);
-    }
-    if let Some(p) = home_root {
-        if p.join("scripts").join("code-intel.mjs").is_file() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn find_node_binary() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("AIRIG_NODE_BIN")
-        && !explicit.trim().is_empty()
-    {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let nvm_dir = PathBuf::from(&home).join(".nvm/versions/node");
-        if let Ok(rd) = std::fs::read_dir(&nvm_dir) {
-            let mut candidates: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path().join("bin").join("node"))
-                .filter(|p| p.is_file())
-                .collect();
-            candidates.sort();
-            if let Some(best) = candidates.pop() {
-                return Some(best);
-            }
-        }
-    }
-    if let Ok(path_env) = std::env::var("PATH") {
-        for seg in path_env.split(':') {
-            let cand = Path::new(seg).join("node");
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    for cand in ["/usr/local/bin/node", "/usr/bin/node"] {
-        let p = PathBuf::from(cand);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
 }
 
 fn find_pi_binary() -> Option<PathBuf> {
@@ -2871,42 +2568,6 @@ fn trajectories_cache_dir() -> PathBuf {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| resolve_cache_home().join("trajectories"))
-}
-
-async fn run_airig_tools_cli(
-    repo_root: &Path,
-    sub_args: &[&str],
-) -> Result<(String, bool, Option<Value>), String> {
-    let node_bin = find_node_binary().ok_or("Node.js v22+ binary not found on host")?;
-    let script = repo_root.join("scripts").join("airig-tools.mjs");
-    if !script.is_file() {
-        return Err(format!("Missing {}", script.display()));
-    }
-    let output = tokio::time::timeout(
-        Duration::from_secs(30),
-        Command::new(&node_bin)
-            .arg("--experimental-strip-types")
-            .arg(&script)
-            .args(sub_args)
-            .current_dir(repo_root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| "airig-tools.mjs timed out after 30s".to_owned())?
-    .map_err(|e| format!("spawn airig-tools.mjs failed: {e}"))?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let out = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        return Err(if !err.is_empty() { err } else { out });
-    }
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let (clipped, truncated) = truncate_str_chars(&raw, 48_000);
-    Ok((clipped, truncated, None))
 }
 
 async fn run_one_subagent_child(

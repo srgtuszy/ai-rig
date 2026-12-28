@@ -4,7 +4,7 @@ This guide walks through what happens inside AI-Rig (`v0.1.0`) from process star
 
 ---
 
-## 1. Startup & Architecture Dispatch (`bins/airig-serve/src/main.rs` → `EngineBackend::load`)
+## 1. Startup & Architecture Dispatch (`bins/airig/src/{main,serve_cmd}.rs` → `EngineBackend::load`)
 
 1. **CLI & Config Parsing**: Reads `config/nodes.toml` (`[gateway].listen = "127.0.0.1:8091"`, `default_model`, and `[[models]]` entries defining shards, `mtp_path`, optional `mmproj_path`, `engram_path`, `expert_rank_path`, `kv_pages`, `recr_slots`, `spec_k`, and `spec_min_p`). CLI flags (`--model`, `--shard`, `--mtp`, `--mmproj`, `--no-mmproj`, `--engram`, `--expert-ranks`, `--kv-pages`, `--recr-slots`, `--spec-k`, `--spec-min-p`, `--no-mtp`) override the selected profile; when `mmproj_path` is omitted, matching `mmproj-*.gguf` sidecars (`clip.vision.projection_dim == n_embd`) are auto-discovered beside the shards via `discover_mmproj_for_shards`.
 2. **Architecture Auto-Detection**: Opens GGUF v3 shards zero-copy via `GgufModelSet::open` (`mmap PROT_READ`) and dispatches on `general.architecture` in `EngineBackend`:

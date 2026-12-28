@@ -210,8 +210,8 @@ export LD_LIBRARY_PATH="$ROCM_PATH/lib:${LD_LIBRARY_PATH:-}"
 ```bash
 cargo build --release --workspace
 
-# Fast unit & router tests (no GPU required)
-cargo test --release -p airig-media -p airig-gguf -p airig-cpu -p airig-grammar -p airig-router
+# Fast unit, code-intel, autopilot & router tests (no GPU required)
+cargo test --release -p airig-media -p airig-gguf -p airig-cpu -p airig-grammar -p airig-intel -p airig-autopilot -p airig-router -p airig
 
 # GPU kernel & scheduler tests (requires an idle gfx1201 GPU)
 cargo test --release -p airig-hip -p airig-scheduler
@@ -227,21 +227,21 @@ sudo ./sys/install-root.sh   # Install persistent kernel/GPU tuning & systemd se
 ### 4. Start the Server & Chat
 ```bash
 # Recommended for DeepSeek-V4.1 748B: 44.3–45.4 tok/s warm at full 12/18 quality parity
-# (use AIRIG_DSV41_PSR=turbo for 41.5–47.1 tok/s, or omit for strict 0-ULP exact routing)
-AIRIG_DSV41_PSR=balanced ./target/release/airig-serve --config config/nodes.toml
+# (use AIRIG_DSV41_PSR=turbo for 54.2–55.3 tok/s, or omit for strict 0-ULP exact routing)
+AIRIG_DSV41_PSR=balanced ./target/release/airig serve --config config/nodes.toml
 ```
 
-In a second terminal, open **`http://127.0.0.1:8091/`** in your browser for the built-in Chat PWA, or use the built-in CLI (`airig-ctl`) / any OpenAI-compatible client:
+In a second terminal, open **`http://127.0.0.1:8091/`** in your browser for the built-in Chat PWA, or use the unified single binary (`airig`, with automatic `argv[0]` symlink compatibility for `airig-serve`, `airig-ctl`, and `code-intel`) / any OpenAI-compatible client:
 ```bash
 # Check live GPU/RAM status, loaded models, and full SOL/concurrency benchmark profile
-./target/release/airig-ctl status
-./target/release/airig-ctl models
-./target/release/airig-ctl bench --profile
+./target/release/airig status
+./target/release/airig models
+./target/release/airig bench --profile
 
 # Chat with text, images, or multi-page PDFs
-./target/release/airig-ctl chat "Write a lock-free ring buffer in Rust."
-./target/release/airig-ctl chat --image diagram.png "Explain how data flows through this diagram."
-./target/release/airig-ctl chat --file paper.pdf --pages 1-6 "Summarize the main results."
+./target/release/airig chat "Write a lock-free ring buffer in Rust."
+./target/release/airig chat --image diagram.png "Explain how data flows through this diagram."
+./target/release/airig chat --file paper.pdf --pages 1-6 "Summarize the main results."
 
 # Or query the local HTTP API directly
 curl http://127.0.0.1:8091/v1/chat/completions \
@@ -263,7 +263,7 @@ Opening **`https://<host>:8443/`**, **`https://<host>.ts.net/`** (via `tailscale
 - **Unified Coding, Code Intel, MCP, Agent Skills & Web Tools Studio (Shared with Pi)**: The Web UI and `pi-extension` execute against **one unified Rust `ToolRegistry`** (`crates/airig-router/src/{tools,workspace_tools,mcp,skills,browser}.rs` over `/v1/tools*`, `/v1/mcp*`, `/v1/skills*`, and zero-GPU `airig-serve --tool-exec` / `--tool-list` offline fallback):
   - **Workspace, Code Editing, Background Turn Persistence & Shell**: `read` (1-indexed paginated text + multimodal image reads), `write` (auto-`mkdir` + per-file mutation lock), `edit` (multi-hunk non-overlapping exact replacements with unified diff cards & 0-line no-op rejection), `bash` (`/proc` descendant-tree + `-pgid` timeout cleanup, `[AI-RIG RECOVERY HINT]` failure diagnostics, & `> 20 KB` `.pi/scratch/tool-outputs/` offload), `grep` (`rg`), `find`, `ls`, and `update_state` (`<= 2 KB` `.pi/state.md` working-state ledger), scoped to each conversation's auto-created **Workspace `cwd`** and driven in the Web UI by server-persisted background turns (`/v1/conversations/{id}/turn*`) that survive mobile screen locks and network switches without transcript error poisoning.
   - **33-Language Tree-sitter Code Intel & Subagent Swarm**: Built-in `code_intel` (`explore`, `call_graph`, `ast`, `symbols`, `outline`, `refs`, `bridge_kernel`), telemetry-clamped `subagent` (`single`, `parallel`, `chain` with automatic `/v1/swarm/release`), and `ai-rig`-scoped silicon tools (`inspect_trajectories`, `search_rig_knowledge`, `inspect_hsaco`).
-  - **MCP Servers, BM25 `tool_search`, MCP Resources & `codemode`**: Native Rust `stdio` and Streamable `http` MCP client sharing `~/.pi/agent/mcp.json`, `~/.config/ai-rig/mcp.json`, and `<cwd>/.pi/mcp.json` directly with Pi. Supports `direct`, `deferred`, and `codemode` exposures (`mcp__<server>__<tool>`), dynamic deferred schema activation via **`tool_search`**, **`list_mcp_resources`** / **`list_mcp_resource_templates`** / **`read_mcp_resource`**, and **`codemode`** async JavaScript batching (`tools.*`, `ALL_TOOLS`, `searchTools()`, `api()`, `store()`/`load()`).
+  - **MCP Servers, BM25 `tool_search`, MCP Resources & Pure-Rust `codemode`**: Native Rust `stdio` and Streamable `http` MCP client sharing `~/.pi/agent/mcp.json`, `~/.config/ai-rig/mcp.json`, and `<cwd>/.pi/mcp.json` directly with Pi. Supports `direct`, `deferred`, and `codemode` exposures (`mcp__<server>__<tool>`), dynamic deferred schema activation via **`tool_search`**, **`list_mcp_resources`** / **`list_mcp_resource_templates`** / **`read_mcp_resource`**, and **`codemode`** async ECMAScript batching executed in-process by pure-Rust `boa_engine` (`crates/airig-router/src/codemode.rs` — zero Node.js, zero V8/C++ bindings: `tools.*`, `ALL_TOOLS`, `searchTools()`, `api()`, `store()`/`load()`).
   - **Web, SPA-Aware Stealth Browser, Agent Skills & Custom Tools**: Zero-config **`web_search`** (Exa AI reusing `~/.pi/web-search.json` / `EXA_API_KEY`, DuckDuckGo, SearXNG, Brave, Tavily), SSRF-guarded **`web_fetch`**, stealth **`web_browse`** (non-headless Chromium under Xvfb with CDP control, SPA hydration wait, `wait_for_selector`, `evaluate`, Shadow-DOM/form-controls extraction, & concurrent-safe Snap profiles), **`skill`** (`SKILL.md` + bundled files from `<available_skills>` across `AIRIG_SKILLS_DIR`, `~/.agents/skills`, `~/.config/opencode/skills`, `~/.claude/skills`, `~/.pi/agent/skills`, and `<cwd>/.{agents,opencode,pi}/skills`), and declarative **`~/.config/ai-rig/tools.d/*.json`** HTTP/CLI custom tools shared automatically with Pi.
 - **Passkey-Only Authentication (WebAuthn / FIDO2) & Native SSL/TLS**: Enable `auth_passkey_enabled = true` and `tls_listen = "0.0.0.0:8443"` in `config/nodes.toml` (or `--auth-passkey --tls-listen 0.0.0.0:8443`). Supports ES256/RS256/Ed25519 passkeys (Touch ID, Face ID, YubiKey, Windows Hello), `HttpOnly; SameSite=Lax; Secure` HMAC sessions, single-use bootstrap & 10-minute device invite codes (`airig-ctl auth invite`), auto-generated persistent Local Root CA (`/v1/tls/ca.crt`) or `tailscale cert` / `tailscale serve` HTTPS, and safe direct-loopback exemption for `pi` and `airig-ctl` (strictly rejecting proxy headers like `X-Forwarded-For` / `Tailscale-User-Login`).
 - **Live Camera, Screen & Real-Time Voice Studio (`Live` / `Ctrl+Shift+L`)**: Stream front/rear camera video or share any desktop window while talking hands-free with `380 ms` pre-roll Voice Activity Detection, automatic barge-in interruption, perceptual `32×32` scene-change frame gating (preserving `99%` stateful KV cache reuse when the camera view is steady), dual-engine STT (**Pure-Rust `WhisperEngine`** via `/v1/audio/transcriptions` + Browser Web Speech API), sentence-pipelined real-time TTS (`/v1/audio/speech` + device voices), full-stage or floating Picture-in-Picture layout, turn-level WAV archival & 1-click **Replay** on chat messages, and a canonical `24 kHz` **Voice Profiles & Cloner Reference Lab** (`/v1/audio/voices*`, pluggable via `AIRIG_VOICE_CLONER_URL` / `AIRIG_VOICE_CLONER_CMD`).
@@ -277,8 +277,8 @@ Opening **`https://<host>:8443/`**, **`https://<host>.ts.net/`** (via `tailscale
 
 ## Coding Agents, Live Dashboard & Self-Tuning Loop
 
-- **Pi Coding Agent Extension ([`pi-extension/`](pi-extension/README.md))**: Connects the [Pi](https://pi.dev) terminal coding agent to `ai-rig` and bridges coding/web/skill/custom/intel tools directly to the unified Rust `ToolRegistry` (`/v1/tools/execute` with zero-GPU `airig-serve --tool-exec` offline fallback), alongside cache-friendly context management, streaming `<think>` and tool calls, instant model switching (`/airig-model`), live hardware status (`/airig-status`), and parallel sub-agent delegation.
-- **Unified Silicon, 6-Lane Trajectory & Autopilot Dashboard (`/dashboard`) & Self-Improving Loop ([`docs/SELF_IMPROVING_LOOP.md`](docs/SELF_IMPROVING_LOOP.md))**: Consolidated directly into the Passkey-protected `airig-serve` Studio PWA (`crates/airig-router/web/` + `/v1/control/*` proxy to the local `127.0.0.1:8092` headless `autopilot/` daemon), visualizing GPU, PCIe, CPU, and NVMe timelines for every request — backed by saved trajectories with attached `100 ms` `SysfsSampler` hardware snapshots (`hw_samples` + `HardwareSummary`), true GPU GDDR6 `GB/s`/`SOL%`/`TFLOP/s`, and multi-engine rig concurrency (`airig-ctl bench --profile`) — plus a sandboxed nightly `mode = "engine_perf"` worktree loop (with `AIRIG_*` production env parity, `N = 3` gates, and SHA-256 `last_known_good` auto-rollback) and daily `05:35` `SKILL.md` consolidation (`mode = "knowledge_only"` also available for zero-downtime-only schedules).
+- **Pi Coding Agent Extension ([`pi-extension/`](pi-extension/README.md))**: Connects the [Pi](https://pi.dev) terminal coding agent to `ai-rig` and bridges coding/web/skill/custom/intel tools directly to the unified Rust `ToolRegistry` (`/v1/tools/execute` with zero-GPU `airig --tool-exec` offline fallback), alongside cache-friendly context management, streaming `<think>` and tool calls, instant model switching (`/airig-model`), live hardware status (`/airig-status`), and parallel sub-agent delegation.
+- **Unified Silicon, 6-Lane Trajectory & Autopilot Dashboard (`/dashboard`) & Self-Improving Loop ([`docs/SELF_IMPROVING_LOOP.md`](docs/SELF_IMPROVING_LOOP.md))**: Consolidated directly into the Passkey-protected `airig` Studio PWA (`crates/airig-router/web/` + native in-process `crates/airig-autopilot` `/v1/control/*` control plane on `:8091`, zero Node.js daemons), visualizing GPU, PCIe, CPU, and NVMe timelines for every request — backed by saved trajectories with attached `100 ms` `SysfsSampler` hardware snapshots (`hw_samples` + `HardwareSummary`), true GPU GDDR6 `GB/s`/`SOL%`/`TFLOP/s`, and multi-engine rig concurrency (`airig bench --profile`) — plus a sandboxed nightly `mode = "engine_perf"` worktree loop (with `AIRIG_*` production env parity, `N = 3` gates, and SHA-256 `last_known_good` auto-rollback) and daily `05:35` `SKILL.md` consolidation (`mode = "knowledge_only"` also available for zero-downtime-only schedules).
 
 ---
 
@@ -289,7 +289,7 @@ Opening **`https://<host>:8443/`**, **`https://<host>.ts.net/`** (via `tailscale
 | :--- | :--- |
 | **[DESIGN.md](DESIGN.md)** | Deep-dive architecture, exact VRAM/RAM budgets, kernel design, and internal subsystem names |
 | **[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)** | Step-by-step lifecycle of a request from startup and prompt prefill to speculative decoding |
-| **[docs/API_AND_CLI.md](docs/API_AND_CLI.md)** | Full HTTP endpoint reference, `airig-serve` / `airig-ctl` flags, and model repacking tools |
+| **[docs/API_AND_CLI.md](docs/API_AND_CLI.md)** | Full HTTP endpoint reference and unified `airig` single-binary CLI (`serve`, `ctl`/`bench`/`forge`, `autopilot`, `code-intel`, `dsv41-quant`) |
 | **[docs/MULTIMODAL.md](docs/MULTIMODAL.md)** | How zero-permanent-VRAM vision (`mmproj`) and pure-Rust PDF/Office extraction work |
 | **[docs/OPERATIONS_AND_TUNING.md](docs/OPERATIONS_AND_TUNING.md)** | Linux kernel/GPU tuning, `config/nodes.toml` setup, SSD caches, and GPU profiling |
 | **[docs/SELF_IMPROVING_LOOP.md](docs/SELF_IMPROVING_LOOP.md)** | Hardware timeline profiler, unified `/dashboard` Studio view, and sandboxed nightly self-tuning |
@@ -299,19 +299,19 @@ Opening **`https://<host>:8443/`**, **`https://<host>.ts.net/`** (via `tailscale
 ### Repository Map
 | Directory | Purpose |
 | :--- | :--- |
-| `bins/airig-serve/` | Local HTTP + SSE inference server (`127.0.0.1:8091`) |
-| `bins/airig-ctl/` | Zero-dependency CLI client, benchmark runner, and weight forge commands |
-| `crates/airig-gguf/` | Memory-mapped GGUF loader, tokenizers, and `airig-dsv41-quant` mixed-precision packer |
+| `bins/airig/` | Single unified pure-Rust binary (`airig serve`, `status`/`bench`/`forge`, `autopilot`, `code-intel`, `inspect-hsaco`, `search-knowledge`, `browser-probe`, `dsv41-quant`, `gguf-quant`, plus `argv[0]` multi-call compatibility) |
+| `crates/airig-gguf/` | Memory-mapped GGUF v3 loader, streaming shard writer, `.safetensors` LoRA loader, and fast BPE tokenizers |
 | `crates/airig-media/` | Pure-Rust image, SVG, PDF, Office/spreadsheet, WAV/resampler, and zero-VRAM `WhisperSpec` STT decoders |
 | `crates/airig-hip/` | AMD RDNA 4 (`gfx1201`) HIP runtime bindings and custom GPU compute kernels |
 | `crates/airig-cpu/` | AMD Zen 4 AVX-512 CPU vector kernels, thread pinning, and lookup caches |
 | `crates/airig-scheduler/` | Paged GPU context memory, Copy-on-Write session forks, and persistent SSD prompt cache |
 | `crates/airig-grammar/` | Fast JSON-schema to byte-mask compiler for guaranteed valid JSON outputs |
 | `crates/airig-models/` | Model execution engines (`DeepSeek-V4.1`, `Qwen4` / `Qwen3.8`, `GLM-5.3`, and streamed vision) |
-| `crates/airig-router/` | Request scheduler, batch coalescing, streaming tool parsers, `/v1/files` upload store, and unified Chat + Silicon/Trajectory/Autopilot Studio PWA |
+| `crates/airig-router/` | Request scheduler, batch coalescing, streaming tool parsers, pure-Rust `boa_engine` `codemode`, `/v1/files` upload store, and unified Chat + Silicon/Trajectory/Autopilot Studio PWA |
+| `crates/airig-intel/` | Native Rust Tree-sitter AST & static Call-Graph `code-intel` + MCP stdio server, `gfx1201` HSACO ELF/ISA inspector, and rig knowledge search |
+| `crates/airig-autopilot/` | Native in-process `:8091/v1/control/*` control plane, 3-phase sandboxed nightly self-improving loop, and advisory Model Scout |
 | `crates/airig-trace/` | Low-overhead 6-lane GPU/PCIe/CPU/NVMe profiler, GPU GDDR6 `SOL%`/`TFLOP/s` & multi-engine concurrency analyzer, and `100 ms` `SysfsSampler` hardware telemetry |
 | `crates/airig-forge/` | Hardware-aware weight calibration, 18-task 6-pillar quality verifier, and MoE surgery tools |
-| `autopilot/` | Local `127.0.0.1:8092` headless control plane and sandboxed nightly self-improving loop |
 | `scripts/` & `sys/` | Model fetch/cloud-distillation scripts (`scripts/colab/`) and Linux host tuning (`sys/`) |
 
 ---
