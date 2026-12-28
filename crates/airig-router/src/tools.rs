@@ -2763,23 +2763,40 @@ pub fn find_airig_repo_root(start_cwd: &Path) -> Option<PathBuf> {
 }
 
 fn find_airig_scripts_root(start_cwd: &Path) -> Option<PathBuf> {
-    if let Some(r) = find_airig_repo_root(start_cwd) {
+    let repo_root = find_airig_repo_root(start_cwd);
+    let explicit = std::env::var("AIRIG_REPO_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| PathBuf::from(s.trim()));
+    let compile_root = normalize_lexical_path(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let home_root = std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join("projects").join("ai-rig"));
+    let candidates: Vec<&PathBuf> = repo_root
+        .iter()
+        .chain(explicit.iter())
+        .chain(std::iter::once(&compile_root))
+        .chain(home_root.iter())
+        .collect();
+    for cand in &candidates {
+        if cand.join("scripts").join("code-intel.mjs").is_file()
+            && cand.join("autopilot").join("node_modules").is_dir()
+        {
+            return Some((*cand).clone());
+        }
+    }
+    if let Some(r) = repo_root {
         return Some(r);
     }
-    if let Ok(explicit) = std::env::var("AIRIG_REPO_ROOT")
-        && !explicit.trim().is_empty()
-    {
-        let p = PathBuf::from(explicit.trim());
+    if let Some(p) = explicit {
         if p.join("scripts").join("code-intel.mjs").is_file() {
             return Some(p);
         }
     }
-    let compile_root = normalize_lexical_path(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
     if compile_root.join("scripts").join("code-intel.mjs").is_file() {
         return Some(compile_root);
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let p = PathBuf::from(home).join("projects").join("ai-rig");
+    if let Some(p) = home_root {
         if p.join("scripts").join("code-intel.mjs").is_file() {
             return Some(p);
         }

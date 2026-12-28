@@ -3451,7 +3451,7 @@ fn moe_ffn_cpu_missed_ext_impl<const CLAMPED: bool>(
         let atok_addr = sc.active_toks.as_ptr() as usize;
 
         // Phase 1: Gate + Up + SiLU (weight-stationary multi-token dual-row VNNI + Phase 1a/2a vs cold-NVMe overlap)
-        let target_tiles = 64usize;
+        let target_tiles = 128usize;
         let run_phase1_subset = |subset_addr: usize, subset_len: usize| {
             if subset_len == 0 {
                 return;
