@@ -34,6 +34,8 @@ export interface PromotionOutcome {
 	rolledBack: boolean;
 	releaseDir: string;
 	stagingCommit?: string;
+	mainCommit?: string;
+	promotedToMain?: boolean;
 	reason: string;
 }
 
@@ -219,6 +221,161 @@ function recordWinningDiffOnStagingBranch(
 }
 
 /**
+ * Safely lands a live-verified staging commit onto `targetBranch` (default: `main`)
+ * ONLY after post-swap `/health` + quant floor + live chat verification has passed.
+ *
+ * - Never touches unrelated dirty files in `repoRoot` (e.g. `knowledge/experiments.jsonl`).
+ * - Refuses to clobber uncommitted/staged edits on files touched by the winning commit.
+ * - Uses fast-forward merge when `main` has not moved, cherry-pick when `main` advanced
+ *   cleanly, or atomic `git update-ref` when a different branch is checked out.
+ */
+export function promoteCommitToTargetBranch(
+	repoRoot: string,
+	stagingCommit: string,
+	targetBranch = "main",
+	stagingBranch?: string,
+): { ok: boolean; commit?: string; reason: string } {
+	const targetRef = `refs/heads/${targetBranch}`;
+	const targetRev = spawnSync("git", ["rev-parse", "--verify", targetRef], {
+		cwd: repoRoot,
+		encoding: "utf8",
+	});
+	if (targetRev.status !== 0 || !targetRev.stdout.trim()) {
+		return { ok: false, reason: `target branch '${targetBranch}' does not exist` };
+	}
+	const oldTargetSha = targetRev.stdout.trim();
+	if (oldTargetSha === stagingCommit) {
+		return { ok: true, commit: oldTargetSha, reason: `${targetBranch} already at ${oldTargetSha.slice(0, 8)}` };
+	}
+
+	const diffFilesRes = spawnSync(
+		"git",
+		["diff-tree", "--no-commit-id", "--name-only", "-r", stagingCommit],
+		{ cwd: repoRoot, encoding: "utf8" },
+	);
+	const changedFiles =
+		diffFilesRes.status === 0
+			? diffFilesRes.stdout
+					.split("\n")
+					.map((s) => s.trim())
+					.filter(Boolean)
+			: [];
+
+	const headBranchRes = spawnSync("git", ["symbolic-ref", "--short", "HEAD"], {
+		cwd: repoRoot,
+		encoding: "utf8",
+	});
+	const currentBranch = headBranchRes.status === 0 ? headBranchRes.stdout.trim() : "";
+
+	const gitEnv = {
+		...process.env,
+		GIT_AUTHOR_NAME: "AI-Rig Autopilot",
+		GIT_AUTHOR_EMAIL: "autopilot@ai-rig.local",
+		GIT_COMMITTER_NAME: "AI-Rig Autopilot",
+		GIT_COMMITTER_EMAIL: "autopilot@ai-rig.local",
+	};
+
+	if (currentBranch === targetBranch) {
+		if (changedFiles.length > 0) {
+			const conflictCheck = spawnSync("git", ["status", "--porcelain", "--", ...changedFiles], {
+				cwd: repoRoot,
+				encoding: "utf8",
+			});
+			if (conflictCheck.status !== 0 || conflictCheck.stdout.trim().length > 0) {
+				return {
+					ok: false,
+					reason: `local uncommitted edits in ${targetBranch} overlap candidate files (${changedFiles.join(", ")})`,
+				};
+			}
+		}
+
+		const isAncestor =
+			spawnSync("git", ["merge-base", "--is-ancestor", "HEAD", stagingCommit], {
+				cwd: repoRoot,
+				encoding: "utf8",
+			}).status === 0;
+
+		if (isAncestor) {
+			const ffRes = spawnSync("git", ["merge", "--ff-only", stagingCommit], {
+				cwd: repoRoot,
+				encoding: "utf8",
+				timeout: 20_000,
+			});
+			if (ffRes.status !== 0) {
+				return {
+					ok: false,
+					reason: `fast-forward merge into ${targetBranch} failed: ${(ffRes.stderr || ffRes.stdout).trim()}`,
+				};
+			}
+		} else {
+			const cpRes = spawnSync("git", ["cherry-pick", "--no-edit", stagingCommit], {
+				cwd: repoRoot,
+				encoding: "utf8",
+				timeout: 20_000,
+				env: gitEnv,
+			});
+			if (cpRes.status !== 0) {
+				spawnSync("git", ["cherry-pick", "--abort"], { cwd: repoRoot, encoding: "utf8" });
+				return {
+					ok: false,
+					reason: `cherry-pick into ${targetBranch} conflicted; kept safely on ${stagingBranch || "staging"}`,
+				};
+			}
+		}
+
+		const newHead = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).stdout.trim();
+		if (stagingBranch && newHead) {
+			spawnSync("git", ["branch", "-f", stagingBranch, newHead], { cwd: repoRoot, encoding: "utf8" });
+		}
+		return {
+			ok: true,
+			commit: newHead || stagingCommit,
+			reason: `promoted commit ${(newHead || stagingCommit).slice(0, 8)} to ${targetBranch}`,
+		};
+	}
+
+	// Another branch is checked out in repoRoot: only fast-forward targetRef if it is not checked out elsewhere
+	const wtList = spawnSync("git", ["worktree", "list", "--porcelain"], {
+		cwd: repoRoot,
+		encoding: "utf8",
+	});
+	if (wtList.status === 0 && wtList.stdout.includes(`branch ${targetRef}`)) {
+		return {
+			ok: false,
+			reason: `target branch '${targetBranch}' is checked out in another worktree`,
+		};
+	}
+
+	const isAncestor =
+		spawnSync("git", ["merge-base", "--is-ancestor", targetRef, stagingCommit], {
+			cwd: repoRoot,
+			encoding: "utf8",
+		}).status === 0;
+	if (!isAncestor) {
+		return {
+			ok: false,
+			reason: `target branch '${targetBranch}' diverged while '${currentBranch || "detached HEAD"}' is checked out`,
+		};
+	}
+
+	const updRes = spawnSync("git", ["update-ref", targetRef, stagingCommit, oldTargetSha], {
+		cwd: repoRoot,
+		encoding: "utf8",
+	});
+	if (updRes.status !== 0) {
+		return {
+			ok: false,
+			reason: `git update-ref ${targetRef} failed: ${(updRes.stderr || updRes.stdout).trim()}`,
+		};
+	}
+	return {
+		ok: true,
+		commit: stagingCommit,
+		reason: `fast-forwarded ${targetBranch} to ${stagingCommit.slice(0, 8)}`,
+	};
+}
+
+/**
  * Atomically promotes a verified candidate binary into `~/.local/share/ai-rig/releases/<expId>/`,
  * snapshots the prior production binary as `last_known_good`, hot-swaps live `airig-serve`,
  * runs `/health` + quant floor + 1-turn live chat probe, and auto-rolls back on any failure.
@@ -268,23 +425,23 @@ export async function promoteCandidateRelease(opts: PromotionOptions): Promise<P
 		atomicCopyExecutable(opts.candidateCtlBinary, path.join(releaseDir, "airig-ctl"));
 	}
 
-	const stagingCommit = opts.worktreeDir
-		? recordWinningDiffOnStagingBranch(
-				opts.repoRoot,
-				opts.worktreeDir,
-				opts.goals.promotion.stagingBranch,
-				opts.expId,
-				opts.hypothesis,
-			)
-		: undefined;
-
 	if (opts.goals.promotion.mode === "staging_branch") {
+		const stagingCommit = opts.worktreeDir
+			? recordWinningDiffOnStagingBranch(
+					opts.repoRoot,
+					opts.worktreeDir,
+					opts.goals.promotion.stagingBranch,
+					opts.expId,
+					opts.hypothesis,
+				)
+			: undefined;
 		return {
 			ok: true,
 			promoted: false,
 			rolledBack: false,
 			releaseDir,
 			stagingCommit,
+			promotedToMain: false,
 			reason: `Staged release in ${releaseDir} and branch ${opts.goals.promotion.stagingBranch} (staging_branch mode)`,
 		};
 	}
@@ -302,17 +459,51 @@ export async function promoteCandidateRelease(opts: PromotionOptions): Promise<P
 		if (!probe.ok) {
 			throw new Error(probe.reason || "Post-swap health/chat probe failed");
 		}
+
+		// 4. Live verification succeeded: commit winning diff onto stagingBranch and promote onto targetBranch (main)
+		const stagingCommit = opts.worktreeDir
+			? recordWinningDiffOnStagingBranch(
+					opts.repoRoot,
+					opts.worktreeDir,
+					opts.goals.promotion.stagingBranch,
+					opts.expId,
+					opts.hypothesis,
+				)
+			: undefined;
+
+		let mainCommit: string | undefined;
+		let promotedToMain = false;
+		let gitPromoNote = "";
+		if (stagingCommit && opts.goals.promotion.promoteToMain) {
+			const targetBranch = opts.goals.promotion.targetBranch || "main";
+			const mainRes = promoteCommitToTargetBranch(
+				opts.repoRoot,
+				stagingCommit,
+				targetBranch,
+				opts.goals.promotion.stagingBranch,
+			);
+			if (mainRes.ok && mainRes.commit) {
+				mainCommit = mainRes.commit;
+				promotedToMain = true;
+				gitPromoNote = `; ${mainRes.reason}`;
+			} else {
+				gitPromoNote = `; git main promotion skipped (${mainRes.reason})`;
+			}
+		}
+
 		return {
 			ok: true,
 			promoted: true,
 			rolledBack: false,
 			releaseDir,
 			stagingCommit,
-			reason: `Hot-swapped live airig-serve to ${opts.expId} and verified /health + quant floor + live chat probe`,
+			mainCommit,
+			promotedToMain,
+			reason: `Hot-swapped live airig-serve to ${opts.expId} and verified /health + quant floor + live chat probe${gitPromoNote}`,
 		};
 	} catch (err) {
 		const errMsg = err instanceof Error ? err.message : String(err);
-		// Instant atomic rollback to last_known_good
+		// Instant atomic rollback to last_known_good (never touches stagingBranch or targetBranch/main)
 		const rb = await rollbackToLastKnownGood({
 			releasesRoot: root,
 			liveBinaryPath: liveBin,
@@ -323,7 +514,7 @@ export async function promoteCandidateRelease(opts: PromotionOptions): Promise<P
 			promoted: false,
 			rolledBack: rb.ok,
 			releaseDir,
-			stagingCommit,
+			promotedToMain: false,
 			reason: `Hot-swap probe failed (${errMsg}); auto-rollback=${rb.ok ? "RESTORED" : rb.reason}`,
 		};
 	}

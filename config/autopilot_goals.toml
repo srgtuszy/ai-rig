@@ -15,7 +15,9 @@ max_iterations_per_night = 6
 max_consecutive_failures = 3
 
 [promotion]
-mode = "auto_promote"           # Automatically hot-swap live airig-serve when all gates pass & benchmark beats baseline
+mode = "auto_promote"           # Automatically hot-swap live airig-serve & promote verified commit to target_branch when all live gates pass
+target_branch = "main"          # Branch updated after live post-swap /health + quant + chat verification succeeds
+promote_to_main = true          # Auto-promote live-verified winners from staging_branch onto target_branch
 staging_branch = "autopilot/staging"
 min_primary_improvement_pct = 1.5
 max_secondary_regression_pct = 1.0

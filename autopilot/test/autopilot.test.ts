@@ -390,6 +390,184 @@ describe("Atomic Hot-Swap & Auto-Rollback Promoter (promoter.ts)", () => {
 
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	});
+
+	it("auto-promotes live-verified winners to main while preserving dirty experiments.jsonl, and never touches main on failed probe or conflicting edits", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "airig-promo-main-test-"));
+		const miniRepo = path.join(tmpDir, "repo");
+		const releasesRoot = path.join(tmpDir, "data");
+		const liveBin = path.join(tmpDir, "live", "airig-serve");
+		fs.mkdirSync(path.join(miniRepo, "crates/airig-cpu/src"), { recursive: true });
+		fs.mkdirSync(path.join(miniRepo, "knowledge"), { recursive: true });
+		fs.mkdirSync(path.dirname(liveBin), { recursive: true });
+		fs.writeFileSync(path.join(miniRepo, "crates/airig-cpu/src/kernels.rs"), "pub const TILES: usize = 64;\n");
+		fs.writeFileSync(path.join(miniRepo, "knowledge/experiments.jsonl"), '{"id":"base"}\n');
+		fs.writeFileSync(liveBin, "#!/bin/sh\necho BASE_V0\n", { mode: 0o755 });
+
+		try {
+			spawnSync("git", ["init", "-b", "main"], { cwd: miniRepo });
+			spawnSync("git", ["add", "."], { cwd: miniRepo });
+			spawnSync(
+				"git",
+				["-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "init"],
+				{ cwd: miniRepo },
+			);
+			const initHead = spawnSync("git", ["rev-parse", "HEAD"], { cwd: miniRepo, encoding: "utf8" }).stdout.trim();
+
+			// Simulate uncommitted ledger append on main (must survive promotion cleanly)
+			fs.appendFileSync(path.join(miniRepo, "knowledge/experiments.jsonl"), '{"id":"exp-prior"}\n');
+
+			const goals = defaultGoalsConfig();
+			assert.equal(goals.promotion.promoteToMain, true);
+			assert.equal(goals.promotion.targetBranch, "main");
+
+			// 1. Failed live probe -> rolls back binary and leaves BOTH main and autopilot/staging untouched
+			const wtBad = createExperimentWorktree(miniRepo, "exp-bad-probe", goals.sandbox, goals.promotion.stagingBranch);
+			try {
+				fs.writeFileSync(path.join(wtBad.worktreeDir, "crates/airig-cpu/src/kernels.rs"), "pub const TILES: usize = 999;\n");
+				const candBad = path.join(tmpDir, "cand-bad");
+				fs.writeFileSync(candBad, "#!/bin/sh\necho BAD\n", { mode: 0o755 });
+				const badRes = await promoteCandidateRelease({
+					repoRoot: miniRepo,
+					worktreeDir: wtBad.worktreeDir,
+					expId: "exp-bad-probe",
+					candidateServeBinary: candBad,
+					hypothesis: "Bad probe candidate",
+					goals,
+					releasesRoot,
+					liveBinaryPath: liveBin,
+					restartProductionHook: async () => {},
+					healthAndChatProbeHook: async () => ({ ok: false, reason: "Simulated live probe failure" }),
+				});
+				assert.equal(badRes.ok, false);
+				assert.equal(badRes.promotedToMain, false);
+				assert.equal(badRes.stagingCommit, undefined);
+				assert.equal(
+					spawnSync("git", ["rev-parse", "main"], { cwd: miniRepo, encoding: "utf8" }).stdout.trim(),
+					initHead,
+				);
+				assert.notEqual(
+					spawnSync("git", ["rev-parse", "--verify", "refs/heads/autopilot/staging"], { cwd: miniRepo }).status,
+					0,
+				);
+			} finally {
+				removeExperimentWorktree(miniRepo, wtBad);
+			}
+
+			// 2. Live-verified winner -> auto-promotes to main AND preserves dirty knowledge/experiments.jsonl
+			const wtWin = createExperimentWorktree(miniRepo, "exp-win-main", goals.sandbox, goals.promotion.stagingBranch);
+			let winSha = "";
+			try {
+				fs.writeFileSync(path.join(wtWin.worktreeDir, "crates/airig-cpu/src/kernels.rs"), "pub const TILES: usize = 128;\n");
+				const candWin = path.join(tmpDir, "cand-win");
+				fs.writeFileSync(candWin, "#!/bin/sh\necho WIN_128\n", { mode: 0o755 });
+				const winRes = await promoteCandidateRelease({
+					repoRoot: miniRepo,
+					worktreeDir: wtWin.worktreeDir,
+					expId: "exp-win-main",
+					candidateServeBinary: candWin,
+					hypothesis: "Raise TILES to 128",
+					goals,
+					releasesRoot,
+					liveBinaryPath: liveBin,
+					restartProductionHook: async () => {},
+					healthAndChatProbeHook: async () => ({ ok: true }),
+				});
+				assert.equal(winRes.ok, true);
+				assert.equal(winRes.promoted, true);
+				assert.equal(winRes.promotedToMain, true);
+				assert.ok(winRes.mainCommit);
+				winSha = winRes.mainCommit!;
+				assert.equal(
+					spawnSync("git", ["rev-parse", "main"], { cwd: miniRepo, encoding: "utf8" }).stdout.trim(),
+					winSha,
+				);
+				assert.equal(
+					fs.readFileSync(path.join(miniRepo, "crates/airig-cpu/src/kernels.rs"), "utf8"),
+					"pub const TILES: usize = 128;\n",
+				);
+				assert.ok(
+					fs.readFileSync(path.join(miniRepo, "knowledge/experiments.jsonl"), "utf8").includes("exp-prior"),
+				);
+			} finally {
+				removeExperimentWorktree(miniRepo, wtWin);
+			}
+
+			// 3. staging_branch mode -> commits to autopilot/staging only, and next worktree branches from autopilot/staging!
+			const stagingGoals = defaultGoalsConfig();
+			stagingGoals.promotion.mode = "staging_branch";
+			const wtStage = createExperimentWorktree(miniRepo, "exp-stage-only", stagingGoals.sandbox, stagingGoals.promotion.stagingBranch);
+			let stagedSha = "";
+			try {
+				fs.writeFileSync(path.join(wtStage.worktreeDir, "crates/airig-cpu/src/kernels.rs"), "pub const TILES: usize = 192;\n");
+				const candStage = path.join(tmpDir, "cand-stage");
+				fs.writeFileSync(candStage, "#!/bin/sh\necho STAGE_192\n", { mode: 0o755 });
+				const stRes = await promoteCandidateRelease({
+					repoRoot: miniRepo,
+					worktreeDir: wtStage.worktreeDir,
+					expId: "exp-stage-only",
+					candidateServeBinary: candStage,
+					hypothesis: "Stage TILES=192",
+					goals: stagingGoals,
+					releasesRoot,
+					liveBinaryPath: liveBin,
+				});
+				assert.equal(stRes.ok, true);
+				assert.equal(stRes.promotedToMain, false);
+				assert.ok(stRes.stagingCommit);
+				stagedSha = stRes.stagingCommit!;
+				assert.equal(
+					spawnSync("git", ["rev-parse", "main"], { cwd: miniRepo, encoding: "utf8" }).stdout.trim(),
+					winSha,
+				);
+			} finally {
+				removeExperimentWorktree(miniRepo, wtStage);
+			}
+
+			// Next worktree must branch from autopilot/staging (stagedSha), not stale main (winSha)
+			const wtNext = createExperimentWorktree(miniRepo, "exp-followup", goals.sandbox, goals.promotion.stagingBranch);
+			try {
+				assert.equal(wtNext.baseCommit, stagedSha);
+				assert.equal(
+					fs.readFileSync(path.join(wtNext.worktreeDir, "crates/airig-cpu/src/kernels.rs"), "utf8"),
+					"pub const TILES: usize = 192;\n",
+				);
+
+				// 4. Conflicting uncommitted edit on main's kernels.rs -> binary promotes, staging records commit, main stays safe!
+				fs.writeFileSync(path.join(miniRepo, "crates/airig-cpu/src/kernels.rs"), "pub const TILES: usize = 777; // user WIP\n");
+				fs.writeFileSync(path.join(wtNext.worktreeDir, "crates/airig-cpu/src/kernels.rs"), "pub const TILES: usize = 256;\n");
+				const candConflict = path.join(tmpDir, "cand-conflict");
+				fs.writeFileSync(candConflict, "#!/bin/sh\necho WIN_256\n", { mode: 0o755 });
+				const confRes = await promoteCandidateRelease({
+					repoRoot: miniRepo,
+					worktreeDir: wtNext.worktreeDir,
+					expId: "exp-followup",
+					candidateServeBinary: candConflict,
+					hypothesis: "Raise TILES to 256",
+					goals,
+					releasesRoot,
+					liveBinaryPath: liveBin,
+					restartProductionHook: async () => {},
+					healthAndChatProbeHook: async () => ({ ok: true }),
+				});
+				assert.equal(confRes.ok, true);
+				assert.equal(confRes.promoted, true);
+				assert.equal(confRes.promotedToMain, false);
+				assert.match(confRes.reason, /local uncommitted edits/);
+				assert.equal(
+					fs.readFileSync(path.join(miniRepo, "crates/airig-cpu/src/kernels.rs"), "utf8"),
+					"pub const TILES: usize = 777; // user WIP\n",
+				);
+				assert.equal(
+					spawnSync("git", ["rev-parse", "main"], { cwd: miniRepo, encoding: "utf8" }).stdout.trim(),
+					winSha,
+				);
+			} finally {
+				removeExperimentWorktree(miniRepo, wtNext);
+			}
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("GPU Lease, Sleep Window, HSACO & End-to-End Mock Loop", () => {

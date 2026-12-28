@@ -108,8 +108,9 @@ Because `deepseek-v4.1-flash-1214-harex-h100-v1` occupies `~32.1 GiB` of the R97
 ### Phase C — Atomic Auto Hot-Swap, Instant Rollback & Episodic Memory (`autopilot/src/promoter.ts`)
 - **If Candidate Beats All Gates (`auto_promote`)**:
   1. Snapshots the actual live production binary on disk (verified by SHA-256 so interactive daytime `cargo build --release` binaries are always preserved) into `~/.local/share/ai-rig/releases/` and updates `~/.local/share/ai-rig/bin/last_known_good`.
-  2. Atomically swaps `~/.local/share/ai-rig/bin/current` and the live `airig-serve` binary via POSIX temp-copy + `rename()`, commits the winning diff onto local branch `autopilot/staging` (never mutating `main` or running `git push`), and restarts `ai-rig-serve.service`.
-  3. Runs `/health` + `/v1/status` quant floor check (`180 s` post-swap readiness deadline covering cold `190 GiB` shard boot) + a 1-turn live chat completion probe. **If any check fails, `rollbackToLastKnownGood()` automatically restores the prior binary and restarts `ai-rig-serve.service`.**
+  2. Atomically swaps `~/.local/share/ai-rig/bin/current` and the live `airig-serve` binary via POSIX temp-copy + `rename()` and restarts `ai-rig-serve.service`.
+  3. Runs `/health` + `/v1/status` quant floor check (`180 s` post-swap readiness deadline covering cold `190 GiB` shard boot) + a 1-turn live chat completion probe. **If any check fails, `rollbackToLastKnownGood()` automatically restores the prior binary, restarts `ai-rig-serve.service`, and leaves both `autopilot/staging` and `main` untouched.**
+  4. Once live post-swap verification succeeds, records the winning diff on `autopilot/staging` and — when `promote_to_main = true` (default) — safely fast-forwards/cherry-picks that verified commit onto local `target_branch` (`main`) without clobbering unrelated dirty files (such as `knowledge/experiments.jsonl`) or overlapping local edits, and without running `git push`. Subsequent worktrees also inherit `autopilot/staging` when ahead of `HEAD`, preventing duplicate rediscovery across consecutive runs.
 - **If Rejected**: Restores production `ai-rig-serve.service` immediately.
 - Appends a structured, value-scored (`value_score`) record to `knowledge/experiments.jsonl` and deletes the ephemeral worktree.
 

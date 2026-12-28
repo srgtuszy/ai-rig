@@ -23,6 +23,8 @@ export interface AutopilotGoalsConfig {
 	};
 	promotion: {
 		mode: "auto_promote" | "staging_branch";
+		targetBranch: string;
+		promoteToMain: boolean;
 		stagingBranch: string;
 		minPrimaryImprovementPct: number;
 		maxSecondaryRegressionPct: number;
@@ -90,6 +92,8 @@ export function defaultGoalsConfig(): AutopilotGoalsConfig {
 		},
 		promotion: {
 			mode: "auto_promote",
+			targetBranch: "main",
+			promoteToMain: true,
 			stagingBranch: "autopilot/staging",
 			minPrimaryImprovementPct: 1.5,
 			maxSecondaryRegressionPct: 1.0,
@@ -258,6 +262,15 @@ export function loadGoalsConfig(repoRoot: string): AutopilotGoalsConfig {
 				if (key === "max_consecutive_failures" && typeof val === "number") cfg.schedule.maxConsecutiveFailures = val;
 			} else if (section === "promotion") {
 				if (key === "mode" && (val === "auto_promote" || val === "staging_branch")) cfg.promotion.mode = val;
+				if (key === "target_branch" && typeof val === "string" && val.trim()) {
+					cfg.promotion.targetBranch = val.trim();
+				}
+				if (key === "promote_to_main" && typeof val === "boolean") {
+					cfg.promotion.promoteToMain = val;
+				}
+				if (key === "staging_branch" && typeof val === "string" && val.trim()) {
+					cfg.promotion.stagingBranch = val.trim();
+				}
 				if (key === "min_primary_improvement_pct" && typeof val === "number") {
 					cfg.promotion.minPrimaryImprovementPct = val;
 				}
@@ -265,6 +278,10 @@ export function loadGoalsConfig(repoRoot: string): AutopilotGoalsConfig {
 					cfg.promotion.maxSecondaryRegressionPct = val;
 				}
 				if (key === "measured_trials" && typeof val === "number") cfg.promotion.measuredTrials = val;
+				if (key === "warmup_trials" && typeof val === "number") cfg.promotion.warmupTrials = val;
+				if (key === "require_live_chat_probe" && typeof val === "boolean") {
+					cfg.promotion.requireLiveChatProbe = val;
+				}
 			} else if (section === "invariants") {
 				if (key === "target_model" && typeof val === "string") cfg.invariants.targetModel = val;
 				if (key === "min_bank_a_mxfp4_experts" && typeof val === "number") {

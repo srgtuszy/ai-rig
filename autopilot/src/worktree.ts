@@ -267,6 +267,7 @@ export function createExperimentWorktree(
 	repoRoot: string,
 	expId: string,
 	sandbox: AutopilotGoalsConfig["sandbox"] = defaultGoalsConfig().sandbox,
+	stagingBranch?: string,
 ): WorktreeHandle {
 	const safeId = expId.replace(/[^A-Za-z0-9_-]/g, "");
 	if (!safeId) throw new Error(`Invalid experiment ID: ${expId}`);
@@ -290,7 +291,28 @@ export function createExperimentWorktree(
 	if (headRes.status !== 0) {
 		throw new Error(`Failed to resolve git HEAD in ${repoRoot}: ${headRes.stderr}`);
 	}
-	const baseCommit = headRes.stdout.trim();
+	let baseCommit = headRes.stdout.trim();
+
+	// If stagingBranch is strictly ahead of HEAD (e.g. staging_branch mode or main promotion was deferred),
+	// branch from stagingBranch so consecutive experiments build on promoted wins instead of repeating them.
+	if (stagingBranch) {
+		const stagingRef = `refs/heads/${stagingBranch}`;
+		const stagingRes = spawnSync("git", ["rev-parse", "--verify", stagingRef], {
+			cwd: repoRoot,
+			encoding: "utf8",
+		});
+		const stagingSha = stagingRes.status === 0 ? stagingRes.stdout.trim() : "";
+		if (stagingSha && stagingSha !== baseCommit) {
+			const isAhead =
+				spawnSync("git", ["merge-base", "--is-ancestor", baseCommit, stagingSha], {
+					cwd: repoRoot,
+					encoding: "utf8",
+				}).status === 0;
+			if (isAhead) {
+				baseCommit = stagingSha;
+			}
+		}
+	}
 
 	// Delete stale branch if left behind
 	spawnSync("git", ["branch", "-D", branchName], { cwd: repoRoot, encoding: "utf8" });

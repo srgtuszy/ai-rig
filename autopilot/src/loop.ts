@@ -206,7 +206,12 @@ export async function runAutopilotIteration(
 	const emit = (ev: AutopilotEvent) => opts.onEvent?.(ev);
 	const log = (message: string) => emit({ message: `[${expId}] ${message}` });
 
-	const worktree = createExperimentWorktree(opts.repoRoot, expId, goals.sandbox);
+	const worktree = createExperimentWorktree(
+		opts.repoRoot,
+		expId,
+		goals.sandbox,
+		goals.promotion.stagingBranch,
+	);
 	const toolState: AutopilotToolSessionState = {
 		lastCpuChecksPassed: false,
 		lastCpuCheckSummary: "",
@@ -508,7 +513,7 @@ export async function runAutopilotIteration(
 		const record: ExperimentRecord = {
 			id: expId,
 			timestamp: new Date().toISOString(),
-			commit: phaseB.promotion?.stagingCommit?.slice(0, 8) ?? worktree.baseCommit.slice(0, 8),
+			commit: (phaseB.promotion?.mainCommit ?? phaseB.promotion?.stagingCommit ?? worktree.baseCommit).slice(0, 8),
 			model: goals.invariants.targetModel,
 			category: toolState.submitted.category,
 			stage: stageMap[toolState.submitted.stage] ?? "latency_refine",
@@ -532,6 +537,7 @@ export async function runAutopilotIteration(
 				weighted_goal_score_pct: Number(phaseB.gate.weightedGoalScorePct.toFixed(2)),
 				trajectory_ids: phaseB.candidate.trajectoryIds,
 				mock_gpu: Boolean(opts.mockGpu),
+				promoted_to_main: Boolean(phaseB.promotion?.promotedToMain),
 				...(transcriptPath ? { transcript_path: transcriptPath } : {}),
 			},
 			lesson: toolState.recordedLesson ?? defaultLesson,
