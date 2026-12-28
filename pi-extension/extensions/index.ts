@@ -58,6 +58,7 @@ const SWARM_TOOL_NAMES = new Set(["subagent", "delegate_research", "delegate_rec
 
 const STATIC_PROMPT_GUIDELINES: readonly string[] = [
 	"Operate like a ruthless staff engineer: verify every symbol, path, and claim against live files, git history, or tool output before acting.",
+	"Execute multi-step tasks autonomously end-to-end: continue calling tools across turns to implement, test, debug, and verify until the requested outcome is complete or genuinely blocked on missing external credentials or destructive confirmation.",
 	"Check <available_skills> before starting work (including auto-learned `airig-learned-*` repo playbooks). Read matching SKILL.md on your first turn and follow it.",
 	"Read target files before calling `edit`, use structured `edit` instead of `bash` text patching, batch independent reads, and run real build or test verification before reporting completion.",
 	"On any tool or compiler error, diagnose the root cause once and pivot immediately. Never repeat identical failing commands or guess blind fixes.",

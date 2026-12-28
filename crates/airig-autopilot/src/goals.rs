@@ -215,8 +215,8 @@ pub fn default_goals_config() -> AutopilotGoalsConfig {
             cargo_offline_locked: true,
             max_files_changed: 4,
             max_lines_changed: 300,
-            max_turns_per_phase: 24,
-            max_compile_retries: 4,
+            max_turns_per_phase: 36,
+            max_compile_retries: 6,
             writable_globs: vec![
                 "crates/airig-models/src/**".into(),
                 "crates/airig-cpu/src/**".into(),

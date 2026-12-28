@@ -122,6 +122,11 @@ const state = {
   reloadingUi: false,
   replayingMsgIndex: null,
   replayAudioEl: null,
+  chatFollowBottom: true,
+  programmaticScrollUntil: 0,
+  lastTouchY: null,
+  uiMsgState: new Map(),
+  inspectorMsgIndex: null,
   prefs: {
     theme: 'dark',
     sidebarCollapsed: false,
@@ -1246,71 +1251,141 @@ function renderUnifiedDiffHtml(diffText) {
     .join('\n')}</pre>`;
 }
 
-function renderToolStepsHtml(toolSteps) {
-  if (!toolSteps || !toolSteps.length) return '';
-  return `<div class="tool-steps-list">${toolSteps
-    .map((step) => {
-      const rawName = String(step.name || 'tool').replace(/^tools\./, '');
-      const isMcp = rawName.startsWith('mcp__');
-      let mcpBadge = '';
-      if (isMcp) {
-        const segs = rawName.slice(5).split('__');
-        if (segs.length >= 2) {
-          mcpBadge = `<span class="kind-badge mcp">MCP · ${escapeHtml(segs[0])}</span>`;
-        }
+const COLLAPSE_TOOL_STEPS_THRESHOLD = 4;
+const RECENT_VISIBLE_TOOL_STEPS = 3;
+
+function getUiMsgKey(msg, index) {
+  return msg?.id || `msg_idx_${index}`;
+}
+
+function getUiMsgState(msg, index) {
+  const key = getUiMsgKey(msg, index);
+  let entry = state.uiMsgState.get(key);
+  if (!entry) {
+    entry = {
+      thinkOpen: undefined,
+      thinkManual: false,
+      thinkExpanded: false,
+      showAllTools: false,
+      openStepKeys: new Set(),
+      closedRunningStepKeys: new Set(),
+      thinkFollowBottom: true,
+    };
+    state.uiMsgState.set(key, entry);
+  }
+  return entry;
+}
+
+function summarizeToolStepsCounts(toolSteps, toolRounds) {
+  const total = Array.isArray(toolSteps) ? toolSteps.length : 0;
+  let running = 0;
+  let errors = 0;
+  let maxRound = Array.isArray(toolRounds) ? toolRounds.length : 0;
+  for (const s of toolSteps || []) {
+    if (s?.status === 'running') running += 1;
+    else if (s?.status === 'error') errors += 1;
+    if (typeof s?.round === 'number' && s.round > maxRound) maxRound = s.round;
+  }
+  return { total, running, errors, rounds: maxRound };
+}
+
+function formatToolStepSummary(step, idx) {
+  const rawName = String(step?.name || 'tool').replace(/^tools\./, '');
+  const isMcp = rawName.startsWith('mcp__');
+  let mcpBadge = '';
+  if (isMcp) {
+    const segs = rawName.slice(5).split('__');
+    if (segs.length >= 2) {
+      mcpBadge = `<span class="kind-badge mcp">MCP · ${escapeHtml(segs[0])}</span>`;
+    }
+  }
+  let prettyArgs = step?.arguments_raw || '';
+  if (step?.arguments && typeof step.arguments === 'object') {
+    prettyArgs = JSON.stringify(step.arguments, null, 2);
+  } else if (typeof prettyArgs === 'string' && prettyArgs.trim()) {
+    try {
+      prettyArgs = JSON.stringify(JSON.parse(prettyArgs), null, 2);
+    } catch {
+      // keep raw
+    }
+  }
+  let argPreview = '';
+  if (step?.arguments && typeof step.arguments === 'object') {
+    if (rawName === 'bash' && step.arguments.command) {
+      argPreview = `$ ${step.arguments.command}`;
+    } else if (step.arguments.path) {
+      argPreview = String(step.arguments.path);
+    } else if (
+      step.arguments.target ||
+      step.arguments.query ||
+      step.arguments.pattern ||
+      step.arguments.url
+    ) {
+      argPreview = String(
+        step.arguments.target ||
+          step.arguments.query ||
+          step.arguments.pattern ||
+          step.arguments.url,
+      );
+    } else {
+      const firstVal = Object.values(step.arguments)[0];
+      if (firstVal != null) {
+        argPreview = typeof firstVal === 'string' ? firstVal : JSON.stringify(firstVal);
       }
-      let prettyArgs = step.arguments_raw || '';
-      if (step.arguments && typeof step.arguments === 'object') {
-        prettyArgs = JSON.stringify(step.arguments, null, 2);
-      } else if (typeof prettyArgs === 'string' && prettyArgs.trim()) {
-        try {
-          prettyArgs = JSON.stringify(JSON.parse(prettyArgs), null, 2);
-        } catch {
-          // keep raw
-        }
-      }
-      let argPreview = '';
-      if (step.arguments && typeof step.arguments === 'object') {
-        if (rawName === 'bash' && step.arguments.command) {
-          argPreview = `$ ${step.arguments.command}`;
-        } else if (step.arguments.path) {
-          argPreview = String(step.arguments.path);
-        } else if (step.arguments.target || step.arguments.query || step.arguments.pattern || step.arguments.url) {
-          argPreview = String(
-            step.arguments.target || step.arguments.query || step.arguments.pattern || step.arguments.url,
-          );
-        } else {
-          const firstVal = Object.values(step.arguments)[0];
-          if (firstVal != null) {
-            argPreview = typeof firstVal === 'string' ? firstVal : JSON.stringify(firstVal);
-          }
-        }
-      } else if (typeof step.arguments_raw === 'string') {
-        argPreview = step.arguments_raw;
-      }
-      const st = step.status || 'ok';
-      const exitCode = step.metadata?.exit_code;
-      const exitNote =
-        rawName === 'bash' && typeof exitCode === 'number' && exitCode !== 0 ? ` (exit ${exitCode})` : '';
-      const badgeText =
-        st === 'running'
-          ? 'Running…'
-          : st === 'skipped'
-            ? 'Skipped'
-            : st === 'error'
-              ? `Error${exitNote}${step.duration_ms ? ` · ${step.duration_ms}ms` : ''}`
-              : `Done${step.duration_ms ? ` · ${step.duration_ms}ms` : ''}`;
-      const outputText = step.output || (st === 'running' ? 'Executing tool…' : '(empty output)');
+    }
+  } else if (typeof step?.arguments_raw === 'string') {
+    argPreview = step.arguments_raw;
+  }
+  const st = step?.status || 'ok';
+  const exitCode = step?.metadata?.exit_code;
+  const exitNote =
+    rawName === 'bash' && typeof exitCode === 'number' && exitCode !== 0 ? ` (exit ${exitCode})` : '';
+  const badgeText =
+    st === 'running'
+      ? 'Running…'
+      : st === 'skipped'
+        ? 'Skipped'
+        : st === 'error'
+          ? `Error${exitNote}${step?.duration_ms ? ` · ${step.duration_ms}ms` : ''}`
+          : `Done${step?.duration_ms ? ` · ${step.duration_ms}ms` : ''}`;
+  const outputText = step?.output || (st === 'running' ? 'Executing tool…' : '(empty output)');
+  const stepKey = String(step?.id || `step_${idx}`);
+  const sig = `${st}:${step?.duration_ms || 0}:${step?.truncated ? 1 : 0}:${outputText.length}:${outputText.slice(-48)}`;
+  return {
+    rawName,
+    mcpBadge,
+    prettyArgs,
+    argPreview,
+    st,
+    badgeText,
+    outputText,
+    stepKey,
+    sig,
+    round: step?.round || null,
+  };
+}
+
+function renderSingleToolStepCardHtml(step, idx, uiState) {
+      const info = formatToolStepSummary(step, idx);
+      const { rawName, mcpBadge, prettyArgs, argPreview, st, badgeText, outputText, stepKey, sig } = info;
       const diffHtml =
         rawName === 'edit' && step.metadata?.diff ? renderUnifiedDiffHtml(step.metadata.diff) : '';
       const imgHtml =
         step.metadata?.kind === 'image' && step.metadata?.data_base64 && step.metadata?.mime_type
           ? `<div style="margin-top:6px"><img src="data:${escapeHtml(step.metadata.mime_type)};base64,${step.metadata.data_base64}" style="max-width:340px;max-height:240px;border-radius:8px;border:1px solid var(--border)" alt="Tool image result"/></div>`
           : '';
+      const shouldOpen = uiState
+        ? uiState.openStepKeys.has(stepKey) ||
+          (st === 'running' && !uiState.closedRunningStepKeys.has(stepKey))
+        : st === 'running';
+      const roundBadge = info.round
+        ? `<span class="muted mono" style="font-size:10.5px">R${escapeHtml(String(info.round))}</span>`
+        : '';
       return `
-        <details class="tool-step-card" ${st === 'running' ? 'open' : ''}>
+        <details class="tool-step-card" data-step-key="${escapeHtml(stepKey)}" data-step-sig="${escapeHtml(sig)}" ${shouldOpen ? 'open' : ''}>
           <summary>
             <span class="tool-step-left">
+              ${roundBadge}
               <span class="tool-step-name">${escapeHtml(rawName)}</span>
               ${mcpBadge}
               ${argPreview ? `<span class="tool-step-arg-preview">${escapeHtml(argPreview)}</span>` : ''}
@@ -1330,8 +1405,46 @@ function renderToolStepsHtml(toolSteps) {
           </div>
         </details>
       `;
-    })
+}
+
+function renderToolStepsHtml(toolSteps, msg = null, msgIndex = 0) {
+  if (!toolSteps || !toolSteps.length) return '';
+  const ui = msg ? getUiMsgState(msg, msgIndex) : null;
+  const hasMany = toolSteps.length > COLLAPSE_TOOL_STEPS_THRESHOLD;
+  const showAll = Boolean(ui?.showAllTools);
+  const splitIdx = hasMany ? Math.max(0, toolSteps.length - RECENT_VISIBLE_TOOL_STEPS) : 0;
+  const earlierSteps = hasMany ? toolSteps.slice(0, splitIdx) : [];
+  const recentSteps = hasMany ? toolSteps.slice(splitIdx) : toolSteps;
+  const counts = summarizeToolStepsCounts(toolSteps, msg?.tool_rounds);
+  const hasThink = Boolean(msg?.reasoning && msg.reasoning.length > 0);
+
+  const barHtml = hasMany
+    ? `
+      <div class="tool-group-bar" data-tool-group-bar="${msgIndex}">
+        <div class="tool-group-summary">
+          <span><strong>${counts.total}</strong> tool calls${counts.rounds > 0 ? ` · ${counts.rounds} round${counts.rounds === 1 ? '' : 's'}` : ''}</span>
+          ${counts.running > 0 ? `<span class="tool-step-status running">${counts.running} running</span>` : ''}
+          ${counts.errors > 0 ? `<span class="tool-step-status error">${counts.errors} error${counts.errors === 1 ? '' : 's'}</span>` : ''}
+          ${!showAll ? `<span class="muted">(${earlierSteps.length} earlier collapsed)</span>` : ''}
+        </div>
+        <div class="tool-group-actions">
+          ${hasThink ? `<button type="button" class="think-mini-btn" data-open-think-inspector="${msgIndex}" title="Inspect per-round thinking paired with tool calls">Reasoning Timeline</button>` : ''}
+          <button type="button" class="think-mini-btn" data-toggle-all-tools="${msgIndex}">${showAll ? `Collapse earlier (${earlierSteps.length})` : `Show all ${counts.total}`}</button>
+        </div>
+      </div>
+    `
+    : '';
+
+  const earlierHtml = hasMany
+    ? `<div class="tool-steps-list tool-steps-earlier ${showAll ? '' : 'hidden'}">${earlierSteps
+        .map((st, i) => renderSingleToolStepCardHtml(st, i, ui))
+        .join('')}</div>`
+    : '';
+  const recentHtml = `<div class="tool-steps-list tool-steps-recent">${recentSteps
+    .map((st, i) => renderSingleToolStepCardHtml(st, splitIdx + i, ui))
     .join('')}</div>`;
+
+  return `<div class="tool-steps-wrap">${barHtml}${earlierHtml}${recentHtml}</div>`;
 }
 
 function getPendingToolCalls(toolCalls, toolSteps) {
@@ -1370,9 +1483,9 @@ function renderPendingToolCallsList(pendingCalls, label = '') {
     .join('')}</div>`;
 }
 
-function renderToolCallsHtml(toolCalls, toolSteps) {
+function renderToolCallsHtml(toolCalls, toolSteps, msg = null, msgIndex = 0) {
   const hasSteps = Array.isArray(toolSteps) && toolSteps.length > 0;
-  const stepsHtml = hasSteps ? renderToolStepsHtml(toolSteps) : '';
+  const stepsHtml = hasSteps ? renderToolStepsHtml(toolSteps, msg, msgIndex) : '';
   const pending = getPendingToolCalls(toolCalls, toolSteps);
   const pendingHtml = pending.length
     ? renderPendingToolCallsList(pending, hasSteps ? 'Not executed' : '')
@@ -1499,6 +1612,227 @@ function renderStatsHtml(msg) {
   return parts.join('');
 }
 
+function summarizeRoundToolNames(toolCalls) {
+  if (!Array.isArray(toolCalls) || !toolCalls.length) return '';
+  const counts = new Map();
+  for (const tc of toolCalls) {
+    const raw = String(tc?.function?.name || tc?.name || 'tool').replace(/^tools\./, '');
+    counts.set(raw, (counts.get(raw) || 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([n, c]) => (c > 1 ? `${n} ×${c}` : n))
+    .join(', ');
+}
+
+function buildThinkingSegments(msg, isStreamingThis = false) {
+  const full = String(msg?.reasoning || '');
+  if (!full.trim()) return [];
+  const rounds = Array.isArray(msg?.tool_rounds) ? msg.tool_rounds : [];
+  const hasRoundReasoning = rounds.some((r) => typeof r?.reasoning === 'string' && r.reasoning.trim());
+  if (!hasRoundReasoning) {
+    const stepsCount = Array.isArray(msg?.tool_steps) ? msg.tool_steps.length : 0;
+    return [
+      {
+        roundNum: 1,
+        label: rounds.length > 1 ? `All Rounds (1–${rounds.length})` : 'Reasoning',
+        toolsSummary: stepsCount ? `${stepsCount} tool call${stepsCount === 1 ? '' : 's'}` : '',
+        tools: msg?.tool_steps || [],
+        text: full.trim(),
+        isActive: isStreamingThis,
+      },
+    ];
+  }
+
+  const stepsById = new Map();
+  for (const st of msg?.tool_steps || []) {
+    if (st?.id) stepsById.set(st.id, st);
+  }
+
+  const segments = [];
+  let cursor = 0;
+  rounds.forEach((r, idx) => {
+    const rText = String(r?.reasoning || '');
+    if (rText) {
+      if (full.startsWith(rText, cursor)) {
+        cursor += rText.length;
+      } else {
+        const foundAt = full.indexOf(rText, cursor);
+        if (foundAt >= 0 && foundAt - cursor <= 8) {
+          cursor = foundAt + rText.length;
+        }
+      }
+      while (cursor < full.length && (full[cursor] === '\n' || full[cursor] === '\r')) {
+        cursor += 1;
+      }
+    }
+    const roundSteps = (r?.tool_calls || [])
+      .map((tc) => stepsById.get(tc?.id) || { name: tc?.function?.name || 'tool', status: 'ok' })
+      .filter(Boolean);
+    if (rText.trim() || roundSteps.length) {
+      segments.push({
+        roundNum: idx + 1,
+        label: `Round ${idx + 1}`,
+        toolsSummary: summarizeRoundToolNames(r?.tool_calls),
+        tools: roundSteps,
+        text: rText.trim() || '(no separate reasoning text on this round)',
+        isActive: false,
+      });
+    }
+  });
+
+  const trailing = full.slice(cursor).trim();
+  if (trailing) {
+    const nextRoundNum = rounds.length + 1;
+    const runningSteps = (msg?.tool_steps || []).filter((s) => s?.round === nextRoundNum || s?.status === 'running');
+    segments.push({
+      roundNum: nextRoundNum,
+      label: isStreamingThis && !msg?.content ? `Round ${nextRoundNum} · Live` : msg?.content ? 'Final Synthesis' : `Round ${nextRoundNum}`,
+      toolsSummary: runningSteps.length
+        ? runningSteps.map((s) => String(s.name || 'tool').replace(/^tools\./, '')).join(', ')
+        : '',
+      tools: runningSteps,
+      text: trailing,
+      isActive: isStreamingThis,
+    });
+  }
+
+  return segments;
+}
+
+function computeThinkState(msg, index, isStreamingThis) {
+  const thinkText = msg?.reasoning || '';
+  const hasThink = thinkText.trim().length > 0;
+  const ui = getUiMsgState(msg, index);
+  const autoCollapse = Boolean(getSettings().auto_collapse_think);
+  let isOpen;
+  if (ui.thinkManual && typeof ui.thinkOpen === 'boolean') {
+    isOpen = ui.thinkOpen;
+  } else if (isStreamingThis && !msg?.content) {
+    isOpen = true;
+    ui.thinkOpen = true;
+  } else if (autoCollapse) {
+    isOpen = false;
+  } else if (typeof ui.thinkOpen === 'boolean') {
+    isOpen = ui.thinkOpen;
+  } else {
+    isOpen = isStreamingThis;
+  }
+
+  const segments = hasThink ? buildThinkingSegments(msg, isStreamingThis) : [];
+  const counts = summarizeToolStepsCounts(msg?.tool_steps, msg?.tool_rounds);
+  const activeRound = Math.max(counts.rounds, segments.length);
+  const durStr = msg?.think_ms ? `${(msg.think_ms / 1000).toFixed(1)}s` : '';
+  const roundSuffix = activeRound > 1 ? ` · ${activeRound} rounds` : '';
+  const thinkLabel =
+    isStreamingThis && !msg?.content
+      ? `Thinking${activeRound > 1 ? ` · Round ${activeRound}` : ''}…${durStr ? ` (${durStr})` : ''}`
+      : durStr
+        ? `Thought for ${durStr}${roundSuffix}`
+        : `Reasoning${roundSuffix}`;
+
+  return { hasThink, isOpen, isExpanded: Boolean(ui.thinkExpanded), segments, thinkLabel, counts, ui };
+}
+
+function renderThinkSegmentsInnerHtml(segments) {
+  if (!segments.length) return '';
+  if (segments.length === 1 && !segments[0].toolsSummary && segments[0].roundNum === 1) {
+    return `<div class="think-round-seg" data-seg-idx="0"><div class="think-seg-text">${escapeHtml(segments[0].text)}</div></div>`;
+  }
+  return segments
+    .map(
+      (seg, sIdx) => `
+      <div class="think-round-seg" data-seg-idx="${sIdx}">
+        <div class="think-seg-hdr">
+          <span>${escapeHtml(seg.label)}</span>
+          ${seg.toolsSummary ? `<span class="think-seg-tools">→ ${escapeHtml(seg.toolsSummary)}</span>` : ''}
+        </div>
+        <div class="think-seg-text">${escapeHtml(seg.text)}</div>
+      </div>
+    `,
+    )
+    .join('');
+}
+
+function renderThinkBoxHtml(msg, index, isStreamingThis) {
+  const ts = computeThinkState(msg, index, isStreamingThis);
+  if (!ts.hasThink) return '';
+  const showTimelineBtn = ts.segments.length > 1 || ts.counts.total >= 2;
+  return `
+    <details class="think-box ${ts.isExpanded ? 'expanded' : ''}" data-msg-think="${index}" ${ts.isOpen ? 'open' : ''}>
+      <summary>
+        <span class="think-summary-left">
+          <span class="think-pulse ${isStreamingThis && !msg.content ? '' : 'hidden'}"></span>
+          <span class="think-label-text">${escapeHtml(ts.thinkLabel)}</span>
+        </span>
+        <span class="think-toolbar">
+          ${ts.segments.length > 1 ? `<button type="button" class="think-mini-btn" data-think-latest="${index}" title="Scroll thinking box to latest round">Latest</button>` : ''}
+          <button type="button" class="think-mini-btn" data-think-expand="${index}" title="Toggle tall inline thinking view">${ts.isExpanded ? 'Compact' : 'Expand'}</button>
+          ${showTimelineBtn ? `<button type="button" class="think-mini-btn" data-open-think-inspector="${index}" title="Open full per-round Reasoning & Tool Timeline">Timeline</button>` : ''}
+          <span class="think-chev" aria-hidden="true">▸</span>
+        </span>
+      </summary>
+      <div class="think-body" data-think-body="${index}">${renderThinkSegmentsInnerHtml(ts.segments)}</div>
+    </details>
+  `;
+}
+
+function renderAssistantContentSlotHtml(msg, isStreamingThis, hasThink) {
+  const contentHtml = msg.content
+    ? renderMarkdown(msg.content) + (isStreamingThis ? '<span class="stream-cursor"></span>' : '')
+    : isStreamingThis && !hasThink && !(msg.tool_steps && msg.tool_steps.length)
+      ? '<span class="muted">Prefilling prompt…</span><span class="stream-cursor"></span>'
+      : '';
+  return contentHtml ? `<div class="md-body">${contentHtml}</div>` : '';
+}
+
+function renderAssistantBannersHtml(msg, index, isStreamingThis) {
+  if (isStreamingThis) return '';
+  const showResume = isAssistantResumable(msg, index);
+  const stepCount = Array.isArray(msg.tool_steps) ? msg.tool_steps.length : 0;
+  let stoppedBannerHtml = '';
+  if (msg.incomplete && !msg.error) {
+    if (msg.halt_reason === 'max_rounds' || msg.halt_reason === 'safety_ceiling') {
+      stoppedBannerHtml = `<div class="msg-stopped-note">Paused at automatic tool-round checkpoint (${stepCount} tool step${stepCount === 1 ? '' : 's'} completed).${showResume ? ' Click <strong>Resume</strong> to continue autonomous execution.' : ''}</div>`;
+    } else if (msg.halt_reason === 'loop_guard') {
+      stoppedBannerHtml = `<div class="msg-stopped-note">Paused repeated duplicate tool loop after ${stepCount} step${stepCount === 1 ? '' : 's'}.${showResume ? ' Click <strong>Resume</strong> to continue.' : ''}</div>`;
+    } else if (!msg.content) {
+      stoppedBannerHtml = `<div class="msg-stopped-note">Generation stopped.${showResume ? ' Click <strong>Resume</strong> to continue.' : ''}</div>`;
+    }
+  }
+  const errorBannerHtml = msg.error
+    ? `
+      <div class="msg-error-banner">
+        <div class="msg-error-text"><strong>Connection / Turn Error:</strong> ${escapeHtml(msg.error)}</div>
+        ${showResume ? `<button type="button" class="btn-secondary btn-xs" data-msg-resume="${index}">Resume Turn</button>` : `<button type="button" class="btn-secondary btn-xs" data-msg-regen="${index}">Retry</button>`}
+      </div>
+    `
+    : '';
+  return stoppedBannerHtml + errorBannerHtml;
+}
+
+function renderAssistantFooterInnerHtml(msg, index, isStreamingThis) {
+  const statsHtml = renderStatsHtml(msg);
+  const showResume = !isStreamingThis && isAssistantResumable(msg, index);
+  const isPlayingThis = state.replayingMsgIndex === index;
+  const canReplayAsst =
+    !isStreamingThis &&
+    (Boolean(msg.voice_clip?.file_id) || Boolean(msg.content && msg.content.trim()));
+  const hasThink = Boolean(msg.reasoning && msg.reasoning.trim());
+  const stepCount = Array.isArray(msg.tool_steps) ? msg.tool_steps.length : 0;
+  const showTimelineAction = hasThink && stepCount >= 3;
+  return `
+    <div class="msg-actions">
+      ${canReplayAsst ? `<button type="button" class="msg-act-btn ${isPlayingThis ? 'stat-accent' : ''}" data-msg-replay="${index}">${isPlayingThis ? '■ Stop' : msg.voice_clip?.file_id ? '▶ Replay WAV' : '▶ Speak'}</button>` : ''}
+      ${showTimelineAction ? `<button type="button" class="msg-act-btn" data-open-think-inspector="${index}" title="View full per-round thinking and tool timeline">Reasoning</button>` : ''}
+      <button type="button" class="msg-act-btn" data-msg-copy="${index}">Copy</button>
+      ${showResume ? `<button type="button" class="msg-act-btn msg-act-resume" data-msg-resume="${index}">Resume</button>` : ''}
+      <button type="button" class="msg-act-btn" data-msg-regen="${index}">Regenerate</button>
+      <button type="button" class="msg-act-btn" data-msg-fork="${index}">Fork</button>
+    </div>
+    <div class="msg-stats">${statsHtml}</div>
+  `;
+}
+
 function buildMessageElement(msg, index, isStreamingThis = false) {
   const row = document.createElement('div');
   row.className = `msg-row ${msg.role}`;
@@ -1530,82 +1864,280 @@ function buildMessageElement(msg, index, isStreamingThis = false) {
     return row;
   }
 
-  const thinkText = msg.reasoning || '';
-  const hasThink = thinkText.length > 0;
-  const thinkOpen =
-    isStreamingThis && !msg.content
-      ? 'open'
-      : !getSettings().auto_collapse_think && isStreamingThis
-        ? 'open'
-        : '';
-  const thinkLabel =
-    isStreamingThis && !msg.content
-      ? `Thinking… ${msg.think_ms ? `(${(msg.think_ms / 1000).toFixed(1)}s)` : ''}`
-      : msg.think_ms
-        ? `Thought for ${(msg.think_ms / 1000).toFixed(1)}s`
-        : 'Reasoning';
-
-  const thinkHtml = hasThink
-    ? `
-      <details class="think-box" ${thinkOpen}>
-        <summary>
-          ${isStreamingThis && !msg.content ? '<span class="think-pulse"></span>' : ''}
-          <span>${escapeHtml(thinkLabel)}</span>
-        </summary>
-        <div class="think-body">${escapeHtml(thinkText)}</div>
-      </details>
-    `
-    : '';
-
-  const contentHtml = msg.content
-    ? renderMarkdown(msg.content) + (isStreamingThis ? '<span class="stream-cursor"></span>' : '')
-    : isStreamingThis && !hasThink && !(msg.tool_steps && msg.tool_steps.length)
-      ? '<span class="muted">Prefilling prompt…</span><span class="stream-cursor"></span>'
-      : '';
-
-  const toolsHtml = renderToolCallsHtml(msg.tool_calls, msg.tool_steps);
-  const statsHtml = renderStatsHtml(msg);
-  const showResume = !isStreamingThis && isAssistantResumable(msg, index);
-  const isPlayingThis = state.replayingMsgIndex === index;
-  const canReplayAsst = !isStreamingThis && (Boolean(msg.voice_clip?.file_id) || Boolean(msg.content && msg.content.trim()));
-  const stoppedBannerHtml =
-    !isStreamingThis && msg.incomplete && !msg.error && !msg.content
-      ? `<div class="msg-stopped-note">Generation stopped.${showResume ? ' Click <strong>Resume</strong> to continue.' : ''}</div>`
-      : '';
-  const errorBannerHtml =
-    !isStreamingThis && msg.error
-      ? `
-        <div class="msg-error-banner">
-          <div class="msg-error-text"><strong>Connection / Turn Error:</strong> ${escapeHtml(msg.error)}</div>
-          ${showResume ? `<button type="button" class="btn-secondary btn-xs" data-msg-resume="${index}">Resume Turn</button>` : `<button type="button" class="btn-secondary btn-xs" data-msg-regen="${index}">Retry</button>`}
-        </div>
-      `
-      : '';
+  const hasThink = Boolean(msg.reasoning && msg.reasoning.trim());
+  const thinkHtml = renderThinkBoxHtml(msg, index, isStreamingThis);
+  const toolsHtml = renderToolCallsHtml(msg.tool_calls, msg.tool_steps, msg, index);
+  const contentSlotHtml = renderAssistantContentSlotHtml(msg, isStreamingThis, hasThink);
+  const bannersHtml = renderAssistantBannersHtml(msg, index, isStreamingThis);
+  const footerInnerHtml = renderAssistantFooterInnerHtml(msg, index, isStreamingThis);
 
   row.innerHTML = `
     <div class="msg-asst-card">
-      <div class="msg-asst-hdr">
+      <div class="msg-asst-hdr" data-slot="hdr">
         <span class="asst-avatar"><img src="/icon.svg" alt="" width="15" height="15"/></span>
         <span class="asst-model-lbl">${escapeHtml(msg.model || state.status?.model || 'AI-Rig')}</span>
       </div>
-      ${thinkHtml}
-      ${toolsHtml}
-      ${contentHtml ? `<div class="md-body">${contentHtml}</div>` : ''}
-      ${stoppedBannerHtml}
-      ${errorBannerHtml}
-      <div class="msg-footer">
-        <div class="msg-actions">
-          ${canReplayAsst ? `<button type="button" class="msg-act-btn ${isPlayingThis ? 'stat-accent' : ''}" data-msg-replay="${index}">${isPlayingThis ? '■ Stop' : msg.voice_clip?.file_id ? '▶ Replay WAV' : '▶ Speak'}</button>` : ''}
-          <button type="button" class="msg-act-btn" data-msg-copy="${index}">Copy</button>
-          ${showResume ? `<button type="button" class="msg-act-btn msg-act-resume" data-msg-resume="${index}">Resume</button>` : ''}
-          <button type="button" class="msg-act-btn" data-msg-regen="${index}">Regenerate</button>
-          <button type="button" class="msg-act-btn" data-msg-fork="${index}">Fork</button>
-        </div>
-        <div class="msg-stats">${statsHtml}</div>
-      </div>
+      <div class="msg-slot-think" data-slot="think">${thinkHtml}</div>
+      <div class="msg-slot-tools" data-slot="tools">${toolsHtml}</div>
+      <div class="msg-slot-content" data-slot="content">${contentSlotHtml}</div>
+      <div class="msg-slot-banners" data-slot="banners">${bannersHtml}</div>
+      <div class="msg-footer" data-slot="footer">${footerInnerHtml}</div>
     </div>
   `;
   return row;
+}
+
+/**
+ * Surgically patches an existing assistant `.msg-row` in place without detaching or replacing
+ * live DOM containers, preserving mobile touch-scroll capture, desktop wheel/scrollbar drags,
+ * inner `.think-body` scroll offsets, and user-opened `<details>` cards at 60 FPS.
+ */
+function patchAssistantMessageDom(row, msg, index, isStreamingThis) {
+  if (!row || !msg || msg.role !== 'assistant') return;
+  const slotHdr = row.querySelector('[data-slot="hdr"] .asst-model-lbl');
+  if (slotHdr) {
+    const modelName = msg.model || state.status?.model || 'AI-Rig';
+    if (slotHdr.textContent !== modelName) slotHdr.textContent = modelName;
+  }
+
+  // 1. In-place thinking box & per-round segment patching
+  const slotThink = row.querySelector('[data-slot="think"]');
+  const ts = computeThinkState(msg, index, isStreamingThis);
+  if (slotThink) {
+    if (!ts.hasThink) {
+      if (slotThink.innerHTML !== '') slotThink.innerHTML = '';
+    } else {
+      let details = slotThink.querySelector('details.think-box');
+      if (!details) {
+        slotThink.innerHTML = renderThinkBoxHtml(msg, index, isStreamingThis);
+        details = slotThink.querySelector('details.think-box');
+        const initBody = details?.querySelector('.think-body');
+        if (initBody && ts.ui.thinkFollowBottom) {
+          initBody.scrollTop = initBody.scrollHeight;
+        }
+      } else {
+        details.classList.toggle('expanded', ts.isExpanded);
+        if (details.open !== ts.isOpen) {
+          details.dataset.syncingOpen = '1';
+          details.open = ts.isOpen;
+          delete details.dataset.syncingOpen;
+        }
+        const pulseEl = details.querySelector('.think-pulse');
+        if (pulseEl) pulseEl.classList.toggle('hidden', !(isStreamingThis && !msg.content));
+        const lblEl = details.querySelector('.think-label-text');
+        if (lblEl && lblEl.textContent !== ts.thinkLabel) lblEl.textContent = ts.thinkLabel;
+
+        const toolbar = details.querySelector('.think-toolbar');
+        const showTimelineBtn = ts.segments.length > 1 || ts.counts.total >= 2;
+        const toolbarSig = `${ts.segments.length > 1 ? 1 : 0}:${ts.isExpanded ? 1 : 0}:${showTimelineBtn ? 1 : 0}`;
+        if (toolbar && toolbar.dataset.sig !== toolbarSig) {
+          toolbar.dataset.sig = toolbarSig;
+          toolbar.innerHTML = `
+            ${ts.segments.length > 1 ? `<button type="button" class="think-mini-btn" data-think-latest="${index}" title="Scroll thinking box to latest round">Latest</button>` : ''}
+            <button type="button" class="think-mini-btn" data-think-expand="${index}" title="Toggle tall inline thinking view">${ts.isExpanded ? 'Compact' : 'Expand'}</button>
+            ${showTimelineBtn ? `<button type="button" class="think-mini-btn" data-open-think-inspector="${index}" title="Open full per-round Reasoning & Tool Timeline">Timeline</button>` : ''}
+            <span class="think-chev" aria-hidden="true">▸</span>
+          `;
+        }
+
+        const body = details.querySelector('.think-body');
+        if (body) {
+          const prevScrollTop = body.scrollTop;
+          const multiSegMode =
+            ts.segments.length > 1 ||
+            Boolean(ts.segments[0]?.toolsSummary) ||
+            (ts.segments[0]?.roundNum || 1) > 1;
+          const curMode = multiSegMode ? 'multi' : 'single';
+          if (body.dataset.mode !== curMode || body.children.length > ts.segments.length) {
+            body.dataset.mode = curMode;
+            body.innerHTML = renderThinkSegmentsInnerHtml(ts.segments);
+          } else {
+            ts.segments.forEach((seg, sIdx) => {
+              let segEl = body.children[sIdx];
+              const hdrKey = multiSegMode ? `${seg.label}|${seg.toolsSummary || ''}` : '';
+              if (!segEl) {
+                const tmp = document.createElement('div');
+                tmp.innerHTML = renderThinkSegmentsInnerHtml([seg]);
+                segEl = multiSegMode
+                  ? (() => {
+                      const wrap = document.createElement('div');
+                      wrap.className = 'think-round-seg';
+                      wrap.dataset.segIdx = String(sIdx);
+                      wrap.dataset.hdrKey = hdrKey;
+                      wrap.innerHTML = `
+                        <div class="think-seg-hdr">
+                          <span>${escapeHtml(seg.label)}</span>
+                          ${seg.toolsSummary ? `<span class="think-seg-tools">→ ${escapeHtml(seg.toolsSummary)}</span>` : ''}
+                        </div>
+                        <div class="think-seg-text"></div>
+                      `;
+                      wrap.querySelector('.think-seg-text').textContent = seg.text;
+                      return wrap;
+                    })()
+                  : tmp.firstElementChild;
+                if (segEl) body.appendChild(segEl);
+                return;
+              }
+              if (multiSegMode && segEl.dataset.hdrKey !== hdrKey) {
+                segEl.dataset.hdrKey = hdrKey;
+                let hdrEl = segEl.querySelector('.think-seg-hdr');
+                if (!hdrEl) {
+                  hdrEl = document.createElement('div');
+                  hdrEl.className = 'think-seg-hdr';
+                  segEl.prepend(hdrEl);
+                }
+                hdrEl.innerHTML = `
+                  <span>${escapeHtml(seg.label)}</span>
+                  ${seg.toolsSummary ? `<span class="think-seg-tools">→ ${escapeHtml(seg.toolsSummary)}</span>` : ''}
+                `;
+              }
+              const txtEl = segEl.querySelector('.think-seg-text');
+              if (txtEl && txtEl.textContent !== seg.text) {
+                txtEl.textContent = seg.text;
+              }
+            });
+          }
+          if (ts.ui.thinkFollowBottom && isStreamingThis) {
+            body.scrollTop = body.scrollHeight;
+          } else {
+            body.scrollTop = prevScrollTop;
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Incremental tool-steps patching (only rebuilds when step list/signatures change, preserving open cards)
+  const slotTools = row.querySelector('[data-slot="tools"]');
+  if (slotTools) {
+    const steps = Array.isArray(msg.tool_steps) ? msg.tool_steps : [];
+    const pending = getPendingToolCalls(msg.tool_calls, steps);
+    const stepsSig = `${ts.ui.showAllTools ? 1 : 0}:${ts.hasThink ? 1 : 0}:${pending.length}:${steps
+      .map((s, i) => formatToolStepSummary(s, i).sig)
+      .join('|')}`;
+    if (slotTools.dataset.sig !== stepsSig) {
+      slotTools.dataset.sig = stepsSig;
+      slotTools.innerHTML = renderToolCallsHtml(msg.tool_calls, steps, msg, index);
+    }
+  }
+
+  // 3. Content slot (only re-rendered when markdown content or prefill indicator changes)
+  const slotContent = row.querySelector('[data-slot="content"]');
+  if (slotContent) {
+    const hasSteps = Boolean(msg.tool_steps && msg.tool_steps.length);
+    const contentSig = `${isStreamingThis ? 1 : 0}:${ts.hasThink ? 1 : 0}:${hasSteps ? 1 : 0}:${msg.content || ''}`;
+    if (slotContent.dataset.sig !== contentSig) {
+      slotContent.dataset.sig = contentSig;
+      slotContent.innerHTML = renderAssistantContentSlotHtml(msg, isStreamingThis, ts.hasThink);
+    }
+  }
+
+  // 4. Banners & footer slots
+  const slotBanners = row.querySelector('[data-slot="banners"]');
+  if (slotBanners) {
+    const bannerSig = `${isStreamingThis ? 1 : 0}:${msg.incomplete ? 1 : 0}:${msg.halt_reason || ''}:${msg.error || ''}:${Boolean(msg.content)}`;
+    if (slotBanners.dataset.sig !== bannerSig) {
+      slotBanners.dataset.sig = bannerSig;
+      slotBanners.innerHTML = renderAssistantBannersHtml(msg, index, isStreamingThis);
+    }
+  }
+  const slotFooter = row.querySelector('[data-slot="footer"]');
+  if (slotFooter) {
+    const footerHtml = renderAssistantFooterInnerHtml(msg, index, isStreamingThis);
+    if (slotFooter.dataset.lastHtml !== footerHtml) {
+      slotFooter.dataset.lastHtml = footerHtml;
+      slotFooter.innerHTML = footerHtml;
+    }
+  }
+
+  if (state.inspectorMsgIndex === index && !$('think-inspector-modal')?.classList.contains('hidden')) {
+    renderThinkInspectorContent(false);
+  }
+}
+
+function openThinkInspector(index) {
+  const msg = state.activeConv?.messages?.[index];
+  if (!msg || msg.role !== 'assistant') return;
+  state.inspectorMsgIndex = index;
+  $('think-inspector-modal')?.classList.remove('hidden');
+  renderThinkInspectorContent(true);
+}
+
+function closeThinkInspector() {
+  state.inspectorMsgIndex = null;
+  $('think-inspector-modal')?.classList.add('hidden');
+}
+
+function renderThinkInspectorContent(scrollLatest = false) {
+  const idx = state.inspectorMsgIndex;
+  const msgs = state.activeConv?.messages || [];
+  const msg = idx != null ? msgs[idx] : null;
+  const modal = $('think-inspector-modal');
+  if (!msg || !modal || modal.classList.contains('hidden')) return;
+
+  const isLive = state.streaming && idx === msgs.length - 1;
+  const segments = buildThinkingSegments(msg, isLive);
+  const counts = summarizeToolStepsCounts(msg.tool_steps, msg.tool_rounds);
+  const durStr = msg.think_ms ? `${(msg.think_ms / 1000).toFixed(1)}s total thinking` : 'Reasoning';
+  $('think-inspector-title').textContent = isLive
+    ? 'Reasoning & Tool Timeline (Live)'
+    : 'Reasoning & Tool Timeline';
+  $('think-inspector-sub').textContent = [
+    durStr,
+    `${segments.length} round${segments.length === 1 ? '' : 's'}`,
+    counts.total ? `${counts.total} tool call${counts.total === 1 ? '' : 's'}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const navEl = $('think-inspector-nav');
+  if (navEl) {
+    navEl.innerHTML = segments
+      .map(
+        (seg, sIdx) =>
+          `<button type="button" class="think-nav-pill ${sIdx === segments.length - 1 ? 'active' : ''}" data-think-jump-seg="${sIdx}">R${seg.roundNum}${seg.tools?.length ? ` (${seg.tools.length})` : ''}</button>`,
+      )
+      .join('');
+  }
+
+  const bodyEl = $('think-inspector-body');
+  if (!bodyEl) return;
+  const wasNearBottom =
+    bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 60;
+  const prevTop = bodyEl.scrollTop;
+
+  if (!segments.length) {
+    bodyEl.innerHTML = '<div class="muted">No thinking trace recorded for this turn yet.</div>';
+    return;
+  }
+
+  bodyEl.innerHTML = segments
+    .map((seg, sIdx) => {
+      const chips = (seg.tools || [])
+        .map((st, ti) => {
+          const info = formatToolStepSummary(st, ti);
+          const shortArg = info.argPreview ? ` ${info.argPreview.slice(0, 44)}` : '';
+          return `<span class="think-tool-chip ${escapeHtml(info.st)}" title="${escapeHtml(info.argPreview || info.rawName)}">${escapeHtml(info.rawName + shortArg)} · ${escapeHtml(info.badgeText)}</span>`;
+        })
+        .join('');
+      return `
+        <section class="think-round-card" id="think-insp-seg-${sIdx}">
+          <div class="think-round-card-hdr">
+            <span>${escapeHtml(seg.label)}</span>
+            <span class="muted">${seg.text.length.toLocaleString()} chars</span>
+          </div>
+          ${chips ? `<div class="think-round-chips">${chips}</div>` : ''}
+          <pre class="think-round-pre">${escapeHtml(seg.text)}</pre>
+        </section>
+      `;
+    })
+    .join('');
+
+  if (scrollLatest || (isLive && wasNearBottom)) {
+    bodyEl.scrollTop = bodyEl.scrollHeight;
+  } else {
+    bodyEl.scrollTop = prevTop;
+  }
 }
 
 function renderChatView(scrollToEnd = true) {
@@ -1618,6 +2150,8 @@ function renderChatView(scrollToEnd = true) {
     welcome.classList.remove('hidden');
     container.classList.add('hidden');
     container.innerHTML = '';
+    state.chatFollowBottom = true;
+    updateScrollBottomBtn();
     return;
   }
 
@@ -1628,14 +2162,40 @@ function renderChatView(scrollToEnd = true) {
     const isLastStreaming = state.streaming && idx === msgs.length - 1 && m.role === 'assistant';
     container.appendChild(buildMessageElement(m, idx, isLastStreaming));
   });
-  if (scrollToEnd) scrollChatToBottom();
+  if (scrollToEnd) scrollChatToBottom(true);
+  else updateScrollBottomBtn();
 }
 
-function scrollChatToBottom(force = false) {
+function updateScrollBottomBtn() {
   const sc = $('chat-scroll');
-  if (force || sc.scrollHeight - sc.scrollTop - sc.clientHeight < 180) {
+  const btn = $('btn-scroll-bottom');
+  if (!sc || !btn) return;
+  const dist = Math.max(0, sc.scrollHeight - sc.scrollTop - sc.clientHeight);
+  const pausedWhileLive = state.streaming && !state.chatFollowBottom && dist > 32;
+  const showBtn = pausedWhileLive || dist >= 200;
+  btn.classList.toggle('hidden', !showBtn);
+  btn.classList.toggle('live-paused', pausedWhileLive);
+  const liveLbl = $('scroll-live-lbl');
+  if (liveLbl) liveLbl.classList.toggle('hidden', !pausedWhileLive);
+}
+
+function scrollChatToBottom(force = false, smooth = false) {
+  const sc = $('chat-scroll');
+  if (!sc) return;
+  if (force) {
+    state.chatFollowBottom = true;
+  }
+  if (!force && !state.chatFollowBottom) {
+    updateScrollBottomBtn();
+    return;
+  }
+  state.programmaticScrollUntil = performance.now() + 96;
+  if (smooth) {
+    sc.scrollTo({ top: sc.scrollHeight, behavior: 'smooth' });
+  } else {
     sc.scrollTop = sc.scrollHeight;
   }
+  updateScrollBottomBtn();
 }
 
 // ============================================================
@@ -2005,6 +2565,7 @@ function applyServerMessageSnapshot(targetMsg, snapMsg) {
     'usage',
     'think_ms',
     'incomplete',
+    'halt_reason',
     'in_progress',
     'error',
     'created_at',
@@ -2015,6 +2576,9 @@ function applyServerMessageSnapshot(targetMsg, snapMsg) {
   }
   if (!('error' in snapMsg)) {
     delete targetMsg.error;
+  }
+  if (!('halt_reason' in snapMsg)) {
+    delete targetMsg.halt_reason;
   }
 }
 
@@ -2162,6 +2726,49 @@ async function streamOrReconnectServerTurn(conv, initialFetchFn, asstMsg, ac, sc
   }
 }
 
+function resolveClientMaxToolRounds(rawVal) {
+  if (rawVal === 0 || rawVal === '0') return 0;
+  const parsed = Number(rawVal);
+  if (!Number.isFinite(parsed) || parsed < 0) return 128;
+  return Math.min(512, Math.floor(parsed));
+}
+
+function createAssistantStreamUpdater(conv, asstIndex) {
+  let rafScheduled = false;
+  return () => {
+    if (rafScheduled) return;
+    rafScheduled = true;
+    requestAnimationFrame(() => {
+      rafScheduled = false;
+      if (state.activeConv !== conv) return;
+      const msg = conv.messages?.[asstIndex];
+      if (!msg) return;
+      const container = $('messages-container');
+      if (!container) return;
+      const existing = container.children[asstIndex];
+      if (existing && existing.dataset.msgIndex === String(asstIndex)) {
+        patchAssistantMessageDom(existing, msg, asstIndex, state.streaming);
+      } else {
+        renderChatView(false);
+      }
+      scrollChatToBottom(false);
+    });
+  };
+}
+
+function finalizeAssistantStreamDom(conv, asstIndex) {
+  if (state.activeConv !== conv) return;
+  const msg = conv.messages?.[asstIndex];
+  const container = $('messages-container');
+  const existing = container?.children?.[asstIndex];
+  if (msg && existing && existing.dataset.msgIndex === String(asstIndex)) {
+    patchAssistantMessageDom(existing, msg, asstIndex, false);
+    updateScrollBottomBtn();
+  } else {
+    renderChatView(false);
+  }
+}
+
 async function attachToRunningServerTurn(conv) {
   if (!conv || state.streaming || !Array.isArray(conv.messages) || !conv.messages.length) return;
   const asstIndex = conv.messages.length - 1;
@@ -2172,15 +2779,7 @@ async function attachToRunningServerTurn(conv) {
   renderChatView(true);
   const ac = new AbortController();
   state.abortController = ac;
-  let raf = false;
-  const scheduleUpdate = () => {
-    if (raf) return;
-    raf = true;
-    requestAnimationFrame(() => {
-      raf = false;
-      renderChatView(false);
-    });
-  };
+  const scheduleUpdate = createAssistantStreamUpdater(conv, asstIndex);
   try {
     await streamOrReconnectServerTurn(
       conv,
@@ -2203,7 +2802,7 @@ async function attachToRunningServerTurn(conv) {
     state.activeServerTurnConvId = null;
     state.abortController = null;
     setStreamingUi(false);
-    renderChatView(false);
+    finalizeAssistantStreamDom(conv, asstIndex);
     await saveConversation(conv);
     pollStatus();
   }
@@ -2299,7 +2898,7 @@ async function runAssistantTurn(conv, opts = {}) {
 
   let asstMsg;
   let asstIndex;
-  const seenToolCalls = new Set();
+  const recentToolSigs = [];
   const liveMessages = [...basePayload.messages];
 
   if (isResume) {
@@ -2310,6 +2909,7 @@ async function runAssistantTurn(conv, opts = {}) {
     asstMsg.content = '';
     asstMsg.tool_calls = [];
     asstMsg.incomplete = false;
+    delete asstMsg.halt_reason;
     delete asstMsg.error;
     for (const r of asstMsg.tool_rounds) {
       const roundMsg = {
@@ -2326,11 +2926,6 @@ async function runAssistantTurn(conv, opts = {}) {
           name: tr.name,
           content: tr.content,
         });
-      }
-    }
-    for (const st of asstMsg.tool_steps) {
-      if (st && st.status === 'ok' && st.name) {
-        seenToolCalls.add(canonicalToolCallSignature(st.name, st.arguments || {}));
       }
     }
   } else {
@@ -2354,6 +2949,8 @@ async function runAssistantTurn(conv, opts = {}) {
   }
   opts.liveHooks?.onAssistantMessageCreated?.(asstMsg.id);
 
+  const uiForTurn = getUiMsgState(asstMsg, asstIndex);
+  uiForTurn.thinkFollowBottom = true;
   setStreamingUi(true);
   renderChatView(true);
   scrollChatToBottom(true);
@@ -2361,68 +2958,11 @@ async function runAssistantTurn(conv, opts = {}) {
   const ac = new AbortController();
   state.abortController = ac;
   const thinkStart = { t: null };
-  let rafScheduled = false;
+  const scheduleUpdate = createAssistantStreamUpdater(conv, asstIndex);
 
-  const scheduleUpdate = () => {
-    if (rafScheduled) return;
-    rafScheduled = true;
-    requestAnimationFrame(() => {
-      rafScheduled = false;
-      const container = $('messages-container');
-      const existing = container.children[asstIndex];
-      const prevThinkBody = existing?.querySelector('.think-body') || null;
-      const prevThinkAtBottom = prevThinkBody
-        ? prevThinkBody.scrollHeight - prevThinkBody.scrollTop - prevThinkBody.clientHeight < 36
-        : true;
-      const prevThinkScrollTop = prevThinkBody ? prevThinkBody.scrollTop : 0;
-
-      // Fast in-place update while streaming pure thinking so scrollbar drags/wheel never drop capture.
-      if (
-        existing &&
-        state.streaming &&
-        prevThinkBody &&
-        asstMsg.reasoning &&
-        !asstMsg.content &&
-        !(asstMsg.tool_calls?.length) &&
-        !(asstMsg.tool_steps?.length)
-      ) {
-        const thinkLabel = asstMsg.think_ms
-          ? `Thinking… (${(asstMsg.think_ms / 1000).toFixed(1)}s)`
-          : 'Thinking…';
-        const lblEl = existing.querySelector('.think-box > summary > span:last-child');
-        if (lblEl) lblEl.textContent = thinkLabel;
-        prevThinkBody.textContent = asstMsg.reasoning.trim();
-        prevThinkBody.scrollTop = prevThinkAtBottom
-          ? prevThinkBody.scrollHeight
-          : prevThinkScrollTop;
-        scrollChatToBottom(false);
-        return;
-      }
-
-      const fresh = buildMessageElement(asstMsg, asstIndex, state.streaming);
-      if (existing) {
-        const prevDetails = existing.querySelector('.think-box');
-        const nextDetails = fresh.querySelector('.think-box');
-        if (prevDetails && nextDetails) {
-          if (asstMsg.content || !state.streaming) {
-            nextDetails.open = prevDetails.open;
-          }
-        }
-        container.replaceChild(fresh, existing);
-        const nextThinkBody = fresh.querySelector('.think-body');
-        if (nextThinkBody && prevThinkBody) {
-          nextThinkBody.scrollTop = prevThinkAtBottom
-            ? nextThinkBody.scrollHeight
-            : prevThinkScrollTop;
-        }
-      } else {
-        container.appendChild(fresh);
-      }
-      scrollChatToBottom(false);
-    });
-  };
-
-  const maxRounds = Math.max(1, Math.min(24, Number(state.toolsSettings?.max_tool_rounds) || 10));
+  const configuredMaxRounds = resolveClientMaxToolRounds(state.toolsSettings?.max_tool_rounds);
+  const effectiveMaxRounds = configuredMaxRounds === 0 ? 1024 : configuredMaxRounds;
+  const priorRoundsCount = Array.isArray(asstMsg.tool_rounds) ? asstMsg.tool_rounds.length : 0;
   const MAX_STREAM_RETRIES = 2;
   const turnCwd = activeConversationCwd(conv);
   const registeredToolNames = new Set((state.tools || []).map((t) => t.name));
@@ -2439,7 +2979,7 @@ async function runAssistantTurn(conv, opts = {}) {
   let blockedDupRounds = 0;
   let toolRoundsExecuted = 0;
   let forceSynthesis = false;
-  let didForcedSynthesisFallback = false;
+  let haltReason = null;
   let lastCleanReasoning = asstMsg.reasoning || '';
 
   try {
@@ -2464,7 +3004,7 @@ async function runAssistantTurn(conv, opts = {}) {
               conversation: conv,
               payload: serverPayload,
               asst_index: asstIndex,
-              max_tool_rounds: maxRounds,
+              max_tool_rounds: configuredMaxRounds,
             }),
             signal: ac.signal,
           }),
@@ -2475,7 +3015,7 @@ async function runAssistantTurn(conv, opts = {}) {
       return;
     }
 
-    for (let round = 0; round <= maxRounds + 2; round += 1) {
+    for (let round = 0; round <= effectiveMaxRounds + 2; round += 1) {
       let roundContent = '';
       let roundReasoning = '';
       let roundToolCalls = [];
@@ -2493,7 +3033,10 @@ async function runAssistantTurn(conv, opts = {}) {
           messages: liveMessages,
         };
         if (forceSynthesis) {
-          delete payload.tools;
+          payload.stop = ['<｜DSML｜', '<tool_call>', '<function='];
+          if (payload.enable_thinking) {
+            payload.thinking_budget_tokens = 384;
+          }
         }
         if (round > 0 || attempt > 0 || isResume) {
           delete payload.reset_session;
@@ -2665,9 +3208,10 @@ async function runAssistantTurn(conv, opts = {}) {
       const executable = roundToolCalls.filter((tc) =>
         isServerExecutableTool(tc.function?.name || '')
       );
-      if (!executable.length) {
+      if (!executable.length || forceSynthesis) {
         asstMsg.tool_calls = [];
-        asstMsg.incomplete = false;
+        asstMsg.incomplete = Boolean(forceSynthesis);
+        if (haltReason) asstMsg.halt_reason = haltReason;
         break;
       }
 
@@ -2683,64 +3227,6 @@ async function runAssistantTurn(conv, opts = {}) {
         },
       }));
 
-      // If tool budget or duplicate-guard synthesis limit was reached, recover with a final synthesis pass.
-      if (forceSynthesis) {
-        if (!didForcedSynthesisFallback) {
-          didForcedSynthesisFallback = true;
-          const skipResults = [];
-          for (const tc of normalizedCalls) {
-            let parsedArgs = {};
-            try {
-              parsedArgs = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
-            } catch {
-              parsedArgs = { raw: tc.function.arguments };
-            }
-            const skipMsg = `[AI-RIG TOOL BUDGET REACHED] Skipped '${tc.function.name}' after reaching the ${maxRounds}-round limit. Do not invoke any more tools. Write your complete final answer now using the evidence already gathered, and clearly note any remaining gaps.`;
-            asstMsg.tool_steps.push({
-              id: tc.id,
-              name: tc.function.name,
-              arguments_raw: tc.function.arguments,
-              arguments: parsedArgs,
-              status: 'skipped',
-              output: skipMsg,
-              duration_ms: 0,
-              truncated: false,
-            });
-            skipResults.push({
-              tool_call_id: tc.id,
-              name: tc.function.name,
-              content: skipMsg,
-            });
-          }
-          asstMsg.tool_rounds.push({
-            content: roundContent,
-            tool_calls: normalizedCalls,
-            results: skipResults,
-          });
-          liveMessages.push({
-            role: 'assistant',
-            content: roundContent || '',
-            tool_calls: normalizedCalls,
-          });
-          for (const r of skipResults) {
-            liveMessages.push({
-              role: 'tool',
-              tool_call_id: r.tool_call_id,
-              name: r.name,
-              content: r.content,
-            });
-          }
-          asstMsg.content = '';
-          asstMsg.tool_calls = [];
-          toast(`Reached ${maxRounds} tool rounds — synthesizing final answer…`, 'info', 3500);
-          scheduleUpdate();
-          continue;
-        }
-        asstMsg.incomplete = true;
-        asstMsg.content += `${asstMsg.content ? '\n\n' : ''}*Reached the tool round limit (${maxRounds}). Click **Resume** to continue tool execution.*`;
-        break;
-      }
-
       // Execute each tool call via /v1/tools/execute and feed results back to the model
       const roundResults = [];
       let roundBlockedAll = normalizedCalls.length > 0;
@@ -2755,6 +3241,7 @@ async function runAssistantTurn(conv, opts = {}) {
         const step = {
           id: tc.id,
           name: tc.function.name,
+          round: priorRoundsCount + toolRoundsExecuted + 1,
           arguments_raw: tc.function.arguments,
           arguments: parsedArgs,
           status: 'running',
@@ -2766,7 +3253,7 @@ async function runAssistantTurn(conv, opts = {}) {
         scheduleUpdate();
 
         let execOut = '';
-        if (seenToolCalls.has(callSig)) {
+        if (recentToolSigs.includes(callSig)) {
           step.status = 'error';
           step.output = `[AI-RIG WEB LOOP GUARD] Blocked duplicate '${tc.function.name}' call with identical arguments. Synthesize existing tool output instead of retrying.`;
           execOut = step.output;
@@ -2780,11 +3267,16 @@ async function runAssistantTurn(conv, opts = {}) {
           step.metadata = tData.metadata || null;
           execOut = step.output;
           if (tData.ok) {
-            seenToolCalls.add(callSig);
-            // Reset read/probe duplicate signatures after file mutations so re-reading/re-testing works cleanly
-            if (tc.function.name === 'edit' || tc.function.name === 'write' || tc.function.name === 'bash') {
-              seenToolCalls.clear();
+            if (
+              ['edit', 'write', 'bash', 'subagent', 'codemode', 'update_state'].includes(
+                tc.function.name,
+              ) ||
+              tc.function.name.startsWith('mcp__')
+            ) {
+              recentToolSigs.length = 0;
             }
+            if (recentToolSigs.length >= 16) recentToolSigs.shift();
+            recentToolSigs.push(callSig);
             // Dynamically activate deferred MCP tools returned by `tool_search` for subsequent rounds!
             if (
               tc.function.name === 'tool_search' &&
@@ -2826,14 +3318,16 @@ async function runAssistantTurn(conv, opts = {}) {
         blockedDupRounds = 0;
       }
 
-      if (toolRoundsExecuted >= maxRounds && roundResults.length > 0) {
+      if (toolRoundsExecuted >= effectiveMaxRounds && roundResults.length > 0) {
         forceSynthesis = true;
+        haltReason = configuredMaxRounds === 0 ? 'safety_ceiling' : 'max_rounds';
         roundResults[roundResults.length - 1].content +=
-          `\n\n[AI-RIG NOTICE: Final automatic tool round (${toolRoundsExecuted}/${maxRounds}) completed. Do not call more tools; write your complete final answer now using all gathered evidence.]`;
-      } else if (blockedDupRounds >= 2 && roundResults.length > 0) {
+          `\n\n[AI-RIG NOTICE: Reached automatic tool round checkpoint (${toolRoundsExecuted}/${effectiveMaxRounds}). Do not invoke any tool on this step; write a concise checkpoint summary of completed actions, current state, and next action.]`;
+      } else if (blockedDupRounds >= 3 && roundResults.length > 0) {
         forceSynthesis = true;
+        haltReason = 'loop_guard';
         roundResults[roundResults.length - 1].content +=
-          '\n\n[AI-RIG NOTICE: Repeated duplicate tool calls were blocked. Do not call more tools; write your final answer now using the existing tool output.]';
+          '\n\n[AI-RIG NOTICE: Repeated duplicate tool calls paused. Do not invoke any tool on this step; write a concise summary using existing tool output.]';
       }
 
       asstMsg.tool_rounds.push({
@@ -2878,7 +3372,7 @@ async function runAssistantTurn(conv, opts = {}) {
     state.activeServerTurnConvId = null;
     state.abortController = null;
     setStreamingUi(false);
-    renderChatView(false);
+    finalizeAssistantStreamDom(conv, asstIndex);
     opts.liveHooks?.onFinish?.(asstMsg.content, asstMsg.stats);
     await saveConversation(conv);
     pollStatus();
@@ -3618,16 +4112,212 @@ function setupEvents() {
     const forkBtn = e.target.closest('[data-msg-fork]');
     if (forkBtn) {
       await forkFromMessage(Number(forkBtn.dataset.msgFork));
+      return;
+    }
+    const thinkLatestBtn = e.target.closest('[data-think-latest]');
+    if (thinkLatestBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = Number(thinkLatestBtn.dataset.thinkLatest);
+      const msg = state.activeConv?.messages?.[idx];
+      if (msg) {
+        const ui = getUiMsgState(msg, idx);
+        ui.thinkOpen = true;
+        ui.thinkManual = true;
+        ui.thinkFollowBottom = true;
+        const row = $('messages-container')?.children?.[idx];
+        const details = row?.querySelector('details.think-box');
+        if (details && !details.open) {
+          details.dataset.syncingOpen = '1';
+          details.open = true;
+          delete details.dataset.syncingOpen;
+        }
+        const body = row?.querySelector('.think-body');
+        if (body) body.scrollTop = body.scrollHeight;
+      }
+      return;
+    }
+    const thinkExpandBtn = e.target.closest('[data-think-expand]');
+    if (thinkExpandBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = Number(thinkExpandBtn.dataset.thinkExpand);
+      const msg = state.activeConv?.messages?.[idx];
+      if (msg) {
+        const ui = getUiMsgState(msg, idx);
+        ui.thinkExpanded = !ui.thinkExpanded;
+        ui.thinkOpen = true;
+        ui.thinkManual = true;
+        const row = $('messages-container')?.children?.[idx];
+        if (row) patchAssistantMessageDom(row, msg, idx, state.streaming && idx === state.activeConv.messages.length - 1);
+      }
+      return;
+    }
+    const openInspBtn = e.target.closest('[data-open-think-inspector]');
+    if (openInspBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      openThinkInspector(Number(openInspBtn.dataset.openThinkInspector));
+      return;
+    }
+    const toggleToolsBtn = e.target.closest('[data-toggle-all-tools]');
+    if (toggleToolsBtn) {
+      e.preventDefault();
+      const idx = Number(toggleToolsBtn.dataset.toggleAllTools);
+      const msg = state.activeConv?.messages?.[idx];
+      if (msg) {
+        const ui = getUiMsgState(msg, idx);
+        ui.showAllTools = !ui.showAllTools;
+        const row = $('messages-container')?.children?.[idx];
+        if (row) patchAssistantMessageDom(row, msg, idx, state.streaming && idx === state.activeConv.messages.length - 1);
+      }
     }
   });
 
-  // Scroll to bottom button visibility
+  // Persist user-toggled <details> states (thinking accordion & individual tool cards)
+  $('messages-container').addEventListener(
+    'toggle',
+    (e) => {
+      const target = e.target;
+      if (!(target instanceof HTMLDetailsElement)) return;
+      if (target.dataset.syncingOpen === '1') return;
+      const row = target.closest('.msg-row');
+      if (!row) return;
+      const idx = Number(row.dataset.msgIndex);
+      const msg = state.activeConv?.messages?.[idx];
+      if (!msg) return;
+      const ui = getUiMsgState(msg, idx);
+      if (target.classList.contains('think-box')) {
+        ui.thinkManual = true;
+        ui.thinkOpen = target.open;
+      } else if (target.classList.contains('tool-step-card')) {
+        const key = target.dataset.stepKey;
+        if (!key) return;
+        if (target.open) {
+          ui.openStepKeys.add(key);
+          ui.closedRunningStepKeys.delete(key);
+        } else {
+          ui.openStepKeys.delete(key);
+          ui.closedRunningStepKeys.add(key);
+        }
+      }
+    },
+    true,
+  );
+
+  // Track inner `.think-body` scroll position so reading upward inside thinking never snaps back down
+  $('messages-container').addEventListener(
+    'scroll',
+    (e) => {
+      const target = e.target;
+      if (!(target instanceof HTMLElement) || !target.classList.contains('think-body')) return;
+      const idx = Number(target.dataset.thinkBody);
+      const msg = state.activeConv?.messages?.[idx];
+      if (!msg) return;
+      const ui = getUiMsgState(msg, idx);
+      const dist = target.scrollHeight - target.scrollTop - target.clientHeight;
+      ui.thinkFollowBottom = dist <= 32;
+    },
+    { capture: true, passive: true },
+  );
+
+  // Scroll to bottom button visibility & unhijackable user-scroll intent tracking
   const chatScroll = $('chat-scroll');
-  chatScroll.addEventListener('scroll', () => {
-    const dist = chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight;
-    $('btn-scroll-bottom').classList.toggle('hidden', dist < 240);
+  chatScroll.addEventListener(
+    'wheel',
+    (e) => {
+      if (e.deltaY < -1) {
+        state.chatFollowBottom = false;
+        const thinkBody = e.target?.closest?.('.think-body');
+        if (thinkBody) {
+          const idx = Number(thinkBody.dataset.thinkBody);
+          const msg = state.activeConv?.messages?.[idx];
+          if (msg) getUiMsgState(msg, idx).thinkFollowBottom = false;
+        }
+        updateScrollBottomBtn();
+      }
+    },
+    { passive: true },
+  );
+  chatScroll.addEventListener(
+    'touchstart',
+    (e) => {
+      state.lastTouchY = e.touches?.[0]?.clientY ?? null;
+    },
+    { passive: true },
+  );
+  chatScroll.addEventListener(
+    'touchmove',
+    (e) => {
+      const y = e.touches?.[0]?.clientY;
+      if (y == null) return;
+      if (state.lastTouchY != null && y - state.lastTouchY > 6) {
+        state.chatFollowBottom = false;
+        const thinkBody = e.target?.closest?.('.think-body');
+        if (thinkBody) {
+          const idx = Number(thinkBody.dataset.thinkBody);
+          const msg = state.activeConv?.messages?.[idx];
+          if (msg) getUiMsgState(msg, idx).thinkFollowBottom = false;
+        }
+        updateScrollBottomBtn();
+      }
+      state.lastTouchY = y;
+    },
+    { passive: true },
+  );
+  chatScroll.addEventListener(
+    'pointerdown',
+    (e) => {
+      if (e.target === chatScroll && e.offsetX >= chatScroll.clientWidth - 18) {
+        state.chatFollowBottom = false;
+        updateScrollBottomBtn();
+      }
+    },
+    { passive: true },
+  );
+  chatScroll.addEventListener(
+    'scroll',
+    () => {
+      if (performance.now() >= state.programmaticScrollUntil) {
+        const dist = chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight;
+        if (dist > 48) state.chatFollowBottom = false;
+        else if (dist <= 16) state.chatFollowBottom = true;
+      }
+      updateScrollBottomBtn();
+    },
+    { passive: true },
+  );
+  $('btn-scroll-bottom').addEventListener('click', () => scrollChatToBottom(true, true));
+
+  // Reasoning & Tool Timeline Inspector modal controls
+  $('btn-close-think-inspector')?.addEventListener('click', closeThinkInspector);
+  $('think-inspector-modal')?.addEventListener('click', (e) => {
+    if (e.target === $('think-inspector-modal')) closeThinkInspector();
   });
-  $('btn-scroll-bottom').addEventListener('click', () => scrollChatToBottom(true));
+  $('btn-think-inspector-latest')?.addEventListener('click', () => {
+    const body = $('think-inspector-body');
+    if (body) body.scrollTop = body.scrollHeight;
+  });
+  $('btn-think-inspector-copy')?.addEventListener('click', async () => {
+    const idx = state.inspectorMsgIndex;
+    const msg = idx != null ? state.activeConv?.messages?.[idx] : null;
+    if (msg?.reasoning) {
+      await navigator.clipboard.writeText(msg.reasoning).catch(() => {});
+      toast('Copied full reasoning trace to clipboard', 'ok', 1800);
+    }
+  });
+  $('think-inspector-nav')?.addEventListener('click', (e) => {
+    const pill = e.target.closest('[data-think-jump-seg]');
+    if (!pill) return;
+    const sIdx = Number(pill.dataset.thinkJumpSeg);
+    const card = $(`think-insp-seg-${sIdx}`);
+    if (card) {
+      card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      document.querySelectorAll('#think-inspector-nav .think-nav-pill').forEach((b) => {
+        b.classList.toggle('active', b === pill);
+      });
+    }
+  });
 
   // Composer quick pills
   $('quick-effort').addEventListener('change', (e) => {
@@ -3864,7 +4554,8 @@ function setupEvents() {
       e.preventDefault();
       startNewChat();
     } else if (e.key === 'Escape') {
-      if (!$('lightbox-modal').classList.contains('hidden')) closeLightbox();
+      if (!$('think-inspector-modal')?.classList.contains('hidden')) closeThinkInspector();
+      else if (!$('lightbox-modal').classList.contains('hidden')) closeLightbox();
       else if (!$('tools-modal').classList.contains('hidden')) $('tools-modal').classList.add('hidden');
       else if (!$('auth-modal').classList.contains('hidden')) $('auth-modal').classList.add('hidden');
       else closeAllOverlays();
@@ -4954,7 +5645,9 @@ function syncToolSettingsUi() {
   $('ts-key').placeholder = s.has_search_api_key
     ? '•••••••• (API key active — leave blank to keep)'
     : 'API key for Exa (or ~/.pi/web-search.json), Brave, or Tavily';
-  $('ts-max-rounds').value = String(s.max_tool_rounds || 10);
+  $('ts-max-rounds').value = String(
+    s.max_tool_rounds === 0 ? 0 : s.max_tool_rounds || 128,
+  );
   $('ts-persist-profile').checked = Boolean(s.browser_persist_profile);
   $('ts-browser-status').innerHTML =
     `<strong>Effective Workspace (<code>cwd</code>):</strong> <code>${escapeHtml(activeConversationCwd() || s.effective_cwd || '.')}</code><br/>` +
@@ -4965,11 +5658,16 @@ function syncToolSettingsUi() {
 }
 
 async function saveToolSettingsFromForm() {
+  const rawRoundsStr = ($('ts-max-rounds').value || '').trim();
+  const parsedRounds = rawRoundsStr === '0' ? 0 : parseInt(rawRoundsStr, 10);
   const patch = {
     search_provider: $('ts-provider').value,
     search_url: $('ts-url').value.trim(),
     default_cwd: ($('ts-default-cwd')?.value || '').trim(),
-    max_tool_rounds: Math.max(1, Math.min(24, parseInt($('ts-max-rounds').value, 10) || 10)),
+    max_tool_rounds:
+      parsedRounds === 0
+        ? 0
+        : Math.max(1, Math.min(512, Number.isFinite(parsedRounds) ? parsedRounds : 128)),
     browser_persist_profile: $('ts-persist-profile').checked,
   };
   const keyVal = $('ts-key').value.trim();

@@ -280,8 +280,18 @@ fn default_search_provider() -> String {
     "duckduckgo".into()
 }
 
+pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 128;
+pub const MAX_CONFIGURABLE_TOOL_ROUNDS: usize = 512;
+pub const UNLIMITED_TOOL_ROUNDS_CEILING: usize = 1024;
+const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 420;
+
 fn default_max_tool_rounds() -> usize {
-    10
+    if let Ok(raw) = std::env::var("AIRIG_MAX_TOOL_ROUNDS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+    {
+        return n.min(MAX_CONFIGURABLE_TOOL_ROUNDS);
+    }
+    DEFAULT_MAX_TOOL_ROUNDS
 }
 
 fn default_builtin_enabled() -> HashMap<String, bool> {
@@ -524,7 +534,8 @@ impl ToolRegistry {
             s.search_api_key = k.trim().to_owned();
         }
         if let Some(r) = patch.get("max_tool_rounds").and_then(Value::as_u64) {
-            s.max_tool_rounds = (r as usize).clamp(1, 24);
+            // 0 = unlimited autonomous rounds (bounded by UNLIMITED_TOOL_ROUNDS_CEILING); 1..=512 = explicit cap
+            s.max_tool_rounds = (r as usize).min(MAX_CONFIGURABLE_TOOL_ROUNDS);
         }
         if let Some(bp) = patch.get("browser_persist_profile").and_then(Value::as_bool) {
             s.browser_persist_profile = bp;
@@ -2594,8 +2605,13 @@ async fn run_one_subagent_child(
             "researcher" => "web_search,web_fetch,web_browse,read,grep",
             _ => "read,write,edit,bash,grep,find,ls,code_intel,web_search,web_fetch",
         };
+        let subagent_timeout_secs = std::env::var("AIRIG_SUBAGENT_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 30)
+            .unwrap_or(DEFAULT_SUBAGENT_TIMEOUT_SECS);
         let child_res = tokio::time::timeout(
-            Duration::from_secs(180),
+            Duration::from_secs(subagent_timeout_secs),
             Command::new(pi)
                 .args([
                     "--mode",
@@ -2629,7 +2645,7 @@ async fn run_one_subagent_child(
                 (false, if !err.is_empty() { err } else { txt })
             }
             Ok(Err(e)) => (false, format!("spawn pi subagent failed: {e}")),
-            Err(_) => (false, "subagent timed out after 180s".into()),
+            Err(_) => (false, format!("subagent timed out after {subagent_timeout_secs}s")),
         }
     } else {
         // Fallback: direct ephemeral completion on AI-Rig gateway
