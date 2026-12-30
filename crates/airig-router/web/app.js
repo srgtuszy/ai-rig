@@ -2276,8 +2276,15 @@ function buildApiMessages(conv, limitCount = null) {
         continue;
       }
       const obj = { role: 'assistant', content: cleanContent };
-      if (m.reasoning && !hasRounds && !wasInterrupted) {
-        obj.reasoning_content = m.reasoning;
+      if (!wasInterrupted) {
+        if (!hasRounds && m.reasoning) {
+          obj.reasoning_content = m.reasoning;
+        } else if (hasRounds) {
+          const synthReasoning = extractAssistantFinalReasoning(m);
+          if (synthReasoning) {
+            obj.reasoning_content = synthReasoning;
+          }
+        }
       }
       if (hasDirectCalls) {
         obj.tool_calls = m.tool_calls;
@@ -2286,6 +2293,38 @@ function buildApiMessages(conv, limitCount = null) {
     }
   }
   return out;
+}
+
+function extractAssistantFinalReasoning(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  if (typeof msg.final_reasoning === 'string' && msg.final_reasoning) {
+    return msg.final_reasoning;
+  }
+  const rounds = Array.isArray(msg.tool_rounds) ? msg.tool_rounds : [];
+  const full = String(msg.reasoning || '');
+  if (!rounds.length || !full) return '';
+  let cursor = 0;
+  for (const r of rounds) {
+    const rText = String(r?.reasoning || '');
+    if (rText) {
+      if (full.startsWith(rText, cursor)) {
+        cursor += rText.length;
+      } else {
+        const foundAt = full.indexOf(rText, cursor);
+        if (foundAt >= 0 && foundAt - cursor <= 8) {
+          cursor = foundAt + rText.length;
+        } else {
+          return '';
+        }
+      }
+      if (full.startsWith('\n\n', cursor)) {
+        cursor += 2;
+      } else if (full.startsWith('\r\n\r\n', cursor)) {
+        cursor += 4;
+      }
+    }
+  }
+  return cursor < full.length ? full.slice(cursor) : '';
 }
 
 function activeOpenAiTools(settings, conv = state.activeConv) {
@@ -2558,6 +2597,7 @@ function applyServerMessageSnapshot(targetMsg, snapMsg) {
     'model',
     'content',
     'reasoning',
+    'final_reasoning',
     'tool_calls',
     'tool_steps',
     'tool_rounds',
@@ -2579,6 +2619,9 @@ function applyServerMessageSnapshot(targetMsg, snapMsg) {
   }
   if (!('halt_reason' in snapMsg)) {
     delete targetMsg.halt_reason;
+  }
+  if (!('final_reasoning' in snapMsg)) {
+    delete targetMsg.final_reasoning;
   }
 }
 
@@ -2899,6 +2942,7 @@ async function runAssistantTurn(conv, opts = {}) {
   let asstMsg;
   let asstIndex;
   const recentToolSigs = [];
+  let initialBlockedDupRounds = 0;
   const liveMessages = [...basePayload.messages];
 
   if (isResume) {
@@ -2910,7 +2954,40 @@ async function runAssistantTurn(conv, opts = {}) {
     asstMsg.tool_calls = [];
     asstMsg.incomplete = false;
     delete asstMsg.halt_reason;
+    delete asstMsg.final_reasoning;
     delete asstMsg.error;
+    let trailingBlocked = 0;
+    const roundBlockStats = new Map();
+    for (const st of asstMsg.tool_steps) {
+      const cleanName = String(st?.name || '').replace(/^tools\./, '');
+      const isLg = String(st?.output || '').includes('LOOP GUARD]');
+      if (st?.round > 0) {
+        const prev = roundBlockStats.get(st.round) || { total: 0, lg: 0 };
+        prev.total += 1;
+        if (isLg) prev.lg += 1;
+        roundBlockStats.set(st.round, prev);
+      }
+      if (cleanName && st?.status === 'ok') {
+        if (
+          ['edit', 'write', 'bash', 'subagent', 'codemode', 'update_state'].includes(cleanName) ||
+          cleanName.startsWith('mcp__')
+        ) {
+          recentToolSigs.length = 0;
+        }
+        const sig = canonicalToolCallSignature(cleanName, st.arguments || {});
+        if (!recentToolSigs.includes(sig)) {
+          if (recentToolSigs.length >= 16) recentToolSigs.shift();
+          recentToolSigs.push(sig);
+        }
+      }
+    }
+    const orderedRounds = Array.from(roundBlockStats.entries()).sort((a, b) => a[0] - b[0]);
+    for (let i = orderedRounds.length - 1; i >= 0; i -= 1) {
+      const [, rs] = orderedRounds[i];
+      if (rs.total > 0 && rs.lg === rs.total) trailingBlocked += 1;
+      else break;
+    }
+    initialBlockedDupRounds = Math.min(1, trailingBlocked);
     for (const r of asstMsg.tool_rounds) {
       const roundMsg = {
         role: 'assistant',
@@ -2976,7 +3053,7 @@ async function runAssistantTurn(conv, opts = {}) {
     const clean = String(rawName || '').replace(/^tools\./, '');
     return registeredToolNames.has(clean) || clean.startsWith('mcp__');
   };
-  let blockedDupRounds = 0;
+  let blockedDupRounds = initialBlockedDupRounds;
   let toolRoundsExecuted = 0;
   let forceSynthesis = false;
   let haltReason = null;
@@ -3032,6 +3109,14 @@ async function runAssistantTurn(conv, opts = {}) {
           ...basePayload,
           messages: liveMessages,
         };
+        if (forceSynthesis || blockedDupRounds > 0) {
+          payload.antiloop_streak = forceSynthesis || blockedDupRounds >= 2 ? 2 : 1;
+        }
+        if (blockedDupRounds > 0 && !forceSynthesis && payload.enable_thinking) {
+          if (!payload.thinking_budget_tokens || payload.thinking_budget_tokens > 1024) {
+            payload.thinking_budget_tokens = 1024;
+          }
+        }
         if (forceSynthesis) {
           payload.stop = ['<｜DSML｜', '<tool_call>', '<function='];
           if (payload.enable_thinking) {
@@ -3211,6 +3296,11 @@ async function runAssistantTurn(conv, opts = {}) {
       if (!executable.length || forceSynthesis) {
         asstMsg.tool_calls = [];
         asstMsg.incomplete = Boolean(forceSynthesis);
+        if (!forceSynthesis && roundReasoning) {
+          asstMsg.final_reasoning = roundReasoning;
+        } else {
+          delete asstMsg.final_reasoning;
+        }
         if (haltReason) asstMsg.halt_reason = haltReason;
         break;
       }
@@ -3229,7 +3319,8 @@ async function runAssistantTurn(conv, opts = {}) {
 
       // Execute each tool call via /v1/tools/execute and feed results back to the model
       const roundResults = [];
-      let roundBlockedAll = normalizedCalls.length > 0;
+      let roundBlockedCount = 0;
+      let roundHadAnySuccess = false;
       for (const tc of normalizedCalls) {
         let parsedArgs = {};
         try {
@@ -3254,11 +3345,11 @@ async function runAssistantTurn(conv, opts = {}) {
 
         let execOut = '';
         if (recentToolSigs.includes(callSig)) {
+          roundBlockedCount += 1;
           step.status = 'error';
-          step.output = `[AI-RIG WEB LOOP GUARD] Blocked duplicate '${tc.function.name}' call with identical arguments. Synthesize existing tool output instead of retrying.`;
+          step.output = `[AI-RIG WEB LOOP GUARD] Blocked duplicate '${tc.function.name}' call with identical arguments. Do NOT repeat the same call — synthesize existing tool output or invoke a different tool/target.`;
           execOut = step.output;
         } else if (isServerExecutableTool(tc.function.name)) {
-          roundBlockedAll = false;
           const tData = await executeToolWithRetry(tc.function.name, parsedArgs, ac.signal, turnCwd);
           step.status = tData.ok ? 'ok' : 'error';
           step.output = tData.output || '';
@@ -3267,6 +3358,7 @@ async function runAssistantTurn(conv, opts = {}) {
           step.metadata = tData.metadata || null;
           execOut = step.output;
           if (tData.ok) {
+            roundHadAnySuccess = true;
             if (
               ['edit', 'write', 'bash', 'subagent', 'codemode', 'update_state'].includes(
                 tc.function.name,
@@ -3298,7 +3390,6 @@ async function runAssistantTurn(conv, opts = {}) {
             }
           }
         } else {
-          roundBlockedAll = false;
           step.status = 'error';
           step.output = `Tool '${tc.function.name}' is not registered on the server.`;
           execOut = step.output;
@@ -3312,9 +3403,13 @@ async function runAssistantTurn(conv, opts = {}) {
       }
 
       toolRoundsExecuted += 1;
-      if (roundBlockedAll) {
+      if (normalizedCalls.length > 0 && roundBlockedCount === normalizedCalls.length) {
         blockedDupRounds += 1;
-      } else {
+      } else if (roundBlockedCount > 0) {
+        if (blockedDupRounds >= 1 && roundBlockedCount * 2 >= normalizedCalls.length) {
+          blockedDupRounds += 1;
+        }
+      } else if (roundHadAnySuccess) {
         blockedDupRounds = 0;
       }
 
@@ -3357,7 +3452,9 @@ async function runAssistantTurn(conv, opts = {}) {
       scheduleUpdate();
     }
   } catch (err) {
-    asstMsg.reasoning = lastCleanReasoning;
+    if (!(asstMsg.reasoning || '').trim() && lastCleanReasoning) {
+      asstMsg.reasoning = lastCleanReasoning;
+    }
     asstMsg.incomplete = true;
     asstMsg.in_progress = false;
     if (err.name === 'AbortError') {

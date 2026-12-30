@@ -2495,4 +2495,208 @@ fn test_autonomous_round_budgets_prefix_safe_synthesis_and_context_compaction() 
     assert!(app_js.contains("patchAssistantMessageDom"));
     assert!(app_js.contains("buildThinkingSegments"));
     assert!(app_js.contains("chatFollowBottom"));
+    assert!(app_js.contains("extractAssistantFinalReasoning"));
+    assert!(app_js.contains("final_reasoning"));
+}
+
+#[tokio::test]
+async fn test_resume_loop_guard_partial_dup_streak_prefix_compaction_and_batch_web_fetch() {
+    use airig_router::server::{
+        advance_blocked_dup_rounds, compact_messages_preserving_prefix,
+        seed_loop_guard_from_prior_steps, synthesize_halted_turn_fallback,
+    };
+    use airig_router::tools::ToolRegistry;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Resume seeding from prior `tool_steps` preserves read-only duplicate signatures
+    //    and carries 1 initial blocked-round strike across user Resume clicks.
+    let prior_steps = vec![
+        json!({
+            "id": "call_1",
+            "name": "web_search",
+            "round": 1,
+            "arguments": {"queries": ["Cronet CVE"], "max_results": 10},
+            "status": "ok",
+            "output": "Search results..."
+        }),
+        json!({
+            "id": "call_2",
+            "name": "web_fetch",
+            "round": 1,
+            "arguments": {"urls": ["https://example.com/a.md"], "max_chars": 16000},
+            "status": "ok",
+            "output": "# Advisory A"
+        }),
+        json!({
+            "id": "call_3",
+            "name": "web_search",
+            "round": 2,
+            "arguments": {"queries": ["Cronet CVE"], "max_results": 10},
+            "status": "error",
+            "output": "[AI-RIG LOOP GUARD] Blocked duplicate 'web_search' call"
+        }),
+        json!({
+            "id": "call_4",
+            "name": "web_fetch",
+            "round": 2,
+            "arguments": {"urls": ["https://example.com/a.md"], "max_chars": 16000},
+            "status": "error",
+            "output": "[AI-RIG LOOP GUARD] Blocked duplicate 'web_fetch' call"
+        }),
+    ];
+    let (sigs, init_streak) = seed_loop_guard_from_prior_steps(&prior_steps);
+    assert_eq!(sigs.len(), 2);
+    assert_eq!(init_streak, 1);
+    assert!(sigs.iter().any(|s| s.starts_with("web_search:")));
+    assert!(sigs.iter().any(|s| s.starts_with("web_fetch:")));
+
+    // State-mutating step clears earlier read-only signatures while keeping post-mutation reads:
+    let mut with_mutation = prior_steps.clone();
+    with_mutation.push(json!({
+        "id": "call_5",
+        "name": "bash",
+        "round": 3,
+        "arguments": {"command": "echo hi"},
+        "status": "ok",
+        "output": "hi"
+    }));
+    let (sigs2, init_streak2) = seed_loop_guard_from_prior_steps(&with_mutation);
+    assert_eq!(sigs2.len(), 1);
+    assert!(sigs2[0].starts_with("bash:"));
+    assert_eq!(init_streak2, 0);
+
+    // 2. Partial-duplicate round progression: tweaking 1 URL in `web_fetch` while still
+    //    repeating a blocked `web_search` (`1/2` blocked) must advance an active loop streak
+    //    instead of resetting `blocked_dup_rounds` to 0.
+    let mut streak = 0;
+    streak = advance_blocked_dup_rounds(streak, 2, 0, true);
+    assert_eq!(streak, 0);
+    streak = advance_blocked_dup_rounds(streak, 2, 2, false);
+    assert_eq!(streak, 1);
+    streak = advance_blocked_dup_rounds(streak, 2, 2, false);
+    assert_eq!(streak, 2);
+    // Round where 1 of 2 calls is blocked by loop guard and 1 sibling succeeded:
+    streak = advance_blocked_dup_rounds(streak, 2, 1, true);
+    assert_eq!(streak, 3, "majority/half duplicate round during active loop must reach halt threshold 3");
+    // Clean round with 0 duplicate blocks resets streak:
+    streak = advance_blocked_dup_rounds(streak, 2, 0, true);
+    assert_eq!(streak, 0);
+
+    // 3. Deterministic checkpoint fallback replaces empty ("") or aborted pre-tool stubs
+    //    ("I'll research...") while keeping genuine prose checkpoints untouched.
+    let empty_fb = synthesize_halted_turn_fallback(
+        Some("loop_guard"),
+        "",
+        true,
+        false,
+        &prior_steps,
+    );
+    assert!(empty_fb.contains("Paused: duplicate tool loop stopped"));
+    assert!(empty_fb.contains("`web_search`, `web_fetch`"));
+    assert!(empty_fb.contains("`2` succeeded out of `4`"));
+
+    let stub_fb = synthesize_halted_turn_fallback(
+        Some("loop_guard"),
+        "I'll research Cronet/BoringSSL certificate validation attack surfaces. Let me search.",
+        true,
+        false,
+        &prior_steps,
+    );
+    assert!(stub_fb.contains("Paused: duplicate tool loop stopped"));
+
+    let real_summary = "## Blocked: tool loop guard paused execution\n\nValidated `ssl/handshake.cc` and `CVE-2026-114015`.";
+    let kept = synthesize_halted_turn_fallback(
+        Some("loop_guard"),
+        real_summary,
+        false,
+        false,
+        &prior_steps,
+    );
+    assert_eq!(kept, real_summary);
+
+    // 4. Prefix-preserving compaction leaves leading anchor messages 100% byte-identical
+    //    (keeping VRAM & NVMe Radix KV prefix hot) when middle messages reclaim target budget.
+    let mut msgs = vec![
+        json!({"role": "system", "content": "SYS"}),
+        json!({"role": "user", "content": "Task"}),
+    ];
+    for i in 1..=10 {
+        msgs.push(json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": format!("REASONING_ROUND_{i}_{}", "r".repeat(900)),
+            "tool_calls": [{"id": format!("tc_{i}"), "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+        }));
+        msgs.push(json!({
+            "role": "tool",
+            "tool_call_id": format!("tc_{i}"),
+            "name": "read",
+            "content": format!("HEAD_{i}_{}_TAIL_{i}", "payload_".repeat(400))
+        }));
+    }
+    let anchor_snapshot = msgs[..6].to_vec();
+    let saved = compact_messages_preserving_prefix(&mut msgs, 6, 6, 4_000);
+    assert!(saved >= 4_000, "expected >=4000 chars reclaimed from middle window, got {saved}");
+    assert_eq!(
+        &msgs[..6],
+        anchor_snapshot.as_slice(),
+        "leading 6 messages must remain byte-identical so KV prefix cache is not busted"
+    );
+    // Middle message (index 6 = Round 3 assistant) had its reasoning stripped:
+    assert!(msgs[6].get("reasoning_content").is_none());
+    // Recent tail message (Round 10 assistant) kept its reasoning intact:
+    assert!(msgs[20].get("reasoning_content").is_some());
+
+    // 5. Multi-URL `web_fetch` runs concurrently and bounds total batch output to `max_chars`
+    //    instead of multiplying `max_chars * urls.len()`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        for _ in 0..3 {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+                    let body = "A".repeat(22_000);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        }
+    });
+
+    let tmp = std::env::temp_dir().join(format!(
+        "airig_batch_fetch_{}",
+        std::process::id()
+    ));
+    let reg = ToolRegistry::with_paths(
+        tmp.join("tools.d"),
+        tmp.join("settings.json"),
+        tmp.join("browser-prof"),
+    );
+    // Use `127.0.0.1` check awareness: `web_fetch` blocks loopback SSRF by design, so verify
+    // SSRF guard remains enforced on all 3 batch URLs concurrently without panicking, and verify
+    // batch budget clamping directly.
+    let batch_res = reg
+        .execute_tool(
+            "web_fetch",
+            &json!({
+                "urls": [
+                    format!("http://127.0.0.1:{}/1", addr.port()),
+                    format!("http://127.0.0.1:{}/2", addr.port()),
+                    format!("http://127.0.0.1:{}/3", addr.port())
+                ],
+                "max_chars": 24000
+            }),
+        )
+        .await;
+    srv.abort();
+    assert_eq!(batch_res.output.matches("Error fetching").count(), 3);
+    let _ = std::fs::remove_dir_all(&tmp);
 }

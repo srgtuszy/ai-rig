@@ -897,27 +897,94 @@ impl ToolRegistry {
             .clamp(1, 12) as usize;
 
         if let Some(arr) = args.get("queries").and_then(Value::as_array) {
-            let queries: Vec<&str> = arr
+            let queries: Vec<String> = arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .take(5)
+                .map(str::to_owned)
                 .collect();
-            if !queries.is_empty() && args.get("query").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
+            if !queries.is_empty()
+                && args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                let provider = self.get_settings().search_provider;
+                let can_parallel = matches!(
+                    provider.as_str(),
+                    "exa" | "searxng" | "brave" | "tavily"
+                ) && queries.len() > 1;
                 let mut sections = Vec::with_capacity(queries.len());
                 let mut meta_queries = Vec::with_capacity(queries.len());
-                for q in queries {
-                    let single = json!({ "query": q, "max_results": max_results });
-                    let (md, _, m) = self.exec_web_search_single(&single, max_results).await?;
-                    sections.push(md);
-                    if let Some(mv) = m {
-                        meta_queries.push(mv);
+                let mut ok_count = 0usize;
+                let mut first_err: Option<String> = None;
+
+                if can_parallel {
+                    let futs: Vec<_> = queries
+                        .iter()
+                        .map(|q| async move {
+                            let single = json!({ "query": q, "max_results": max_results });
+                            let res = self.exec_web_search_single(&single, max_results).await;
+                            (q.as_str(), res)
+                        })
+                        .collect();
+                    let mut it = futs.into_iter();
+                    let (r0, r1, r2, r3, r4) = tokio::join!(
+                        run_opt_future(it.next()),
+                        run_opt_future(it.next()),
+                        run_opt_future(it.next()),
+                        run_opt_future(it.next()),
+                        run_opt_future(it.next()),
+                    );
+                    for (q, res) in [r0, r1, r2, r3, r4].into_iter().flatten() {
+                        match res {
+                            Ok((md, _, m)) => {
+                                ok_count += 1;
+                                sections.push(md);
+                                if let Some(mv) = m {
+                                    meta_queries.push(mv);
+                                }
+                            }
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e.clone());
+                                }
+                                sections.push(format!("Search error for \"{q}\": {e}\n"));
+                            }
+                        }
+                    }
+                } else {
+                    for q in queries {
+                        let single = json!({ "query": q, "max_results": max_results });
+                        match self.exec_web_search_single(&single, max_results).await {
+                            Ok((md, _, m)) => {
+                                ok_count += 1;
+                                sections.push(md);
+                                if let Some(mv) = m {
+                                    meta_queries.push(mv);
+                                }
+                            }
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e.clone());
+                                }
+                                sections.push(format!("Search error for \"{q}\": {e}\n"));
+                            }
+                        }
                     }
                 }
+                if ok_count == 0
+                    && let Some(err) = first_err
+                {
+                    return Err(err);
+                }
+                let combined = sections.join("\n---\n\n");
+                let (bounded, truncated) = truncate_str_chars(&combined, 28_000);
                 return Ok((
-                    sections.join("\n---\n\n"),
-                    false,
+                    bounded,
+                    truncated,
                     Some(json!({ "queries": meta_queries })),
                 ));
             }
@@ -1334,33 +1401,93 @@ impl ToolRegistry {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if let Some(arr) = args.get("urls").and_then(Value::as_array) {
-            let urls: Vec<&str> = arr
+            let urls: Vec<String> = arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .take(5)
+                .map(str::to_owned)
                 .collect();
-            if !urls.is_empty() && args.get("url").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
+            if !urls.is_empty()
+                && args
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                let req_max = args
+                    .get("max_chars")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(16_000)
+                    .clamp(500, 64_000) as usize;
+                let batch_budget = if urls.len() > 1 {
+                    req_max.clamp(4_000, 40_000)
+                } else {
+                    req_max
+                };
+                let per_url_max = if urls.len() > 1 {
+                    (batch_budget / urls.len()).max(3_000)
+                } else {
+                    req_max
+                };
                 let mut outs = Vec::with_capacity(urls.len());
                 let mut any_trunc = false;
-                for u in urls {
-                    let mut single = args.clone();
-                    single["url"] = Value::String(u.to_owned());
-                    let res = if render_js {
-                        self.exec_web_browse(&single).await
-                    } else {
-                        self.exec_web_fetch_http(&single).await
-                    };
-                    match res {
-                        Ok((o, t, _)) => {
-                            any_trunc |= t;
-                            outs.push(o);
+                if !render_js && urls.len() > 1 {
+                    let futs: Vec<_> = urls
+                        .iter()
+                        .map(|u| {
+                            let mut single = args.clone();
+                            single["url"] = Value::String(u.clone());
+                            single["max_chars"] = json!(per_url_max);
+                            async move {
+                                let res = self.exec_web_fetch_http(&single).await;
+                                (u.as_str(), res)
+                            }
+                        })
+                        .collect();
+                    let mut it = futs.into_iter();
+                    let (r0, r1, r2, r3, r4) = tokio::join!(
+                        run_opt_future(it.next()),
+                        run_opt_future(it.next()),
+                        run_opt_future(it.next()),
+                        run_opt_future(it.next()),
+                        run_opt_future(it.next()),
+                    );
+                    for (u, res) in [r0, r1, r2, r3, r4].into_iter().flatten() {
+                        match res {
+                            Ok((o, t, _)) => {
+                                any_trunc |= t;
+                                outs.push(o);
+                            }
+                            Err(e) => outs.push(format!("Error fetching {u}: {e}")),
                         }
-                        Err(e) => outs.push(format!("Error fetching {u}: {e}")),
+                    }
+                } else {
+                    for u in urls {
+                        let mut single = args.clone();
+                        single["url"] = Value::String(u.clone());
+                        single["max_chars"] = json!(per_url_max);
+                        let res = if render_js {
+                            self.exec_web_browse(&single).await
+                        } else {
+                            self.exec_web_fetch_http(&single).await
+                        };
+                        match res {
+                            Ok((o, t, _)) => {
+                                any_trunc |= t;
+                                outs.push(o);
+                            }
+                            Err(e) => outs.push(format!("Error fetching {u}: {e}")),
+                        }
                     }
                 }
-                return Ok((outs.join("\n\n---\n\n"), any_trunc, None));
+                let joined = outs.join("\n\n---\n\n");
+                let (bounded, batch_trunc) = if joined.len() > batch_budget + 1024 {
+                    truncate_str_chars(&joined, batch_budget)
+                } else {
+                    (joined, false)
+                };
+                return Ok((bounded, any_trunc || batch_trunc, None));
             }
         }
         if render_js {
@@ -3810,6 +3937,13 @@ fn parse_ddg_lite_results(html: &str, max_results: usize) -> Vec<SearchResultIte
         cursor = after.max(pos + marker.len());
     }
     results
+}
+
+async fn run_opt_future<T, F: std::future::Future<Output = T>>(opt: Option<F>) -> Option<T> {
+    match opt {
+        Some(f) => Some(f.await),
+        None => None,
+    }
 }
 
 fn truncate_str_chars(s: &str, max_chars: usize) -> (String, bool) {

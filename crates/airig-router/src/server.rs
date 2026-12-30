@@ -595,7 +595,7 @@ pub struct TrackedTranscript {
     pub token_len: usize,
     pub token_hash: u64,
     pub assistant_tokens: Vec<u32>,
-    pub recent_turn_sigs: Vec<(u64, u64)>,
+    pub recent_turn_sigs: Vec<(u64, u64, u64)>,
     pub repeat_streak: u32,
 }
 
@@ -896,9 +896,15 @@ fn record_completed_transcript(
         &meta.tools,
         0,
     );
+    let out_digest = canonical_assistant_output_digest(&parsed);
+    let non_empty_out_sig = if !parsed.tool_calls.is_empty() || !parsed.content.trim().is_empty() {
+        out_digest
+    } else {
+        0
+    };
     let mut digests = Vec::with_capacity(meta.input_msg_digests.len() + 1);
     digests.extend_from_slice(&meta.input_msg_digests);
-    digests.push(canonical_assistant_output_digest(&parsed));
+    digests.push(out_digest);
 
     let (mut assistant_tokens, mut recent_turn_sigs, prev_streak) =
         if slot.cached_tokens > 0
@@ -921,11 +927,11 @@ fn record_completed_transcript(
         full_sig
     };
     let is_repeat = !slot.generated.is_empty()
-        && recent_turn_sigs
-            .iter()
-            .rev()
-            .take(4)
-            .any(|&(f, p)| f == full_sig || (prefix_len >= 12 && p == prefix_sig));
+        && recent_turn_sigs.iter().rev().take(4).any(|&(f, p, o)| {
+            f == full_sig
+                || (prefix_len >= 12 && p == prefix_sig)
+                || (non_empty_out_sig != 0 && o == non_empty_out_sig)
+        });
     let repeat_streak = if is_repeat {
         prev_streak.saturating_add(1)
     } else {
@@ -938,7 +944,7 @@ fn record_completed_transcript(
         assistant_tokens.drain(..drop_n);
     }
     if !slot.generated.is_empty() {
-        recent_turn_sigs.push((full_sig, prefix_sig));
+        recent_turn_sigs.push((full_sig, prefix_sig, non_empty_out_sig));
         if recent_turn_sigs.len() > 6 {
             let drop_n = recent_turn_sigs.len() - 6;
             recent_turn_sigs.drain(..drop_n);
@@ -7277,6 +7283,9 @@ async fn handle_chat_completions(
         const SSE_HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
         let mut headers_sent = false;
         let mut role_sent = false;
+        let stop_on_tool_call = stop_sequences
+            .iter()
+            .any(|s| s.contains("DSML") || s.contains("<tool_call>") || s.contains("<function="));
         let mut stop_scanner = StopSequenceScanner::new(stop_sequences);
         let mut stopped_by_stop_seq = false;
         let mut parser = rich_mode.then(|| {
@@ -7341,6 +7350,11 @@ async fn handle_chat_completions(
                                         continue;
                                     }
                                     ParsedDelta::Content(visible)
+                                }
+                                ParsedDelta::ToolCall(_) if stop_on_tool_call => {
+                                    stopped_by_stop_seq = true;
+                                    cancel.store(true, Ordering::Release);
+                                    break;
                                 }
                                 other => other,
                             };
@@ -7427,6 +7441,10 @@ async fn handle_chat_completions(
                                         continue;
                                     }
                                     ParsedDelta::Content(visible)
+                                }
+                                ParsedDelta::ToolCall(_) if stop_on_tool_call => {
+                                    stopped_by_stop_seq = true;
+                                    break;
                                 }
                                 other => other,
                             };
@@ -7535,6 +7553,27 @@ async fn handle_chat_completions(
                     return wr.flush().await;
                 }
             }
+        }
+        if stopped_by_stop_seq {
+            if !headers_sent {
+                wr.write_all(SSE_HEADERS).await?;
+            }
+            if !role_sent {
+                wr.write_all(
+                    write_sse_delta(json!({"role": "assistant", "content": ""})).as_bytes(),
+                )
+                .await?;
+            }
+            let chunk_end = json!({
+                "id": cmpl_id,
+                "object": "chat.completion.chunk",
+                "created": now,
+                "model": model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            });
+            wr.write_all(format!("data: {chunk_end}\n\ndata: [DONE]\n\n").as_bytes())
+                .await?;
+            return wr.flush().await;
         }
         Ok(())
     } else {
@@ -8456,6 +8495,7 @@ struct SingleModelRoundOutput {
     tool_calls: Vec<Value>,
     usage: Value,
     stats: Value,
+    stopped_on_tool_call: bool,
 }
 
 async fn execute_single_agent_model_round<F>(
@@ -8572,11 +8612,30 @@ where
         .and_then(Value::as_f64)
         .unwrap_or(0.0) as f32;
     let qwen4_antiloop_floor = is_qwen4 && grammar.is_none() && raw_temp > 0.0;
-    let default_min_p = if qwen4_antiloop_floor { 0.05 } else { 0.0 };
-    let default_presence = if qwen4_antiloop_floor { 0.60 } else { 0.0 };
-    let default_rep = if qwen4_antiloop_floor { 1.05 } else { 1.0 };
+    let dsv41_agent_floor = is_deepseek41 && has_req_tools && grammar.is_none() && raw_temp > 0.0;
+    let default_min_p = if qwen4_antiloop_floor {
+        0.05
+    } else if dsv41_agent_floor {
+        0.02
+    } else {
+        0.0
+    };
+    let default_presence = if qwen4_antiloop_floor {
+        0.60
+    } else if dsv41_agent_floor {
+        0.15
+    } else {
+        0.0
+    };
+    let default_rep = if qwen4_antiloop_floor {
+        1.05
+    } else if dsv41_agent_floor {
+        1.02
+    } else {
+        1.0
+    };
 
-    let sampling = SamplingParams {
+    let mut sampling = SamplingParams {
         max_tokens,
         temperature: raw_temp,
         top_k: req
@@ -8615,6 +8674,14 @@ where
             .clamp(0.5, 2.0) as f32,
         penalty_tokens: Vec::new(),
     };
+    if grammar.is_none()
+        && let Some(streak) = req
+            .get("antiloop_streak")
+            .and_then(Value::as_u64)
+            .filter(|&s| s > 0)
+    {
+        apply_repeat_streak_escalation(&mut sampling, streak as u32);
+    }
 
     let explicit_sid = req
         .get("session_id")
@@ -8712,8 +8779,12 @@ where
         })
         .map_err(|_| "engine worker stopped".to_owned())?;
 
+    let stop_on_tool_call = stop_sequences
+        .iter()
+        .any(|s| s.contains("DSML") || s.contains("<tool_call>") || s.contains("<function="));
     let mut stop_scanner = StopSequenceScanner::new(stop_sequences);
     let mut stopped_by_stop_seq = false;
+    let mut stopped_on_tool_call = false;
     let mut parser = rich_mode.then(|| {
         ActiveStreamParser::new(parser_kind, prompt_opens_think, &tools_for_parser, req_seq)
     });
@@ -8741,6 +8812,25 @@ where
             }
         };
         let Some(ev) = ev_opt else {
+            if stopped_by_stop_seq {
+                return Ok(SingleModelRoundOutput {
+                    model,
+                    reasoning: reasoning_acc,
+                    content: content_acc,
+                    tool_calls: tool_calls_acc,
+                    usage: json!({
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "prompt_tokens_details": { "cached_tokens": 0 }
+                    }),
+                    stats: json!({
+                        "session_id": session_id,
+                        "stopped_by_stop_sequence": true
+                    }),
+                    stopped_on_tool_call,
+                });
+            }
             return Err("engine worker channel closed".into());
         };
         match ev {
@@ -8772,6 +8862,12 @@ where
                                 }
                             }
                             ParsedDelta::ToolCall(tc) => {
+                                if stop_on_tool_call {
+                                    stopped_by_stop_seq = true;
+                                    stopped_on_tool_call = true;
+                                    local_cancel.store(true, Ordering::Release);
+                                    break;
+                                }
                                 tool_calls_acc.push(tool_call_to_openai_json(&tc));
                                 on_delta(&ParsedDelta::ToolCall(tc));
                             }
@@ -8823,6 +8919,11 @@ where
                                 }
                             }
                             ParsedDelta::ToolCall(tc) => {
+                                if stop_on_tool_call {
+                                    stopped_by_stop_seq = true;
+                                    stopped_on_tool_call = true;
+                                    break;
+                                }
                                 tool_calls_acc.push(tool_call_to_openai_json(&tc));
                                 on_delta(&ParsedDelta::ToolCall(tc));
                             }
@@ -8853,6 +8954,7 @@ where
                     tool_calls: tool_calls_acc,
                     usage,
                     stats: stats_val,
+                    stopped_on_tool_call,
                 });
             }
             ChatStreamEvent::Error(msg) => {
@@ -8960,6 +9062,180 @@ pub fn compact_messages_for_context_headroom(messages: &mut [Value], keep_recent
     chars_saved
 }
 
+/// Compacts middle-window tool outputs and old reasoning FIRST while leaving the leading
+/// `preserve_prefix_msgs` messages byte-identical so VRAM and NVMe Radix KV prefix blocks stay warm.
+/// Falls back to full-prefix compaction only if the middle window reclaims `< min_chars_target`.
+pub fn compact_messages_preserving_prefix(
+    messages: &mut [Value],
+    preserve_prefix_msgs: usize,
+    keep_recent_tail: usize,
+    min_chars_target: usize,
+) -> usize {
+    let len = messages.len();
+    let tail = keep_recent_tail.max(4);
+    let anchor = preserve_prefix_msgs.max(1);
+    if len > anchor + tail + 1 {
+        // Slice starting at `anchor - 1` because `compact_messages_for_context_headroom` skips index 0.
+        let saved_mid = compact_messages_for_context_headroom(&mut messages[anchor - 1..], tail);
+        if saved_mid >= min_chars_target {
+            return saved_mid;
+        }
+        return saved_mid + compact_messages_for_context_headroom(messages, tail);
+    }
+    compact_messages_for_context_headroom(messages, tail)
+}
+
+/// Rebuilds the recent read-only tool-call signature ring and initial duplicate-round counter
+/// from prior `tool_steps` when resuming an interrupted or loop-halted assistant message.
+pub fn seed_loop_guard_from_prior_steps(tool_steps: &[Value]) -> (VecDeque<String>, usize) {
+    let mut sigs: VecDeque<String> = VecDeque::with_capacity(RECENT_DUP_TOOL_WINDOW);
+    let mut rounds: Vec<(u64, usize, usize)> = Vec::new();
+    for step in tool_steps {
+        let raw_name = step.get("name").and_then(Value::as_str).unwrap_or("");
+        let clean_name = raw_name.strip_prefix("tools.").unwrap_or(raw_name);
+        if clean_name.is_empty() {
+            continue;
+        }
+        let status = step.get("status").and_then(Value::as_str).unwrap_or("");
+        let out = step.get("output").and_then(Value::as_str).unwrap_or("");
+        let is_lg = out.contains("LOOP GUARD]");
+        let r_num = step.get("round").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(last) = rounds.last_mut().filter(|(rn, _, _)| *rn == r_num && r_num > 0) {
+            last.1 += 1;
+            if is_lg {
+                last.2 += 1;
+            }
+        } else if r_num > 0 {
+            rounds.push((r_num, 1, usize::from(is_lg)));
+        }
+
+        if status == "ok" {
+            if is_state_mutating_or_exec_tool(clean_name) {
+                sigs.clear();
+            }
+            let parsed_args = step
+                .get("arguments")
+                .cloned()
+                .or_else(|| {
+                    step.get("arguments_raw")
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                })
+                .unwrap_or_else(|| json!({}));
+            let sig = canonical_server_tool_sig(clean_name, &parsed_args);
+            if !sigs.iter().any(|existing| existing == &sig) {
+                if sigs.len() >= RECENT_DUP_TOOL_WINDOW {
+                    sigs.pop_front();
+                }
+                sigs.push_back(sig);
+            }
+        }
+    }
+    let trailing_blocked = rounds
+        .iter()
+        .rev()
+        .take_while(|(_, total, lg)| *total > 0 && *lg == *total)
+        .count();
+    (sigs, trailing_blocked.min(1))
+}
+
+/// Updates the consecutive blocked-duplicate round streak without letting a single-parameter
+/// tweak on one sibling call reset an active duplicate-call loop back to zero.
+pub fn advance_blocked_dup_rounds(
+    prev_streak: usize,
+    total_calls: usize,
+    blocked_dup_calls: usize,
+    any_unblocked_success: bool,
+) -> usize {
+    if total_calls == 0 {
+        return prev_streak;
+    }
+    if blocked_dup_calls == total_calls {
+        prev_streak + 1
+    } else if blocked_dup_calls > 0 {
+        if prev_streak >= 1 && blocked_dup_calls.saturating_mul(2) >= total_calls {
+            prev_streak + 1
+        } else {
+            prev_streak
+        }
+    } else if any_unblocked_success {
+        0
+    } else {
+        prev_streak
+    }
+}
+
+/// Ensures an early-halted turn (`loop_guard`, `max_rounds`, `safety_ceiling`, `empty_response`)
+/// always delivers a factual checkpoint summary instead of an empty string or a truncated pre-tool
+/// announcement (`"I'll research..."`) whose `<｜DSML｜` block was cancelled.
+pub fn synthesize_halted_turn_fallback(
+    halt_reason: Option<&str>,
+    current_content: &str,
+    stopped_on_tool_call: bool,
+    attempted_tool_calls: bool,
+    tool_steps: &[Value],
+) -> String {
+    let trimmed = current_content.trim();
+    let looks_like_aborted_tool_preamble =
+        (stopped_on_tool_call || attempted_tool_calls) && trimmed.len() < 360;
+    if !trimmed.is_empty() && !looks_like_aborted_tool_preamble {
+        return current_content.to_owned();
+    }
+
+    let ok_steps: Vec<&str> = tool_steps
+        .iter()
+        .filter(|s| s.get("status").and_then(Value::as_str) == Some("ok"))
+        .filter_map(|s| s.get("name").and_then(Value::as_str))
+        .collect();
+    let blocked_tools: Vec<&str> = tool_steps
+        .iter()
+        .filter(|s| {
+            s.get("output")
+                .and_then(Value::as_str)
+                .is_some_and(|o| o.contains("LOOP GUARD]"))
+        })
+        .filter_map(|s| s.get("name").and_then(Value::as_str))
+        .collect();
+    let mut unique_blocked: Vec<&str> = Vec::new();
+    for &b in &blocked_tools {
+        if !unique_blocked.contains(&b) {
+            unique_blocked.push(b);
+        }
+    }
+
+    let heading = match halt_reason {
+        Some("loop_guard") => "## Paused: duplicate tool loop stopped",
+        Some("max_rounds") | Some("safety_ceiling") => "## Paused: tool-round checkpoint reached",
+        Some("empty_response") => "## Paused: model ended thinking without a visible reply",
+        _ => "## Paused: autonomous turn halted early",
+    };
+    let mut summary = format!("{heading}\n\n");
+    if halt_reason == Some("loop_guard") {
+        let blocked_desc = if unique_blocked.is_empty() {
+            "the same read-only tool calls".to_owned()
+        } else {
+            format!("`{}`", unique_blocked.join("`, `"))
+        };
+        summary.push_str(&format!(
+            "Execution paused because the model repeatedly invoked {blocked_desc} with identical arguments ({} blocked duplicate calls).\n\n",
+            blocked_tools.len().max(1)
+        ));
+    } else {
+        summary.push_str(
+            "Execution paused at an automatic safety checkpoint before the final summary completed.\n\n",
+        );
+    }
+    summary.push_str(&format!(
+        "- **Completed tool steps**: `{}` succeeded out of `{}` total calls.\n",
+        ok_steps.len(),
+        tool_steps.len()
+    ));
+    summary.push_str(
+        "- **Next step**: Reply with specific constraints (or ask to summarize using only the evidence already gathered without calling tools).",
+    );
+    summary
+}
+
 fn is_state_mutating_or_exec_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
@@ -9035,9 +9311,14 @@ async fn run_server_conversation_turn(
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .unwrap_or(4096);
-    let mut recent_tool_sigs: VecDeque<String> = VecDeque::with_capacity(RECENT_DUP_TOOL_WINDOW);
+    let prior_steps_vec = asst_msg
+        .get("tool_steps")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let (mut recent_tool_sigs, mut blocked_dup_rounds) =
+        seed_loop_guard_from_prior_steps(&prior_steps_vec);
     let mut tool_rounds_executed = 0usize;
-    let mut blocked_dup_rounds = 0usize;
     let mut consecutive_failed_rounds = 0usize;
     let mut browser_probe_streak = 0usize;
     let mut empty_post_think_recoveries = 0usize;
@@ -9056,6 +9337,9 @@ async fn run_server_conversation_turn(
 
     for round in 0..=(max_rounds + 3) {
         if active.cancel.load(Ordering::Acquire) {
+            if !last_clean_reasoning.is_empty() {
+                asst_msg["reasoning"] = Value::String(last_clean_reasoning);
+            }
             asst_msg["incomplete"] = Value::Bool(true);
             asst_msg["in_progress"] = Value::Bool(false);
             break;
@@ -9068,20 +9352,46 @@ async fn run_server_conversation_turn(
             .unwrap_or(0);
         if last_prompt_tokens > 0
             && max_ctx_tokens >= 16_384
-            && last_prompt_tokens.saturating_add(req_max_tokens).saturating_add(10_240)
+            && last_prompt_tokens.saturating_add(req_max_tokens).saturating_add(24_576)
                 >= max_ctx_tokens
         {
-            compact_messages_for_context_headroom(&mut live_messages, 8);
+            let anchor_msgs = (live_messages.len() / 3).max(4);
+            compact_messages_preserving_prefix(&mut live_messages, anchor_msgs, 8, 16_000);
         }
 
         let mut req_payload = base_payload.clone();
         if let Some(obj) = req_payload.as_object_mut() {
             obj.insert("messages".into(), Value::Array(live_messages.clone()));
-            if round > 0 {
+            if round > 0 || prior_rounds_count > 0 {
                 obj.remove("reset_session");
             }
             if !active_tools.is_empty() {
                 obj.insert("tools".into(), Value::Array(active_tools.clone()));
+            }
+            if force_synthesis || blocked_dup_rounds > 0 || consecutive_failed_rounds >= 2 {
+                let streak = if force_synthesis || blocked_dup_rounds >= 2 {
+                    2u64
+                } else {
+                    1u64
+                };
+                obj.insert("antiloop_streak".into(), json!(streak));
+            }
+            if blocked_dup_rounds > 0 && !force_synthesis {
+                let cur_tb = obj
+                    .get("thinking_budget_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let thinking_off = obj.get("enable_thinking").and_then(Value::as_bool)
+                    == Some(false)
+                    || obj
+                        .get("reasoning_effort")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| {
+                            matches!(s.trim().to_ascii_lowercase().as_str(), "off" | "none")
+                        });
+                if !thinking_off && (cur_tb <= 0 || cur_tb > 1024) {
+                    obj.insert("thinking_budget_tokens".into(), json!(1024));
+                }
             }
             if force_synthesis {
                 // Keep `tools` intact in `<｜System｜>` so the KV prefix hits 100% cache, while
@@ -9156,7 +9466,24 @@ async fn run_server_conversation_turn(
         let out = match round_res {
             Ok(o) => o,
             Err(err_msg) => {
-                asst_msg["reasoning"] = Value::String(last_clean_reasoning);
+                if let Some(t0) = round_think_t0 {
+                    accum_think_ms = base_think_ms_for_round + t0.elapsed().as_secs_f64() * 1000.0;
+                    asst_msg["think_ms"] = json!(accum_think_ms);
+                }
+                let preserved_reasoning = if !streamed_reasoning.trim().is_empty() {
+                    streamed_reasoning
+                } else {
+                    last_clean_reasoning
+                };
+                asst_msg["reasoning"] = Value::String(preserved_reasoning);
+                if asst_msg
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+                    && !streamed_content.trim().is_empty()
+                {
+                    asst_msg["content"] = Value::String(streamed_content);
+                }
                 asst_msg["incomplete"] = Value::Bool(true);
                 asst_msg["in_progress"] = Value::Bool(false);
                 if err_msg != "__TURN_ABORTED__" && !active.cancel.load(Ordering::Acquire) {
@@ -9176,16 +9503,19 @@ async fn run_server_conversation_turn(
             }
             last_clean_reasoning.push_str(&out.reasoning);
         }
-        last_prompt_tokens = out
+        let round_pt = out
             .usage
             .get("prompt_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
+        if round_pt > 0 {
+            last_prompt_tokens = round_pt;
+            asst_msg["usage"] = out.usage;
+            asst_msg["stats"] = out.stats;
+        }
         asst_msg["model"] = Value::String(out.model);
         asst_msg["reasoning"] = Value::String(last_clean_reasoning.clone());
         asst_msg["think_ms"] = json!(accum_think_ms);
-        asst_msg["usage"] = out.usage;
-        asst_msg["stats"] = out.stats;
 
         let executable_calls: Vec<Value> = out
             .tool_calls
@@ -9225,9 +9555,29 @@ async fn run_server_conversation_turn(
 
         if force_synthesis || executable_calls.is_empty() {
             let was_halted_early = force_synthesis || halt_reason.is_some();
-            asst_msg["content"] = Value::String(out.content);
+            let final_content = if was_halted_early {
+                let steps_slice = asst_msg
+                    .get("tool_steps")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                synthesize_halted_turn_fallback(
+                    halt_reason,
+                    &out.content,
+                    out.stopped_on_tool_call,
+                    !out.tool_calls.is_empty(),
+                    steps_slice,
+                )
+            } else {
+                out.content
+            };
+            asst_msg["content"] = Value::String(final_content);
             asst_msg["tool_calls"] = json!([]);
             asst_msg["incomplete"] = Value::Bool(was_halted_early);
+            if !was_halted_early && !out.reasoning.is_empty() {
+                asst_msg["final_reasoning"] = Value::String(out.reasoning);
+            } else if let Some(obj) = asst_msg.as_object_mut() {
+                obj.remove("final_reasoning");
+            }
             if let Some(reason) = halt_reason {
                 asst_msg["halt_reason"] = Value::String(reason.into());
             } else if let Some(obj) = asst_msg.as_object_mut() {
@@ -9272,7 +9622,7 @@ async fn run_server_conversation_turn(
             .collect();
 
         let mut round_results: Vec<Value> = Vec::with_capacity(normalized_calls.len());
-        let mut round_blocked_all = !normalized_calls.is_empty();
+        let mut round_blocked_dup_count = 0usize;
         let mut round_had_any_success = false;
         let mut round_had_browser_probe_issue = false;
 
@@ -9311,12 +9661,12 @@ async fn run_server_conversation_turn(
 
             let (step_status, exec_out, dur_ms, truncated, meta_opt) =
                 if recent_tool_sigs.iter().any(|s| s == &call_sig) {
+                    round_blocked_dup_count += 1;
                     let msg = format!(
-                        "[AI-RIG LOOP GUARD] Blocked duplicate '{tool_name}' call with identical arguments. Use the output already gathered or try a different approach."
+                        "[AI-RIG LOOP GUARD] Blocked duplicate '{tool_name}' call with identical arguments. Do NOT repeat the same reasoning preamble or call '{tool_name}' with these arguments again — synthesize directly from the outputs already in context, or invoke a different tool/target."
                     );
                     ("error", msg, 0u64, false, None)
                 } else if executable_names.contains(&tool_name) || tool_name.starts_with("mcp__") {
-                    round_blocked_all = false;
                     let res = state
                         .tool_registry
                         .execute_tool_in_cwd(&tool_name, &parsed_args, turn_cwd.as_deref())
@@ -9390,7 +9740,6 @@ async fn run_server_conversation_turn(
                         res.metadata,
                     )
                 } else {
-                    round_blocked_all = false;
                     (
                         "error",
                         format!("Tool '{tool_name}' is not registered on the server."),
@@ -9428,11 +9777,12 @@ async fn run_server_conversation_turn(
         }
 
         tool_rounds_executed += 1;
-        if round_blocked_all {
-            blocked_dup_rounds += 1;
-        } else {
-            blocked_dup_rounds = 0;
-        }
+        blocked_dup_rounds = advance_blocked_dup_rounds(
+            blocked_dup_rounds,
+            normalized_calls.len(),
+            round_blocked_dup_count,
+            round_had_any_success,
+        );
         if !round_had_any_success {
             consecutive_failed_rounds += 1;
         } else {
