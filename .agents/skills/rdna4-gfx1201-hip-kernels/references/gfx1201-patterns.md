@@ -43,14 +43,47 @@ __device__ __forceinline__ float safe_inv_amax(float amax, float quant_max) {
 }
 ```
 
-### 2.2 Wave32 Reduction & Online `(max, sum)` Merge
+### 2.2 Zero-LDS VALU Wave32 Reduction (`v_permlanex16_b32` + Descending DPP) & Online `(max, sum)` Merge
+ROCm `clang++` lowers `__shfl_xor` to `ds_bpermute_b32` + `s_wait_dscnt` + 5 lane-index VALU ops, contending with WMMA/LUT `ds_load` pipes. On `gfx1201`, descending `v_permlanex16_b32` (`0x76543210u, 0xfedcba98u` nibble selectors with mandatory `"=&v"` earlyclobber) + `v_add_f32_dpp row_xmask:{8,4,2,1}` runs in 1-cycle VALU with `0` LDS traffic and `0`-ULP (`0.000e+00`) parity against `__shfl_xor(16..1)`:
 ```cpp
+__device__ __forceinline__ float shfl_xor16_gfx12(float v) {
+#if defined(__gfx12__) || defined(__gfx1200__) || defined(__gfx1201__)
+    float out;
+    uint32_t slo = 0x76543210u, shi = 0xfedcba98u;
+    asm("v_permlanex16_b32 %0, %1, %2, %3" : "=&v"(out) : "v"(v), "s"(slo), "s"(shi));
+    return out;
+#else
+    return __shfl_xor(v, 16, 32);
+#endif
+}
+
 __device__ __forceinline__ float wave32_sum(float v) {
+#if defined(__gfx12__) || defined(__gfx1200__) || defined(__gfx1201__)
+    float tmp;
+    uint32_t slo = 0x76543210u, shi = 0xfedcba98u;
+    asm(
+        "v_permlanex16_b32 %0, %1, %2, %3\n\t"
+        "s_delay_alu instid0(VALU_DEP_1)\n\t"
+        "v_add_f32_e32 %1, %1, %0\n\t"
+        "s_delay_alu instid0(VALU_DEP_1)\n\t"
+        "v_add_f32_dpp %1, %1, %1 row_xmask:8 row_mask:0xf bank_mask:0xf\n\t"
+        "s_delay_alu instid0(VALU_DEP_1)\n\t"
+        "v_add_f32_dpp %1, %1, %1 row_xmask:4 row_mask:0xf bank_mask:0xf\n\t"
+        "s_delay_alu instid0(VALU_DEP_1)\n\t"
+        "v_add_f32_dpp %1, %1, %1 row_xmask:2 row_mask:0xf bank_mask:0xf\n\t"
+        "s_delay_alu instid0(VALU_DEP_1)\n\t"
+        "v_add_f32_dpp %1, %1, %1 row_xmask:1 row_mask:0xf bank_mask:0xf"
+        : "=&v"(tmp), "+v"(v)
+        : "s"(slo), "s"(shi)
+    );
+    return v;
+#else
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         v += __shfl_xor(v, off, 32);
     }
     return v;
+#endif
 }
 
 __device__ __forceinline__ void wave32_online_softmax_merge(float& m, float& s) {

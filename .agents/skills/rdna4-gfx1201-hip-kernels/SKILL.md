@@ -25,11 +25,18 @@ Use this skill whenever writing, optimizing, reviewing, or porting standalone HI
   python3 .agents/skills/rdna4-gfx1201-hip-kernels/scripts/selftest_gfx1201.py
   python3 .agents/skills/rdna4-gfx1201-hip-kernels/scripts/selftest_gfx1201.py --dump-dir /tmp/gfx1201_templates
   ```
+- Extract, profile, rebuild, and differentially benchmark single-kernel RDNA4 AMDGCN `.s` assembly (`AsmEvo`-style post-lowering hot-window optimization against an untouched `K0.hsaco` binary oracle) with:
+  ```bash
+  python3 .agents/skills/rdna4-gfx1201-hip-kernels/scripts/asmevo_gfx1201.py extract --hip kernel.hip --kernel my_kernel_f32 --out-dir /tmp/asmevo_work
+  python3 .agents/skills/rdna4-gfx1201-hip-kernels/scripts/asmevo_gfx1201.py profile --asm /tmp/asmevo_work/my_kernel_f32.k0.s
+  python3 .agents/skills/rdna4-gfx1201-hip-kernels/scripts/asmevo_gfx1201.py rebuild --cand-s /tmp/asmevo_work/my_kernel_f32.cand.s --out-hsaco /tmp/asmevo_work/my_kernel_f32.cand.hsaco --kernel my_kernel_f32 --k0-json /tmp/asmevo_work/my_kernel_f32.k0.json
+  python3 .agents/skills/rdna4-gfx1201-hip-kernels/scripts/asmevo_gfx1201.py eval --k0-hsaco /tmp/asmevo_work/my_kernel_f32.k0.hsaco --cand-hsaco /tmp/asmevo_work/my_kernel_f32.cand.hsaco --kernel my_kernel_f32 --driver driver.cpp
+  ```
 
 ## Mandatory RDNA4 (`gfx1201`) Silicon Rules
 
-1. **Wave32 Execution (`warpSize == 32`)**:
-   - Start warp reductions at `offset = 16` (`for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);`).
+1. **Wave32 Execution (`warpSize == 32`) & Zero-LDS VALU DPP Reductions**:
+   - Start warp reductions at `offset = 16`. Prefer descending `v_permlanex16_b32` (`0x76543210u, 0xfedcba98u` with `"=&v"` earlyclobber) + `v_add_f32_dpp row_xmask:{8,4,2,1}` (`0` `ds_bpermute_b32` LDS traffic, `0` `s_wait_dscnt`, and `0`-ULP IEEE-754 tree-order parity vs `__shfl_xor`).
    - Never use Wave64 `offset = 32` or `blockDim.x / 64` warp counts (`verify_gfx1201_hip.py` rejects Wave64 shuffles).
 2. **Zero Register Spills & `<= 16,384 B` Static LDS**:
    - Keep `.private_segment_fixed_size == 0`, `.vgpr_spill_count == 0`, and `.sgpr_spill_count == 0` in AMDGPU ELF notes.
@@ -48,6 +55,7 @@ Use this skill whenever writing, optimizing, reviewing, or porting standalone HI
 ## Bundled Files
 
 - `scripts/verify_gfx1201_hip.py` — Standalone `hipcc --genco -O3 -Werror` compiler, `clang-offload-bundler` + `llvm-readelf --notes` Wave32/spill/LDS gate, `llvm-objdump` ISA checker, and live GPU `REL_L2` + `SPEEDUP` harness runner.
+- `scripts/asmevo_gfx1201.py` — `AsmEvo`-style RDNA4 `gfx1201` AMDGCN `.s` single-kernel extractor (`.rodata` LUTs + `.amdgpu_metadata`), basic-block wait/VOPD/DPP profiler, register-rescanning `.hsaco` rebuilder (`~80 ms`), and paired `K0` vs `K'` differential-equivalence + interleaved A/B `hipEventElapsedTime` evaluator.
 - `scripts/selftest_gfx1201.py` — 6-kernel RDNA4 verification suite (`HIP01` RMSNorm+SiLU, `HIP02` XOR-swizzled transpose, `HIP03` `Q8_0` GEMV, `HIP04` FP8 E4M3 dot, `HIP05` online softmax, `HIP06` FP16 WMMA v2) and template generator.
 - `references/gfx1201-patterns.md` — Copy-ready RDNA4 C++ building blocks and `amd/AIG-Datasets` (`gfx942` → `gfx1201`) porting checklist.
 - Also cross-reference repo-level `knowledge/rdna4_gfx1201_playbook.md` and `crates/airig-hip/kernels/gfx1201_ops.hip` when editing engine kernels.

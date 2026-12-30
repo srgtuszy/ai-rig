@@ -155,9 +155,10 @@ systemctl --user restart ai-rig-serve.service
 # Instantly roll back live airig binary to last_known_good
 ./target/release/airig autopilot rollback
 
-# Inspect compiled gfx1201 HSACO VGPRs/LDS/spills or Rust<->HIP bridges from CLI
+# Inspect compiled gfx1201 HSACO VGPRs/LDS/spills, post-lowering .s windows, or Rust<->HIP bridges from CLI
 ./target/release/airig inspect-hsaco --filter moe_wmma_dn
 ./target/release/airig code-intel bridge-kernel dsv41_hc_apply_pre_dual
+python3 .agents/skills/rdna4-gfx1201-hip-kernels/scripts/asmevo_gfx1201.py extract --hip crates/airig-hip/kernels/gfx1201_ops.hip --kernel dsv41_indexer_score_fp8_f32 --out-dir /tmp/asmevo_work
 ./target/release/airig search-knowledge "hipHostRegister GTT fork stall"
 ```
 
