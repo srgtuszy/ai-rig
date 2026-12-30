@@ -481,7 +481,7 @@ async function loadConversationById(id) {
   }
 }
 
-async function saveConversation(conv) {
+async function saveConversation(conv, opts = {}) {
   if (!conv) return;
   conv.updated_at = Date.now();
   const cache = readLocalConvCache();
@@ -499,11 +499,29 @@ async function saveConversation(conv) {
   renderConversationList();
 
   try {
-    await fetch(`/v1/conversations/${encodeURIComponent(conv.id)}`, {
+    const qs = opts.allowTruncate ? '?truncate=true' : '';
+    const res = await fetch(`/v1/conversations/${encodeURIComponent(conv.id)}${qs}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(conv),
     });
+    if (res.ok && !opts.allowTruncate) {
+      const saved = await res.json().catch(() => null);
+      if (
+        saved &&
+        Array.isArray(saved.messages) &&
+        saved.messages.length > (conv.messages || []).length
+      ) {
+        conv.messages = saved.messages;
+        healConversationMessages(conv);
+        const latestCache = readLocalConvCache();
+        latestCache[conv.id] = conv;
+        writeLocalConvCache(latestCache);
+        if (state.activeConv === conv && !state.streaming) {
+          renderChatView(false);
+        }
+      }
+    }
   } catch {
     // cached locally; will remain available offline
   }
@@ -2607,6 +2625,7 @@ function applyServerMessageSnapshot(targetMsg, snapMsg) {
     'incomplete',
     'halt_reason',
     'in_progress',
+    'compacted',
     'error',
     'created_at',
   ]) {
@@ -2622,6 +2641,9 @@ function applyServerMessageSnapshot(targetMsg, snapMsg) {
   }
   if (!('final_reasoning' in snapMsg)) {
     delete targetMsg.final_reasoning;
+  }
+  if (!('compacted' in snapMsg)) {
+    delete targetMsg.compacted;
   }
 }
 
@@ -2668,7 +2690,17 @@ async function consumeServerTurnSseResponse(res, conv, asstMsg, scheduleUpdate) 
         }
         scheduleUpdate();
       } else if (pkt.type === 'done' && pkt.message) {
-        applyServerMessageSnapshot(asstMsg, pkt.message);
+        if (
+          Array.isArray(pkt.conversation_messages) &&
+          pkt.conversation_messages.length >= conv.messages.length
+        ) {
+          conv.messages.splice(0, conv.messages.length, ...pkt.conversation_messages);
+        }
+        const targetAsst =
+          (Number.isInteger(pkt.asst_index) && conv.messages[pkt.asst_index]) ||
+          conv.messages[conv.messages.length - 1] ||
+          asstMsg;
+        applyServerMessageSnapshot(targetAsst, pkt.message);
         if (Array.isArray(pkt.loaded_mcp_tools) && pkt.loaded_mcp_tools.length) {
           if (!Array.isArray(conv.loaded_mcp_tools)) conv.loaded_mcp_tools = [];
           for (const def of pkt.loaded_mcp_tools) {
@@ -3679,7 +3711,7 @@ async function regenerateAt(index) {
   const conv = state.activeConv;
   conv.messages = conv.messages.slice(0, index);
   state.resetKvNextTurn = true;
-  await saveConversation(conv);
+  await saveConversation(conv, { allowTruncate: true });
   await runAssistantTurn(conv);
 }
 
@@ -3712,7 +3744,7 @@ function editUserMessage(index) {
   }
   conv.messages = conv.messages.slice(0, index);
   state.resetKvNextTurn = true;
-  saveConversation(conv);
+  saveConversation(conv, { allowTruncate: true });
   renderChatView();
   $('chat-input').focus();
 }

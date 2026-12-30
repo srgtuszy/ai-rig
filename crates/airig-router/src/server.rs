@@ -1135,6 +1135,17 @@ fn build_prompt_ids_and_cache(
 ) -> (Vec<u32>, usize, usize, bool) {
     let tok = eng.tokenizer();
     let add_gen = max_tokens > 0;
+    let max_ctx = eng.total_pages().saturating_mul(16);
+    let session_ctx_limit = if max_ctx > 0 {
+        let reserve_out = if max_tokens == 0 {
+            0
+        } else {
+            max_tokens.clamp(256, 4096).min(max_ctx / 8)
+        };
+        max_ctx.saturating_sub(reserve_out)
+    } else {
+        usize::MAX
+    };
     let session_open_turn = |sess_tokens: &[u32]| -> bool {
         let im_start = tok.token_id("<|im_start|>");
         let im_end = tok.token_id("<|im_end|>");
@@ -1376,7 +1387,9 @@ fn build_prompt_ids_and_cache(
                     if !delta.is_empty() {
                         let delta_len = delta.len();
                         let cached = sess_tokens.len();
-                        return (delta, cached + delta_len, cached, false);
+                        if cached + delta_len <= session_ctx_limit || full_ids.len() >= cached + delta_len {
+                            return (delta, cached + delta_len, cached, false);
+                        }
                     }
                 }
             }
@@ -1449,7 +1462,9 @@ fn build_prompt_ids_and_cache(
                     if !delta.is_empty() {
                         let delta_len = delta.len();
                         let cached = sess_tokens.len();
-                        return (delta, cached + delta_len, cached, false);
+                        if cached + delta_len <= session_ctx_limit || full_ids.len() >= cached + delta_len {
+                            return (delta, cached + delta_len, cached, false);
+                        }
                     }
                 }
             }
@@ -1525,7 +1540,9 @@ fn build_prompt_ids_and_cache(
                     if !delta.is_empty() {
                         let delta_len = delta.len();
                         let cached = sess_tokens.len();
-                        return (delta, cached + delta_len, cached, false);
+                        if cached + delta_len <= session_ctx_limit || full_ids.len() >= cached + delta_len {
+                            return (delta, cached + delta_len, cached, false);
+                        }
                     }
                 }
             }
@@ -6109,7 +6126,7 @@ async fn handle_conn(
             .await?;
         }
         ("POST", "/v1/conversations") => {
-            let rec: ConversationRecord = match serde_json::from_slice(&body) {
+            let mut rec: ConversationRecord = match serde_json::from_slice(&body) {
                 Ok(r) => r,
                 Err(e) => {
                     return write_http_response(
@@ -6121,10 +6138,19 @@ async fn handle_conn(
                     .await;
                 }
             };
+            let allow_truncate = parse_query_param(query_str, "truncate") == Some("true");
             let store = Arc::clone(&state.conversation_store);
-            let res = tokio::task::spawn_blocking(move || store.upsert(rec))
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let cid_for_get = rec.id.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                if !cid_for_get.is_empty()
+                    && let Some(existing) = store.get(&cid_for_get)
+                {
+                    reconcile_incoming_conversation_with_disk(&existing, &mut rec, allow_truncate);
+                }
+                store.upsert(rec)
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
             match res {
                 Ok(saved) => {
                     write_http_response(
@@ -6250,7 +6276,11 @@ async fn handle_conn(
                 {
                     turn_active = true;
                     let snap_msg = active.snapshot.lock().unwrap().clone();
-                    if active.asst_index < rec.messages.len() {
+                    if let Some(pos) = rec.messages.iter().position(|m| {
+                        m.get("id").and_then(Value::as_str) == Some(active.msg_id.as_str())
+                    }) {
+                        rec.messages[pos] = snap_msg;
+                    } else if active.asst_index < rec.messages.len() {
                         rec.messages[active.asst_index] = snap_msg;
                     } else {
                         rec.messages.push(snap_msg);
@@ -6293,32 +6323,47 @@ async fn handle_conn(
                 }
             };
             rec.id = cid.clone();
-            // Prevent a stale backgrounded mobile tab from overwriting an active server-side turn.
-            if let Some(active) = state
+            let allow_truncate = parse_query_param(query_str, "truncate") == Some("true");
+            // Capture any active turn snapshot so it overlays cleanly AFTER reconciling stale-tab
+            // message lists against disk (preventing a stale shorter tab from dropping newer turns
+            // or pushing duplicate `active.msg_id` entries onto a truncated prefix).
+            let active_snap_opt = state
                 .active_conv_turns
                 .lock()
                 .unwrap()
                 .get(&cid)
                 .cloned()
-                && !active.done.load(Ordering::Acquire)
-            {
-                let snap_msg = active.snapshot.lock().unwrap().clone();
-                if let Some(pos) = rec
-                    .messages
-                    .iter()
-                    .position(|m| m.get("id").and_then(Value::as_str) == Some(active.msg_id.as_str()))
-                {
-                    rec.messages[pos] = snap_msg;
-                } else if active.asst_index < rec.messages.len() {
-                    rec.messages[active.asst_index] = snap_msg;
-                } else {
-                    rec.messages.push(snap_msg);
-                }
-            }
+                .and_then(|active| {
+                    if !active.done.load(Ordering::Acquire) {
+                        let snap_msg = active.snapshot.lock().unwrap().clone();
+                        Some((active.msg_id.clone(), active.asst_index, snap_msg))
+                    } else {
+                        None
+                    }
+                });
             let store = Arc::clone(&state.conversation_store);
-            let res = tokio::task::spawn_blocking(move || store.upsert(rec))
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let cid_for_get = cid.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                if let Some(existing) = store.get(&cid_for_get) {
+                    reconcile_incoming_conversation_with_disk(&existing, &mut rec, allow_truncate);
+                }
+                if let Some((active_msg_id, active_asst_index, snap_msg)) = active_snap_opt {
+                    if let Some(pos) = rec
+                        .messages
+                        .iter()
+                        .position(|m| m.get("id").and_then(Value::as_str) == Some(active_msg_id.as_str()))
+                    {
+                        rec.messages[pos] = snap_msg;
+                    } else if active_asst_index < rec.messages.len() {
+                        rec.messages[active_asst_index] = snap_msg;
+                    } else {
+                        rec.messages.push(snap_msg);
+                    }
+                }
+                store.upsert(rec)
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
             match res {
                 Ok(saved) => {
                     write_http_response(
@@ -7007,10 +7052,25 @@ async fn handle_chat_completions(
         .and_then(|v| v.as_array())
         .is_some_and(|arr| !arr.is_empty());
     let raw_msgs_val = sanitize_messages_for_inference(raw_msgs_val);
-    let raw_msgs_val = inject_skills_and_guidelines_into_messages(
+    let mut raw_msgs_val = inject_skills_and_guidelines_into_messages(
         raw_msgs_val,
         Some(&resolved_chat_cwd),
         has_req_tools,
+    );
+    let req_max_for_fit = req
+        .get("max_tokens")
+        .or_else(|| req.get("max_completion_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(1024);
+    fit_request_messages_to_model_context(
+        &state,
+        &snap,
+        &req,
+        grammar.is_some(),
+        &mut raw_msgs_val,
+        req_max_for_fit,
+        1024,
     );
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
@@ -8536,10 +8596,25 @@ where
         .and_then(Value::as_array)
         .is_some_and(|arr| !arr.is_empty());
     let raw_msgs_val = sanitize_messages_for_inference(raw_msgs_val);
-    let raw_msgs_val = inject_skills_and_guidelines_into_messages(
+    let mut raw_msgs_val = inject_skills_and_guidelines_into_messages(
         raw_msgs_val,
         Some(&resolved_chat_cwd),
         has_req_tools,
+    );
+    let req_max_for_fit = req
+        .get("max_tokens")
+        .or_else(|| req.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(4096);
+    fit_request_messages_to_model_context(
+        state,
+        &snap,
+        req,
+        grammar.is_some(),
+        &mut raw_msgs_val,
+        req_max_for_fit,
+        1024,
     );
     let (msgs_val, media_images) =
         ingest_and_encode_request_media(state, &snap, raw_msgs_val, turn_cancel).await?;
@@ -9085,6 +9160,813 @@ pub fn compact_messages_preserving_prefix(
     compact_messages_for_context_headroom(messages, tail)
 }
 
+fn compact_text_middle_slice(
+    raw: &str,
+    min_len: usize,
+    head_chars: usize,
+    tail_chars: usize,
+    label: &str,
+) -> Option<String> {
+    if raw.len() <= min_len {
+        return None;
+    }
+    if head_chars >= 200 && raw.contains(" chars compacted from older ") {
+        return None;
+    }
+    let head_end = floor_utf8_boundary(raw, head_chars);
+    let tail_start = {
+        let mut i = raw.len().saturating_sub(tail_chars);
+        while i < raw.len() && !raw.is_char_boundary(i) {
+            i += 1;
+        }
+        i
+    };
+    if tail_start <= head_end + 64 {
+        return None;
+    }
+    let omitted = tail_start - head_end;
+    Some(format!(
+        "{}\n...[{} chars compacted from older {label} to preserve autonomous context window]...\n{}",
+        &raw[..head_end],
+        omitted,
+        &raw[tail_start..],
+    ))
+}
+
+/// Multi-tier OpenAI `messages` context-fit guarantor:
+/// 1. Prefix-preserving middle-window compaction (keeps leading KV/Radix prefix warm),
+/// 2. Full-prefix tool-output (`320+320`) & historical `reasoning_content` compaction,
+/// 3. Tight tool-output (`120+120`) + older assistant prose (`900+900`) compaction,
+/// 4. Oldest middle message-group eviction (preserving `assistant(tool_calls) -> tool*` pairing)
+/// so `count_tokens(messages) <= target_prompt_limit` is guaranteed before `EngineCmd::Chat`.
+pub fn ensure_messages_fit_context_window<F>(
+    messages: &mut Vec<Value>,
+    max_ctx_tokens: usize,
+    reserve_output_tokens: usize,
+    soft_headroom_tokens: usize,
+    count_tokens: F,
+) -> bool
+where
+    F: Fn(&[Value]) -> usize,
+{
+    if max_ctx_tokens < 4_096 || messages.is_empty() {
+        return false;
+    }
+    let reserve_out = reserve_output_tokens
+        .clamp(256, 8_192)
+        .min(max_ctx_tokens / 4);
+    let headroom = soft_headroom_tokens.min(max_ctx_tokens / 4);
+    let target_limit = max_ctx_tokens
+        .saturating_sub(reserve_out)
+        .saturating_sub(headroom)
+        .max(2_048);
+
+    // Fast byte upper-bound check: 1 UTF-8 byte <= 1 BPE token (+ 40K cushion for tool schemas).
+    let approx_bytes: usize = messages
+        .iter()
+        .map(|m| {
+            m.get("content").map_or(0, |v| match v {
+                Value::String(s) => s.len(),
+                other => other.to_string().len(),
+            }) + m
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .map_or(0, str::len)
+                + m.get("tool_calls")
+                    .map_or(0, |tc| tc.to_string().len())
+                + 64
+        })
+        .sum();
+    if approx_bytes.saturating_add(40_960) <= target_limit {
+        return false;
+    }
+
+    let mut cur_toks = count_tokens(messages);
+    if cur_toks <= target_limit {
+        return false;
+    }
+
+    // Tier 1: Prefix-preserving middle-window compaction.
+    let anchor = (messages.len() / 3).max(4);
+    compact_messages_preserving_prefix(messages, anchor, 8, 16_000);
+    cur_toks = count_tokens(messages);
+    if cur_toks <= target_limit {
+        return true;
+    }
+
+    // Tier 2: Full-history tool-output (320+320) & reasoning compaction.
+    compact_messages_for_context_headroom(messages, 6);
+    cur_toks = count_tokens(messages);
+    if cur_toks <= target_limit {
+        return true;
+    }
+
+    // Tier 3: Tight tool-output (120+120) & older assistant prose (900+900) compaction.
+    let cutoff = messages.len().saturating_sub(2);
+    for (idx, msg) in messages.iter_mut().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "assistant" {
+            if let Some(obj) = msg.as_object_mut() {
+                obj.remove("reasoning_content");
+            }
+            if idx < cutoff
+                && let Some(raw) = msg.get("content").and_then(Value::as_str)
+                && let Some(comp) = compact_text_middle_slice(raw, 2_400, 900, 900, "assistant response")
+            {
+                msg["content"] = Value::String(comp);
+            }
+        } else if role == "tool"
+            && idx < cutoff
+            && let Some(raw) = msg.get("content").and_then(Value::as_str)
+            && let Some(comp) = compact_text_middle_slice(raw, 320, 120, 120, "tool output")
+        {
+            msg["content"] = Value::String(comp);
+        }
+    }
+    cur_toks = count_tokens(messages);
+    if cur_toks <= target_limit {
+        return true;
+    }
+
+    // Tier 4: Evict oldest post-system message groups while keeping valid assistant/tool pairing.
+    let start_idx = usize::from(
+        messages
+            .first()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            == Some("system"),
+    );
+    let mut dropped_groups = 0usize;
+    while cur_toks > target_limit && messages.len() > start_idx + 2 {
+        let drop_start = start_idx
+            + usize::from(
+                messages
+                    .get(start_idx)
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.starts_with("[AI-RIG AUTO-COMPACTION:")),
+            );
+        if drop_start + 1 >= messages.len() {
+            break;
+        }
+        let mut drop_end = drop_start + 1;
+        let first_role = messages[drop_start]
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if first_role == "assistant" {
+            while drop_end < messages.len().saturating_sub(1)
+                && messages[drop_end].get("role").and_then(Value::as_str) == Some("tool")
+            {
+                drop_end += 1;
+            }
+        } else if first_role == "user"
+            && drop_end < messages.len().saturating_sub(1)
+            && messages[drop_end].get("role").and_then(Value::as_str) == Some("assistant")
+        {
+            let has_tc = messages[drop_end]
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            drop_end += 1;
+            if has_tc {
+                while drop_end < messages.len().saturating_sub(1)
+                    && messages[drop_end].get("role").and_then(Value::as_str) == Some("tool")
+                {
+                    drop_end += 1;
+                }
+            }
+        }
+        messages.drain(drop_start..drop_end);
+        dropped_groups += 1;
+        let marker = format!(
+            "[AI-RIG AUTO-COMPACTION: {dropped_groups} oldest conversation segment(s) archived to stay within the {max_ctx_tokens}-token model context window.]"
+        );
+        if messages
+            .get(start_idx)
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with("[AI-RIG AUTO-COMPACTION:"))
+        {
+            messages[start_idx]["content"] = Value::String(marker);
+        } else {
+            messages.insert(
+                start_idx,
+                json!({
+                    "role": "user",
+                    "content": marker,
+                }),
+            );
+        }
+        cur_toks = count_tokens(messages);
+    }
+    true
+}
+
+fn estimate_messages_token_upper_bound(messages: &[Value], tools: &[Value]) -> usize {
+    let msg_chars: usize = messages
+        .iter()
+        .map(|m| {
+            m.get("content").map_or(0, |v| match v {
+                Value::String(s) => s.len(),
+                other => other.to_string().len(),
+            }) + m
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .map_or(0, str::len)
+                + m.get("tool_calls").map_or(0, |tc| tc.to_string().len())
+                + 48
+        })
+        .sum();
+    let tools_chars: usize = tools.iter().map(|t| t.to_string().len() + 32).sum();
+    // Conservative fallback when no live tokenizer is loaded in unit tests (~2.2 chars/token).
+    (msg_chars + tools_chars) / 2 + 256
+}
+
+fn count_formatted_request_tokens(
+    state: &RouterState,
+    snap: &TelemetrySnapshot,
+    req: &Value,
+    has_grammar: bool,
+    messages: &[Value],
+) -> usize {
+    let tok_opt = state.active_tokenizer.read().ok().and_then(|g| g.clone());
+    let Some(tok) = tok_opt else {
+        let tools = req
+            .get("tools")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        return estimate_messages_token_upper_bound(messages, tools);
+    };
+    let formatted = if snap.is_glm5 {
+        let opts = extract_glm_options(req, has_grammar);
+        format_glm5_prompt(messages, &opts, true)
+    } else if snap.is_deepseek41 {
+        let opts = extract_dsv41_options(req, has_grammar);
+        format_dsv41_prompt(messages, &opts, true)
+    } else if snap.is_qwen4 || is_rich_openai_request(req) {
+        let opts = extract_qwen_options_for_model(req, has_grammar, snap.is_qwen4);
+        if snap.is_qwen4 {
+            format_qwen4_prompt(messages, &opts, true)
+        } else {
+            format_qwen38_prompt(messages, &opts, true)
+        }
+    } else {
+        let legacy: Vec<ChatMessage> = messages
+            .iter()
+            .map(|m| ChatMessage {
+                role: m["role"].as_str().unwrap_or("user").to_owned(),
+                content: render_message_text(m.get("content").unwrap_or(&Value::Null)),
+            })
+            .collect();
+        tok.format_chat_prompt(&legacy, true)
+    };
+    tok.encode(&formatted, true).len()
+}
+
+fn fit_request_messages_to_model_context(
+    state: &RouterState,
+    snap: &TelemetrySnapshot,
+    req: &Value,
+    has_grammar: bool,
+    messages: &mut Vec<Value>,
+    reserve_output_tokens: usize,
+    soft_headroom_tokens: usize,
+) -> bool {
+    let max_ctx = snap.kv_pages_total.saturating_mul(16);
+    if max_ctx == 0 {
+        return false;
+    }
+    ensure_messages_fit_context_window(
+        messages,
+        max_ctx,
+        reserve_output_tokens,
+        soft_headroom_tokens,
+        |msgs| count_formatted_request_tokens(state, snap, req, has_grammar, msgs),
+    )
+}
+
+fn extract_assistant_final_reasoning(msg: &Value) -> Option<String> {
+    if let Some(fr) = msg
+        .get("final_reasoning")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(fr.to_owned());
+    }
+    let rounds = msg.get("tool_rounds").and_then(Value::as_array)?;
+    let full = msg.get("reasoning").and_then(Value::as_str).unwrap_or("");
+    if rounds.is_empty() || full.is_empty() {
+        return None;
+    }
+    let mut cursor = 0usize;
+    for r in rounds {
+        let rt = r.get("reasoning").and_then(Value::as_str).unwrap_or("");
+        if !rt.is_empty() {
+            if full[cursor..].starts_with(rt) {
+                cursor += rt.len();
+            } else if let Some(rel) = full[cursor..].find(rt).filter(|&d| d <= 8) {
+                cursor += rel + rt.len();
+            } else {
+                return None;
+            }
+            if full[cursor..].starts_with("\n\n") {
+                cursor += 2;
+            } else if full[cursor..].starts_with("\r\n\r\n") {
+                cursor += 4;
+            }
+        }
+    }
+    (cursor < full.len() && !full[cursor..].trim().is_empty()).then(|| full[cursor..].to_owned())
+}
+
+/// Rebuilds the OpenAI-format `messages` array from a persisted `ConversationRecord` up to
+/// `asst_index` (including any already-completed `tool_rounds` on `conv.messages[asst_index]`
+/// during Resume), matching `buildApiMessages` in `web/app.js`.
+pub fn build_api_messages_from_conversation(
+    conv: &ConversationRecord,
+    asst_index: usize,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let sys = conv.system_prompt.trim();
+    if !sys.is_empty() {
+        out.push(json!({ "role": "system", "content": sys }));
+    }
+    let end = asst_index.min(conv.messages.len());
+    for m in &conv.messages[..end] {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "user" {
+            let atts = m
+                .get("attachments")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty());
+            if let Some(arr) = atts {
+                let mut parts = Vec::with_capacity(arr.len() + 1);
+                for att in arr {
+                    let mime = att
+                        .get("mime_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let fname = att
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let flc = fname.to_ascii_lowercase();
+                    let file_id = att.get("file_id").and_then(Value::as_str).unwrap_or("");
+                    let is_img = mime.starts_with("image/")
+                        || [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"]
+                            .iter()
+                            .any(|ext| flc.ends_with(ext));
+                    let is_pdf = mime == "application/pdf" || flc.ends_with(".pdf");
+                    if is_img {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "file_id": file_id }
+                        }));
+                    } else {
+                        let mut fobj = json!({
+                            "file_id": file_id,
+                            "filename": fname,
+                        });
+                        if is_pdf && let Some(fo) = fobj.as_object_mut() {
+                            if let Some(pm) = att.get("pdf_mode").and_then(Value::as_str) {
+                                fo.insert("pdf_mode".into(), json!(pm));
+                            }
+                            if let Some(pg) = att
+                                .get("pages")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                fo.insert("pages".into(), json!(pg));
+                            }
+                            if let Some(mvp) = att.get("max_visual_pages").and_then(Value::as_u64)
+                                && mvp > 0
+                            {
+                                fo.insert("max_visual_pages".into(), json!(mvp));
+                            }
+                        }
+                        parts.push(json!({ "type": "file", "file": fobj }));
+                    }
+                }
+                let text = m.get("content").and_then(Value::as_str).unwrap_or("");
+                if !text.trim().is_empty() {
+                    parts.push(json!({ "type": "text", "text": text }));
+                }
+                out.push(json!({ "role": "user", "content": parts }));
+            } else {
+                out.push(json!({
+                    "role": "user",
+                    "content": m.get("content").and_then(Value::as_str).unwrap_or(""),
+                }));
+            }
+        } else if role == "assistant" {
+            let rounds_opt = m
+                .get("tool_rounds")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty());
+            let has_rounds = rounds_opt.is_some();
+            if let Some(rounds) = rounds_opt {
+                for r in rounds {
+                    let mut rmsg = json!({
+                        "role": "assistant",
+                        "content": r.get("content").and_then(Value::as_str).unwrap_or(""),
+                        "tool_calls": r.get("tool_calls").cloned().unwrap_or_else(|| json!([])),
+                    });
+                    if let Some(reas) = r
+                        .get("reasoning")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        rmsg["reasoning_content"] = Value::String(reas.to_owned());
+                    }
+                    out.push(rmsg);
+                    if let Some(results) = r.get("results").and_then(Value::as_array) {
+                        for tr in results {
+                            out.push(json!({
+                                "role": "tool",
+                                "tool_call_id": tr.get("tool_call_id").cloned().unwrap_or(Value::Null),
+                                "name": tr.get("name").cloned().unwrap_or(Value::Null),
+                                "content": tr.get("content").cloned().unwrap_or_else(|| json!("")),
+                            }));
+                        }
+                    }
+                }
+            }
+            let raw_content = m.get("content").and_then(Value::as_str).unwrap_or("");
+            let (clean_content, stripped_changed) = strip_ui_error_or_stop_placeholder(raw_content);
+            let direct_calls = m
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty() && !has_rounds);
+            let was_interrupted = m
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+                || m.get("incomplete").and_then(Value::as_bool).unwrap_or(false)
+                || stripped_changed;
+            if clean_content.is_empty() && direct_calls.is_none() && was_interrupted {
+                if has_rounds {
+                    out.push(json!({
+                        "role": "assistant",
+                        "content": "[Previous turn disconnected before final summary; all tool outputs above completed.]",
+                    }));
+                }
+                continue;
+            }
+            let mut obj = json!({
+                "role": "assistant",
+                "content": clean_content,
+            });
+            if !was_interrupted {
+                if !has_rounds {
+                    if let Some(reas) = m
+                        .get("reasoning")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        obj["reasoning_content"] = Value::String(reas.to_owned());
+                    }
+                } else if let Some(fr) = extract_assistant_final_reasoning(m) {
+                    obj["reasoning_content"] = Value::String(fr);
+                }
+            }
+            if let Some(dc) = direct_calls {
+                obj["tool_calls"] = Value::Array(dc.clone());
+            }
+            out.push(obj);
+        }
+    }
+
+    // Append any completed `tool_rounds` already present on `conv.messages[asst_index]` (Resume).
+    if let Some(active_asst) = conv.messages.get(asst_index)
+        && active_asst.get("role").and_then(Value::as_str) == Some("assistant")
+        && let Some(rounds) = active_asst.get("tool_rounds").and_then(Value::as_array)
+    {
+        for r in rounds {
+            let mut rmsg = json!({
+                "role": "assistant",
+                "content": r.get("content").and_then(Value::as_str).unwrap_or(""),
+                "tool_calls": r.get("tool_calls").cloned().unwrap_or_else(|| json!([])),
+            });
+            if let Some(reas) = r
+                .get("reasoning")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                rmsg["reasoning_content"] = Value::String(reas.to_owned());
+            }
+            out.push(rmsg);
+            if let Some(results) = r.get("results").and_then(Value::as_array) {
+                for tr in results {
+                    out.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tr.get("tool_call_id").cloned().unwrap_or(Value::Null),
+                        "name": tr.get("name").cloned().unwrap_or(Value::Null),
+                        "content": tr.get("content").cloned().unwrap_or_else(|| json!("")),
+                    }));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Persistently compacts historical `tool_rounds`, `tool_steps`, and old `reasoning` directly
+/// inside `ConversationRecord.messages` (marking compacted messages `"compacted": true`) so
+/// subsequent turns reuse the compacted VRAM/Radix KV cache instead of ping-ponging back to
+/// uncompacted 250K+ payloads on the next user message.
+pub fn compact_conversation_record(
+    conv: &mut ConversationRecord,
+    active_asst_index: usize,
+    tier: u8,
+) -> usize {
+    let (preserve_prefix_chars, keep_recent_rounds, keep_recent_turns, min_tool_len, head_c, tail_c, compact_prose) =
+        match tier {
+            1 => (220_000usize, 6usize, 2usize, 800usize, 320usize, 320usize, false),
+            2 => (0usize, 4usize, 2usize, 640usize, 280usize, 280usize, false),
+            _ => (0usize, 2usize, 1usize, 320usize, 120usize, 120usize, true),
+        };
+    let end_idx = active_asst_index.min(conv.messages.len().saturating_sub(1));
+    if conv.messages.is_empty() {
+        return 0;
+    }
+
+    let total_rounds: usize = conv.messages[..=end_idx]
+        .iter()
+        .map(|m| {
+            m.get("tool_rounds")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+        })
+        .sum();
+    let round_keep_start = total_rounds.saturating_sub(keep_recent_rounds);
+    let recent_msg_cutoff = end_idx.saturating_sub(keep_recent_turns.saturating_mul(2));
+
+    let mut cum_chars = conv.system_prompt.len();
+    let mut global_round_idx = 0usize;
+    let mut chars_saved = 0usize;
+
+    for (msg_idx, msg) in conv.messages[..=end_idx].iter_mut().enumerate() {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "assistant" {
+            cum_chars += msg
+                .get("content")
+                .and_then(Value::as_str)
+                .map_or(64, str::len);
+            continue;
+        }
+
+        let mut msg_mutated = false;
+        let mut compacted_by_id: HashMap<String, String> = HashMap::new();
+        let has_rounds = msg
+            .get("tool_rounds")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+
+        if let Some(rounds) = msg.get_mut("tool_rounds").and_then(Value::as_array_mut) {
+            for r in rounds.iter_mut() {
+                let r_chars = r
+                    .get("reasoning")
+                    .and_then(Value::as_str)
+                    .map_or(0, str::len)
+                    + r.get("content").and_then(Value::as_str).map_or(0, str::len)
+                    + r.get("results")
+                        .and_then(Value::as_array)
+                        .map_or(0, |arr| {
+                            arr.iter()
+                                .map(|tr| {
+                                    tr.get("content")
+                                        .and_then(Value::as_str)
+                                        .map_or(0, str::len)
+                                })
+                                .sum()
+                        });
+                let in_prefix_anchor = cum_chars < preserve_prefix_chars;
+                let in_recent_tail = global_round_idx >= round_keep_start;
+                cum_chars = cum_chars.saturating_add(r_chars);
+                global_round_idx += 1;
+
+                if in_prefix_anchor || in_recent_tail {
+                    continue;
+                }
+
+                if let Some(prev_r) = r
+                    .get("reasoning")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::len)
+                {
+                    r["reasoning"] = Value::String(String::new());
+                    chars_saved += prev_r;
+                    msg_mutated = true;
+                }
+                if let Some(results) = r.get_mut("results").and_then(Value::as_array_mut) {
+                    for tr in results.iter_mut() {
+                        if let Some(raw) = tr.get("content").and_then(Value::as_str)
+                            && let Some(comp) = compact_text_middle_slice(
+                                raw,
+                                min_tool_len,
+                                head_c,
+                                tail_c,
+                                "tool output",
+                            )
+                        {
+                            chars_saved += raw.len().saturating_sub(comp.len());
+                            if let Some(cid) = tr
+                                .get("tool_call_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                compacted_by_id.insert(cid.to_owned(), comp.clone());
+                            }
+                            tr["content"] = Value::String(comp);
+                            msg_mutated = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !compacted_by_id.is_empty()
+            && let Some(steps) = msg.get_mut("tool_steps").and_then(Value::as_array_mut)
+        {
+            for st in steps.iter_mut() {
+                if let Some(sid) = st.get("id").and_then(Value::as_str)
+                    && let Some(comp) = compacted_by_id.get(sid)
+                {
+                    st["output"] = Value::String(comp.clone());
+                    st["truncated"] = Value::Bool(true);
+                }
+            }
+        }
+
+        let content_len = msg
+            .get("content")
+            .and_then(Value::as_str)
+            .map_or(0, str::len);
+        let in_prefix_anchor = cum_chars < preserve_prefix_chars;
+        cum_chars = cum_chars.saturating_add(content_len);
+        let msg_in_recent_tail = msg_idx >= recent_msg_cutoff || msg_idx >= active_asst_index;
+
+        if !in_prefix_anchor && !msg_in_recent_tail {
+            if has_rounds {
+                if let Some(fr_len) = msg
+                    .get("final_reasoning")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::len)
+                {
+                    if let Some(obj) = msg.as_object_mut() {
+                        obj.remove("final_reasoning");
+                    }
+                    chars_saved += fr_len;
+                    msg_mutated = true;
+                }
+            } else if let Some(r_len) = msg
+                .get("reasoning")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::len)
+            {
+                msg["reasoning"] = Value::String(String::new());
+                chars_saved += r_len;
+                msg_mutated = true;
+            }
+            if compact_prose
+                && let Some(raw_c) = msg.get("content").and_then(Value::as_str)
+                && let Some(comp_c) =
+                    compact_text_middle_slice(raw_c, 2_400, 900, 900, "assistant response")
+            {
+                chars_saved += raw_c.len().saturating_sub(comp_c.len());
+                msg["content"] = Value::String(comp_c);
+                msg_mutated = true;
+            }
+        }
+
+        if msg_mutated {
+            if has_rounds && msg_idx < active_asst_index {
+                let mut parts: Vec<String> = msg
+                    .get("tool_rounds")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| r.get("reasoning").and_then(Value::as_str))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if let Some(fr) = msg
+                    .get("final_reasoning")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    parts.push(fr.to_owned());
+                }
+                msg["reasoning"] = Value::String(parts.join("\n\n"));
+            }
+            msg["compacted"] = Value::Bool(true);
+        }
+    }
+
+    chars_saved
+}
+
+/// Prevents an un-reloaded browser tab from overwriting already-compacted historical messages on
+/// disk with stale uncompacted `tool_rounds` / `tool_steps` copies when calling `PUT` or `/turn`.
+pub fn preserve_compacted_messages_from_disk(
+    existing: &ConversationRecord,
+    incoming: &mut ConversationRecord,
+) -> bool {
+    let mut compacted_by_id: HashMap<&str, &Value> = HashMap::new();
+    for m in &existing.messages {
+        if m.get("compacted").and_then(Value::as_bool) == Some(true)
+            && m.get("in_progress").and_then(Value::as_bool) != Some(true)
+            && let Some(id) = m.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+        {
+            compacted_by_id.insert(id, m);
+        }
+    }
+    if compacted_by_id.is_empty() {
+        return false;
+    }
+    let mut restored_any = false;
+    for m in &mut incoming.messages {
+        if m.get("compacted").and_then(Value::as_bool) != Some(true)
+            && let Some(id) = m.get("id").and_then(Value::as_str)
+            && let Some(saved_compacted) = compacted_by_id.get(id)
+        {
+            *m = (*saved_compacted).clone();
+            restored_any = true;
+        }
+    }
+    restored_any
+}
+
+/// Reconciles an incoming `PUT` / `POST /v1/conversations` payload against the authoritative record
+/// on disk:
+/// 1. Preserves `"compacted": true` messages so un-reloaded tabs never revert compacted history.
+/// 2. Deduplicates consecutive identical message `"id"` entries (keeping the later/richer entry).
+/// 3. When `!allow_truncate` and `existing.messages.len() > incoming.messages.len()`, if every
+///    non-empty message `"id"` in `incoming.messages` already exists in `existing.messages`
+///    (i.e. `incoming` comes from a stale second tab/device that added zero new messages and is
+///    missing newer turns saved on disk), restores `existing.messages` so stale tabs never clobber
+///    newer turns.
+pub fn reconcile_incoming_conversation_with_disk(
+    existing: &ConversationRecord,
+    incoming: &mut ConversationRecord,
+    allow_truncate: bool,
+) -> bool {
+    let mut changed = preserve_compacted_messages_from_disk(existing, incoming);
+
+    let mut deduped: Vec<Value> = Vec::with_capacity(incoming.messages.len());
+    for msg in incoming.messages.drain(..) {
+        let cur_id = msg.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let same_as_prev = cur_id.is_some()
+            && deduped
+                .last()
+                .and_then(|p| p.get("id").and_then(Value::as_str))
+                == cur_id;
+        if same_as_prev {
+            if let Some(prev) = deduped.last_mut() {
+                let prev_len = prev.get("content").and_then(Value::as_str).map_or(0, str::len);
+                let cur_len = msg.get("content").and_then(Value::as_str).map_or(0, str::len);
+                if cur_len >= prev_len {
+                    *prev = msg;
+                }
+                changed = true;
+            }
+        } else {
+            deduped.push(msg);
+        }
+    }
+    incoming.messages = deduped;
+
+    if !allow_truncate && existing.messages.len() > incoming.messages.len() {
+        let existing_ids: HashSet<&str> = existing
+            .messages
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .collect();
+        let incoming_is_stale_subset = !existing_ids.is_empty()
+            && incoming.messages.iter().all(|m| {
+                m.get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|id| existing_ids.contains(id))
+            });
+        if incoming_is_stale_subset {
+            incoming.messages = existing.messages.clone();
+            changed = true;
+        }
+    }
+
+    changed
+}
+
 /// Rebuilds the recent read-only tool-call signature ring and initial duplicate-round counter
 /// from prior `tool_steps` when resuming an interrupted or loop-halted assistant message.
 pub fn seed_loop_guard_from_prior_steps(tool_steps: &[Value]) -> (VecDeque<String>, usize) {
@@ -9322,9 +10204,9 @@ async fn run_server_conversation_turn(
     let mut consecutive_failed_rounds = 0usize;
     let mut browser_probe_streak = 0usize;
     let mut empty_post_think_recoveries = 0usize;
-    let mut last_prompt_tokens = 0usize;
     let mut force_synthesis = false;
     let mut halt_reason: Option<&'static str> = None;
+    let mut did_compact_conv = false;
     let mut last_clean_reasoning = asst_msg
         .get("reasoning")
         .and_then(Value::as_str)
@@ -9345,18 +10227,109 @@ async fn run_server_conversation_turn(
             break;
         }
 
-        let max_ctx_tokens = state
-            .telemetry
-            .read()
+        // Proactively compact BEFORE Round 0 AND every subsequent round, persisting the
+        // compaction directly into `conv.messages` so future user turns hit the compacted KV
+        // cache instead of re-expanding uncompacted history past `max_ctx`.
+        let telem_snap = state.telemetry.read().ok().map(|t| t.clone());
+        let max_ctx_tokens = telem_snap
+            .as_ref()
             .map(|t| t.kv_pages_total.saturating_mul(16))
             .unwrap_or(0);
-        if last_prompt_tokens > 0
-            && max_ctx_tokens >= 16_384
-            && last_prompt_tokens.saturating_add(req_max_tokens).saturating_add(24_576)
-                >= max_ctx_tokens
+        if max_ctx_tokens >= 16_384
+            && let Some(ref snap) = telem_snap
         {
-            let anchor_msgs = (live_messages.len() / 3).max(4);
-            compact_messages_preserving_prefix(&mut live_messages, anchor_msgs, 8, 16_000);
+            let reserve_out = req_max_tokens.clamp(512, 8_192).min(max_ctx_tokens / 4);
+            let soft_limit = max_ctx_tokens
+                .saturating_sub(reserve_out)
+                .saturating_sub(16_384);
+            let mut probe_req = base_payload.clone();
+            if !active_tools.is_empty()
+                && let Some(obj) = probe_req.as_object_mut()
+            {
+                obj.insert("tools".into(), Value::Array(active_tools.clone()));
+            }
+            let approx_b: usize = live_messages
+                .iter()
+                .map(|m| {
+                    m.get("content").map_or(0, |v| match v {
+                        Value::String(s) => s.len(),
+                        other => other.to_string().len(),
+                    }) + m
+                        .get("reasoning_content")
+                        .and_then(Value::as_str)
+                        .map_or(0, str::len)
+                        + 64
+                })
+                .sum();
+            if approx_b.saturating_add(40_960) > soft_limit {
+                let has_grammar = build_grammar_from_openai(&probe_req)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let mut cur_toks = count_formatted_request_tokens(
+                    &state,
+                    snap,
+                    &probe_req,
+                    has_grammar,
+                    &live_messages,
+                );
+                if cur_toks > soft_limit {
+                    if asst_index < conv.messages.len() {
+                        conv.messages[asst_index] = asst_msg.clone();
+                    }
+                    for tier in 1..=3 {
+                        let saved = compact_conversation_record(&mut conv, asst_index, tier);
+                        if saved > 0 {
+                            did_compact_conv = true;
+                            if let Some(updated_asst) = conv.messages.get(asst_index).cloned() {
+                                asst_msg = updated_asst;
+                                if let Some(r_str) = asst_msg.get("reasoning").and_then(Value::as_str)
+                                {
+                                    last_clean_reasoning = r_str.to_owned();
+                                }
+                            }
+                            live_messages = build_api_messages_from_conversation(&conv, asst_index);
+                            cur_toks = count_formatted_request_tokens(
+                                &state,
+                                snap,
+                                &probe_req,
+                                has_grammar,
+                                &live_messages,
+                            );
+                            if cur_toks <= soft_limit {
+                                break;
+                            }
+                        }
+                    }
+                    if cur_toks > soft_limit {
+                        ensure_messages_fit_context_window(
+                            &mut live_messages,
+                            max_ctx_tokens,
+                            reserve_out,
+                            4_096,
+                            |msgs| {
+                                count_formatted_request_tokens(
+                                    &state,
+                                    snap,
+                                    &probe_req,
+                                    has_grammar,
+                                    msgs,
+                                )
+                            },
+                        );
+                    }
+                    if did_compact_conv {
+                        publish_snapshot(&asst_msg, true);
+                        checkpoint_turn_conversation(
+                            &state.conversation_store,
+                            &mut conv,
+                            asst_index,
+                            &asst_msg,
+                        )
+                        .await;
+                    }
+                }
+            }
         }
 
         let mut req_payload = base_payload.clone();
@@ -9509,7 +10482,6 @@ async fn run_server_conversation_turn(
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
         if round_pt > 0 {
-            last_prompt_tokens = round_pt;
             asst_msg["usage"] = out.usage;
             asst_msg["stats"] = out.stats;
         }
@@ -9868,15 +10840,15 @@ async fn run_server_conversation_turn(
     checkpoint_turn_conversation(&state.conversation_store, &mut conv, asst_index, &asst_msg).await;
     *active.snapshot.lock().unwrap() = asst_msg.clone();
     active.done.store(true, Ordering::Release);
-    let _ = active.events_tx.send(
-        json!({
-            "type": "done",
-            "asst_index": asst_index,
-            "message": asst_msg,
-            "loaded_mcp_tools": loaded_mcp_tools,
-        })
-        .to_string(),
-    );
+    let done_pkt = json!({
+        "type": "done",
+        "asst_index": asst_index,
+        "message": asst_msg,
+        "loaded_mcp_tools": loaded_mcp_tools,
+        "compacted": did_compact_conv,
+        "conversation_messages": conv.messages,
+    });
+    let _ = active.events_tx.send(done_pkt.to_string());
     let mut map = state.active_conv_turns.lock().unwrap();
     if map
         .get(&active.conv_id)
@@ -10034,7 +11006,7 @@ async fn handle_start_conversation_turn(
         }
     };
     conv.id = cid.clone();
-    let payload = req.get("payload").cloned().unwrap_or_else(|| json!({}));
+    let mut payload = req.get("payload").cloned().unwrap_or_else(|| json!({}));
     let asst_index = req
         .get("asst_index")
         .and_then(Value::as_u64)
@@ -10048,6 +11020,23 @@ async fn handle_start_conversation_turn(
             br#"{"error":"Invalid 'asst_index' for conversation messages"}"#,
         )
         .await;
+    }
+
+    // Reconcile any server-compacted historical messages on disk before launching the turn so an
+    // un-reloaded mobile tab sending stale uncompacted `conversation` / `payload.messages`
+    // keeps hitting the compacted VRAM/Radix KV prefix without overflowing `max_ctx`.
+    {
+        let store_chk = Arc::clone(&state.conversation_store);
+        let cid_chk = cid.clone();
+        if let Ok(Some(existing)) = tokio::task::spawn_blocking(move || store_chk.get(&cid_chk)).await
+            && preserve_compacted_messages_from_disk(&existing, &mut conv)
+            && let Some(p_obj) = payload.as_object_mut()
+        {
+            p_obj.insert(
+                "messages".into(),
+                Value::Array(build_api_messages_from_conversation(&conv, asst_index)),
+            );
+        }
     }
 
     let (max_rounds, is_unlimited_rounds) = resolve_effective_max_tool_rounds(

@@ -2700,3 +2700,213 @@ async fn test_resume_loop_guard_partial_dup_streak_prefix_compaction_and_batch_w
     assert_eq!(batch_res.output.matches("Error fetching").count(), 3);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_persistent_round0_conversation_compaction_stale_tab_guard_and_4tier_context_fit() {
+    use airig_router::conversations::ConversationRecord;
+    use airig_router::server::{
+        build_api_messages_from_conversation, compact_conversation_record,
+        ensure_messages_fit_context_window, preserve_compacted_messages_from_disk,
+        reconcile_incoming_conversation_with_disk,
+    };
+    use serde_json::Value;
+
+    // 1. Build a multi-turn ConversationRecord whose uncompacted OpenAI messages exceed 274K
+    //    simulated tokens (reproducing the `274186 exceeds DeepSeek-V4.1 max_ctx 262144` Round-0 overflow).
+    let make_turn = |turn_idx: usize, n_rounds: usize, tool_bytes: usize| -> (Value, Value) {
+        let mut rounds = Vec::new();
+        let mut steps = Vec::new();
+        let mut reas_parts = Vec::new();
+        for r in 0..n_rounds {
+            let cid = format!("call_{turn_idx}_{r}");
+            let r_reas = format!("TURN_{turn_idx}_ROUND_{r}_REASONING_{}", "R".repeat(4_000));
+            let t_out = format!("HEAD_{turn_idx}_{r}_{}_TAIL_{turn_idx}_{r}", "X".repeat(tool_bytes));
+            reas_parts.push(r_reas.clone());
+            rounds.push(json!({
+                "reasoning": r_reas,
+                "content": "",
+                "tool_calls": [{
+                    "id": cid,
+                    "type": "function",
+                    "function": {"name": "web_fetch", "arguments": "{\"url\":\"https://example.com\"}"}
+                }],
+                "results": [{
+                    "tool_call_id": cid,
+                    "name": "web_fetch",
+                    "content": t_out
+                }]
+            }));
+            steps.push(json!({
+                "id": cid,
+                "name": "web_fetch",
+                "round": r + 1,
+                "status": "ok",
+                "output": t_out,
+                "truncated": false
+            }));
+        }
+        let synth = format!("FINAL_SYNTH_{turn_idx}_{}", "S".repeat(3_000));
+        reas_parts.push(synth.clone());
+        let user_msg = json!({
+            "id": format!("msg_u_{turn_idx}"),
+            "role": "user",
+            "content": format!("Question {turn_idx}"),
+        });
+        let asst_msg = json!({
+            "id": format!("msg_a_{turn_idx}"),
+            "role": "assistant",
+            "content": format!("Answer {turn_idx}: {}", "A".repeat(2_600)),
+            "reasoning": reas_parts.join("\n\n"),
+            "final_reasoning": synth,
+            "tool_rounds": rounds,
+            "tool_steps": steps,
+            "incomplete": false,
+        });
+        (user_msg, asst_msg)
+    };
+
+    let mut msgs = Vec::new();
+    for t in 0..5 {
+        let (u, a) = make_turn(t, 4, 34_000);
+        msgs.push(u);
+        msgs.push(a);
+    }
+    // New Round-0 user message + placeholder assistant message at index 11:
+    msgs.push(json!({"id": "msg_u_new", "role": "user", "content": "Redirect FOO to BAR on hijacked DNS?"}));
+    msgs.push(json!({"id": "msg_a_new", "role": "assistant", "content": "", "in_progress": true}));
+
+    let uncompacted_conv = ConversationRecord {
+        id: "conv_round0_overflow".into(),
+        title: "Overflow reproduction".into(),
+        model: Some("deepseek-v4.1-flash-1214-harex-h100-v1".into()),
+        cwd: None,
+        session_id: "chat-conv_round0_overflow".into(),
+        pinned: false,
+        created_at: 1,
+        updated_at: 2,
+        system_prompt: "You are an accurate assistant.".into(),
+        settings: json!({}),
+        messages: msgs,
+    };
+
+    let count_sim_toks = |m_arr: &[Value]| -> usize {
+        let total_chars: usize = m_arr
+            .iter()
+            .map(|m| m.to_string().len())
+            .sum();
+        total_chars / 3
+    };
+
+    let asst_index = uncompacted_conv.messages.len() - 1;
+    let raw_api = build_api_messages_from_conversation(&uncompacted_conv, asst_index);
+    let before_toks = count_sim_toks(&raw_api);
+    assert!(
+        before_toks > 262_144,
+        "expected uncompacted history to exceed 262144 tokens, got {before_toks}"
+    );
+
+    // Tier-1 persistent conversation compaction preserves leading ~220 KB anchor rounds intact
+    // while shrinking middle rounds + tool_steps in lockstep below 262K:
+    let mut disk_conv = uncompacted_conv.clone();
+    let round0_before = disk_conv.messages[1]["tool_rounds"][0].clone();
+    let saved_chars = compact_conversation_record(&mut disk_conv, asst_index, 1);
+    assert!(saved_chars > 300_000, "expected >300KB compacted, got {saved_chars}");
+    assert_eq!(
+        disk_conv.messages[1]["tool_rounds"][0], round0_before,
+        "leading anchor round must remain byte-identical for KV/Radix prefix hits"
+    );
+    assert_eq!(disk_conv.messages[3]["compacted"], true);
+    assert!(
+        !disk_conv.messages[3]["tool_steps"][0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("compacted from older tool output"),
+        "round at 154KB (< 220KB prefix anchor) remains intact in KV prefix"
+    );
+    assert!(
+        disk_conv.messages[3]["tool_steps"][2]["output"]
+            .as_str()
+            .unwrap()
+            .contains("compacted from older tool output"),
+        "tool_steps output past 220KB prefix anchor must shrink on disk alongside tool_rounds results"
+    );
+    let after_api = build_api_messages_from_conversation(&disk_conv, asst_index);
+    let after_toks = count_sim_toks(&after_api);
+    assert!(
+        after_toks < 200_000,
+        "expected compacted history < 200K tokens, got {after_toks}"
+    );
+
+    // 2. Stale mobile tab sending uncompacted `uncompacted_conv` back on PUT / next turn must NOT
+    //    clobber `"compacted": true` messages on disk (eliminating 242K <-> 126K ping-pong):
+    let mut stale_browser_conv = uncompacted_conv.clone();
+    let restored = preserve_compacted_messages_from_disk(&disk_conv, &mut stale_browser_conv);
+    assert!(restored, "must restore compacted messages onto stale browser record");
+    let reconciled_api = build_api_messages_from_conversation(&stale_browser_conv, asst_index);
+    assert_eq!(
+        count_sim_toks(&reconciled_api),
+        after_toks,
+        "reconciled stale tab turn must match compacted KV token count exactly"
+    );
+
+    // 2b. Stale second tab missing newer turns (or holding duplicate active-turn snapshot IDs)
+    //     must NEVER drop newer turns on `PUT` unless `allow_truncate == true` (Edit/Regenerate):
+    let mut stale_shorter_tab = uncompacted_conv.clone();
+    stale_shorter_tab.messages.truncate(6);
+    // Simulate duplicate trailing assistant message ID from an interrupted attach:
+    let dup_tail = disk_conv.messages.last().unwrap().clone();
+    let mut empty_dup = dup_tail.clone();
+    empty_dup["content"] = serde_json::json!("");
+    stale_shorter_tab.messages.push(empty_dup);
+    stale_shorter_tab.messages.push(dup_tail);
+    let reconciled_short =
+        reconcile_incoming_conversation_with_disk(&disk_conv, &mut stale_shorter_tab, false);
+    assert!(reconciled_short);
+    assert_eq!(
+        stale_shorter_tab.messages.len(),
+        disk_conv.messages.len(),
+        "non-truncating PUT from stale shorter tab must retain all newer turns on disk"
+    );
+    assert_eq!(
+        stale_shorter_tab.messages[3].get("compacted").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let mut intentional_edit_tab = disk_conv.clone();
+    intentional_edit_tab.messages.truncate(6);
+    reconcile_incoming_conversation_with_disk(&disk_conv, &mut intentional_edit_tab, true);
+    assert_eq!(
+        intentional_edit_tab.messages.len(),
+        6,
+        "explicit Edit/Regenerate (?truncate=true) must honor truncation"
+    );
+
+    // 3. Universal 4-tier `ensure_messages_fit_context_window` guarantees convergence even under
+    //    an extreme tight ceiling (e.g. 12,000 tokens) by evicting oldest post-system turn groups
+    //    without breaking `system` or `assistant(tool_calls) -> tool` pairing:
+    let mut extreme_msgs = raw_api;
+    let did_fit = ensure_messages_fit_context_window(
+        &mut extreme_msgs,
+        12_000,
+        1_024,
+        512,
+        count_sim_toks,
+    );
+    assert!(did_fit);
+    let fitted_toks = count_sim_toks(&extreme_msgs);
+    assert!(
+        fitted_toks <= 12_000 - 1_024 - 512,
+        "expected <= 10464 tokens after Tier-4 eviction, got {fitted_toks}"
+    );
+    assert_eq!(extreme_msgs[0]["role"], "system");
+    // Verify no orphaned `role == "tool"` message appears without an immediately preceding `assistant` or `tool`:
+    for (idx, m) in extreme_msgs.iter().enumerate() {
+        if m["role"] == "tool" {
+            let prev_role = extreme_msgs[idx - 1]["role"].as_str().unwrap_or("");
+            assert!(
+                matches!(prev_role, "assistant" | "tool"),
+                "orphaned tool message at index {idx} after {prev_role}"
+            );
+        }
+    }
+}
