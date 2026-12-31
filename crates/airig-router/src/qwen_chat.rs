@@ -851,6 +851,7 @@ pub struct ParsedFullOutput {
     pub reasoning: String,
     pub content: String,
     pub tool_calls: Vec<ParsedToolCall>,
+    pub truncated_tool_call: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1096,6 +1097,7 @@ pub struct QwenStreamParser {
     schema: ToolSchemaIndex,
     id_seed: u64,
     tool_call_count: usize,
+    had_truncated_tool_call: bool,
     buf: String,
     last_think_byte: Option<u8>,
     emitted_content_any: bool,
@@ -1162,6 +1164,7 @@ impl QwenStreamParser {
             schema: ToolSchemaIndex::from_tools(tools),
             id_seed,
             tool_call_count: 0,
+            had_truncated_tool_call: false,
             buf: String::new(),
             last_think_byte: None,
             emitted_content_any: false,
@@ -1170,6 +1173,10 @@ impl QwenStreamParser {
 
     pub fn tool_call_count(&self) -> usize {
         self.tool_call_count
+    }
+
+    pub fn had_truncated_tool_call(&self) -> bool {
+        self.had_truncated_tool_call
     }
 
     pub fn push(&mut self, chunk: &str) -> Vec<ParsedDelta> {
@@ -1205,11 +1212,8 @@ impl QwenStreamParser {
                 }
             }
             ParserState::InToolCall => {
-                if let Some(tc) = self.parse_tool_call_body(&rem) {
-                    out.push(ParsedDelta::ToolCall(tc));
-                } else if !rem.trim().is_empty() {
-                    self.emitted_content_any = true;
-                    out.push(ParsedDelta::Content(format!("<tool_call>{rem}")));
+                if !rem.trim().is_empty() {
+                    self.had_truncated_tool_call = true;
                 }
             }
         }
@@ -1233,6 +1237,7 @@ impl QwenStreamParser {
                 ParsedDelta::ToolCall(tc) => res.tool_calls.push(tc),
             }
         }
+        res.truncated_tool_call = parser.had_truncated_tool_call();
         res
     }
 

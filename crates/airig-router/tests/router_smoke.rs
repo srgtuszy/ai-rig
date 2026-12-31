@@ -3133,4 +3133,114 @@ fn test_hybrid_direct_tag_dsml_parser_readonly_bash_guard_and_leaked_markup_heal
         2,
         "corrupted leaked-DSML-only assistant turn must not enter prompt context"
     );
+
+    // 6. Penalty syntax-delimiter exemptions, rejected truncated `eof` tool calls, heredoc
+    //    delimiter canonicalization (`END11` == `END12`), per-file mutation target extraction,
+    //    and persisted checkpoint-notice sanitization:
+    use airig_router::glm_chat::GlmStreamParser;
+    use airig_router::qwen_chat::QwenStreamParser;
+    use airig_router::server::{extract_mutation_target_path, is_syntax_delimiter_or_ws_token};
+
+    assert!(is_syntax_delimiter_or_ws_token(b","));
+    assert!(is_syntax_delimiter_or_ws_token(b"),\n"));
+    assert!(is_syntax_delimiter_or_ws_token(b"    "));
+    assert!(is_syntax_delimiter_or_ws_token(b"{\n"));
+    assert!(!is_syntax_delimiter_or_ws_token(b"curl"));
+    assert!(!is_syntax_delimiter_or_ws_token(b"----"));
+
+    // Unclosed DSML invoke / unclosed parameter truncated mid-code MUST NOT emit a half-written ToolCall!
+    let truncated_dsml = concat!(
+        "Writing client.c.</think>\n",
+        "<｜DSML｜ calls>\n",
+        "<｜DSML｜ invoke name=\"write\">\n",
+        "<｜DSML｜ parameter name=\"content\" string=\"true\">#include <curl/curl.h>\n  curl_easy_set"
+    );
+    let parsed_trunc_dsv = Dsv41StreamParser::parse_full(truncated_dsml, true, &tools, 5);
+    assert!(
+        parsed_trunc_dsv.tool_calls.is_empty(),
+        "truncated unclosed DSML invoke must never execute half-written arguments"
+    );
+    assert!(parsed_trunc_dsv.truncated_tool_call);
+    assert_eq!(parsed_trunc_dsv.content, "");
+
+    let truncated_direct = concat!(
+        "Thought.</think>",
+        "<bash>\n<parameter name=\"command\">cat > /repo/client.c <<'END12'\n#include <stdio.h>\n"
+    );
+    let parsed_trunc_dir = Dsv41StreamParser::parse_full(truncated_direct, true, &tools, 6);
+    assert!(parsed_trunc_dir.tool_calls.is_empty());
+    assert!(parsed_trunc_dir.truncated_tool_call);
+
+    let parsed_trunc_qwen = QwenStreamParser::parse_full(
+        "Thought</think>\n<tool_call>\n<function=write>\n<parameter=content>\nhalf",
+        true,
+        &tools,
+        7,
+    );
+    assert!(parsed_trunc_qwen.tool_calls.is_empty());
+    assert!(parsed_trunc_qwen.truncated_tool_call);
+    assert_eq!(parsed_trunc_qwen.content, "");
+
+    let parsed_trunc_glm = GlmStreamParser::parse_full(
+        "Thought</think><tool_call>write<arg_key>content</arg_key><arg_value>half",
+        true,
+        &tools,
+        8,
+    );
+    assert!(parsed_trunc_glm.tool_calls.is_empty());
+    assert!(parsed_trunc_glm.truncated_tool_call);
+
+    // Renaming `END11` -> `END12` around identical heredoc bodies must normalize to the same core command,
+    // while genuinely changing the C body must produce a distinct signature:
+    let hd11 = "cat > /repo/client.c <<'END11'\nint main(void) { return 0; }\nEND11";
+    let hd12 = "cat > /repo/client.c <<'END12'\nint main(void) { return 0; }\nEND12";
+    let hd_changed = "cat > /repo/client.c <<'END12'\nint main(void) { return 42; }\nEND12";
+    assert_eq!(
+        normalize_bash_core_command(hd11),
+        normalize_bash_core_command(hd12)
+    );
+    assert_ne!(
+        normalize_bash_core_command(hd11),
+        normalize_bash_core_command(hd_changed)
+    );
+
+    assert_eq!(
+        extract_mutation_target_path("write", &json!({"path": "/repo/client.c"})).as_deref(),
+        Some("/repo/client.c")
+    );
+    assert_eq!(
+        extract_mutation_target_path("bash", &json!({"command": hd11})).as_deref(),
+        Some("/repo/client.c")
+    );
+    assert_eq!(
+        extract_mutation_target_path("bash", &json!({"command": "ls > /dev/null 2>&1"})),
+        None
+    );
+
+    // Historical persisted `[AI-RIG NOTICE: Reached automatic tool round checkpoint...]` and
+    // `"No tool calls were made on this checkpoint step per instruction."` are stripped before inference:
+    let sanitized_ckpt = sanitize_messages_for_inference(vec![
+        json!({"role": "user", "content": "start"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]
+        }),
+        json!({
+            "role": "tool",
+            "tool_call_id": "c1",
+            "name": "ls",
+            "content": "README.md\n\n[AI-RIG NOTICE: Reached automatic tool round checkpoint (128/128). Do not invoke any tool on this step; write a concise checkpoint summary.]"
+        }),
+        json!({
+            "role": "assistant",
+            "content": "## Checkpoint summary\n\nInspected files.\n\nNo tool calls were made on this checkpoint step per instruction."
+        }),
+        json!({"role": "user", "content": "Continue"}),
+    ]);
+    assert_eq!(sanitized_ckpt[2]["content"], "README.md");
+    assert!(!sanitized_ckpt[3]["content"]
+        .as_str()
+        .unwrap()
+        .contains("No tool calls were made"));
 }

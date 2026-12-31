@@ -615,7 +615,57 @@ struct TranscriptTurnMeta {
     input_msg_digests: Vec<u64>,
 }
 
-fn collect_penalty_exempt_tokens(tok: &airig_gguf::BpeTokenizer) -> Vec<u32> {
+/// Returns `true` when `bytes` (`1..=8` bytes) consists strictly of ASCII whitespace and/or
+/// ASCII punctuation delimiters (e.g. `,`, `),\n`, `    `, `{\n`, `;`, `->`) without a run of
+/// `>= 4` identical punctuation characters (so horizontal-rule / banner loops like `----` or
+/// `====` still incur repetition penalties).
+pub fn is_syntax_delimiter_or_ws_token(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 8 {
+        return false;
+    }
+    let mut prev_punct: u8 = 0;
+    let mut punct_run: usize = 0;
+    for &b in bytes {
+        let is_ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+        let is_punct = b.is_ascii_punctuation();
+        if !is_ws && !is_punct {
+            return false;
+        }
+        if is_punct {
+            if b == prev_punct {
+                punct_run += 1;
+                if punct_run >= 4 {
+                    return false;
+                }
+            } else {
+                prev_punct = b;
+                punct_run = 1;
+            }
+        } else {
+            prev_punct = 0;
+            punct_run = 0;
+        }
+    }
+    true
+}
+
+pub fn collect_penalty_exempt_tokens(tok: &airig_gguf::BpeTokenizer) -> Vec<u32> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<(usize, usize, u32, u32), Vec<u32>>>,
+    > = std::sync::OnceLock::new();
+    let key = (
+        std::ptr::from_ref(tok) as usize,
+        tok.vocab_size(),
+        tok.eos_token_id,
+        tok.bos_token_id,
+    );
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+
     let mut exempt = tok.special_token_ids();
     exempt.extend_from_slice(&tok.eos_token_ids);
     for literal in [
@@ -631,8 +681,21 @@ fn collect_penalty_exempt_tokens(tok: &airig_gguf::BpeTokenizer) -> Vec<u32> {
             exempt.push(id);
         }
     }
+    let n_vocab = tok.vocab_size();
+    for id in 0..n_vocab {
+        let b = tok.decode_token_bytes(id as u32);
+        if is_syntax_delimiter_or_ws_token(&b) {
+            exempt.push(id as u32);
+        }
+    }
     exempt.sort_unstable();
     exempt.dedup();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 8 {
+            guard.clear();
+        }
+        guard.insert(key, exempt.clone());
+    }
     exempt
 }
 
@@ -926,10 +989,11 @@ fn record_completed_transcript(
     } else {
         full_sig
     };
+    let has_tool_calls = !parsed.tool_calls.is_empty();
     let is_repeat = !slot.generated.is_empty()
         && recent_turn_sigs.iter().rev().take(4).any(|&(f, p, o)| {
             f == full_sig
-                || (prefix_len >= 12 && p == prefix_sig)
+                || (!has_tool_calls && prefix_len >= 12 && p == prefix_sig)
                 || (non_empty_out_sig != 0 && o == non_empty_out_sig)
         });
     let repeat_streak = if is_repeat {
@@ -6784,6 +6848,14 @@ impl ActiveStreamParser {
         }
     }
 
+    fn had_truncated_tool_call(&self) -> bool {
+        match self {
+            Self::Qwen(p) => p.had_truncated_tool_call(),
+            Self::Glm(p) => p.had_truncated_tool_call(),
+            Self::Dsv41(p) => p.had_truncated_tool_call(),
+        }
+    }
+
     fn parse_full(
         kind: StreamParserKind,
         raw: &str,
@@ -7554,11 +7626,15 @@ async fn handle_chat_completions(
                         )
                         .await?;
                     }
+                    let had_trunc_tc = parser
+                        .as_ref()
+                        .is_some_and(ActiveStreamParser::had_truncated_tool_call);
                     let finish_reason = if tool_calls_emitted > 0 {
                         "tool_calls"
                     } else if stopped_by_stop_seq {
                         "stop"
-                    } else if !stopped_by_eos && max_tokens > 0 && stats.generated_tokens >= max_tokens
+                    } else if had_trunc_tc
+                        || (!stopped_by_eos && max_tokens > 0 && stats.generated_tokens >= max_tokens)
                     {
                         "length"
                     } else {
@@ -7696,9 +7772,10 @@ async fn handle_chat_completions(
                             "tool_calls"
                         } else if hit_stop {
                             "stop"
-                        } else if !stopped_by_eos
-                            && max_tokens > 0
-                            && stats.generated_tokens >= max_tokens
+                        } else if parsed.truncated_tool_call
+                            || (!stopped_by_eos
+                                && max_tokens > 0
+                                && stats.generated_tokens >= max_tokens)
                         {
                             "length"
                         } else {
@@ -8537,8 +8614,51 @@ pub fn strip_ui_error_or_stop_placeholder(raw: &str) -> (String, bool) {
     }
 }
 
+fn strip_persisted_turn_notice(raw: &str) -> Option<String> {
+    const NOTICE_PREFIXES: &[&str] = &[
+        "[AI-RIG NOTICE: Reached automatic tool round checkpoint",
+        "[AI-RIG NOTICE: Repeated unrecoverable tool loop paused",
+        "[AI-RIG AGENT GUARD:",
+    ];
+    let mut earliest: Option<usize> = None;
+    for pat in NOTICE_PREFIXES {
+        if let Some(pos) = raw.find(pat) {
+            earliest = Some(earliest.map_or(pos, |cur| cur.min(pos)));
+        }
+    }
+    earliest.map(|pos| raw[..pos].trim_end().to_owned())
+}
+
+fn strip_checkpoint_no_tools_footer(raw: &str) -> (String, bool) {
+    let mut lines: Vec<&str> = raw.lines().collect();
+    let mut changed = false;
+    loop {
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        let Some(&last) = lines.last() else {
+            break;
+        };
+        let lc = last.trim().to_ascii_lowercase();
+        if lc.contains("no tool calls were made on this checkpoint step")
+            || lc.contains("no tools were invoked on this checkpoint step")
+        {
+            lines.pop();
+            changed = true;
+        } else {
+            break;
+        }
+    }
+    if changed {
+        (lines.join("\n").trim_end().to_owned(), true)
+    } else {
+        (raw.to_owned(), false)
+    }
+}
+
 /// Sanitize historical OpenAI-format chat messages before prompt formatting so UI-level
-/// disconnect/abort placeholders never enter the LLM context as model completions.
+/// disconnect/abort placeholders and ephemeral checkpoint synthesis notices never enter the LLM
+/// context as model instructions or completions.
 pub fn sanitize_messages_for_inference(messages: Vec<Value>) -> Vec<Value> {
     let n = messages.len();
     let mut out: Vec<Value> = Vec::with_capacity(n);
@@ -8549,6 +8669,18 @@ pub fn sanitize_messages_for_inference(messages: Vec<Value>) -> Vec<Value> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        if role == "tool" {
+            if let Some(cleaned_tool) = msg
+                .get("content")
+                .and_then(Value::as_str)
+                .and_then(strip_persisted_turn_notice)
+                && let Some(obj) = msg.as_object_mut()
+            {
+                obj.insert("content".into(), Value::String(cleaned_tool));
+            }
+            out.push(msg);
+            continue;
+        }
         if role != "assistant" {
             out.push(msg);
             continue;
@@ -8561,11 +8693,12 @@ pub fn sanitize_messages_for_inference(messages: Vec<Value>) -> Vec<Value> {
             .get("error")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
-        let (cleaned_content, had_ui_artifact) = match msg.get("content").and_then(Value::as_str) {
+        let (step1_content, had_ui_artifact) = match msg.get("content").and_then(Value::as_str) {
             Some(s) => strip_ui_error_or_stop_placeholder(s),
             None => (String::new(), false),
         };
-        if had_ui_artifact {
+        let (cleaned_content, had_ckpt_footer) = strip_checkpoint_no_tools_footer(&step1_content);
+        if had_ui_artifact || had_ckpt_footer {
             if let Some(obj) = msg.as_object_mut() {
                 obj.insert("content".into(), Value::String(cleaned_content.clone()));
             }
@@ -8606,17 +8739,108 @@ pub fn sanitize_messages_for_inference(messages: Vec<Value>) -> Vec<Value> {
     out
 }
 
-/// Strips decorative `echo "===="` / `echo "---"` separator lines, `#` comments, and redundant
-/// whitespace from a `bash` command so minor formatting tweaks around an identical probe share
-/// one canonical loop-guard signature.
+fn canonicalize_heredoc_header_line(collapsed: &str) -> Option<(String, String)> {
+    let bytes = collapsed.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'\'') => {
+                if b == b'\'' {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            Some(b'"') => {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'<' && bytes[i + 1] == b'<' && bytes.get(i + 2) != Some(&b'<') {
+            let prefix = &collapsed[..i];
+            let mut j = i + 2;
+            if bytes.get(j) == Some(&b'-') {
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let delim_quote = match bytes.get(j) {
+                Some(&q @ (b'\'' | b'"')) => {
+                    j += 1;
+                    Some(q)
+                }
+                _ => None,
+            };
+            let d_start = j;
+            if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                j += 1;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                {
+                    j += 1;
+                }
+                let delim = collapsed[d_start..j].to_owned();
+                if let Some(q) = delim_quote {
+                    if bytes.get(j) != Some(&q) {
+                        i += 1;
+                        continue;
+                    }
+                    j += 1;
+                }
+                let rest = &collapsed[j..];
+                return Some((format!("{prefix}<<'__AIRIG_EOF__'{rest}"), delim));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Strips decorative `echo "===="` / `echo "---"` separator lines, `#` comments, redundant
+/// whitespace, and arbitrary heredoc delimiter renames (`<<'END11'` -> `<<'END12'`) from a `bash`
+/// command so minor formatting tweaks around an identical command share one loop-guard signature.
 pub fn normalize_bash_core_command(command: &str) -> String {
+    let mut active_heredoc: Option<String> = None;
     let mut kept: Vec<String> = Vec::new();
     for raw_line in command.lines() {
         let trimmed = raw_line.trim();
+        if let Some(ref delim) = active_heredoc {
+            if trimmed == delim {
+                kept.push("__AIRIG_EOF__".to_owned());
+                active_heredoc = None;
+            } else {
+                kept.push(trimmed.to_owned());
+            }
+            continue;
+        }
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some((canon_hdr, delim)) = canonicalize_heredoc_header_line(&collapsed) {
+            collapsed = canon_hdr;
+            active_heredoc = Some(delim);
+        }
         let is_banner_echo = collapsed.eq_ignore_ascii_case("echo")
             || collapsed
                 .strip_prefix("echo ")
@@ -8636,6 +8860,160 @@ pub fn normalize_bash_core_command(command: &str) -> String {
         command.split_whitespace().collect::<Vec<_>>().join(" ")
     } else {
         kept.join(" ; ")
+    }
+}
+
+fn is_ephemeral_tmp_path(path: &str) -> bool {
+    let p = path.trim();
+    p.is_empty()
+        || p == "/dev/null"
+        || p.starts_with("/tmp/")
+        || p.starts_with("/var/tmp/")
+        || p.starts_with("/dev/shm/")
+}
+
+/// Extracts the primary target file path mutated by `write`, `edit`, or file-writing `bash`
+/// commands (redirections `> path`, `>> path`, `tee path`, `sed -i ... path`) so repeated
+/// single-file overwrites cannot endlessly reset the turn-level loop guard.
+pub fn extract_mutation_target_path(tool_name: &str, args: &Value) -> Option<String> {
+    let clean = tool_name.strip_prefix("tools.").unwrap_or(tool_name);
+    match clean {
+        "write" | "edit" => args
+            .get("path")
+            .or_else(|| args.get("file_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        "bash" => {
+            let cmd = args.get("command").and_then(Value::as_str)?;
+            if is_readonly_bash_command(cmd) {
+                return None;
+            }
+            let mut active_heredoc: Option<String> = None;
+            for raw_line in cmd.lines() {
+                let trimmed = raw_line.trim();
+                if let Some(ref delim) = active_heredoc {
+                    if trimmed == delim {
+                        active_heredoc = None;
+                    }
+                    continue;
+                }
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some((_, delim)) = canonicalize_heredoc_header_line(trimmed) {
+                    active_heredoc = Some(delim);
+                }
+                let bytes = trimmed.as_bytes();
+                let mut quote: Option<u8> = None;
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    match quote {
+                        Some(b'\'') => {
+                            if b == b'\'' {
+                                quote = None;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        Some(b'"') => {
+                            if b == b'\\' && i + 1 < bytes.len() {
+                                i += 2;
+                                continue;
+                            }
+                            if b == b'"' {
+                                quote = None;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'\'' || b == b'"' {
+                        quote = Some(b);
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'<' && bytes.get(i + 1) == Some(&b'<') {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'>' {
+                        i += 1;
+                        if bytes.get(i) == Some(&b'>') {
+                            i += 1;
+                        }
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if bytes.get(i) == Some(&b'&') || bytes.get(i) == Some(&b'(') {
+                            i += 1;
+                            continue;
+                        }
+                        let mut target = String::new();
+                        let mut tq: Option<u8> = None;
+                        while i < bytes.len() {
+                            let c = bytes[i];
+                            if let Some(q) = tq {
+                                if c == q {
+                                    tq = None;
+                                } else {
+                                    target.push(c as char);
+                                }
+                                i += 1;
+                                continue;
+                            }
+                            if c == b'\'' || c == b'"' {
+                                tq = Some(c);
+                                i += 1;
+                                continue;
+                            }
+                            if c.is_ascii_whitespace()
+                                || matches!(c, b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')')
+                            {
+                                break;
+                            }
+                            target.push(c as char);
+                            i += 1;
+                        }
+                        if !target.is_empty()
+                            && target != "/dev/null"
+                            && !target.starts_with('&')
+                        {
+                            return Some(target);
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                let toks: Vec<&str> = trimmed.split_whitespace().collect();
+                for (ti, &t) in toks.iter().enumerate() {
+                    let verb = t.rsplit('/').next().unwrap_or(t);
+                    if verb == "tee" {
+                        for &arg in &toks[ti + 1..] {
+                            if matches!(arg, ";" | "|" | "||" | "&&") || arg.starts_with('<') {
+                                break;
+                            }
+                            let clean_arg = arg.trim_matches(|c| c == '\'' || c == '"');
+                            if !clean_arg.starts_with('-')
+                                && !clean_arg.is_empty()
+                                && clean_arg != "/dev/null"
+                            {
+                                return Some(clean_arg.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -9059,6 +9437,7 @@ struct SingleModelRoundOutput {
     usage: Value,
     stats: Value,
     stopped_on_tool_call: bool,
+    truncated_tool_call: bool,
 }
 
 async fn execute_single_agent_model_round<F>(
@@ -9407,6 +9786,7 @@ where
                         "stopped_by_stop_sequence": true
                     }),
                     stopped_on_tool_call,
+                    truncated_tool_call: false,
                 });
             }
             return Err("engine worker channel closed".into());
@@ -9515,6 +9895,9 @@ where
                         on_delta(&ParsedDelta::Content(tail_vis));
                     }
                 }
+                let truncated_tool_call = parser
+                    .as_ref()
+                    .is_some_and(ActiveStreamParser::had_truncated_tool_call);
                 let usage = json!({
                     "prompt_tokens": total_prompt_tokens,
                     "completion_tokens": stats.generated_tokens,
@@ -9533,6 +9916,7 @@ where
                     usage,
                     stats: stats_val,
                     stopped_on_tool_call,
+                    truncated_tool_call,
                 });
             }
             ChatStreamEvent::Error(msg) => {
@@ -10668,6 +11052,7 @@ pub fn synthesize_halted_turn_fallback(
         Some("loop_guard") => "## Paused: duplicate tool loop stopped",
         Some("max_rounds") | Some("safety_ceiling") => "## Paused: tool-round checkpoint reached",
         Some("empty_response") => "## Paused: model ended thinking without a visible reply",
+        Some("truncated_tool_call") => "## Paused: repeated truncated tool-call blocks",
         _ => "## Paused: autonomous turn halted early",
     };
     let mut summary = format!("{heading}\n\n");
@@ -10799,6 +11184,8 @@ async fn run_server_conversation_turn(
     let mut consecutive_failed_rounds = 0usize;
     let mut browser_probe_streak = 0usize;
     let mut empty_post_think_recoveries = 0usize;
+    let mut truncated_tool_recoveries = 0usize;
+    let mut file_mutation_counts: HashMap<String, usize> = HashMap::new();
     let mut force_synthesis = false;
     let mut halt_reason: Option<&'static str> = None;
     let mut did_compact_conv = false;
@@ -10830,7 +11217,8 @@ async fn run_server_conversation_turn(
             .as_ref()
             .map(|t| t.kv_pages_total.saturating_mul(16))
             .unwrap_or(0);
-        if max_ctx_tokens >= 16_384
+        if !force_synthesis
+            && max_ctx_tokens >= 16_384
             && let Some(ref snap) = telem_snap
         {
             let reserve_out = req_max_tokens.clamp(512, 8_192).min(max_ctx_tokens / 4);
@@ -11145,10 +11533,28 @@ async fn run_server_conversation_turn(
 
         let has_any_tool_calls = !out.tool_calls.is_empty();
 
+        if !force_synthesis && !has_any_tool_calls && out.truncated_tool_call {
+            if truncated_tool_recoveries < 3 && tool_rounds_executed < max_rounds {
+                truncated_tool_recoveries += 1;
+                live_messages.push(json!({
+                    "role": "assistant",
+                    "content": "[Previous tool call truncated before closing tag; no tool was executed.]",
+                }));
+                live_messages.push(json!({
+                    "role": "user",
+                    "content": "[AI-RIG RECOVERY: Your previous tool call was cut off before its closing tag (due to token limit or repetitive lines), so NO tool was executed. Re-issue the tool call cleanly now with complete closing tags and concise, non-repetitive content.]"
+                }));
+                publish_snapshot(&asst_msg, true);
+                continue;
+            }
+            halt_reason = Some("truncated_tool_call");
+        }
+
         if !force_synthesis
             && !has_any_tool_calls
             && out.content.trim().is_empty()
             && !out.reasoning.trim().is_empty()
+            && halt_reason.is_none()
         {
             if empty_post_think_recoveries < 2 && tool_rounds_executed < max_rounds {
                 empty_post_think_recoveries += 1;
@@ -11203,6 +11609,7 @@ async fn run_server_conversation_turn(
             break;
         }
         empty_post_think_recoveries = 0;
+        truncated_tool_recoveries = 0;
 
         let normalized_calls: Vec<Value> = out
             .tool_calls
@@ -11240,6 +11647,7 @@ async fn run_server_conversation_turn(
         let mut round_blocked_dup_count = 0usize;
         let mut round_had_any_success = false;
         let mut round_had_browser_probe_issue = false;
+        let mut round_thrash_file: Option<(String, usize)> = None;
 
         for tc in &normalized_calls {
             if active.cancel.load(Ordering::Acquire) {
@@ -11313,9 +11721,57 @@ async fn run_server_conversation_turn(
                             browser_probe_streak = 0;
                         }
                         if is_state_mutating_tool_call(&tool_name, &parsed_args) {
-                            recent_tool_sigs.clear();
-                            total_blocked_dup_rounds = 0;
-                            repeated_reasoning_streak = 0;
+                            if let Some(raw_target) =
+                                extract_mutation_target_path(&tool_name, &parsed_args)
+                            {
+                                let norm_target = {
+                                    let trimmed_t =
+                                        raw_target.trim_start_matches("./").to_owned();
+                                    if std::path::Path::new(&trimmed_t).is_relative()
+                                        && let Some(ref cwd) = turn_cwd
+                                    {
+                                        std::path::Path::new(cwd)
+                                            .join(&trimmed_t)
+                                            .to_string_lossy()
+                                            .into_owned()
+                                    } else {
+                                        trimmed_t
+                                    }
+                                };
+                                if is_ephemeral_tmp_path(&norm_target) {
+                                    recent_tool_sigs.clear();
+                                } else {
+                                    let m_count = {
+                                        let entry = file_mutation_counts
+                                            .entry(norm_target.clone())
+                                            .or_insert(0);
+                                        *entry += 1;
+                                        *entry
+                                    };
+                                    if m_count <= 3 {
+                                        recent_tool_sigs.clear();
+                                        total_blocked_dup_rounds = 0;
+                                        repeated_reasoning_streak = 0;
+                                    } else {
+                                        let drop_n = recent_tool_sigs.len() / 2;
+                                        for _ in 0..drop_n {
+                                            recent_tool_sigs.pop_front();
+                                        }
+                                        if round_thrash_file
+                                            .as_ref()
+                                            .is_none_or(|(_, prev_c)| m_count >= *prev_c)
+                                        {
+                                            round_thrash_file = Some((norm_target, m_count));
+                                        }
+                                    }
+                                }
+                            } else {
+                                recent_tool_sigs.clear();
+                                if file_mutation_counts.values().copied().max().unwrap_or(0) < 4 {
+                                    total_blocked_dup_rounds = 0;
+                                    repeated_reasoning_streak = 0;
+                                }
+                            }
                         }
                         if recent_tool_sigs.len() >= RECENT_DUP_TOOL_WINDOW {
                             recent_tool_sigs.pop_front();
@@ -11414,18 +11870,28 @@ async fn run_server_conversation_turn(
             browser_probe_streak = 0;
         }
 
-        if let Some(last_res) = round_results.last_mut()
-            && let Some(s) = last_res.get("content").and_then(Value::as_str).map(str::to_owned)
-        {
-            let mut appended = s;
+        let same_file_thrash_halt = round_thrash_file.as_ref().is_some_and(|(_, cnt)| {
+            *cnt >= 10
+                || (*cnt >= 7 && (total_blocked_dup_rounds >= 2 || repeated_reasoning_streak >= 2))
+        });
+        let mut ephemeral_last_tool_suffix = String::new();
+        if !round_results.is_empty() {
             if browser_probe_streak >= 2 && tool_rounds_executed < max_rounds {
-                appended.push_str(
+                ephemeral_last_tool_suffix.push_str(
                     "\n\n[AI-RIG AGENT GUARD: Repeated ad-hoc Chromium/Xvfb bash probes failed. Stop writing `/tmp/*.mjs` CDP bash scripts immediately. Call `web_browse` (`wait_ms: 6000`, `wait_for_selector`, `evaluate`) or synthesize your answer from the evidence already gathered.]",
                 );
             } else if consecutive_failed_rounds >= 4 && tool_rounds_executed < max_rounds {
-                appended.push_str(
+                ephemeral_last_tool_suffix.push_str(
                     "\n\n[AI-RIG AGENT GUARD: 4 consecutive tool rounds failed without recovery. Diagnose the root cause and switch approach, or explain the observed external blocker.]",
                 );
+            } else if !same_file_thrash_halt
+                && tool_rounds_executed < max_rounds
+                && let Some((ref thrash_path, cnt)) = round_thrash_file
+                && (cnt == 5 || cnt == 7)
+            {
+                ephemeral_last_tool_suffix.push_str(&format!(
+                    "\n\n[AI-RIG AGENT GUARD: You have mutated '{thrash_path}' {cnt} times in this turn. Stop piecemeal patching or renaming heredoc delimiters — read the file once if needed, write the complete verified file in one clean call, and compile/test it.]"
+                ));
             }
             if tool_rounds_executed >= max_rounds {
                 force_synthesis = true;
@@ -11434,21 +11900,21 @@ async fn run_server_conversation_turn(
                 } else {
                     "max_rounds"
                 });
-                appended.push_str(&format!(
+                ephemeral_last_tool_suffix.push_str(&format!(
                     "\n\n[AI-RIG NOTICE: Reached automatic tool round checkpoint ({tool_rounds_executed}/{max_rounds}). Do not invoke any tool on this step; write a concise checkpoint summary of completed actions, current state, and the next action so execution can resume cleanly.]"
                 ));
             } else if blocked_dup_rounds >= 3
                 || total_blocked_dup_rounds >= 4
                 || (repeated_reasoning_streak >= 3 && total_blocked_dup_rounds >= 2)
                 || browser_probe_streak >= 3
+                || same_file_thrash_halt
             {
                 force_synthesis = true;
                 halt_reason = Some("loop_guard");
-                appended.push_str(
+                ephemeral_last_tool_suffix.push_str(
                     "\n\n[AI-RIG NOTICE: Repeated unrecoverable tool loop paused to preserve progress. Do not invoke any tool on this step; write a concise summary of completed work and the exact blocker.]",
                 );
             }
-            last_res["content"] = Value::String(appended);
         }
 
         if !asst_msg.get("tool_rounds").is_some_and(Value::is_array) {
@@ -11472,12 +11938,21 @@ async fn run_server_conversation_turn(
             asst_round_msg["reasoning_content"] = Value::String(out.reasoning);
         }
         live_messages.push(asst_round_msg);
-        for r in &round_results {
+        let last_rr_idx = round_results.len().saturating_sub(1);
+        for (ri, r) in round_results.iter().enumerate() {
+            let mut live_tool_content = r
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if ri == last_rr_idx && !ephemeral_last_tool_suffix.is_empty() {
+                live_tool_content.push_str(&ephemeral_last_tool_suffix);
+            }
             live_messages.push(json!({
                 "role": "tool",
                 "tool_call_id": r["tool_call_id"],
                 "name": r["name"],
-                "content": r["content"],
+                "content": live_tool_content,
             }));
         }
 

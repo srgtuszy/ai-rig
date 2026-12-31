@@ -2602,11 +2602,26 @@ async function sendCurrentMessage() {
 }
 
 function normalizeBashCoreCommandJs(command) {
+  let activeHeredoc = null;
   const kept = [];
   for (const rawLine of String(command || '').split(/\r?\n/)) {
     const trimmed = rawLine.trim();
+    if (activeHeredoc) {
+      if (trimmed === activeHeredoc) {
+        kept.push('__AIRIG_EOF__');
+        activeHeredoc = null;
+      } else {
+        kept.push(trimmed);
+      }
+      continue;
+    }
     if (!trimmed || trimmed.startsWith('#')) continue;
-    const collapsed = trimmed.replace(/\s+/g, ' ');
+    let collapsed = trimmed.replace(/\s+/g, ' ');
+    const hdMatch = /^(.*?)<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2(.*)$/.exec(collapsed);
+    if (hdMatch) {
+      activeHeredoc = hdMatch[3];
+      collapsed = `${hdMatch[1]}<<'__AIRIG_EOF__'${hdMatch[4]}`;
+    }
     if (/^echo(?:\s+["']?[=\-\s]*["']?)?$/i.test(collapsed)) continue;
     kept.push(collapsed);
   }

@@ -474,6 +474,7 @@ pub struct GlmStreamParser {
     schema: ToolSchemaIndex,
     id_seed: u64,
     tool_call_count: usize,
+    had_truncated_tool_call: bool,
 }
 
 impl GlmStreamParser {
@@ -491,11 +492,16 @@ impl GlmStreamParser {
             schema: ToolSchemaIndex::from_tools(tools),
             id_seed,
             tool_call_count: 0,
+            had_truncated_tool_call: false,
         }
     }
 
     pub fn tool_call_count(&self) -> usize {
         self.tool_call_count
+    }
+
+    pub fn had_truncated_tool_call(&self) -> bool {
+        self.had_truncated_tool_call
     }
 
     pub fn push(&mut self, delta: &str) -> Vec<ParsedDelta> {
@@ -524,6 +530,7 @@ impl GlmStreamParser {
                 ParsedDelta::ToolCall(tc) => out.tool_calls.push(tc),
             }
         }
+        out.truncated_tool_call = p.had_truncated_tool_call();
         out
     }
 
@@ -646,8 +653,8 @@ impl GlmStreamParser {
                     }
                     if eof && !self.buf.is_empty() {
                         let body = std::mem::take(&mut self.buf);
-                        if let Some(tc) = self.parse_glm_tool_call(&body) {
-                            out.push(ParsedDelta::ToolCall(tc));
+                        if !body.trim().is_empty() {
+                            self.had_truncated_tool_call = true;
                         }
                         self.state = GlmParserState::InContent;
                     }

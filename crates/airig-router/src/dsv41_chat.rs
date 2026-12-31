@@ -1185,6 +1185,7 @@ pub struct Dsv41StreamParser {
     explicit_types: HashMap<String, HashMap<String, String>>,
     id_seed: u64,
     tool_call_count: usize,
+    had_truncated_tool_call: bool,
 }
 
 impl Dsv41StreamParser {
@@ -1232,11 +1233,16 @@ impl Dsv41StreamParser {
             explicit_types,
             id_seed,
             tool_call_count: 0,
+            had_truncated_tool_call: false,
         }
     }
 
     pub fn tool_call_count(&self) -> usize {
         self.tool_call_count
+    }
+
+    pub fn had_truncated_tool_call(&self) -> bool {
+        self.had_truncated_tool_call
     }
 
     pub fn push(&mut self, delta: &str) -> Vec<ParsedDelta> {
@@ -1268,6 +1274,7 @@ impl Dsv41StreamParser {
                 ParsedDelta::ToolCall(tc) => out.tool_calls.push(tc),
             }
         }
+        out.truncated_tool_call = p.had_truncated_tool_call();
         out
     }
 
@@ -1592,10 +1599,11 @@ impl Dsv41StreamParser {
                     }
                     if eof && !self.buf.is_empty() {
                         let rem = std::mem::take(&mut self.buf);
-                        if !rem.trim().is_empty()
-                            && let Some(tc) = self.parse_dsml_invoke(&rem)
-                        {
-                            out.push(ParsedDelta::ToolCall(tc));
+                        if !rem.trim().is_empty() {
+                            // Never execute a half-generated, unclosed `<｜DSML｜ invoke>` truncated
+                            // by `max_tokens` or `detect_content_loop`: mark truncated so the turn
+                            // runner asks for a clean retry without corrupting workspace files.
+                            self.had_truncated_tool_call = true;
                         }
                         self.pending_ws.clear();
                         self.state = Dsv41ParserState::InContent;
@@ -1629,8 +1637,9 @@ impl Dsv41StreamParser {
                     if let Some((close_pos, close_len, stay_in_dsml)) = best_close {
                         let body = self.buf[..close_pos].to_owned();
                         self.buf.drain(..close_pos + close_len);
-                        let tc = self.build_tool_call_from_params(&tool_name, &body);
-                        out.push(ParsedDelta::ToolCall(tc));
+                        if let Some(tc) = self.build_tool_call_from_params(&tool_name, &body) {
+                            out.push(ParsedDelta::ToolCall(tc));
+                        }
                         self.pending_ws.clear();
                         self.state = if stay_in_dsml {
                             Dsv41ParserState::InDsmlCalls
@@ -1641,9 +1650,8 @@ impl Dsv41StreamParser {
                     }
                     if eof && !self.buf.is_empty() {
                         let body = std::mem::take(&mut self.buf);
-                        if find_earliest_param_opener(&body).is_some() {
-                            let tc = self.build_tool_call_from_params(&tool_name, &body);
-                            out.push(ParsedDelta::ToolCall(tc));
+                        if !body.trim().is_empty() {
+                            self.had_truncated_tool_call = true;
                         }
                         self.pending_ws.clear();
                         self.state = Dsv41ParserState::InContent;
@@ -1686,8 +1694,8 @@ impl Dsv41StreamParser {
                     }
                     if eof && !self.buf.is_empty() {
                         let body = std::mem::take(&mut self.buf);
-                        if let Some(tc) = self.parse_xml_or_json_tool_body(&body) {
-                            out.push(ParsedDelta::ToolCall(tc));
+                        if !body.trim().is_empty() {
+                            self.had_truncated_tool_call = true;
                         }
                         self.pending_ws.clear();
                         self.state = Dsv41ParserState::InContent;
@@ -1737,12 +1745,17 @@ impl Dsv41StreamParser {
         }
     }
 
-    fn parse_tool_params(&self, tool_name: &str, mut cursor: &str) -> Vec<(String, Value)> {
+    fn parse_tool_params(
+        &mut self,
+        tool_name: &str,
+        mut cursor: &str,
+    ) -> Option<Vec<(String, Value)>> {
         let mut pairs: Vec<(String, Value)> = Vec::new();
         while let Some((p_pos, p_tag)) = find_earliest_param_opener(cursor) {
             let after_p = &cursor[p_pos + p_tag.len()..];
             let Some(p_tag_end) = find_tag_end_respecting_quotes(after_p) else {
-                break;
+                self.had_truncated_tool_call = true;
+                return None;
             };
             let p_attrs = &after_p[..p_tag_end];
             let p_attrs_trimmed = p_attrs.trim_start();
@@ -1763,12 +1776,12 @@ impl Dsv41StreamParser {
                     (pname, sattr, false)
                 };
             let val_begin = &after_p[p_tag_end + 1..];
-            let (mut raw_val, rest) =
-                if let Some((v_end, v_closer)) = find_earliest_of(val_begin, DSML_PARAM_CLOSERS) {
-                    (&val_begin[..v_end], &val_begin[v_end + v_closer.len()..])
-                } else {
-                    (val_begin, "")
-                };
+            let Some((v_end, v_closer)) = find_earliest_of(val_begin, DSML_PARAM_CLOSERS) else {
+                self.had_truncated_tool_call = true;
+                return None;
+            };
+            let mut raw_val = &val_begin[..v_end];
+            let rest = &val_begin[v_end + v_closer.len()..];
             if is_eq_syntax {
                 raw_val = raw_val.strip_prefix('\n').unwrap_or(raw_val);
                 raw_val = raw_val.strip_suffix('\n').unwrap_or(raw_val);
@@ -1779,7 +1792,7 @@ impl Dsv41StreamParser {
             }
             cursor = rest;
         }
-        pairs
+        Some(pairs)
     }
 
     fn emit_parsed_tool_call(
@@ -1798,10 +1811,14 @@ impl Dsv41StreamParser {
         }
     }
 
-    fn build_tool_call_from_params(&mut self, tool_name: &str, body: &str) -> ParsedToolCall {
+    fn build_tool_call_from_params(
+        &mut self,
+        tool_name: &str,
+        body: &str,
+    ) -> Option<ParsedToolCall> {
         let norm_name = self.schema.normalize_tool_name(tool_name);
-        let pairs = self.parse_tool_params(&norm_name, body);
-        self.emit_parsed_tool_call(norm_name, &pairs)
+        let pairs = self.parse_tool_params(&norm_name, body)?;
+        Some(self.emit_parsed_tool_call(norm_name, &pairs))
     }
 
     fn parse_xml_or_json_tool_body(&mut self, raw: &str) -> Option<ParsedToolCall> {
@@ -1817,7 +1834,7 @@ impl Dsv41StreamParser {
                 return None;
             }
             let body = &after_fn[gt + 1..];
-            let pairs = self.parse_tool_params(&name, body);
+            let pairs = self.parse_tool_params(&name, body)?;
             return Some(self.emit_parsed_tool_call(name, &pairs));
         }
         if find_earliest_invoke_opener(trimmed).is_some() {
@@ -1864,7 +1881,7 @@ impl Dsv41StreamParser {
                 return None;
             }
             let cursor = &after_opener[tag_end + 1..];
-            let pairs = self.parse_tool_params(&name, cursor);
+            let pairs = self.parse_tool_params(&name, cursor)?;
             return Some(self.emit_parsed_tool_call(name, &pairs));
         }
 
@@ -1884,7 +1901,7 @@ impl Dsv41StreamParser {
                 if find_earliest_param_opener(body).is_some()
                     || self.explicit_types.contains_key(name.as_str())
                 {
-                    let pairs = self.parse_tool_params(&name, body);
+                    let pairs = self.parse_tool_params(&name, body)?;
                     return Some(self.emit_parsed_tool_call(name, &pairs));
                 }
             }
