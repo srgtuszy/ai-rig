@@ -2551,15 +2551,29 @@ async fn test_resume_loop_guard_partial_dup_streak_prefix_compaction_and_batch_w
     assert!(sigs.iter().any(|s| s.starts_with("web_search:")));
     assert!(sigs.iter().any(|s| s.starts_with("web_fetch:")));
 
+    // Read-only `bash` probes (`grep`, `sed -n`, `git show`, banner `echo "===="`) must NOT
+    // clear `recent_tool_sigs`, whereas state-mutating `bash` commands DO clear prior signatures:
+    let mut with_readonly_bash = prior_steps.clone();
+    with_readonly_bash.push(json!({
+        "id": "call_5a",
+        "name": "bash",
+        "round": 3,
+        "arguments": {"command": "cd /repo && grep -rn \"CURLOPT_CAINFO\" src | head -20; echo \"====\"; sed -n '1,40p' src/a.c"},
+        "status": "ok",
+        "output": "10: CURLOPT_CAINFO"
+    }));
+    let (sigs_ro, _) = seed_loop_guard_from_prior_steps(&with_readonly_bash);
+    assert_eq!(sigs_ro.len(), 3, "read-only bash must preserve prior read-only signatures");
+
     // State-mutating step clears earlier read-only signatures while keeping post-mutation reads:
-    let mut with_mutation = prior_steps.clone();
+    let mut with_mutation = with_readonly_bash;
     with_mutation.push(json!({
         "id": "call_5",
         "name": "bash",
-        "round": 3,
-        "arguments": {"command": "echo hi"},
+        "round": 4,
+        "arguments": {"command": "touch build.stamp"},
         "status": "ok",
-        "output": "hi"
+        "output": ""
     }));
     let (sigs2, init_streak2) = seed_loop_guard_from_prior_steps(&with_mutation);
     assert_eq!(sigs2.len(), 1);
@@ -2909,4 +2923,214 @@ fn test_persistent_round0_conversation_compaction_stale_tab_guard_and_4tier_cont
             );
         }
     }
+}
+
+#[test]
+fn test_hybrid_direct_tag_dsml_parser_readonly_bash_guard_and_leaked_markup_healing() {
+    use airig_router::conversations::ConversationRecord;
+    use airig_router::dsv41_chat::Dsv41StreamParser;
+    use airig_router::qwen_chat::ParsedDelta;
+    use airig_router::server::{
+        is_readonly_bash_command, is_state_mutating_tool_call, normalize_bash_core_command,
+        sanitize_messages_for_inference, seed_loop_guard_from_conversation,
+        strip_leaked_tool_call_markup, strip_ui_error_or_stop_placeholder,
+    };
+
+    let tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout": {"type": "integer"}
+                    },
+                    "required": ["command"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "offset": {"type": "integer"},
+                        "limit": {"type": "integer"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+    ];
+
+    // 1. Exact broken live payload from `conv_b4bc22c230214c0b` msg[5]:
+    //    forced `\n</think>` mid-word (`it checks `is_mtc_pro\n</think>`) followed by
+    //    `<bash>\n<parameter name="command">...</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>`.
+    let broken_live_raw = concat!(
+        "But maybe `x509_is_merkle_tree_ca(issuer)` checks `is_mtc_pro\n</think>",
+        "<bash>\n",
+        "<parameter name=\"command\">cd /path/to/boringssl-tls && grep -rn \"CURLOPT_CAINFO\\|CURLOPT_CAPATH\\|CURLOPT_SSL_VERIFYHOST\\|CURLOPT_SSL_VERIFYPEER\\|CURLOPT_PINNEDPUBLICKEY\" src-curl/lib/setopt.c | head -30; echo \"====\"; sed -n '630,660p' src-curl/lib/setopt.c</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n",
+        "</｜DSML｜ calls>"
+    );
+    let expected_cmd = "cd /path/to/boringssl-tls && grep -rn \"CURLOPT_CAINFO\\|CURLOPT_CAPATH\\|CURLOPT_SSL_VERIFYHOST\\|CURLOPT_SSL_VERIFYPEER\\|CURLOPT_PINNEDPUBLICKEY\" src-curl/lib/setopt.c | head -30; echo \"====\"; sed -n '630,660p' src-curl/lib/setopt.c";
+
+    for chunk_chars in [1usize, 2, 5, 19, broken_live_raw.len()] {
+        let mut p = Dsv41StreamParser::new(true, &tools, 170);
+        let mut reas = String::new();
+        let mut cont = String::new();
+        let mut calls = Vec::new();
+        let chars: Vec<char> = broken_live_raw.chars().collect();
+        for ch_slice in chars.chunks(chunk_chars) {
+            let s: String = ch_slice.iter().collect();
+            for d in p.push(&s) {
+                match d {
+                    ParsedDelta::Reasoning(r) => reas.push_str(&r),
+                    ParsedDelta::Content(c) => cont.push_str(&c),
+                    ParsedDelta::ToolCall(tc) => calls.push(tc),
+                }
+            }
+        }
+        for d in p.finish() {
+            match d {
+                ParsedDelta::Reasoning(r) => reas.push_str(&r),
+                ParsedDelta::Content(c) => cont.push_str(&c),
+                ParsedDelta::ToolCall(tc) => calls.push(tc),
+            }
+        }
+        assert_eq!(
+            reas,
+            "But maybe `x509_is_merkle_tree_ca(issuer)` checks `is_mtc_pro\n",
+            "chunk_chars={chunk_chars}"
+        );
+        assert_eq!(
+            cont, "",
+            "zero raw DSML/XML tool markup may leak into content (chunk_chars={chunk_chars})"
+        );
+        assert_eq!(calls.len(), 1, "chunk_chars={chunk_chars}");
+        assert_eq!(calls[0].name, "bash");
+        let parsed_args: serde_json::Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(parsed_args["command"], json!(expected_cmd));
+    }
+
+    // 2. Also verify Qwen `<tool_call><function=...>`, `<function_calls><invoke...>`, and pure XML `<read>...`
+    //    parse cleanly without harming normal HTML/prose tags (`<div>`, `<p>`, `<bash> is a shell`).
+    let mixed_variants = concat!(
+        "Reasoning done.</think>\n",
+        "Note: <div><p>HTML stays intact</p></div> and <bash> in prose stays intact.\n\n",
+        "<function_calls>\n<invoke name=\"read\">\n<parameter name=\"path\">src/a.c</parameter>\n<parameter name=\"limit\">50</parameter>\n</invoke>\n</function_calls>\n",
+        "<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call>"
+    );
+    let parsed_mixed = Dsv41StreamParser::parse_full(mixed_variants, true, &tools, 7);
+    assert_eq!(
+        parsed_mixed.content,
+        "Note: <div><p>HTML stays intact</p></div> and <bash> in prose stays intact."
+    );
+    assert_eq!(parsed_mixed.tool_calls.len(), 2);
+    assert_eq!(parsed_mixed.tool_calls[0].name, "read");
+    let r_args: serde_json::Value =
+        serde_json::from_str(&parsed_mixed.tool_calls[0].arguments).unwrap();
+    assert_eq!(r_args["path"], json!("src/a.c"));
+    assert_eq!(r_args["limit"], json!(50));
+    assert_eq!(parsed_mixed.tool_calls[1].name, "bash");
+    let b_args: serde_json::Value =
+        serde_json::from_str(&parsed_mixed.tool_calls[1].arguments).unwrap();
+    assert_eq!(b_args["command"], json!("ls -la"));
+
+    // 3. Read-only vs state-mutating `bash` classification & core command normalization:
+    assert!(is_readonly_bash_command(expected_cmd));
+    assert!(is_readonly_bash_command(
+        "cd /repo/src && git show 5d165bc04 --stat 2>/dev/null; echo \"---\"; git log -n 5 --oneline | head -20"
+    ));
+    assert!(!is_readonly_bash_command("sed -i 's/foo/bar/g' src/a.c"));
+    assert!(!is_readonly_bash_command("echo secret > out.txt"));
+    assert!(!is_readonly_bash_command("cargo test --release"));
+    assert!(!is_readonly_bash_command("find . -name '*.tmp' -delete"));
+    assert!(!is_state_mutating_tool_call("bash", &json!({"command": expected_cmd})));
+    assert!(is_state_mutating_tool_call("bash", &json!({"command": "make -j8"})));
+    assert_eq!(
+        normalize_bash_core_command("grep -rn foo src\necho \"====\"\nsed -n '1,10p' src/a.c"),
+        normalize_bash_core_command("grep -rn   foo src\n# comment\necho \"---\"\nsed -n '1,10p' src/a.c")
+    );
+
+    // 4. Cross-turn uncompacted conversation loop-guard seeding preserves recent read-only `bash`
+    //    probes across user follow-ups while skipping compacted (`truncated: true`) historical steps:
+    let conv = ConversationRecord {
+        id: "conv_seed_test".into(),
+        title: "Seed test".into(),
+        model: None,
+        cwd: None,
+        session_id: "chat-conv_seed_test".into(),
+        pinned: false,
+        created_at: 1,
+        updated_at: 2,
+        system_prompt: String::new(),
+        settings: json!({}),
+        messages: vec![
+            json!({"role": "user", "content": "q1"}),
+            json!({
+                "role": "assistant",
+                "content": "paused",
+                "tool_steps": [
+                    {
+                        "id": "c1",
+                        "name": "bash",
+                        "round": 1,
+                        "arguments": {"command": "cat old_compacted.c"},
+                        "status": "ok",
+                        "truncated": true
+                    },
+                    {
+                        "id": "c2",
+                        "name": "bash",
+                        "round": 2,
+                        "arguments": {"command": "grep -rn SSL_CTX_set_cert_store src-curl"},
+                        "status": "ok",
+                        "truncated": false
+                    }
+                ]
+            }),
+            json!({"role": "user", "content": "pivot scenario"}),
+            json!({"role": "assistant", "content": "", "in_progress": true, "tool_steps": []}),
+        ],
+    };
+    let (seeded_sigs, init_blk) = seed_loop_guard_from_conversation(&conv, 3);
+    assert_eq!(init_blk, 0);
+    assert_eq!(
+        seeded_sigs.len(),
+        1,
+        "only uncompacted read-only probe should carry forward"
+    );
+    assert!(seeded_sigs[0].contains("SSL_CTX_set_cert_store"));
+
+    // 5. Historical leaked DSML markup in persisted `assistant.content` is stripped cleanly while
+    //    leaving inline code references (`` `</｜DSML｜ calls>` ``) and fenced XML examples untouched:
+    let leaked_only = "<bash>\n<parameter name=\"command\">ls</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    assert_eq!(strip_leaked_tool_call_markup(leaked_only), (String::new(), true));
+    assert_eq!(strip_ui_error_or_stop_placeholder(leaked_only), (String::new(), true));
+    let prose_plus_leak = "Here is my analysis.\n\n<bash>\n<parameter name=\"command\">ls</｜DSML｜ parameter>\n</｜DSML｜ calls>";
+    assert_eq!(
+        strip_ui_error_or_stop_placeholder(prose_plus_leak),
+        ("Here is my analysis.".to_owned(), true)
+    );
+    let legitimate_doc = "DeepSeek closes blocks with `</｜DSML｜ calls>`.\n```xml\n<tool_call>\n</tool_call>\n```";
+    assert_eq!(
+        strip_ui_error_or_stop_placeholder(legitimate_doc),
+        (legitimate_doc.to_owned(), false)
+    );
+    let healed_msgs = sanitize_messages_for_inference(vec![
+        json!({"role": "user", "content": "check"}),
+        json!({"role": "assistant", "content": leaked_only}),
+        json!({"role": "user", "content": "next"}),
+    ]);
+    assert_eq!(
+        healed_msgs.len(),
+        2,
+        "corrupted leaked-DSML-only assistant turn must not enter prompt context"
+    );
 }

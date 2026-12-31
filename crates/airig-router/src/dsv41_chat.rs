@@ -21,16 +21,36 @@ const DSML_CALLS_OPENERS: &[&str] = &[
     "<｜DSML｜ function_calls>",
     "<｜DSML｜function_calls>",
 ];
+const XML_CALLS_OPENERS: &[&str] = &["<function_calls>"];
 const DSML_CALLS_CLOSERS: &[&str] = &[
     "</｜DSML｜ calls>",
     "</｜DSML｜calls>",
     "</｜DSML｜ function_calls>",
     "</｜DSML｜function_calls>",
+    "</function_calls>",
 ];
-const DSML_INVOKE_OPENERS: &[&str] = &["<｜DSML｜ invoke", "<｜DSML｜invoke"];
-const DSML_INVOKE_CLOSERS: &[&str] = &["</｜DSML｜ invoke>", "</｜DSML｜invoke>"];
-const DSML_PARAM_OPENERS: &[&str] = &["<｜DSML｜ parameter", "<｜DSML｜parameter"];
-const DSML_PARAM_CLOSERS: &[&str] = &["</｜DSML｜ parameter>", "</｜DSML｜parameter>"];
+const DSML_STANDALONE_INVOKE_OPENERS: &[&str] = &["<｜DSML｜ invoke", "<｜DSML｜invoke"];
+const XML_STANDALONE_INVOKE_OPENERS: &[&str] = &["<invoke ", "<invoke\t", "<invoke\n"];
+const DSML_INVOKE_OPENERS: &[&str] = &["<｜DSML｜ invoke", "<｜DSML｜invoke", "<invoke"];
+const DSML_INVOKE_CLOSERS: &[&str] = &["</｜DSML｜ invoke>", "</｜DSML｜invoke>", "</invoke>"];
+const DSML_PARAM_OPENERS: &[&str] = &["<｜DSML｜ parameter", "<｜DSML｜parameter", "<parameter"];
+const DSML_PARAM_CLOSERS: &[&str] = &[
+    "</｜DSML｜ parameter>",
+    "</｜DSML｜parameter>",
+    "</parameter>",
+];
+const DSML_ORPHAN_CLOSERS: &[&str] = &[
+    "</｜DSML｜ calls>",
+    "</｜DSML｜calls>",
+    "</｜DSML｜ function_calls>",
+    "</｜DSML｜function_calls>",
+    "</function_calls>",
+    "</｜DSML｜ invoke>",
+    "</｜DSML｜invoke>",
+    "</invoke>",
+    "</tool_call>",
+    "</function>",
+];
 
 #[derive(Clone, Debug)]
 pub struct Dsv41PromptOptions {
@@ -946,11 +966,57 @@ pub fn format_dsv41_tail_messages(
     format_dsv41_fork_delta(tail_messages, opts, add_generation_prompt)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Dsv41ParserState {
     InThink,
     InContent,
     InDsmlCalls,
+    InDirectToolCall { tool_name: String },
+    InXmlToolCall { closer: &'static str },
+}
+
+enum ContentScanOutcome {
+    Transition {
+        pos: usize,
+        consume_len: usize,
+        next_state: Dsv41ParserState,
+    },
+    SwallowOrphanCloser {
+        pos: usize,
+        consume_len: usize,
+    },
+    EmitPrefix {
+        safe_len: usize,
+    },
+}
+
+#[inline]
+fn is_tool_tag_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+#[inline]
+fn is_tool_tag_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+}
+
+fn parse_leading_tool_ident_tag(s: &str) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'<') || bytes.len() < 3 {
+        return None;
+    }
+    if !is_tool_tag_ident_start(bytes[1]) {
+        return None;
+    }
+    let mut end = 2usize;
+    while end < bytes.len() && end <= 65 && is_tool_tag_ident_char(bytes[end]) {
+        end += 1;
+    }
+    if end <= 65 && bytes.get(end) == Some(&b'>') {
+        Some((&s[1..end], end + 1))
+    } else {
+        None
+    }
 }
 
 fn holdback_prefix_len(s: &str, patterns: &[&str]) -> usize {
@@ -974,6 +1040,55 @@ fn find_earliest_of<'a>(s: &str, patterns: &[&'a str]) -> Option<(usize, &'a str
             && best.is_none_or(|(bpos, _)| pos < bpos)
         {
             best = Some((pos, pat));
+        }
+    }
+    best
+}
+
+fn find_earliest_invoke_opener<'a>(s: &str) -> Option<(usize, &'a str)> {
+    let mut best: Option<(usize, &'a str)> = None;
+    for &pat in DSML_INVOKE_OPENERS {
+        let mut search_from = 0usize;
+        while let Some(rel) = s[search_from..].find(pat) {
+            let pos = search_from + rel;
+            let after_idx = pos + pat.len();
+            let boundary_ok = if pat == "<invoke" {
+                s.as_bytes()
+                    .get(after_idx)
+                    .is_some_and(|b| b.is_ascii_whitespace())
+            } else {
+                true
+            };
+            if boundary_ok {
+                if best.is_none_or(|(bpos, _)| pos < bpos) {
+                    best = Some((pos, pat));
+                }
+                break;
+            }
+            search_from = after_idx;
+        }
+    }
+    best
+}
+
+fn find_earliest_param_opener<'a>(s: &str) -> Option<(usize, &'a str)> {
+    let mut best: Option<(usize, &'a str)> = None;
+    for &pat in DSML_PARAM_OPENERS {
+        let mut search_from = 0usize;
+        while let Some(rel) = s[search_from..].find(pat) {
+            let pos = search_from + rel;
+            let after_idx = pos + pat.len();
+            let boundary_ok = s
+                .as_bytes()
+                .get(after_idx)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'=');
+            if boundary_ok {
+                if best.is_none_or(|(bpos, _)| pos < bpos) {
+                    best = Some((pos, pat));
+                }
+                break;
+            }
+            search_from = after_idx;
         }
     }
     best
@@ -1061,6 +1176,7 @@ fn parse_xml_attr(attrs: &str, key: &str) -> Option<String> {
 
 pub struct Dsv41StreamParser {
     state: Dsv41ParserState,
+    tools_enabled: bool,
     buf: String,
     last_think_byte: Option<u8>,
     pending_ws: String,
@@ -1096,6 +1212,8 @@ impl Dsv41StreamParser {
                     }
                 }
             }
+            let clean = name.strip_prefix("tools.").unwrap_or(name);
+            explicit_types.insert(clean.to_owned(), props_map.clone());
             explicit_types.insert(name.to_owned(), props_map);
         }
 
@@ -1105,6 +1223,7 @@ impl Dsv41StreamParser {
             } else {
                 Dsv41ParserState::InContent
             },
+            tools_enabled: !tools.is_empty(),
             buf: String::new(),
             last_think_byte: None,
             pending_ws: String::new(),
@@ -1190,10 +1309,190 @@ impl Dsv41StreamParser {
         }
     }
 
+    fn scan_content_for_tool_opener(&self, eof: bool) -> ContentScanOutcome {
+        let mut search_from = 0usize;
+        while let Some(rel_lt) = self.buf[search_from..].find('<') {
+            let lt = search_from + rel_lt;
+            let tail = &self.buf[lt..];
+
+            // 1. Orphan DSML / XML closing tags right after an already-emitted tool call.
+            if (self.tool_call_count > 0 && self.buf[..lt].trim().is_empty())
+                || tail.starts_with("</｜DSML｜")
+            {
+                for &pat in DSML_ORPHAN_CLOSERS {
+                    if !self.tools_enabled && !pat.contains(DSV41_DSML) {
+                        continue;
+                    }
+                    if tail.starts_with(pat) {
+                        return ContentScanOutcome::SwallowOrphanCloser {
+                            pos: lt,
+                            consume_len: pat.len(),
+                        };
+                    }
+                    if !eof && pat.starts_with(tail) {
+                        return ContentScanOutcome::EmitPrefix { safe_len: lt };
+                    }
+                }
+            }
+
+            // 2. Canonical DSML calls wrapper (always active) + XML `<function_calls>` (when tools active).
+            for &pat in DSML_CALLS_OPENERS {
+                if tail.starts_with(pat) {
+                    return ContentScanOutcome::Transition {
+                        pos: lt,
+                        consume_len: pat.len(),
+                        next_state: Dsv41ParserState::InDsmlCalls,
+                    };
+                }
+                if !eof && pat.starts_with(tail) {
+                    return ContentScanOutcome::EmitPrefix { safe_len: lt };
+                }
+            }
+            if self.tools_enabled {
+                for &pat in XML_CALLS_OPENERS {
+                    if tail.starts_with(pat) {
+                        return ContentScanOutcome::Transition {
+                            pos: lt,
+                            consume_len: pat.len(),
+                            next_state: Dsv41ParserState::InDsmlCalls,
+                        };
+                    }
+                    if !eof && pat.starts_with(tail) {
+                        return ContentScanOutcome::EmitPrefix { safe_len: lt };
+                    }
+                }
+            }
+
+            // 3. Standalone `<｜DSML｜ invoke` / `<invoke name=` without outer `<｜DSML｜ calls>`.
+            for &pat in DSML_STANDALONE_INVOKE_OPENERS {
+                if tail.starts_with(pat) {
+                    return ContentScanOutcome::Transition {
+                        pos: lt,
+                        consume_len: 0,
+                        next_state: Dsv41ParserState::InDsmlCalls,
+                    };
+                }
+                if !eof && pat.starts_with(tail) {
+                    return ContentScanOutcome::EmitPrefix { safe_len: lt };
+                }
+            }
+            if self.tools_enabled {
+                for &pat in XML_STANDALONE_INVOKE_OPENERS {
+                    if tail.starts_with(pat) {
+                        return ContentScanOutcome::Transition {
+                            pos: lt,
+                            consume_len: 0,
+                            next_state: Dsv41ParserState::InDsmlCalls,
+                        };
+                    }
+                    if !eof && pat.starts_with(tail) {
+                        return ContentScanOutcome::EmitPrefix { safe_len: lt };
+                    }
+                }
+
+                // 4. Qwen / ShareGPT `<tool_call>` or standalone `<function=NAME>`.
+                if tail.starts_with("<tool_call>") {
+                    return ContentScanOutcome::Transition {
+                        pos: lt,
+                        consume_len: "<tool_call>".len(),
+                        next_state: Dsv41ParserState::InXmlToolCall {
+                            closer: "</tool_call>",
+                        },
+                    };
+                }
+                if !eof && "<tool_call>".starts_with(tail) {
+                    return ContentScanOutcome::EmitPrefix { safe_len: lt };
+                }
+                if tail.starts_with("<function=") {
+                    return ContentScanOutcome::Transition {
+                        pos: lt,
+                        consume_len: 0,
+                        next_state: Dsv41ParserState::InXmlToolCall {
+                            closer: "</function>",
+                        },
+                    };
+                }
+                if !eof && "<function=".starts_with(tail) {
+                    return ContentScanOutcome::EmitPrefix { safe_len: lt };
+                }
+            }
+
+            // 5. Direct tool-name XML opener (`<bash>\n<parameter name="command">...</｜DSML｜ parameter>`),
+            //    commonly emitted by LoRA/abliterated adapters or after forced `</think>` close.
+            let t_bytes = tail.as_bytes();
+            if t_bytes.len() == 1 {
+                if !eof {
+                    return ContentScanOutcome::EmitPrefix { safe_len: lt };
+                }
+            } else if is_tool_tag_ident_start(t_bytes[1]) {
+                let mut end = 2usize;
+                while end < t_bytes.len() && end <= 65 && is_tool_tag_ident_char(t_bytes[end]) {
+                    end += 1;
+                }
+                if end == t_bytes.len() && end <= 65 {
+                    if !eof && self.tools_enabled {
+                        return ContentScanOutcome::EmitPrefix { safe_len: lt };
+                    }
+                } else if end <= 65 && t_bytes.get(end) == Some(&b'>') {
+                    let ident = &tail[1..end];
+                    if !ident.eq_ignore_ascii_case("think") {
+                        let tag_len = end + 1;
+                        let after_ws =
+                            tail[tag_len..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+                        let clean_ident = ident.strip_prefix("tools.").unwrap_or(ident);
+                        let is_known_tool = self.explicit_types.contains_key(clean_ident)
+                            || self.explicit_types.contains_key(ident);
+                        let self_closer = format!("</{ident}>");
+                        let known_pats: [&str; 4] = [
+                            "<parameter",
+                            "<｜DSML｜",
+                            "</｜DSML｜",
+                            self_closer.as_str(),
+                        ];
+                        let unknown_enabled_pats: [&str; 5] = [
+                            "<｜DSML｜",
+                            "</｜DSML｜",
+                            "<parameter name=",
+                            "<parameter\tname=",
+                            "<parameter=",
+                        ];
+                        let dsml_only_pats: [&str; 2] = ["<｜DSML｜", "</｜DSML｜"];
+                        let follow_pats: &[&str] = if is_known_tool {
+                            &known_pats
+                        } else if self.tools_enabled {
+                            &unknown_enabled_pats
+                        } else {
+                            &dsml_only_pats
+                        };
+                        if follow_pats.iter().any(|p| after_ws.starts_with(p)) {
+                            let norm_name = self.schema.normalize_tool_name(ident);
+                            if !norm_name.is_empty() {
+                                return ContentScanOutcome::Transition {
+                                    pos: lt,
+                                    consume_len: tag_len,
+                                    next_state: Dsv41ParserState::InDirectToolCall {
+                                        tool_name: norm_name,
+                                    },
+                                };
+                            }
+                        } else if !eof && follow_pats.iter().any(|p| p.starts_with(after_ws)) {
+                            return ContentScanOutcome::EmitPrefix { safe_len: lt };
+                        }
+                    }
+                }
+            }
+
+            search_from = lt + 1;
+        }
+        ContentScanOutcome::EmitPrefix {
+            safe_len: self.buf.len(),
+        }
+    }
+
     fn drain_ready(&mut self, eof: bool) -> Vec<ParsedDelta> {
         let mut out = Vec::new();
         loop {
-            match self.state {
+            match self.state.clone() {
                 Dsv41ParserState::InThink => {
                     if let Some(idx) = self.buf.find("</think>") {
                         let after = idx + "</think>".len();
@@ -1238,29 +1537,34 @@ impl Dsv41StreamParser {
                     }
                     break;
                 }
-                Dsv41ParserState::InContent => {
-                    if let Some((idx, pat)) = find_earliest_of(&self.buf, DSML_CALLS_OPENERS) {
-                        let before = self.buf[..idx].to_owned();
+                Dsv41ParserState::InContent => match self.scan_content_for_tool_opener(eof) {
+                    ContentScanOutcome::Transition {
+                        pos,
+                        consume_len,
+                        next_state,
+                    } => {
+                        let before = self.buf[..pos].to_owned();
                         self.emit_content_segment(&before, true, &mut out);
-                        self.buf.drain(..idx + pat.len());
-                        self.state = Dsv41ParserState::InDsmlCalls;
-                        continue;
+                        self.buf.drain(..pos + consume_len);
+                        self.state = next_state;
                     }
-                    let keep = if eof {
-                        0
-                    } else {
-                        holdback_prefix_len(&self.buf, DSML_CALLS_OPENERS)
-                    };
-                    let safe_len = self.buf.len() - keep;
-                    if safe_len > 0 && self.buf.is_char_boundary(safe_len) {
-                        let seg = self.buf[..safe_len].to_owned();
-                        self.buf.drain(..safe_len);
-                        self.emit_content_segment(&seg, eof, &mut out);
-                    } else if eof {
-                        self.pending_ws.clear();
+                    ContentScanOutcome::SwallowOrphanCloser { pos, consume_len } => {
+                        let before = self.buf[..pos].to_owned();
+                        self.emit_content_segment(&before, true, &mut out);
+                        self.buf.drain(..pos + consume_len);
                     }
-                    break;
-                }
+                    ContentScanOutcome::EmitPrefix { safe_len } => {
+                        if safe_len > 0 && self.buf.is_char_boundary(safe_len) {
+                            let seg = self.buf[..safe_len].to_owned();
+                            self.buf.drain(..safe_len);
+                            let trim_end = eof && self.buf.is_empty();
+                            self.emit_content_segment(&seg, trim_end, &mut out);
+                        } else if eof && self.buf.is_empty() {
+                            self.pending_ws.clear();
+                        }
+                        break;
+                    }
+                },
                 Dsv41ParserState::InDsmlCalls => {
                     let closer_match = find_earliest_of(&self.buf, DSML_CALLS_CLOSERS);
                     let search_end = closer_match.map(|(p, _)| p).unwrap_or(self.buf.len());
@@ -1298,6 +1602,98 @@ impl Dsv41StreamParser {
                     }
                     break;
                 }
+                Dsv41ParserState::InDirectToolCall { tool_name } => {
+                    let close_self = format!("</{tool_name}>");
+                    let close_prefixed = format!("</tools.{tool_name}>");
+                    let mut best_close: Option<(usize, usize, bool)> = None;
+                    for (pat, stay_in_dsml) in [
+                        (close_self.as_str(), false),
+                        (close_prefixed.as_str(), false),
+                        ("</｜DSML｜ invoke>", true),
+                        ("</｜DSML｜invoke>", true),
+                        ("</invoke>", true),
+                        ("</function>", false),
+                        ("</tool_call>", false),
+                        ("</｜DSML｜ calls>", false),
+                        ("</｜DSML｜calls>", false),
+                        ("</｜DSML｜ function_calls>", false),
+                        ("</｜DSML｜function_calls>", false),
+                        ("</function_calls>", false),
+                    ] {
+                        if let Some(pos) = self.buf.find(pat)
+                            && best_close.is_none_or(|(bp, _, _)| pos < bp)
+                        {
+                            best_close = Some((pos, pat.len(), stay_in_dsml));
+                        }
+                    }
+                    if let Some((close_pos, close_len, stay_in_dsml)) = best_close {
+                        let body = self.buf[..close_pos].to_owned();
+                        self.buf.drain(..close_pos + close_len);
+                        let tc = self.build_tool_call_from_params(&tool_name, &body);
+                        out.push(ParsedDelta::ToolCall(tc));
+                        self.pending_ws.clear();
+                        self.state = if stay_in_dsml {
+                            Dsv41ParserState::InDsmlCalls
+                        } else {
+                            Dsv41ParserState::InContent
+                        };
+                        continue;
+                    }
+                    if eof && !self.buf.is_empty() {
+                        let body = std::mem::take(&mut self.buf);
+                        if find_earliest_param_opener(&body).is_some() {
+                            let tc = self.build_tool_call_from_params(&tool_name, &body);
+                            out.push(ParsedDelta::ToolCall(tc));
+                        }
+                        self.pending_ws.clear();
+                        self.state = Dsv41ParserState::InContent;
+                    }
+                    break;
+                }
+                Dsv41ParserState::InXmlToolCall { closer } => {
+                    let mut best_close: Option<(usize, usize, bool)> = None;
+                    for (pat, stay_in_dsml) in [
+                        (closer, false),
+                        ("</tool_call>", false),
+                        ("</｜DSML｜ invoke>", true),
+                        ("</｜DSML｜invoke>", true),
+                        ("</invoke>", true),
+                        ("</｜DSML｜ calls>", false),
+                        ("</｜DSML｜calls>", false),
+                        ("</｜DSML｜ function_calls>", false),
+                        ("</｜DSML｜function_calls>", false),
+                        ("</function_calls>", false),
+                    ] {
+                        if let Some(pos) = self.buf.find(pat)
+                            && best_close.is_none_or(|(bp, _, _)| pos < bp)
+                        {
+                            best_close = Some((pos, pat.len(), stay_in_dsml));
+                        }
+                    }
+                    if let Some((close_pos, close_len, stay_in_dsml)) = best_close {
+                        let body = self.buf[..close_pos].to_owned();
+                        self.buf.drain(..close_pos + close_len);
+                        if let Some(tc) = self.parse_xml_or_json_tool_body(&body) {
+                            out.push(ParsedDelta::ToolCall(tc));
+                        }
+                        self.pending_ws.clear();
+                        self.state = if stay_in_dsml {
+                            Dsv41ParserState::InDsmlCalls
+                        } else {
+                            Dsv41ParserState::InContent
+                        };
+                        continue;
+                    }
+                    if eof && !self.buf.is_empty() {
+                        let body = std::mem::take(&mut self.buf);
+                        if let Some(tc) = self.parse_xml_or_json_tool_body(&body) {
+                            out.push(ParsedDelta::ToolCall(tc));
+                        }
+                        self.pending_ws.clear();
+                        self.state = Dsv41ParserState::InContent;
+                    }
+                    break;
+                }
             }
         }
         out
@@ -1310,19 +1706,21 @@ impl Dsv41StreamParser {
         string_attr: Option<bool>,
         raw_val: &str,
     ) -> Value {
+        let clean_tool = tool_name.strip_prefix("tools.").unwrap_or(tool_name);
         let expected = self
             .explicit_types
-            .get(tool_name)
+            .get(clean_tool)
+            .or_else(|| self.explicit_types.get(tool_name))
             .and_then(|m| m.get(param_name))
             .map(|s| s.as_str());
 
         match string_attr {
             Some(false) => {
                 if expected == Some("string") {
-                    self.schema.coerce(tool_name, param_name, raw_val)
+                    self.schema.coerce(clean_tool, param_name, raw_val)
                 } else {
                     try_parse_or_repair_json(raw_val.trim())
-                        .unwrap_or_else(|| self.schema.coerce(tool_name, param_name, raw_val))
+                        .unwrap_or_else(|| self.schema.coerce(clean_tool, param_name, raw_val))
                 }
             }
             Some(true) => {
@@ -1330,56 +1728,121 @@ impl Dsv41StreamParser {
                     expected,
                     Some("boolean" | "integer" | "number" | "object" | "array")
                 ) {
-                    self.schema.coerce(tool_name, param_name, raw_val)
+                    self.schema.coerce(clean_tool, param_name, raw_val)
                 } else {
                     Value::String(raw_val.to_owned())
                 }
             }
-            None => self.schema.coerce(tool_name, param_name, raw_val),
+            None => self.schema.coerce(clean_tool, param_name, raw_val),
         }
     }
 
-    fn parse_dsml_invoke(&mut self, block: &str) -> Option<ParsedToolCall> {
-        let (inv_pos, inv_tag) = find_earliest_of(block, DSML_INVOKE_OPENERS)?;
-        let after_opener = &block[inv_pos + inv_tag.len()..];
-        let tag_end = find_tag_end_respecting_quotes(after_opener)?;
-        let attrs = &after_opener[..tag_end];
-        let raw_name = parse_xml_attr(attrs, "name")?;
-        let name = self.schema.normalize_tool_name(&raw_name);
-        if name.is_empty() {
-            return None;
-        }
-
-        let mut cursor = &after_opener[tag_end + 1..];
+    fn parse_tool_params(&self, tool_name: &str, mut cursor: &str) -> Vec<(String, Value)> {
         let mut pairs: Vec<(String, Value)> = Vec::new();
-        while let Some((p_pos, p_tag)) = find_earliest_of(cursor, DSML_PARAM_OPENERS) {
+        while let Some((p_pos, p_tag)) = find_earliest_param_opener(cursor) {
             let after_p = &cursor[p_pos + p_tag.len()..];
             let Some(p_tag_end) = find_tag_end_respecting_quotes(after_p) else {
                 break;
             };
             let p_attrs = &after_p[..p_tag_end];
-            let param_name = parse_xml_attr(p_attrs, "name").unwrap_or_default();
-            let string_attr =
-                parse_xml_attr(p_attrs, "string").and_then(|s| match s.trim() {
-                    "true" | "True" => Some(true),
-                    "false" | "False" => Some(false),
-                    _ => None,
-                });
+            let p_attrs_trimmed = p_attrs.trim_start();
+            let (param_name, string_attr, is_eq_syntax) =
+                if let Some(eq_rest) = p_attrs_trimmed.strip_prefix('=') {
+                    let pname = eq_rest
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .to_owned();
+                    (pname, None, true)
+                } else {
+                    let pname = parse_xml_attr(p_attrs, "name").unwrap_or_default();
+                    let sattr = parse_xml_attr(p_attrs, "string").and_then(|s| match s.trim() {
+                        "true" | "True" => Some(true),
+                        "false" | "False" => Some(false),
+                        _ => None,
+                    });
+                    (pname, sattr, false)
+                };
             let val_begin = &after_p[p_tag_end + 1..];
-            let (raw_val, rest) =
+            let (mut raw_val, rest) =
                 if let Some((v_end, v_closer)) = find_earliest_of(val_begin, DSML_PARAM_CLOSERS) {
                     (&val_begin[..v_end], &val_begin[v_end + v_closer.len()..])
                 } else {
                     (val_begin, "")
                 };
+            if is_eq_syntax {
+                raw_val = raw_val.strip_prefix('\n').unwrap_or(raw_val);
+                raw_val = raw_val.strip_suffix('\n').unwrap_or(raw_val);
+            }
             if !param_name.is_empty() {
-                let val = self.coerce_dsml_param(&name, &param_name, string_attr, raw_val);
+                let val = self.coerce_dsml_param(tool_name, &param_name, string_attr, raw_val);
                 pairs.push((param_name, val));
             }
             cursor = rest;
         }
+        pairs
+    }
 
-        let arguments = serialize_ordered_json_object(&pairs);
+    fn emit_parsed_tool_call(
+        &mut self,
+        name: String,
+        pairs: &[(String, Value)],
+    ) -> ParsedToolCall {
+        let arguments = serialize_ordered_json_object(pairs);
+        let index = self.tool_call_count;
+        self.tool_call_count += 1;
+        ParsedToolCall {
+            index,
+            id: format!("call_{}_{}", self.id_seed, index),
+            name,
+            arguments,
+        }
+    }
+
+    fn build_tool_call_from_params(&mut self, tool_name: &str, body: &str) -> ParsedToolCall {
+        let norm_name = self.schema.normalize_tool_name(tool_name);
+        let pairs = self.parse_tool_params(&norm_name, body);
+        self.emit_parsed_tool_call(norm_name, &pairs)
+    }
+
+    fn parse_xml_or_json_tool_body(&mut self, raw: &str) -> Option<ParsedToolCall> {
+        let trimmed = raw.trim();
+        if let Some(fn_pos) = trimmed.find("<function=") {
+            let after_fn = &trimmed[fn_pos + "<function=".len()..];
+            let gt = find_tag_end_respecting_quotes(after_fn)?;
+            let raw_name = after_fn[..gt]
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'');
+            let name = self.schema.normalize_tool_name(raw_name);
+            if name.is_empty() {
+                return None;
+            }
+            let body = &after_fn[gt + 1..];
+            let pairs = self.parse_tool_params(&name, body);
+            return Some(self.emit_parsed_tool_call(name, &pairs));
+        }
+        if find_earliest_invoke_opener(trimmed).is_some() {
+            return self.parse_dsml_invoke(trimmed);
+        }
+        let parsed = try_parse_or_repair_json(trimmed)?;
+        let fn_obj = parsed.get("function").unwrap_or(&parsed);
+        let raw_name = fn_obj.get("name").and_then(Value::as_str)?;
+        let name = self.schema.normalize_tool_name(raw_name);
+        if name.is_empty() {
+            return None;
+        }
+        let args_val = fn_obj
+            .get("arguments")
+            .or_else(|| fn_obj.get("parameters"))
+            .cloned()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        let arguments = match args_val {
+            Value::String(s) => s,
+            Value::Object(map) => {
+                let pairs: Vec<(String, Value)> = map.into_iter().collect();
+                serialize_ordered_json_object(&pairs)
+            }
+            other => other.to_string(),
+        };
         let index = self.tool_call_count;
         self.tool_call_count += 1;
         Some(ParsedToolCall {
@@ -1388,5 +1851,44 @@ impl Dsv41StreamParser {
             name,
             arguments,
         })
+    }
+
+    fn parse_dsml_invoke(&mut self, block: &str) -> Option<ParsedToolCall> {
+        if let Some((inv_pos, inv_tag)) = find_earliest_invoke_opener(block) {
+            let after_opener = &block[inv_pos + inv_tag.len()..];
+            let tag_end = find_tag_end_respecting_quotes(after_opener)?;
+            let attrs = &after_opener[..tag_end];
+            let raw_name = parse_xml_attr(attrs, "name")?;
+            let name = self.schema.normalize_tool_name(&raw_name);
+            if name.is_empty() {
+                return None;
+            }
+            let cursor = &after_opener[tag_end + 1..];
+            let pairs = self.parse_tool_params(&name, cursor);
+            return Some(self.emit_parsed_tool_call(name, &pairs));
+        }
+
+        // Fallback A: `<function=NAME>` inside a `<｜DSML｜ calls>` / `<function_calls>` block.
+        if block.contains("<function=") {
+            return self.parse_xml_or_json_tool_body(block);
+        }
+
+        // Fallback B: `<tool_name><parameter ...>` directly inside a `<｜DSML｜ calls>` block.
+        let trimmed = block.trim_start();
+        if let Some((ident, tag_len)) = parse_leading_tool_ident_tag(trimmed)
+            && !ident.eq_ignore_ascii_case("think")
+        {
+            let name = self.schema.normalize_tool_name(ident);
+            if !name.is_empty() {
+                let body = &trimmed[tag_len..];
+                if find_earliest_param_opener(body).is_some()
+                    || self.explicit_types.contains_key(name.as_str())
+                {
+                    let pairs = self.parse_tool_params(&name, body);
+                    return Some(self.emit_parsed_tool_call(name, &pairs));
+                }
+            }
+        }
+        None
     }
 }

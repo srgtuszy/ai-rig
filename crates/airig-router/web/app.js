@@ -1533,6 +1533,51 @@ function extractUiErrorBannerLine(s) {
   return null;
 }
 
+function stripLeakedToolCallMarkup(raw) {
+  const text = String(raw || '');
+  const trimmedEnd = text.trimEnd();
+  if (!trimmedEnd) return { cleaned: text, changed: false };
+  const fenceCount = (text.match(/```/g) || []).length;
+  if (fenceCount % 2 !== 0) return { cleaned: text, changed: false };
+  const lastFence = trimmedEnd.lastIndexOf('```');
+  const searchStart = lastFence >= 0 ? lastFence + 3 : 0;
+  const unfenced = trimmedEnd.slice(searchStart);
+  const closers = [
+    '</｜DSML｜ calls>',
+    '</｜DSML｜calls>',
+    '</｜DSML｜ function_calls>',
+    '</｜DSML｜function_calls>',
+    '</｜DSML｜ invoke>',
+    '</｜DSML｜invoke>',
+    '</｜DSML｜ parameter>',
+    '</｜DSML｜parameter>',
+    '</function_calls>',
+    '</tool_call>',
+  ];
+  if (!closers.some((c) => unfenced.endsWith(c))) {
+    return { cleaned: text, changed: false };
+  }
+  let earliest = -1;
+  for (const op of ['<｜DSML｜', '<function_calls>', '<tool_call>', '<invoke ', '<function=']) {
+    const idx = unfenced.indexOf(op);
+    if (idx >= 0) {
+      const abs = searchStart + idx;
+      if (earliest < 0 || abs < earliest) earliest = abs;
+    }
+  }
+  const directMatch = /<[A-Za-z_][A-Za-z0-9_.:-]{0,63}>\s*(?:<parameter|<｜DSML｜|<\/｜DSML｜)/.exec(
+    unfenced,
+  );
+  if (directMatch) {
+    const abs = searchStart + directMatch.index;
+    if (earliest < 0 || abs < earliest) earliest = abs;
+  }
+  if (earliest >= 0) {
+    return { cleaned: trimmedEnd.slice(0, earliest).trimEnd(), changed: true };
+  }
+  return { cleaned: text, changed: false };
+}
+
 function stripUiArtifactsFromContent(raw) {
   const text = String(raw || '');
   const trimmed = text.trim();
@@ -1542,10 +1587,14 @@ function stripUiArtifactsFromContent(raw) {
   if (isUiStopBannerLine(trimmed)) {
     return { cleaned: '', error: null, stopped: true, changed: true };
   }
-  let cur = text;
+  const leaked0 = stripLeakedToolCallMarkup(text);
+  let cur = leaked0.cleaned;
   let foundErr = null;
-  let foundStop = false;
-  let changed = false;
+  let foundStop = leaked0.changed && !cur.trim();
+  let changed = leaked0.changed;
+  if (foundStop) {
+    return { cleaned: '', error: null, stopped: true, changed: true };
+  }
   while (true) {
     const t = cur.trimEnd();
     const pos = t.lastIndexOf('\n\n');
@@ -1565,6 +1614,12 @@ function stripUiArtifactsFromContent(raw) {
       continue;
     }
     break;
+  }
+  const leaked1 = stripLeakedToolCallMarkup(cur);
+  if (leaked1.changed) {
+    cur = leaked1.cleaned;
+    changed = true;
+    if (!cur.trim()) foundStop = true;
   }
   return {
     cleaned: changed ? cur.trimEnd() : text,
@@ -2546,7 +2601,82 @@ async function sendCurrentMessage() {
   await runAssistantTurn(conv);
 }
 
+function normalizeBashCoreCommandJs(command) {
+  const kept = [];
+  for (const rawLine of String(command || '').split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const collapsed = trimmed.replace(/\s+/g, ' ');
+    if (/^echo(?:\s+["']?[=\-\s]*["']?)?$/i.test(collapsed)) continue;
+    kept.push(collapsed);
+  }
+  return kept.length ? kept.join(' ; ') : String(command || '').replace(/\s+/g, ' ').trim();
+}
+
+function isReadonlyBashCommandJs(cmd) {
+  const s = String(cmd || '').trim();
+  if (!s) return false;
+  if (/`|\$\(|<<|>\(/.test(s)) return false;
+  const cleanedRedirects = s
+    .replace(/[12]?>&[12]\b/g, ' ')
+    .replace(/(?:&|[12])?>\s*\/dev\/null\b/g, ' ');
+  if (/(?:^|[^"'A-Za-z0-9_])>>?/.test(cleanedRedirects)) return false;
+  const READONLY_VERBS = new Set([
+    'cd', 'pwd', 'echo', 'printf', 'true', 'false', 'cat', 'head', 'tail', 'less', 'more',
+    'nl', 'od', 'xxd', 'hexdump', 'strings', 'file', 'stat', 'wc', 'du', 'df', 'ls', 'tree',
+    'realpath', 'readlink', 'dirname', 'basename', 'which', 'whereis', 'type', 'uname', 'id',
+    'whoami', 'hostname', 'date', 'ps', 'pgrep', 'lsof', 'ss', 'free', 'vmstat', 'amd-smi',
+    'grep', 'egrep', 'fgrep', 'rg', 'awk', 'gawk', 'mawk', 'cut', 'tr', 'sort', 'uniq', 'comm',
+    'diff', 'cmp', 'jq', 'yq', 'column', 'fold', 'fmt', 'rev', 'tac', 'nm', 'objdump',
+    'llvm-objdump', 'readelf', 'llvm-readelf', 'size', 'ldd', 'code-intel', 'sed', 'find', 'git',
+  ]);
+  const segs = cleanedRedirects.split(/(?:&&|\|\||[;|\n])/);
+  let sawAny = false;
+  for (const rawSeg of segs) {
+    const seg = rawSeg.trim();
+    if (!seg || seg.startsWith('#')) continue;
+    const words = seg.split(/\s+/);
+    let i = 0;
+    while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || words[i] === 'time' || words[i] === 'env')) {
+      i += 1;
+    }
+    if (i >= words.length) continue;
+    sawAny = true;
+    const verb = words[i].split('/').pop();
+    if (!READONLY_VERBS.has(verb)) return false;
+    const rest = words.slice(i + 1);
+    if (verb === 'sed' && rest.some((a) => a === '-i' || a.startsWith('-i') || a.startsWith('--in-place'))) {
+      return false;
+    }
+    if (verb === 'find' && rest.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fls|fprint)/.test(a))) {
+      return false;
+    }
+    if (verb === 'git') {
+      const sub = rest.find((a) => !a.startsWith('-'));
+      if (!/^(?:status|log|show|diff|grep|rev-parse|ls-files|ls-tree|cat-file|describe|shortlog|blame|reflog)$/.test(sub || '')) {
+        return false;
+      }
+    }
+  }
+  return sawAny;
+}
+
+function isStateMutatingToolCallJs(name, parsedArgs) {
+  const clean = String(name || '').replace(/^tools\./, '');
+  if (clean === 'bash') {
+    return !isReadonlyBashCommandJs(parsedArgs?.command || '');
+  }
+  return (
+    ['edit', 'write', 'subagent', 'codemode', 'update_state'].includes(clean) ||
+    clean.startsWith('mcp__')
+  );
+}
+
 function canonicalToolCallSignature(name, parsedArgs) {
+  const clean = String(name || '').replace(/^tools\./, '');
+  if (clean === 'bash' && typeof parsedArgs?.command === 'string') {
+    return `bash:${normalizeBashCoreCommandJs(parsedArgs.command)}`;
+  }
   const canonicalArgs = JSON.stringify(
     Object.keys(parsedArgs && typeof parsedArgs === 'object' ? parsedArgs : {})
       .sort()
@@ -2555,7 +2685,7 @@ function canonicalToolCallSignature(name, parsedArgs) {
         return acc;
       }, {}),
   );
-  return `${name}:${canonicalArgs}`;
+  return `${clean}:${canonicalArgs}`;
 }
 
 function isTransientNetworkError(err) {
@@ -3000,15 +3130,12 @@ async function runAssistantTurn(conv, opts = {}) {
         roundBlockStats.set(st.round, prev);
       }
       if (cleanName && st?.status === 'ok') {
-        if (
-          ['edit', 'write', 'bash', 'subagent', 'codemode', 'update_state'].includes(cleanName) ||
-          cleanName.startsWith('mcp__')
-        ) {
+        if (isStateMutatingToolCallJs(cleanName, st.arguments || {})) {
           recentToolSigs.length = 0;
         }
         const sig = canonicalToolCallSignature(cleanName, st.arguments || {});
         if (!recentToolSigs.includes(sig)) {
-          if (recentToolSigs.length >= 16) recentToolSigs.shift();
+          if (recentToolSigs.length >= 24) recentToolSigs.shift();
           recentToolSigs.push(sig);
         }
       }
@@ -3391,15 +3518,10 @@ async function runAssistantTurn(conv, opts = {}) {
           execOut = step.output;
           if (tData.ok) {
             roundHadAnySuccess = true;
-            if (
-              ['edit', 'write', 'bash', 'subagent', 'codemode', 'update_state'].includes(
-                tc.function.name,
-              ) ||
-              tc.function.name.startsWith('mcp__')
-            ) {
+            if (isStateMutatingToolCallJs(tc.function.name, parsedArgs)) {
               recentToolSigs.length = 0;
             }
-            if (recentToolSigs.length >= 16) recentToolSigs.shift();
+            if (recentToolSigs.length >= 24) recentToolSigs.shift();
             recentToolSigs.push(callSig);
             // Dynamically activate deferred MCP tools returned by `tool_search` for subsequent rounds!
             if (

@@ -3528,6 +3528,9 @@ fn engine_worker_loop(
                         && slot.generated.len() + active_close_ids.len() + 1
                             < slot.sampling.max_tokens
                     {
+                        if think_looped && slot.grammar.is_none() {
+                            apply_repeat_streak_escalation(&mut slot.sampling, 1);
+                        }
                         let mut force_seq = Vec::with_capacity(1 + active_close_ids.len());
                         if !premature_think_eos {
                             force_seq.push(slot.anchor_tok);
@@ -8405,9 +8408,99 @@ fn is_ui_error_banner_line(s: &str) -> bool {
     t.starts_with("[airig error:") && t.ends_with(']')
 }
 
+/// Strips unexecuted trailing DSML / XML tool-call markup (such as hybrid
+/// `<bash>\n<parameter name="command">...</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>`)
+/// so malformed or truncated tool blocks never pollute visible `assistant.content` or poison
+/// subsequent prompt prefixes.
+pub fn strip_leaked_tool_call_markup(raw: &str) -> (String, bool) {
+    const LEAKED_CLOSERS: &[&str] = &[
+        "</｜DSML｜ calls>",
+        "</｜DSML｜calls>",
+        "</｜DSML｜ function_calls>",
+        "</｜DSML｜function_calls>",
+        "</｜DSML｜ invoke>",
+        "</｜DSML｜invoke>",
+        "</｜DSML｜ parameter>",
+        "</｜DSML｜parameter>",
+        "</function_calls>",
+        "</tool_call>",
+    ];
+    let trimmed_end = raw.trim_end();
+    if trimmed_end.is_empty() {
+        return (raw.to_owned(), false);
+    }
+    if raw.matches("```").count() % 2 != 0 {
+        return (raw.to_owned(), false);
+    }
+    let search_start = raw
+        .rfind("```")
+        .map(|p| p + 3)
+        .unwrap_or(0)
+        .min(trimmed_end.len());
+    let unfenced = &trimmed_end[search_start..];
+    if !LEAKED_CLOSERS.iter().any(|c| unfenced.ends_with(c)) {
+        return (raw.to_owned(), false);
+    }
+
+    let mut earliest_cut: Option<usize> = None;
+    for opener in [
+        "<｜DSML｜",
+        "<function_calls>",
+        "<tool_call>",
+        "<invoke ",
+        "<invoke\t",
+        "<function=",
+    ] {
+        if let Some(rel) = unfenced.find(opener) {
+            let abs = search_start + rel;
+            if earliest_cut.is_none_or(|c| abs < c) {
+                earliest_cut = Some(abs);
+            }
+        }
+    }
+
+    let mut off = 0usize;
+    while let Some(rel_lt) = unfenced[off..].find('<') {
+        let lt = off + rel_lt;
+        let tail = &unfenced[lt..];
+        let bytes = tail.as_bytes();
+        if bytes.len() >= 3 && (bytes[1].is_ascii_alphabetic() || bytes[1] == b'_') {
+            let mut end = 2usize;
+            while end < bytes.len()
+                && end <= 65
+                && (bytes[end].is_ascii_alphanumeric()
+                    || matches!(bytes[end], b'_' | b'-' | b'.' | b':'))
+            {
+                end += 1;
+            }
+            if end <= 65 && bytes.get(end) == Some(&b'>') {
+                let after_ws =
+                    tail[end + 1..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+                if after_ws.starts_with("<parameter")
+                    || after_ws.starts_with("<｜DSML｜")
+                    || after_ws.starts_with("</｜DSML｜")
+                {
+                    let abs = search_start + lt;
+                    if earliest_cut.is_none_or(|c| abs < c) {
+                        earliest_cut = Some(abs);
+                    }
+                    break;
+                }
+            }
+        }
+        off = lt + 1;
+    }
+
+    if let Some(cut) = earliest_cut {
+        (trimmed_end[..cut].trim_end().to_owned(), true)
+    } else {
+        (raw.to_owned(), false)
+    }
+}
+
 /// Strip UI-injected error/stop banners (`**Error:** Failed to fetch`, `*Generation stopped.*`,
-/// `[airig error: ...]`) from an `assistant` message's text so transient client/network errors
-/// never poison future model prompts into parroting `**Error:** Failed to fetch`.
+/// `[airig error: ...]`) and unexecuted leaked DSML/XML tool blocks from an `assistant` message's
+/// text so transient client/network errors or malformed tool tags never poison future prompts.
 pub fn strip_ui_error_or_stop_placeholder(raw: &str) -> (String, bool) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -8416,8 +8509,10 @@ pub fn strip_ui_error_or_stop_placeholder(raw: &str) -> (String, bool) {
     if is_ui_stop_banner_line(trimmed) || is_ui_error_banner_line(trimmed) {
         return (String::new(), true);
     }
-    let mut cur = raw.to_owned();
-    let mut changed = false;
+    let (mut cur, mut changed) = strip_leaked_tool_call_markup(raw);
+    if cur.trim().is_empty() && changed {
+        return (String::new(), true);
+    }
     loop {
         let t = cur.trim_end();
         if let Some(pos) = t.rfind("\n\n") {
@@ -8429,6 +8524,11 @@ pub fn strip_ui_error_or_stop_placeholder(raw: &str) -> (String, bool) {
             }
         }
         break;
+    }
+    let (cur2, changed2) = strip_leaked_tool_call_markup(&cur);
+    if changed2 {
+        cur = cur2;
+        changed = true;
     }
     if changed {
         (cur.trim_end().to_owned(), true)
@@ -8506,7 +8606,410 @@ pub fn sanitize_messages_for_inference(messages: Vec<Value>) -> Vec<Value> {
     out
 }
 
+/// Strips decorative `echo "===="` / `echo "---"` separator lines, `#` comments, and redundant
+/// whitespace from a `bash` command so minor formatting tweaks around an identical probe share
+/// one canonical loop-guard signature.
+pub fn normalize_bash_core_command(command: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for raw_line in command.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        let is_banner_echo = collapsed.eq_ignore_ascii_case("echo")
+            || collapsed
+                .strip_prefix("echo ")
+                .map(str::trim)
+                .is_some_and(|rest| {
+                    let unq = rest.trim_matches(|c| c == '"' || c == '\'').trim();
+                    unq.is_empty()
+                        || (unq.len() >= 3
+                            && unq.bytes().all(|b| matches!(b, b'=' | b'-' | b' ')))
+                });
+        if is_banner_echo {
+            continue;
+        }
+        kept.push(collapsed);
+    }
+    if kept.is_empty() {
+        command.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        kept.join(" ; ")
+    }
+}
+
+/// Classifies whether a `bash` command is strictly read-only inspection (e.g. `cd`, `grep`, `rg`,
+/// `sed -n`, `cat`, `head`, `tail`, `ls`, `find` without `-delete`/`-exec`, `git log|show|diff|status`)
+/// with no file-writing redirections, in-place edits, command substitutions, or build/script runners.
+pub fn is_readonly_bash_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'\'') => {
+                cur.push(b as char);
+                if b == b'\'' {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            Some(b'"') => {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    cur.push('\\');
+                    cur.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if b == b'`' || (b == b'$' && bytes.get(i + 1) == Some(&b'(')) {
+                    return false;
+                }
+                cur.push(b as char);
+                if b == b'"' {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if b == b'\\' && i + 1 < bytes.len() {
+            cur.push('\\');
+            cur.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        // Reject unquoted command/process substitutions and heredocs.
+        if b == b'`'
+            || (b == b'$' && bytes.get(i + 1) == Some(&b'('))
+            || (b == b'<' && matches!(bytes.get(i + 1), Some(b'<' | b'(')))
+        {
+            return false;
+        }
+        // Segment delimiters: `;`, `\n`, `&&`, `||`, `|`.
+        if b == b';' || b == b'\n' {
+            segments.push(std::mem::take(&mut cur));
+            i += 1;
+            continue;
+        }
+        if (b == b'&' && bytes.get(i + 1) == Some(&b'&'))
+            || (b == b'|' && bytes.get(i + 1) == Some(&b'|'))
+        {
+            segments.push(std::mem::take(&mut cur));
+            i += 2;
+            continue;
+        }
+        if b == b'|' {
+            segments.push(std::mem::take(&mut cur));
+            i += 1;
+            continue;
+        }
+        // Allow `&>/dev/null`; reject background `&` job spawning.
+        if b == b'&' {
+            let after_amp = &trimmed[i + 1..];
+            if let Some(after_gt) = after_amp.strip_prefix('>') {
+                let target = after_gt.trim_start();
+                if let Some(rest) = target.strip_prefix("/dev/null")
+                    && rest.bytes().next().is_none_or(|c| {
+                        c.is_ascii_whitespace() || matches!(c, b';' | b'|' | b'&')
+                    })
+                {
+                    i = trimmed.len() - rest.len();
+                    continue;
+                }
+            }
+            return false;
+        }
+        // Inspect output redirections `>`: allow ONLY `2>&1`, `1>&2`, `>&2`, `[1|2]>/dev/null`.
+        if b == b'>' {
+            if bytes.get(i + 1) == Some(&b'>') || bytes.get(i + 1) == Some(&b'(') {
+                return false;
+            }
+            if cur.ends_with('1') || cur.ends_with('2') {
+                let prev_idx = cur.len() - 1;
+                if prev_idx == 0 || cur.as_bytes()[prev_idx - 1].is_ascii_whitespace() {
+                    cur.pop();
+                }
+            }
+            let after_gt = &trimmed[i + 1..];
+            if let Some(rest) = after_gt
+                .strip_prefix("&1")
+                .or_else(|| after_gt.strip_prefix("&2"))
+                && rest
+                    .bytes()
+                    .next()
+                    .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b';' | b'|' | b'&'))
+            {
+                i = trimmed.len() - rest.len();
+                continue;
+            }
+            let target = after_gt.trim_start();
+            if let Some(rest) = target.strip_prefix("/dev/null")
+                && rest
+                    .bytes()
+                    .next()
+                    .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b';' | b'|' | b'&'))
+            {
+                i = trimmed.len() - rest.len();
+                continue;
+            }
+            return false;
+        }
+
+        cur.push(b as char);
+        i += 1;
+    }
+    if quote.is_some() {
+        return false;
+    }
+    segments.push(cur);
+
+    let tokenize_segment = |seg: &str| -> Vec<String> {
+        let sb = seg.as_bytes();
+        let mut out_toks = Vec::new();
+        let mut tok = String::new();
+        let mut in_tok = false;
+        let mut q: Option<u8> = None;
+        let mut j = 0usize;
+        while j < sb.len() {
+            let c = sb[j];
+            match q {
+                Some(b'\'') => {
+                    if c == b'\'' {
+                        q = None;
+                    } else {
+                        tok.push(c as char);
+                    }
+                    j += 1;
+                    continue;
+                }
+                Some(b'"') => {
+                    if c == b'\\' && j + 1 < sb.len() {
+                        tok.push(sb[j + 1] as char);
+                        j += 2;
+                        continue;
+                    }
+                    if c == b'"' {
+                        q = None;
+                    } else {
+                        tok.push(c as char);
+                    }
+                    j += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if c.is_ascii_whitespace() {
+                if in_tok {
+                    out_toks.push(std::mem::take(&mut tok));
+                    in_tok = false;
+                }
+                j += 1;
+                continue;
+            }
+            in_tok = true;
+            if c == b'\'' || c == b'"' {
+                q = Some(c);
+                j += 1;
+                continue;
+            }
+            if c == b'\\' && j + 1 < sb.len() {
+                tok.push(sb[j + 1] as char);
+                j += 2;
+                continue;
+            }
+            tok.push(c as char);
+            j += 1;
+        }
+        if in_tok {
+            out_toks.push(tok);
+        }
+        out_toks
+    };
+
+    let mut saw_any_cmd = false;
+    for seg in &segments {
+        let s = seg.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let toks = tokenize_segment(s);
+        if toks.is_empty() {
+            continue;
+        }
+        let mut idx = 0usize;
+        while idx < toks.len() {
+            let t = toks[idx].as_str();
+            let is_env_assign = t.find('=').is_some_and(|eq| {
+                eq > 0
+                    && t.as_bytes()[..eq]
+                        .iter()
+                        .enumerate()
+                        .all(|(k, &ch)| {
+                            if k == 0 {
+                                ch.is_ascii_alphabetic() || ch == b'_'
+                            } else {
+                                ch.is_ascii_alphanumeric() || ch == b'_'
+                            }
+                        })
+            });
+            if is_env_assign || matches!(t, "time" | "env") {
+                idx += 1;
+                continue;
+            }
+            if t == "timeout" {
+                idx += 1;
+                while idx < toks.len() && toks[idx].starts_with('-') {
+                    if matches!(toks[idx].as_str(), "-k" | "-s") {
+                        idx = (idx + 2).min(toks.len());
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if idx < toks.len() {
+                    idx += 1; // duration
+                }
+                continue;
+            }
+            break;
+        }
+        if idx >= toks.len() {
+            continue;
+        }
+        saw_any_cmd = true;
+        let verb = toks[idx]
+            .rsplit('/')
+            .next()
+            .unwrap_or(toks[idx].as_str());
+        let args = &toks[idx + 1..];
+
+        match verb {
+            "cd" | "pwd" | "echo" | "printf" | "true" | "false" | "cat" | "head" | "tail"
+            | "less" | "more" | "nl" | "od" | "xxd" | "hexdump" | "strings" | "file" | "stat"
+            | "wc" | "du" | "df" | "ls" | "tree" | "realpath" | "readlink" | "dirname"
+            | "basename" | "which" | "whereis" | "type" | "uname" | "id" | "whoami"
+            | "hostname" | "date" | "ps" | "pgrep" | "lsof" | "ss" | "free" | "vmstat"
+            | "amd-smi" | "grep" | "egrep" | "fgrep" | "rg" | "awk" | "gawk" | "mawk" | "cut"
+            | "tr" | "sort" | "uniq" | "comm" | "diff" | "cmp" | "jq" | "yq" | "column"
+            | "fold" | "fmt" | "rev" | "tac" | "nm" | "objdump" | "llvm-objdump" | "readelf"
+            | "llvm-readelf" | "size" | "ldd" | "code-intel" => {}
+            "sed" => {
+                if args.iter().any(|a| {
+                    a == "-i"
+                        || a.starts_with("-i")
+                        || a == "--in-place"
+                        || a.starts_with("--in-place=")
+                }) {
+                    return false;
+                }
+            }
+            "find" => {
+                if args.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "-delete"
+                            | "-exec"
+                            | "-execdir"
+                            | "-ok"
+                            | "-okdir"
+                            | "-fls"
+                            | "-fprint"
+                            | "-fprint0"
+                            | "-fprintf"
+                    )
+                }) {
+                    return false;
+                }
+            }
+            "git" => {
+                let mut g = 0usize;
+                let mut sub: Option<&str> = None;
+                while g < args.len() {
+                    let ga = args[g].as_str();
+                    if matches!(ga, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                        g += 2;
+                        continue;
+                    }
+                    if ga.starts_with('-') {
+                        g += 1;
+                        continue;
+                    }
+                    sub = Some(ga);
+                    g += 1;
+                    break;
+                }
+                let rem = if g <= args.len() { &args[g..] } else { &[] };
+                match sub {
+                    Some(
+                        "status" | "log" | "show" | "diff" | "grep" | "rev-parse" | "ls-files"
+                        | "ls-tree" | "cat-file" | "describe" | "shortlog" | "blame" | "reflog",
+                    ) => {}
+                    Some("branch") => {
+                        if rem.iter().any(|a| {
+                            !a.starts_with('-')
+                                || matches!(
+                                    a.as_str(),
+                                    "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move"
+                                )
+                        }) {
+                            return false;
+                        }
+                    }
+                    Some("remote") => {
+                        if !rem.is_empty()
+                            && rem != ["-v"]
+                            && rem != ["--verbose"]
+                            && rem.first().map(String::as_str) != Some("get-url")
+                        {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    saw_any_cmd
+}
+
+pub fn is_state_mutating_tool_call(tool_name: &str, args: &Value) -> bool {
+    let clean = tool_name.strip_prefix("tools.").unwrap_or(tool_name);
+    if clean == "bash" {
+        let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+        return !is_readonly_bash_command(cmd);
+    }
+    matches!(
+        clean,
+        "edit" | "write" | "subagent" | "codemode" | "update_state"
+    ) || clean.starts_with("mcp__")
+}
+
 fn canonical_server_tool_sig(name: &str, args: &Value) -> String {
+    let clean = name.strip_prefix("tools.").unwrap_or(name);
+    if clean == "bash"
+        && let Some(cmd) = args.get("command").and_then(Value::as_str)
+    {
+        return format!("bash:{}", normalize_bash_core_command(cmd));
+    }
     let norm = match args {
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
@@ -8519,7 +9022,7 @@ fn canonical_server_tool_sig(name: &str, args: &Value) -> String {
         }
         other => other.to_string(),
     };
-    format!("{name}:{norm}")
+    format!("{clean}:{norm}")
 }
 
 fn is_adhoc_browser_probe_bash(cmd: &str) -> bool {
@@ -9039,7 +9542,7 @@ where
     }
 }
 
-const RECENT_DUP_TOOL_WINDOW: usize = 16;
+const RECENT_DUP_TOOL_WINDOW: usize = 24;
 
 /// Resolves the effective automatic tool-round budget for a turn.
 /// `0` enables unlimited autonomous execution (bounded by `UNLIMITED_TOOL_ROUNDS_CEILING`),
@@ -9061,7 +9564,13 @@ pub fn resolve_effective_max_tool_rounds(
 /// Injects tool-call-opener stop sequences onto a forced-synthesis request WITHOUT removing
 /// `tools` from the payload so `<｜System｜>` stays byte-identical and hits 100% KV prefix cache.
 pub fn inject_tool_call_stop_sequences(req_obj: &mut serde_json::Map<String, Value>) {
-    const SYNTH_STOPS: &[&str] = &["<｜DSML｜", "<tool_call>", "<function="];
+    const SYNTH_STOPS: &[&str] = &[
+        "<｜DSML｜",
+        "<tool_call>",
+        "<function=",
+        "<function_calls>",
+        "<invoke ",
+    ];
     let mut merged = parse_openai_stop_sequences(&Value::Object(req_obj.clone()));
     for &st in SYNTH_STOPS {
         if !merged.iter().any(|existing| existing == st) {
@@ -9967,6 +10476,33 @@ pub fn reconcile_incoming_conversation_with_disk(
     changed
 }
 
+fn push_step_into_loop_guard_ring(sigs: &mut VecDeque<String>, step: &Value) {
+    let raw_name = step.get("name").and_then(Value::as_str).unwrap_or("");
+    let clean_name = raw_name.strip_prefix("tools.").unwrap_or(raw_name);
+    if clean_name.is_empty() || step.get("status").and_then(Value::as_str) != Some("ok") {
+        return;
+    }
+    let parsed_args = step
+        .get("arguments")
+        .cloned()
+        .or_else(|| {
+            step.get("arguments_raw")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        })
+        .unwrap_or_else(|| json!({}));
+    if is_state_mutating_tool_call(clean_name, &parsed_args) {
+        sigs.clear();
+    }
+    let sig = canonical_server_tool_sig(clean_name, &parsed_args);
+    if !sigs.iter().any(|existing| existing == &sig) {
+        if sigs.len() >= RECENT_DUP_TOOL_WINDOW {
+            sigs.pop_front();
+        }
+        sigs.push_back(sig);
+    }
+}
+
 /// Rebuilds the recent read-only tool-call signature ring and initial duplicate-round counter
 /// from prior `tool_steps` when resuming an interrupted or loop-halted assistant message.
 pub fn seed_loop_guard_from_prior_steps(tool_steps: &[Value]) -> (VecDeque<String>, usize) {
@@ -9978,7 +10514,6 @@ pub fn seed_loop_guard_from_prior_steps(tool_steps: &[Value]) -> (VecDeque<Strin
         if clean_name.is_empty() {
             continue;
         }
-        let status = step.get("status").and_then(Value::as_str).unwrap_or("");
         let out = step.get("output").and_then(Value::as_str).unwrap_or("");
         let is_lg = out.contains("LOOP GUARD]");
         let r_num = step.get("round").and_then(Value::as_u64).unwrap_or(0);
@@ -9991,27 +10526,7 @@ pub fn seed_loop_guard_from_prior_steps(tool_steps: &[Value]) -> (VecDeque<Strin
             rounds.push((r_num, 1, usize::from(is_lg)));
         }
 
-        if status == "ok" {
-            if is_state_mutating_or_exec_tool(clean_name) {
-                sigs.clear();
-            }
-            let parsed_args = step
-                .get("arguments")
-                .cloned()
-                .or_else(|| {
-                    step.get("arguments_raw")
-                        .and_then(Value::as_str)
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                })
-                .unwrap_or_else(|| json!({}));
-            let sig = canonical_server_tool_sig(clean_name, &parsed_args);
-            if !sigs.iter().any(|existing| existing == &sig) {
-                if sigs.len() >= RECENT_DUP_TOOL_WINDOW {
-                    sigs.pop_front();
-                }
-                sigs.push_back(sig);
-            }
-        }
+        push_step_into_loop_guard_ring(&mut sigs, step);
     }
     let trailing_blocked = rounds
         .iter()
@@ -10019,6 +10534,70 @@ pub fn seed_loop_guard_from_prior_steps(tool_steps: &[Value]) -> (VecDeque<Strin
         .take_while(|(_, total, lg)| *total > 0 && *lg == *total)
         .count();
     (sigs, trailing_blocked.min(1))
+}
+
+/// Seeds the read-only duplicate tool-call ring from uncompacted (`truncated != true`) steps
+/// in the 2 most recent prior assistant messages (clearing across any state-mutating tool step)
+/// plus all completed steps on `conv.messages[asst_index]` during Resume.
+pub fn seed_loop_guard_from_conversation(
+    conv: &ConversationRecord,
+    asst_index: usize,
+) -> (VecDeque<String>, usize) {
+    let mut sigs: VecDeque<String> = VecDeque::with_capacity(RECENT_DUP_TOOL_WINDOW);
+    let end = asst_index.min(conv.messages.len());
+    let prior_asst_indices: Vec<usize> = conv.messages[..end]
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        .map(|(i, _)| i)
+        .rev()
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    for idx in prior_asst_indices {
+        if let Some(steps) = conv.messages[idx].get("tool_steps").and_then(Value::as_array) {
+            for step in steps {
+                let parsed_args = step
+                    .get("arguments")
+                    .cloned()
+                    .or_else(|| {
+                        step.get("arguments_raw")
+                            .and_then(Value::as_str)
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    })
+                    .unwrap_or_else(|| json!({}));
+                let raw_name = step.get("name").and_then(Value::as_str).unwrap_or("");
+                if step.get("status").and_then(Value::as_str) == Some("ok")
+                    && is_state_mutating_tool_call(raw_name, &parsed_args)
+                {
+                    sigs.clear();
+                } else if step.get("truncated").and_then(Value::as_bool) != Some(true) {
+                    push_step_into_loop_guard_ring(&mut sigs, step);
+                }
+            }
+        }
+    }
+
+    let cur_steps = conv
+        .messages
+        .get(asst_index)
+        .and_then(|m| m.get("tool_steps"))
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let (cur_sigs, init_blocked) = seed_loop_guard_from_prior_steps(cur_steps);
+    for step in cur_steps {
+        push_step_into_loop_guard_ring(&mut sigs, step);
+    }
+    if cur_steps.is_empty() {
+        (sigs, 0)
+    } else if sigs.is_empty() {
+        (cur_sigs, init_blocked)
+    } else {
+        (sigs, init_blocked)
+    }
 }
 
 /// Updates the consecutive blocked-duplicate round streak without letting a single-parameter
@@ -10118,11 +10697,26 @@ pub fn synthesize_halted_turn_fallback(
     summary
 }
 
-fn is_state_mutating_or_exec_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "edit" | "write" | "bash" | "subagent" | "codemode" | "update_state"
-    ) || tool_name.starts_with("mcp__")
+fn reasoning_boundary_fingerprints(reasoning: &str) -> Option<(u64, u64)> {
+    let norm: Vec<u8> = reasoning
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .map(|b| b.to_ascii_lowercase())
+        .collect();
+    if norm.len() < 240 {
+        return None;
+    }
+    let fnv = |slice: &[u8]| -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in slice {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    };
+    let head = fnv(&norm[..240]);
+    let tail = fnv(&norm[norm.len() - 240..]);
+    Some((head, tail))
 }
 
 async fn run_server_conversation_turn(
@@ -10193,13 +10787,14 @@ async fn run_server_conversation_turn(
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .unwrap_or(4096);
-    let prior_steps_vec = asst_msg
-        .get("tool_steps")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    if asst_index < conv.messages.len() {
+        conv.messages[asst_index] = asst_msg.clone();
+    }
     let (mut recent_tool_sigs, mut blocked_dup_rounds) =
-        seed_loop_guard_from_prior_steps(&prior_steps_vec);
+        seed_loop_guard_from_conversation(&conv, asst_index);
+    let mut total_blocked_dup_rounds = blocked_dup_rounds;
+    let mut recent_reasoning_sigs: VecDeque<(u64, u64)> = VecDeque::with_capacity(8);
+    let mut repeated_reasoning_streak = 0usize;
     let mut tool_rounds_executed = 0usize;
     let mut consecutive_failed_rounds = 0usize;
     let mut browser_probe_streak = 0usize;
@@ -10258,6 +10853,7 @@ async fn run_server_conversation_turn(
                         .get("reasoning_content")
                         .and_then(Value::as_str)
                         .map_or(0, str::len)
+                        + m.get("tool_calls").map_or(0, |tc| tc.to_string().len())
                         + 64
                 })
                 .sum();
@@ -10341,15 +10937,33 @@ async fn run_server_conversation_turn(
             if !active_tools.is_empty() {
                 obj.insert("tools".into(), Value::Array(active_tools.clone()));
             }
-            if force_synthesis || blocked_dup_rounds > 0 || consecutive_failed_rounds >= 2 {
-                let streak = if force_synthesis || blocked_dup_rounds >= 2 {
+            let antiloop_active = force_synthesis
+                || blocked_dup_rounds > 0
+                || total_blocked_dup_rounds >= 2
+                || repeated_reasoning_streak > 0
+                || consecutive_failed_rounds >= 2;
+            if antiloop_active {
+                let streak = if force_synthesis
+                    || blocked_dup_rounds >= 2
+                    || total_blocked_dup_rounds >= 3
+                    || repeated_reasoning_streak >= 2
+                {
                     2u64
                 } else {
                     1u64
                 };
                 obj.insert("antiloop_streak".into(), json!(streak));
             }
-            if blocked_dup_rounds > 0 && !force_synthesis {
+            if (blocked_dup_rounds > 0
+                || total_blocked_dup_rounds >= 2
+                || repeated_reasoning_streak > 0)
+                && !force_synthesis
+            {
+                let cap = if blocked_dup_rounds >= 2 || repeated_reasoning_streak >= 2 {
+                    768i64
+                } else {
+                    1024i64
+                };
                 let cur_tb = obj
                     .get("thinking_budget_tokens")
                     .and_then(Value::as_i64)
@@ -10362,8 +10976,8 @@ async fn run_server_conversation_turn(
                         .is_some_and(|s| {
                             matches!(s.trim().to_ascii_lowercase().as_str(), "off" | "none")
                         });
-                if !thinking_off && (cur_tb <= 0 || cur_tb > 1024) {
-                    obj.insert("thinking_budget_tokens".into(), json!(1024));
+                if !thinking_off && (cur_tb <= 0 || cur_tb > cap) {
+                    obj.insert("thinking_budget_tokens".into(), json!(cap));
                 }
             }
             if force_synthesis {
@@ -10436,7 +11050,7 @@ async fn run_server_conversation_turn(
         )
         .await;
 
-        let out = match round_res {
+        let mut out = match round_res {
             Ok(o) => o,
             Err(err_msg) => {
                 if let Some(t0) = round_think_t0 {
@@ -10489,22 +11103,50 @@ async fn run_server_conversation_turn(
         asst_msg["reasoning"] = Value::String(last_clean_reasoning.clone());
         asst_msg["think_ms"] = json!(accum_think_ms);
 
-        let executable_calls: Vec<Value> = out
-            .tool_calls
-            .iter()
-            .filter(|tc| {
-                let raw_name = tc
-                    .pointer("/function/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let clean = raw_name.strip_prefix("tools.").unwrap_or(raw_name);
-                executable_names.contains(clean) || clean.starts_with("mcp__")
-            })
-            .cloned()
-            .collect();
+        // Defense-in-depth recovery: if any malformed DSML/XML tool markup slipped into
+        // `out.content` without producing `out.tool_calls`, re-parse `out.content` and strip any
+        // unclosed DSML fragments so raw `</｜DSML｜ calls>` tags never land in `assistant.content`.
+        if out.tool_calls.is_empty() && !force_synthesis && out.content.contains("｜DSML｜") {
+            let reparsed = Dsv41StreamParser::parse_full(
+                &out.content,
+                false,
+                &active_tools,
+                (round as u64).wrapping_add(10_000),
+            );
+            if !reparsed.tool_calls.is_empty() {
+                out.content = reparsed.content;
+                out.tool_calls = reparsed
+                    .tool_calls
+                    .iter()
+                    .map(tool_call_to_openai_json)
+                    .collect();
+            } else {
+                let (cleaned_c, did_strip) = strip_leaked_tool_call_markup(&out.content);
+                if did_strip {
+                    out.content = cleaned_c;
+                }
+            }
+        }
+
+        if let Some((r_head, r_tail)) = reasoning_boundary_fingerprints(&out.reasoning) {
+            let matches_prior = recent_reasoning_sigs
+                .iter()
+                .any(|&(ph, pt)| ph == r_head || pt == r_tail);
+            if matches_prior {
+                repeated_reasoning_streak += 1;
+            } else {
+                repeated_reasoning_streak = 0;
+            }
+            if recent_reasoning_sigs.len() >= 8 {
+                recent_reasoning_sigs.pop_front();
+            }
+            recent_reasoning_sigs.push_back((r_head, r_tail));
+        }
+
+        let has_any_tool_calls = !out.tool_calls.is_empty();
 
         if !force_synthesis
-            && executable_calls.is_empty()
+            && !has_any_tool_calls
             && out.content.trim().is_empty()
             && !out.reasoning.trim().is_empty()
         {
@@ -10525,8 +11167,9 @@ async fn run_server_conversation_turn(
             halt_reason = Some("empty_response");
         }
 
-        if force_synthesis || executable_calls.is_empty() {
+        if force_synthesis || !has_any_tool_calls {
             let was_halted_early = force_synthesis || halt_reason.is_some();
+            let (clean_out_content, _) = strip_leaked_tool_call_markup(&out.content);
             let final_content = if was_halted_early {
                 let steps_slice = asst_msg
                     .get("tool_steps")
@@ -10534,13 +11177,13 @@ async fn run_server_conversation_turn(
                     .map_or(&[][..], Vec::as_slice);
                 synthesize_halted_turn_fallback(
                     halt_reason,
-                    &out.content,
+                    &clean_out_content,
                     out.stopped_on_tool_call,
                     !out.tool_calls.is_empty(),
                     steps_slice,
                 )
             } else {
-                out.content
+                clean_out_content
             };
             asst_msg["content"] = Value::String(final_content);
             asst_msg["tool_calls"] = json!([]);
@@ -10669,8 +11312,10 @@ async fn run_server_conversation_turn(
                         if tool_name == "web_browse" {
                             browser_probe_streak = 0;
                         }
-                        if is_state_mutating_or_exec_tool(&tool_name) {
+                        if is_state_mutating_tool_call(&tool_name, &parsed_args) {
                             recent_tool_sigs.clear();
+                            total_blocked_dup_rounds = 0;
+                            repeated_reasoning_streak = 0;
                         }
                         if recent_tool_sigs.len() >= RECENT_DUP_TOOL_WINDOW {
                             recent_tool_sigs.pop_front();
@@ -10749,6 +11394,9 @@ async fn run_server_conversation_turn(
         }
 
         tool_rounds_executed += 1;
+        if round_blocked_dup_count > 0 {
+            total_blocked_dup_rounds += 1;
+        }
         blocked_dup_rounds = advance_blocked_dup_rounds(
             blocked_dup_rounds,
             normalized_calls.len(),
@@ -10789,7 +11437,11 @@ async fn run_server_conversation_turn(
                 appended.push_str(&format!(
                     "\n\n[AI-RIG NOTICE: Reached automatic tool round checkpoint ({tool_rounds_executed}/{max_rounds}). Do not invoke any tool on this step; write a concise checkpoint summary of completed actions, current state, and the next action so execution can resume cleanly.]"
                 ));
-            } else if blocked_dup_rounds >= 3 || browser_probe_streak >= 3 {
+            } else if blocked_dup_rounds >= 3
+                || total_blocked_dup_rounds >= 4
+                || (repeated_reasoning_streak >= 3 && total_blocked_dup_rounds >= 2)
+                || browser_probe_streak >= 3
+            {
                 force_synthesis = true;
                 halt_reason = Some("loop_guard");
                 appended.push_str(
