@@ -473,7 +473,6 @@ export default function (pi: ExtensionAPI) {
 			const modelId = String(p.model ?? ctx.model?.id ?? "").toLowerCase();
 			const isQwen38 = modelId.includes("qwen3.8");
 			const isQwenMoe = modelId.includes("qwen4") || isQwen38;
-			const isDeepSeek = modelId.includes("deepseek") || modelId.includes("dsv41");
 			const curTemp = typeof p.temperature === "number" ? p.temperature : undefined;
 			const curPres = typeof p.presence_penalty === "number" ? p.presence_penalty : undefined;
 			const curFreq = typeof p.frequency_penalty === "number" ? p.frequency_penalty : undefined;
@@ -492,15 +491,6 @@ export default function (pi: ExtensionAPI) {
 				if (!hadNonZeroPenalties) {
 					p.presence_penalty = isQwen38 ? 0.5 : 0.6;
 					p.repetition_penalty = isQwen38 ? 1.04 : 1.05;
-				}
-			} else if (isDeepSeek && (curTemp === undefined || curTemp > 0)) {
-				// Activate syntax-delimiter-exempt PenaltyTracker on DeepSeek-V4.1 agent runs even when
-				// models.json specifies `presence_penalty: 0.0, repetition_penalty: 1.0`.
-				const curMinP = typeof p.min_p === "number" ? p.min_p : 0;
-				p.min_p = Math.max(curMinP, 0.02);
-				if (!hadNonZeroPenalties) {
-					p.presence_penalty = 0.2;
-					p.repetition_penalty = 1.025;
 				}
 			}
 

@@ -347,6 +347,7 @@ enum ChatStreamEvent {
     Error(String),
 }
 
+#[derive(Clone)]
 enum PromptInput {
     Legacy(Vec<ChatMessage>),
     RichQwen {
@@ -728,9 +729,35 @@ pub fn collect_penalty_exempt_tokens(tok: &airig_gguf::BpeTokenizer) -> Vec<u32>
         "｜DSML｜",
         "<|im_end|>",
         "<|im_start|>",
+        "<tool_call>",
+        "</tool_call>",
+        " calls",
+        "calls",
+        " invoke",
+        "invoke",
+        " parameter",
+        "parameter",
+        " function_calls",
+        "function_calls",
+        " name",
+        "name",
+        " string",
+        "string",
+        "true",
+        "false",
+        "<function=",
+        "</function>",
+        "<parameter=",
+        "</parameter>",
+        "tool_result",
+        "_result",
     ] {
         if let Some(id) = tok.token_id(literal) {
             exempt.push(id);
+        }
+        let encoded = tok.encode(literal, false);
+        if encoded.len() == 1 {
+            exempt.push(encoded[0]);
         }
     }
     let n_vocab = tok.vocab_size();
@@ -3705,7 +3732,7 @@ fn engine_worker_loop(
                 } else {
                     close_think_ids.clone()
                 };
-                let mut completed_indices: Vec<(usize, Option<(String, bool)>)> = Vec::new();
+                let mut completed_indices: Vec<(usize, Option<(String, bool, bool)>)> = Vec::new();
                 for (idx, out) in outputs.into_iter().enumerate() {
                     let slot = &mut active_slots[idx];
                     if is_request_cancelled(&slot.cancel, &slot.event_tx) {
@@ -3885,6 +3912,7 @@ fn engine_worker_loop(
 
                     // Online post-`</think>` visible content loop breaker (exempting parallel
                     // tool-call boilerplate tags from non-adjacent shingle matching):
+                    let mut content_loop_aborted = false;
                     if !done
                         && slot.closed_think
                         && slot.grammar.is_none()
@@ -3895,6 +3923,7 @@ fn engine_worker_loop(
                         )
                         .is_some()
                     {
+                        content_loop_aborted = true;
                         done = true;
                         stopped_by_eos = true;
                     }
@@ -3908,20 +3937,72 @@ fn engine_worker_loop(
                     };
                     last_used.insert(slot.session_id.clone(), Instant::now());
                     if done {
-                        completed_indices.push((idx, Some((decoded, stopped_by_eos))));
+                        completed_indices.push((
+                            idx,
+                            Some((decoded, stopped_by_eos, content_loop_aborted)),
+                        ));
                     }
                 }
 
                 for (idx, finished_opt) in completed_indices.iter().rev() {
                     let mut slot = active_slots.remove(*idx);
                     match finished_opt {
-                        Some((full_text, stopped_by_eos)) => {
-                            record_completed_transcript(
-                                eng,
-                                &mut transcript_tracker,
-                                &slot,
-                                full_text,
-                            );
+                        Some((full_text, stopped_by_eos, content_loop_aborted)) => {
+                            let hit_max_toks = !*stopped_by_eos
+                                && slot.sampling.max_tokens > 0
+                                && slot.generated.len() >= slot.sampling.max_tokens;
+                            let unclosed_trunc_tool = !hit_max_toks
+                                && slot.turn_meta.as_ref().is_some_and(|meta| {
+                                    let parsed = ActiveStreamParser::parse_full(
+                                        meta.parser_kind,
+                                        full_text,
+                                        meta.prompt_opens_think,
+                                        &meta.tools,
+                                        0,
+                                    );
+                                    parsed.truncated_tool_call && parsed.tool_calls.is_empty()
+                                });
+                            if !slot.ephemeral && (*content_loop_aborted || unclosed_trunc_tool) {
+                                // Roll back persistent KV state to the pre-turn checkpoint so half-open
+                                // looped `<｜DSML｜ calls>` tokens never corrupt VRAM KV prefix reuse,
+                                // while bumping `repeat_streak` and recording the looped post-think
+                                // tokens so an immediate retry recovers cleanly with 100% cache hit.
+                                if let Some((ckpt, prev_tr)) = slot.abort_ckpt.take() {
+                                    let _ = eng.restore_checkpoint(&slot.session_id, &ckpt);
+                                    if let Some(mut tr) = prev_tr {
+                                        tr.repeat_streak = tr.repeat_streak.saturating_add(1);
+                                        if slot.closed_think
+                                            && slot.post_think_start < slot.generated.len()
+                                        {
+                                            tr.recent_post_think_tokens.extend_from_slice(
+                                                &slot.generated[slot.post_think_start..],
+                                            );
+                                            if tr.recent_post_think_tokens.len()
+                                                > PENALTY_POST_THINK_RECOVERY_TOKENS
+                                            {
+                                                let drop_n = tr.recent_post_think_tokens.len()
+                                                    - PENALTY_POST_THINK_RECOVERY_TOKENS;
+                                                tr.recent_post_think_tokens.drain(..drop_n);
+                                            }
+                                        }
+                                        transcript_tracker.insert(slot.session_id.clone(), tr);
+                                    } else {
+                                        transcript_tracker.remove(&slot.session_id);
+                                    }
+                                    last_used.insert(slot.session_id.clone(), Instant::now());
+                                } else {
+                                    eng.release_session(&slot.session_id);
+                                    last_used.remove(&slot.session_id);
+                                    transcript_tracker.remove(&slot.session_id);
+                                }
+                            } else {
+                                record_completed_transcript(
+                                    eng,
+                                    &mut transcript_tracker,
+                                    &slot,
+                                    full_text,
+                                );
+                            }
                             let stats = finish_slot_stats(eng, &slot);
                             let tid = finalize_slot_trajectory(
                                 eng,
@@ -7586,6 +7667,8 @@ async fn handle_chat_completions(
         .unwrap_or("live")
         .to_owned();
 
+    const MAX_TRUNC_TOOL_RETRIES: u32 = 2;
+    let has_grammar = grammar.is_some();
     let stop_sequences = parse_openai_stop_sequences(&req);
 
     let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
@@ -7593,14 +7676,14 @@ async fn handle_chat_completions(
         .cmd_tx
         .send(EngineCmd::Chat {
             session_id: session_id.clone(),
-            parent_id,
-            adapter_spec,
-            trace_tag,
+            parent_id: parent_id.clone(),
+            adapter_spec: adapter_spec.clone(),
+            trace_tag: trace_tag.clone(),
             reset,
             ephemeral,
             is_stream,
-            prompt,
-            media_images,
+            prompt: prompt.clone(),
+            media_images: media_images.clone(),
             thinking_budget,
             spec_k_override,
             antiloop_streak,
@@ -7630,10 +7713,15 @@ async fn handle_chat_completions(
         const SSE_HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
         let mut headers_sent = false;
         let mut role_sent = false;
+        let mut content_emitted = false;
+        let mut reasoning_emitted = false;
+        let mut need_reasoning_sep = false;
+        let mut accum_generated_tokens = 0usize;
+        let mut trunc_retries = 0u32;
         let stop_on_tool_call = stop_sequences
             .iter()
             .any(|s| s.contains("DSML") || s.contains("<tool_call>") || s.contains("<function="));
-        let mut stop_scanner = StopSequenceScanner::new(stop_sequences);
+        let mut stop_scanner = StopSequenceScanner::new(stop_sequences.clone());
         let mut stopped_by_stop_seq = false;
         let mut parser = rich_mode.then(|| {
             ActiveStreamParser::new(parser_kind, prompt_opens_think, &tools_for_parser, req_seq)
@@ -7716,9 +7804,17 @@ async fn handle_chat_completions(
                             }
                             match emit_item {
                                 ParsedDelta::Reasoning(r) => {
-                                    delta_obj.insert("reasoning_content".into(), json!(r));
+                                    let r_out = if need_reasoning_sep {
+                                        need_reasoning_sep = false;
+                                        format!("\n\n{r}")
+                                    } else {
+                                        r
+                                    };
+                                    reasoning_emitted = true;
+                                    delta_obj.insert("reasoning_content".into(), json!(r_out));
                                 }
                                 ParsedDelta::Content(c) => {
+                                    content_emitted = true;
                                     delta_obj.insert("content".into(), json!(c));
                                 }
                                 ParsedDelta::ToolCall(tc) => {
@@ -7746,6 +7842,7 @@ async fn handle_chat_completions(
                             wr.write_all(SSE_HEADERS).await?;
                             headers_sent = true;
                         }
+                        content_emitted = true;
                         let delta_obj = if !role_sent {
                             role_sent = true;
                             json!({"role": "assistant", "content": visible})
@@ -7769,55 +7866,142 @@ async fn handle_chat_completions(
                         .metrics
                         .tokens_generated_total
                         .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
+                    let finished_items = parser
+                        .as_mut()
+                        .map(ActiveStreamParser::finish)
+                        .unwrap_or_default();
+                    let tool_calls_emitted = parser
+                        .as_ref()
+                        .map_or(0, ActiveStreamParser::tool_call_count);
+                    let had_trunc_tc = parser
+                        .as_ref()
+                        .is_some_and(ActiveStreamParser::had_truncated_tool_call);
+                    let hit_max_tokens = !stopped_by_eos
+                        && max_tokens > 0
+                        && stats.generated_tokens >= max_tokens;
+
+                    if !has_grammar
+                        && had_trunc_tc
+                        && tool_calls_emitted == 0
+                        && !content_emitted
+                        && !stopped_by_stop_seq
+                        && !hit_max_tokens
+                        && trunc_retries < MAX_TRUNC_TOOL_RETRIES
+                    {
+                        trunc_retries += 1;
+                        let retry_streak = antiloop_streak.saturating_add(trunc_retries);
+                        let retry_sampling = build_chat_sampling_params(
+                            &req,
+                            max_tokens,
+                            is_qwen4,
+                            is_deepseek41,
+                            has_req_tools,
+                            false,
+                            retry_streak,
+                        );
+                        let retry_tb = if prompt_opens_think {
+                            if thinking_budget == 0 {
+                                512
+                            } else {
+                                thinking_budget.min(512)
+                            }
+                        } else {
+                            0
+                        };
+                        let (retry_tx, retry_rx) = tokio_mpsc::unbounded_channel();
+                        if state
+                            .cmd_tx
+                            .send(EngineCmd::Chat {
+                                session_id: session_id.clone(),
+                                parent_id: None,
+                                adapter_spec: adapter_spec.clone(),
+                                trace_tag: trace_tag.clone(),
+                                reset: ephemeral || trunc_retries >= 2,
+                                ephemeral,
+                                is_stream: true,
+                                prompt: prompt.clone(),
+                                media_images: media_images.clone(),
+                                thinking_budget: retry_tb,
+                                spec_k_override,
+                                antiloop_streak: retry_streak,
+                                sampling: retry_sampling,
+                                grammar: None,
+                                cancel: Arc::clone(&cancel),
+                                event_tx: retry_tx,
+                            })
+                            .is_ok()
+                        {
+                            accum_generated_tokens =
+                                accum_generated_tokens.saturating_add(stats.generated_tokens);
+                            parser = rich_mode.then(|| {
+                                ActiveStreamParser::new(
+                                    parser_kind,
+                                    prompt_opens_think,
+                                    &tools_for_parser,
+                                    req_seq.wrapping_add(u64::from(trunc_retries) * 1000),
+                                )
+                            });
+                            stop_scanner = StopSequenceScanner::new(stop_sequences.clone());
+                            if reasoning_emitted {
+                                need_reasoning_sep = true;
+                            }
+                            event_rx = retry_rx;
+                            keepalive.reset();
+                            continue;
+                        }
+                    }
+
                     if !headers_sent {
                         wr.write_all(SSE_HEADERS).await?;
                     }
-                    let mut tool_calls_emitted = 0usize;
-                    if let Some(ref mut p) = parser {
-                        for item in p.finish() {
-                            if stopped_by_stop_seq {
+                    for item in finished_items {
+                        if stopped_by_stop_seq {
+                            break;
+                        }
+                        let emit_item = match item {
+                            ParsedDelta::Content(c) => {
+                                let (visible, hit_stop) = stop_scanner.push(&c);
+                                if hit_stop {
+                                    stopped_by_stop_seq = true;
+                                }
+                                if visible.is_empty() {
+                                    continue;
+                                }
+                                ParsedDelta::Content(visible)
+                            }
+                            ParsedDelta::ToolCall(_) if stop_on_tool_call => {
+                                stopped_by_stop_seq = true;
                                 break;
                             }
-                            let emit_item = match item {
-                                ParsedDelta::Content(c) => {
-                                    let (visible, hit_stop) = stop_scanner.push(&c);
-                                    if hit_stop {
-                                        stopped_by_stop_seq = true;
-                                    }
-                                    if visible.is_empty() {
-                                        continue;
-                                    }
-                                    ParsedDelta::Content(visible)
-                                }
-                                ParsedDelta::ToolCall(_) if stop_on_tool_call => {
-                                    stopped_by_stop_seq = true;
-                                    break;
-                                }
-                                other => other,
-                            };
-                            let mut delta_obj = serde_json::Map::new();
-                            if !role_sent {
-                                role_sent = true;
-                                delta_obj.insert("role".into(), json!("assistant"));
-                            }
-                            match emit_item {
-                                ParsedDelta::Reasoning(r) => {
-                                    delta_obj.insert("reasoning_content".into(), json!(r));
-                                }
-                                ParsedDelta::Content(c) => {
-                                    delta_obj.insert("content".into(), json!(c));
-                                }
-                                ParsedDelta::ToolCall(tc) => {
-                                    delta_obj.insert(
-                                        "tool_calls".into(),
-                                        json!([tool_call_to_openai_json(&tc)]),
-                                    );
-                                }
-                            }
-                            wr.write_all(write_sse_delta(Value::Object(delta_obj)).as_bytes())
-                                .await?;
+                            other => other,
+                        };
+                        let mut delta_obj = serde_json::Map::new();
+                        if !role_sent {
+                            role_sent = true;
+                            delta_obj.insert("role".into(), json!("assistant"));
                         }
-                        tool_calls_emitted = p.tool_call_count();
+                        match emit_item {
+                            ParsedDelta::Reasoning(r) => {
+                                let r_out = if need_reasoning_sep {
+                                    need_reasoning_sep = false;
+                                    format!("\n\n{r}")
+                                } else {
+                                    r
+                                };
+                                delta_obj.insert("reasoning_content".into(), json!(r_out));
+                            }
+                            ParsedDelta::Content(c) => {
+                                delta_obj.insert("content".into(), json!(c));
+                            }
+                            ParsedDelta::ToolCall(tc) => {
+                                delta_obj.insert(
+                                    "tool_calls".into(),
+                                    json!([tool_call_to_openai_json(&tc)]),
+                                );
+                            }
+                        }
+                        wr.write_all(write_sse_delta(Value::Object(delta_obj)).as_bytes())
+                            .await?;
                     }
                     if !stopped_by_stop_seq {
                         let tail_visible = stop_scanner.finish();
@@ -7838,20 +8022,15 @@ async fn handle_chat_completions(
                         )
                         .await?;
                     }
-                    let had_trunc_tc = parser
-                        .as_ref()
-                        .is_some_and(ActiveStreamParser::had_truncated_tool_call);
-                    let finish_reason = if tool_calls_emitted > 0 {
-                        "tool_calls"
-                    } else if stopped_by_stop_seq {
-                        "stop"
-                    } else if had_trunc_tc
-                        || (!stopped_by_eos && max_tokens > 0 && stats.generated_tokens >= max_tokens)
-                    {
-                        "length"
-                    } else {
-                        "stop"
-                    };
+                    let finish_reason = resolve_chat_finish_reason(
+                        tool_calls_emitted,
+                        stopped_by_stop_seq,
+                        stopped_by_eos,
+                        stats.generated_tokens,
+                        max_tokens,
+                    );
+                    let total_completion_tokens =
+                        accum_generated_tokens.saturating_add(stats.generated_tokens);
                     let chunk_end = json!({
                         "id": cmpl_id,
                         "object": "chat.completion.chunk",
@@ -7860,8 +8039,8 @@ async fn handle_chat_completions(
                         "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                         "usage": {
                             "prompt_tokens": total_prompt_tokens,
-                            "completion_tokens": stats.generated_tokens,
-                            "total_tokens": total_prompt_tokens + stats.generated_tokens,
+                            "completion_tokens": total_completion_tokens,
+                            "total_tokens": total_prompt_tokens + total_completion_tokens,
                             "prompt_tokens_details": {
                                 "cached_tokens": cached_tokens
                             }
@@ -7928,6 +8107,8 @@ async fn handle_chat_completions(
         }
         Ok(())
     } else {
+        let mut accum_generated_tokens = 0usize;
+        let mut trunc_retries = 0u32;
         loop {
             let ev = tokio::select! {
                 biased;
@@ -7953,6 +8134,9 @@ async fn handle_chat_completions(
                         .metrics
                         .tokens_generated_total
                         .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
+                    let hit_max_tokens = !stopped_by_eos
+                        && max_tokens > 0
+                        && stats.generated_tokens >= max_tokens;
 
                     let (message_val, finish_reason) = if rich_mode {
                         let mut parsed = ActiveStreamParser::parse_full(
@@ -7960,10 +8144,66 @@ async fn handle_chat_completions(
                             &full_text,
                             prompt_opens_think,
                             &tools_for_parser,
-                            req_seq,
+                            req_seq.wrapping_add(u64::from(trunc_retries) * 1000),
                         );
                         let hit_stop =
                             truncate_at_earliest_stop(&mut parsed.content, &stop_sequences);
+                        if !has_grammar
+                            && parsed.truncated_tool_call
+                            && parsed.tool_calls.is_empty()
+                            && !hit_stop
+                            && !hit_max_tokens
+                            && trunc_retries < MAX_TRUNC_TOOL_RETRIES
+                        {
+                            trunc_retries += 1;
+                            let retry_streak = antiloop_streak.saturating_add(trunc_retries);
+                            let retry_sampling = build_chat_sampling_params(
+                                &req,
+                                max_tokens,
+                                is_qwen4,
+                                is_deepseek41,
+                                has_req_tools,
+                                false,
+                                retry_streak,
+                            );
+                            let retry_tb = if prompt_opens_think {
+                                if thinking_budget == 0 {
+                                    512
+                                } else {
+                                    thinking_budget.min(512)
+                                }
+                            } else {
+                                0
+                            };
+                            let (retry_tx, retry_rx) = tokio_mpsc::unbounded_channel();
+                            if state
+                                .cmd_tx
+                                .send(EngineCmd::Chat {
+                                    session_id: session_id.clone(),
+                                    parent_id: None,
+                                    adapter_spec: adapter_spec.clone(),
+                                    trace_tag: trace_tag.clone(),
+                                    reset: ephemeral || trunc_retries >= 2,
+                                    ephemeral,
+                                    is_stream: false,
+                                    prompt: prompt.clone(),
+                                    media_images: media_images.clone(),
+                                    thinking_budget: retry_tb,
+                                    spec_k_override,
+                                    antiloop_streak: retry_streak,
+                                    sampling: retry_sampling,
+                                    grammar: None,
+                                    cancel: Arc::clone(&cancel),
+                                    event_tx: retry_tx,
+                                })
+                                .is_ok()
+                            {
+                                accum_generated_tokens =
+                                    accum_generated_tokens.saturating_add(stats.generated_tokens);
+                                event_rx = retry_rx;
+                                continue;
+                            }
+                        }
                         let mut msg = serde_json::Map::new();
                         msg.insert("role".into(), json!("assistant"));
                         if parsed.content.is_empty() && !parsed.tool_calls.is_empty() {
@@ -7975,42 +8215,37 @@ async fn handle_chat_completions(
                             let (clean_r, _) = sanitize_reasoning_text(&parsed.reasoning);
                             msg.insert("reasoning_content".into(), json!(clean_r));
                         }
-                        let fr = if !parsed.tool_calls.is_empty() {
+                        if !parsed.tool_calls.is_empty() {
                             let tcs: Vec<Value> = parsed
                                 .tool_calls
                                 .iter()
                                 .map(tool_call_to_openai_json)
                                 .collect();
                             msg.insert("tool_calls".into(), Value::Array(tcs));
-                            "tool_calls"
-                        } else if hit_stop {
-                            "stop"
-                        } else if parsed.truncated_tool_call
-                            || (!stopped_by_eos
-                                && max_tokens > 0
-                                && stats.generated_tokens >= max_tokens)
-                        {
-                            "length"
-                        } else {
-                            "stop"
-                        };
+                        }
+                        let fr = resolve_chat_finish_reason(
+                            parsed.tool_calls.len(),
+                            hit_stop,
+                            stopped_by_eos,
+                            stats.generated_tokens,
+                            max_tokens,
+                        );
                         (Value::Object(msg), fr)
                     } else {
                         let mut text_out = full_text;
                         let hit_stop = truncate_at_earliest_stop(&mut text_out, &stop_sequences);
-                        let fr = if hit_stop {
-                            "stop"
-                        } else if !stopped_by_eos
-                            && max_tokens > 0
-                            && stats.generated_tokens >= max_tokens
-                        {
-                            "length"
-                        } else {
-                            "stop"
-                        };
+                        let fr = resolve_chat_finish_reason(
+                            0,
+                            hit_stop,
+                            stopped_by_eos,
+                            stats.generated_tokens,
+                            max_tokens,
+                        );
                         (json!({"role": "assistant", "content": text_out}), fr)
                     };
 
+                    let total_completion_tokens =
+                        accum_generated_tokens.saturating_add(stats.generated_tokens);
                     let resp = json!({
                         "id": cmpl_id,
                         "object": "chat.completion",
@@ -8023,8 +8258,8 @@ async fn handle_chat_completions(
                         }],
                         "usage": {
                             "prompt_tokens": total_prompt_tokens,
-                            "completion_tokens": stats.generated_tokens,
-                            "total_tokens": total_prompt_tokens + stats.generated_tokens,
+                            "completion_tokens": total_completion_tokens,
+                            "total_tokens": total_prompt_tokens + total_completion_tokens,
                             "prompt_tokens_details": {
                                 "cached_tokens": cached_tokens
                             }
@@ -8870,12 +9105,34 @@ fn strip_checkpoint_no_tools_footer(raw: &str) -> (String, bool) {
     }
 }
 
+/// Computes a spec-compliant OpenAI `/v1/chat/completions` `finish_reason`.
+/// Never reports `"length"` when `generated_tokens < max_tokens` (e.g. after a mid-turn content-loop
+/// breaker or premature EOS), because `"length"` signals context-window / `max_tokens` exhaustion
+/// and causes OpenAI coding clients (Pi, OpenCode) to trigger destructive emergency compaction.
+pub fn resolve_chat_finish_reason(
+    tool_calls_emitted: usize,
+    stopped_by_stop_seq: bool,
+    stopped_by_eos: bool,
+    generated_tokens: usize,
+    max_tokens: usize,
+) -> &'static str {
+    if tool_calls_emitted > 0 {
+        "tool_calls"
+    } else if stopped_by_stop_seq {
+        "stop"
+    } else if !stopped_by_eos && max_tokens > 0 && generated_tokens >= max_tokens {
+        "length"
+    } else {
+        "stop"
+    }
+}
+
 pub fn build_chat_sampling_params(
     req: &Value,
     max_tokens: usize,
     is_qwen4: bool,
-    is_deepseek41: bool,
-    has_req_tools: bool,
+    _is_deepseek41: bool,
+    _has_req_tools: bool,
     has_grammar: bool,
     antiloop_streak: u32,
 ) -> SamplingParams {
@@ -8884,36 +9141,17 @@ pub fn build_chat_sampling_params(
         .and_then(Value::as_f64)
         .unwrap_or(0.0) as f32;
     let qwen4_antiloop_floor = is_qwen4 && !has_grammar && raw_temp > 0.0;
-    let dsv41_agent_floor = is_deepseek41 && has_req_tools && !has_grammar && raw_temp > 0.0;
-    let default_min_p = if qwen4_antiloop_floor {
-        0.05
-    } else if dsv41_agent_floor {
-        0.02
-    } else {
-        0.0
-    };
-    let default_presence = if qwen4_antiloop_floor {
-        0.60
-    } else if dsv41_agent_floor {
-        0.20
-    } else {
-        0.0
-    };
-    let default_rep = if qwen4_antiloop_floor {
-        1.05
-    } else if dsv41_agent_floor {
-        1.025
-    } else {
-        1.0
-    };
+    let default_min_p = if qwen4_antiloop_floor { 0.05 } else { 0.0 };
+    let default_presence = if qwen4_antiloop_floor { 0.60 } else { 0.0 };
+    let default_rep = if qwen4_antiloop_floor { 1.05 } else { 1.0 };
 
-    let mut min_p = req
+    let min_p = req
         .get("min_p")
         .or_else(|| req.pointer("/extra_body/min_p"))
         .and_then(Value::as_f64)
         .unwrap_or(default_min_p)
         .clamp(0.0, 1.0) as f32;
-    let mut presence_penalty = req
+    let presence_penalty = req
         .get("presence_penalty")
         .or_else(|| req.pointer("/extra_body/presence_penalty"))
         .and_then(Value::as_f64)
@@ -8925,28 +9163,12 @@ pub fn build_chat_sampling_params(
         .and_then(Value::as_f64)
         .unwrap_or(0.0)
         .clamp(-2.0, 2.0) as f32;
-    let mut repetition_penalty = req
+    let repetition_penalty = req
         .get("repetition_penalty")
         .or_else(|| req.pointer("/extra_body/repetition_penalty"))
         .and_then(Value::as_f64)
         .unwrap_or(default_rep)
         .clamp(0.5, 2.0) as f32;
-
-    // Many OpenAI/Pi clients (`models.json`) send explicit `presence_penalty: 0.0` and
-    // `repetition_penalty: 1.0`, which would otherwise leave `PenaltyTracker` completely inactive
-    // on long multi-hundred-step DeepSeek-V4.1 tool sessions. Because syntax delimiters and
-    // whitespace are exempt in `PenaltyTracker`, keeping a gentle agentic floor active prevents
-    // `<think>` phrase oscillations without affecting `temp == 0.0` greedy evals or non-tool chat.
-    if dsv41_agent_floor {
-        min_p = min_p.max(0.02);
-        if presence_penalty <= 0.0
-            && frequency_penalty <= 0.0
-            && (repetition_penalty - 1.0).abs() <= 1e-6
-        {
-            presence_penalty = 0.20;
-            repetition_penalty = 1.025;
-        }
-    }
 
     let mut sampling = SamplingParams {
         max_tokens,

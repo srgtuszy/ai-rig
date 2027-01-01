@@ -3234,7 +3234,8 @@ fn test_multi_hundred_step_reasoning_sanitizer_soft_landing_and_antiloop_purge()
     use airig_router::qwen_chat::sanitize_reasoning_text;
     use airig_router::server::{
         build_api_messages_from_conversation, build_chat_sampling_params,
-        is_think_soft_landing_boundary, sanitize_messages_for_inference_with_antiloop,
+        is_think_soft_landing_boundary, resolve_chat_finish_reason,
+        sanitize_messages_for_inference_with_antiloop,
     };
 
     // 1. `sanitize_reasoning_text` heals both short phrase oscillations ("Let me read... Let")
@@ -3284,18 +3285,19 @@ fn test_multi_hundred_step_reasoning_sanitizer_soft_landing_and_antiloop_purge()
     assert!(is_think_soft_landing_boundary(b"d2i_X509", b";", 64));
     assert!(is_think_soft_landing_boundary(b"bullet", b"\n", 70));
 
-    // 3. `build_chat_sampling_params` activates syntax-exempt `PenaltyTracker` floor on DeepSeek-V4.1
-    //    tool requests when `temperature > 0` even if client sends `presence_penalty: 0.0, repetition_penalty: 1.0`,
-    //    while keeping `temperature == 0.0` greedy benchmarks and non-tool chat completely untouched.
+    // 3. `build_chat_sampling_params` honors client `presence_penalty: 0.0, repetition_penalty: 1.0`
+    //    on normal (`antiloop_streak == 0`) DeepSeek-V4.1 turns so unrequested baseline penalties
+    //    never perturb DSpark draft verification or DSML closing tags, while escalating cleanly on
+    //    `antiloop_streak >= 1`; and `resolve_chat_finish_reason` NEVER reports `"length"` when
+    //    `generated_tokens < max_tokens` (preventing false context-overflow compaction in Pi).
     let pi_req = json!({
         "temperature": 0.4,
         "presence_penalty": 0.0,
         "repetition_penalty": 1.0
     });
     let sp_agent = build_chat_sampling_params(&pi_req, 4096, false, true, true, false, 0);
-    assert!((sp_agent.presence_penalty - 0.20).abs() < 1e-6);
-    assert!((sp_agent.repetition_penalty - 1.025).abs() < 1e-6);
-    assert!(sp_agent.min_p >= 0.02);
+    assert_eq!(sp_agent.presence_penalty, 0.0);
+    assert_eq!(sp_agent.repetition_penalty, 1.0);
 
     let greedy_req = json!({
         "temperature": 0.0,
@@ -3306,15 +3308,21 @@ fn test_multi_hundred_step_reasoning_sanitizer_soft_landing_and_antiloop_purge()
     assert_eq!(sp_greedy.presence_penalty, 0.0);
     assert_eq!(sp_greedy.repetition_penalty, 1.0);
 
-    let sp_chat_no_tools = build_chat_sampling_params(&pi_req, 4096, false, true, false, false, 0);
-    assert_eq!(sp_chat_no_tools.presence_penalty, 0.0);
-    assert_eq!(sp_chat_no_tools.repetition_penalty, 1.0);
+    let sp_qwen4 = build_chat_sampling_params(&json!({"temperature": 0.4}), 4096, true, false, true, false, 0);
+    assert!((sp_qwen4.presence_penalty - 0.60).abs() < 1e-6);
+    assert!((sp_qwen4.repetition_penalty - 1.05).abs() < 1e-6);
 
     let sp_escalated = build_chat_sampling_params(&pi_req, 4096, false, true, true, false, 2);
     assert!(sp_escalated.temperature >= 0.75);
     assert!(sp_escalated.presence_penalty >= 0.65);
     assert!(sp_escalated.frequency_penalty >= 0.10);
     assert!(sp_escalated.repetition_penalty >= 1.06);
+
+    assert_eq!(resolve_chat_finish_reason(1, false, true, 220, 12288), "tool_calls");
+    assert_eq!(resolve_chat_finish_reason(0, false, true, 257, 12288), "stop");
+    assert_eq!(resolve_chat_finish_reason(0, false, false, 301, 12288), "stop");
+    assert_eq!(resolve_chat_finish_reason(0, false, false, 12288, 12288), "length");
+    assert_eq!(resolve_chat_finish_reason(0, true, false, 12288, 12288), "stop");
 
     // 4. `sanitize_messages_for_inference_with_antiloop(..., 2)` collapses earlier blocked
     //    `[AI-RIG LOOP GUARD]` groups, keeps only the trailing blocked group with its poisoned
