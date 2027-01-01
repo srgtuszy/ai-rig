@@ -280,9 +280,9 @@ fn default_search_provider() -> String {
     "duckduckgo".into()
 }
 
-pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 128;
-pub const MAX_CONFIGURABLE_TOOL_ROUNDS: usize = 512;
-pub const UNLIMITED_TOOL_ROUNDS_CEILING: usize = 1024;
+pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 256;
+pub const MAX_CONFIGURABLE_TOOL_ROUNDS: usize = 1024;
+pub const UNLIMITED_TOOL_ROUNDS_CEILING: usize = 2048;
 const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 420;
 
 fn default_max_tool_rounds() -> usize {
@@ -534,7 +534,7 @@ impl ToolRegistry {
             s.search_api_key = k.trim().to_owned();
         }
         if let Some(r) = patch.get("max_tool_rounds").and_then(Value::as_u64) {
-            // 0 = unlimited autonomous rounds (bounded by UNLIMITED_TOOL_ROUNDS_CEILING); 1..=512 = explicit cap
+            // 0 = unlimited autonomous rounds (bounded by UNLIMITED_TOOL_ROUNDS_CEILING); 1..=1024 = explicit cap
             s.max_tool_rounds = (r as usize).min(MAX_CONFIGURABLE_TOOL_ROUNDS);
         }
         if let Some(bp) = patch.get("browser_persist_profile").and_then(Value::as_bool) {

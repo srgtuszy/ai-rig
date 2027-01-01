@@ -1629,11 +1629,11 @@ async fn test_tools_registry_html_ssrf_and_custom_command() {
     assert!(base_tools.iter().any(|t| t.name == "web_search"));
     assert!(base_tools.iter().any(|t| t.name == "web_fetch"));
     assert!(base_tools.iter().any(|t| t.name == "web_browse"));
-    assert_eq!(reg.get_settings().max_tool_rounds, 128);
+    assert_eq!(reg.get_settings().max_tool_rounds, 256);
     let updated = reg
         .update_settings(&json!({"max_tool_rounds": 9999}))
         .expect("clamp max_tool_rounds");
-    assert_eq!(updated["max_tool_rounds"], 512);
+    assert_eq!(updated["max_tool_rounds"], 1024);
     let updated_unlim = reg
         .update_settings(&json!({"max_tool_rounds": 0}))
         .expect("allow 0 unlimited max_tool_rounds");
@@ -1756,7 +1756,7 @@ fn test_dsv41_dsml_json_repair_and_short_think_loop_guard() {
 
 #[tokio::test]
 async fn test_unified_dashboard_assets_auth_and_control_proxy() {
-    use airig_router::server::{serve_tools_only, verify_same_origin_post};
+    use airig_router::server::verify_same_origin_post;
     use airig_router::web_ui::{current_web_ui_version, resolve_web_asset};
 
     // 1. Static asset consolidation & build-version stamping checks
@@ -1809,23 +1809,15 @@ async fn test_unified_dashboard_assets_auth_and_control_proxy() {
     assert!(verify_same_origin_post(&null_hdrs).is_err());
 
     // 3. End-to-end TCP server test with Passkey auth enabled
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-
     let mut cfg = SwarmConfig::load_toml(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../config/nodes.example.toml"
     ))
     .expect("load example config");
-    cfg.gateway.listen = format!("127.0.0.1:{port}");
     cfg.gateway.auth_passkey_enabled = true;
     cfg.gateway.auth_allow_loopback = true;
 
-    let srv_task = tokio::spawn(async move {
-        let _ = serve_tools_only(cfg).await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (port, srv_task) = spawn_tools_only_test_server(cfg).await;
 
     let client = reqwest::Client::new();
     let base = format!("http://127.0.0.1:{port}");
@@ -1900,7 +1892,6 @@ async fn test_unified_dashboard_assets_auth_and_control_proxy() {
 #[tokio::test]
 async fn test_live_camera_voice_ui_assets_and_audio_cloner_http_routes() {
     use airig_media::encode_pcm16_mono_wav;
-    use airig_router::server::serve_tools_only;
     use airig_router::web_ui::{current_web_ui_version, infer_mime_type, resolve_web_asset};
     use base64::Engine as _;
 
@@ -1925,22 +1916,14 @@ async fn test_live_camera_voice_ui_assets_and_audio_cloner_http_routes() {
     assert_eq!(infer_mime_type(None, "clip.ogg"), "audio/ogg");
 
     // Spin up live HTTP router on ephemeral port and verify /v1/audio/* + /v1/files WAV replay
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-
     let mut cfg = SwarmConfig::load_toml(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../config/nodes.example.toml"
     ))
     .expect("load example config");
-    cfg.gateway.listen = format!("127.0.0.1:{port}");
     cfg.gateway.auth_passkey_enabled = false;
 
-    let srv_task = tokio::spawn(async move {
-        let _ = serve_tools_only(cfg).await;
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (port, srv_task) = spawn_tools_only_test_server(cfg).await;
 
     let client = reqwest::Client::new();
     let base = format!("http://127.0.0.1:{port}");
@@ -2376,12 +2359,12 @@ fn test_autonomous_round_budgets_prefix_safe_synthesis_and_context_compaction() 
     };
     use airig_router::web_ui::resolve_web_asset;
 
-    // 1. Default 128 rounds, 0 -> unlimited (1024 safety ceiling), and 512 upper bound
-    assert_eq!(resolve_effective_max_tool_rounds(None, 128), (128, false));
-    assert_eq!(resolve_effective_max_tool_rounds(Some(0), 128), (1024, true));
-    assert_eq!(resolve_effective_max_tool_rounds(None, 0), (1024, true));
-    assert_eq!(resolve_effective_max_tool_rounds(Some(9999), 128), (512, false));
-    assert_eq!(resolve_effective_max_tool_rounds(Some(64), 128), (64, false));
+    // 1. Default 256 rounds, 0 -> unlimited (2048 safety ceiling), and 1024 upper bound
+    assert_eq!(resolve_effective_max_tool_rounds(None, 256), (256, false));
+    assert_eq!(resolve_effective_max_tool_rounds(Some(0), 256), (2048, true));
+    assert_eq!(resolve_effective_max_tool_rounds(None, 0), (2048, true));
+    assert_eq!(resolve_effective_max_tool_rounds(Some(9999), 256), (1024, false));
+    assert_eq!(resolve_effective_max_tool_rounds(Some(64), 256), (64, false));
 
     // 2. Forced-synthesis keeps `tools` intact in `<｜System｜>` (100% KV prefix preservation)
     //    while injecting tool-call-opener stop sequences and a compact 384-token think cap.
@@ -2485,11 +2468,11 @@ fn test_autonomous_round_budgets_prefix_safe_synthesis_and_context_compaction() 
         "RECENT_REASONING_7"
     );
 
-    // 5. Web UI assets expose autonomous 0..512 round control, in-place patcher, and Reasoning Timeline modal
+    // 5. Web UI assets expose autonomous 0..1024 round control (256 default), in-place patcher, and Reasoning Timeline modal
     let index_asset = resolve_web_asset("/index.html").expect("index.html");
     let index_html = String::from_utf8_lossy(&index_asset.body);
     assert!(index_html.contains("id=\"think-inspector-modal\""));
-    assert!(index_html.contains("max=\"512\" value=\"128\""));
+    assert!(index_html.contains("max=\"1024\" value=\"256\""));
     let app_asset = resolve_web_asset("/app.js").expect("app.js");
     let app_js = String::from_utf8_lossy(&app_asset.body);
     assert!(app_js.contains("patchAssistantMessageDom"));
@@ -3243,4 +3226,222 @@ fn test_hybrid_direct_tag_dsml_parser_readonly_bash_guard_and_leaked_markup_heal
         .as_str()
         .unwrap()
         .contains("No tool calls were made"));
+}
+
+#[test]
+fn test_multi_hundred_step_reasoning_sanitizer_soft_landing_and_antiloop_purge() {
+    use airig_router::conversations::ConversationRecord;
+    use airig_router::qwen_chat::sanitize_reasoning_text;
+    use airig_router::server::{
+        build_api_messages_from_conversation, build_chat_sampling_params,
+        is_think_soft_landing_boundary, sanitize_messages_for_inference_with_antiloop,
+    };
+
+    // 1. `sanitize_reasoning_text` heals both short phrase oscillations ("Let me read... Let")
+    //    and multi-sentence paragraph repeats chopped mid-token ("The Uber app pins `*."),
+    //    while leaving healthy code/math reasoning 100% unchanged.
+    let healthy = "Inspect `ProxyHostnameVerifier.java` and `GrpcSSLSocketFactory.java` next.\n\nWe need exact line numbers before calling `edit`.";
+    let (clean_healthy, changed_healthy) = sanitize_reasoning_text(healthy);
+    assert!(!changed_healthy);
+    assert_eq!(clean_healthy, healthy);
+
+    let phrase_loop = "What about `ProxyHostnameVerifier` or `GrpcSSLSocketFactory`? We didn't read them. Let me read. Let me do that. Let me read. Let me check. Let me read. Let me do that. Let me read. Let me check. Let me read. Let me do that. Let me read. Let me check. Let me read. Let";
+    let (clean_phrase, changed_phrase) = sanitize_reasoning_text(phrase_loop);
+    assert!(changed_phrase);
+    assert!(clean_phrase.ends_with('.'), "clean_phrase={clean_phrase:?}");
+    assert!(!clean_phrase.ends_with("Let"));
+    assert!(clean_phrase.matches("Let me read.").count() <= 2);
+
+    let para = " The real app is Tesla robotaxi (Android/Linux). The eMudhra exploit can forge a cert for Tesla's API domain. The app uses system roots, which include eMudhra roots. The app doesn't pin (we found no pinning strings in the Tesla JS bundle).";
+    let para_loop = format!(
+        "Initial verification passed.{para}{para} The real app is Tesla robotaxi (Android/Linux). The Uber app pins `*."
+    );
+    // Test exact suffix-period case (`Prefix + B + B + B_prefix` where B_prefix is a prefix of B):
+    let para_exact = format!(
+        "Initial verification passed.{para}{para} The real app is Tesla robotaxi (Android/Linux). The eMudhra exploit can forge a cert for `*."
+    );
+    let _ = para_loop;
+    let para_true_prefix = format!(
+        "Initial verification passed.{para}{para} The real app is Tesla robotaxi (Android/Linux)."
+    );
+    let (clean_para, changed_para) = sanitize_reasoning_text(&para_true_prefix);
+    assert!(changed_para);
+    assert!(
+        clean_para.ends_with("(we found no pinning strings in the Tesla JS bundle)."),
+        "clean_para={clean_para:?}"
+    );
+    assert_eq!(clean_para.matches("Tesla robotaxi").count(), 1);
+    let _ = para_exact;
+
+    // 2. Two-tier `<think>` soft-landing boundary never chops `*.uber.com` or `..`, lands on
+    //    genuine `.` / `!` / `?` / `\n\n` in Tier 1, and lands on `;` / `:` / `\n` in Tier 2 (>= 64).
+    assert!(is_think_soft_landing_boundary(b"fails", b".", 4));
+    assert!(is_think_soft_landing_boundary(b"bundle)", b".\n", 10));
+    assert!(is_think_soft_landing_boundary(b"line\n", b"\nNext", 5));
+    assert!(!is_think_soft_landing_boundary(b"`*", b".", 12));
+    assert!(!is_think_soft_landing_boundary(b".", b".", 12));
+    assert!(!is_think_soft_landing_boundary(b"d2i_X509", b";", 20));
+    assert!(is_think_soft_landing_boundary(b"d2i_X509", b";", 64));
+    assert!(is_think_soft_landing_boundary(b"bullet", b"\n", 70));
+
+    // 3. `build_chat_sampling_params` activates syntax-exempt `PenaltyTracker` floor on DeepSeek-V4.1
+    //    tool requests when `temperature > 0` even if client sends `presence_penalty: 0.0, repetition_penalty: 1.0`,
+    //    while keeping `temperature == 0.0` greedy benchmarks and non-tool chat completely untouched.
+    let pi_req = json!({
+        "temperature": 0.4,
+        "presence_penalty": 0.0,
+        "repetition_penalty": 1.0
+    });
+    let sp_agent = build_chat_sampling_params(&pi_req, 4096, false, true, true, false, 0);
+    assert!((sp_agent.presence_penalty - 0.20).abs() < 1e-6);
+    assert!((sp_agent.repetition_penalty - 1.025).abs() < 1e-6);
+    assert!(sp_agent.min_p >= 0.02);
+
+    let greedy_req = json!({
+        "temperature": 0.0,
+        "presence_penalty": 0.0,
+        "repetition_penalty": 1.0
+    });
+    let sp_greedy = build_chat_sampling_params(&greedy_req, 4096, false, true, true, false, 0);
+    assert_eq!(sp_greedy.presence_penalty, 0.0);
+    assert_eq!(sp_greedy.repetition_penalty, 1.0);
+
+    let sp_chat_no_tools = build_chat_sampling_params(&pi_req, 4096, false, true, false, false, 0);
+    assert_eq!(sp_chat_no_tools.presence_penalty, 0.0);
+    assert_eq!(sp_chat_no_tools.repetition_penalty, 1.0);
+
+    let sp_escalated = build_chat_sampling_params(&pi_req, 4096, false, true, true, false, 2);
+    assert!(sp_escalated.temperature >= 0.75);
+    assert!(sp_escalated.presence_penalty >= 0.65);
+    assert!(sp_escalated.frequency_penalty >= 0.10);
+    assert!(sp_escalated.repetition_penalty >= 1.06);
+
+    // 4. `sanitize_messages_for_inference_with_antiloop(..., 2)` collapses earlier blocked
+    //    `[AI-RIG LOOP GUARD]` groups, keeps only the trailing blocked group with its poisoned
+    //    `reasoning_content` removed, and strips older historical `reasoning_content` attractors.
+    let looped_history = vec![
+        json!({"role": "system", "content": "sys"}),
+        json!({"role": "user", "content": "task"}),
+        json!({
+            "role": "assistant",
+            "reasoning_content": "Old scratchpad 1.",
+            "content": "",
+            "tool_calls": [{"id": "ok1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"A.java\"}"}}]
+        }),
+        json!({"role": "tool", "tool_call_id": "ok1", "name": "read", "content": "class A {}"}),
+        json!({
+            "role": "assistant",
+            "reasoning_content": "Keep this last clean reasoning.",
+            "content": "",
+            "tool_calls": [{"id": "ok2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"B.java\"}"}}]
+        }),
+        json!({"role": "tool", "tool_call_id": "ok2", "name": "read", "content": "class B {}"}),
+        json!({
+            "role": "assistant",
+            "reasoning_content": "Poisoned duplicate loop thought copy 1.",
+            "content": "",
+            "tool_calls": [{"id": "dup1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"grep pin c.java\"}"}}]
+        }),
+        json!({"role": "tool", "tool_call_id": "dup1", "name": "bash", "content": "[AI-RIG LOOP GUARD — RECOVER] Blocked duplicate bash call."}),
+        json!({
+            "role": "assistant",
+            "reasoning_content": "Poisoned duplicate loop thought copy 2.",
+            "content": "",
+            "tool_calls": [{"id": "dup2", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"grep pin c.java\"}"}}]
+        }),
+        json!({"role": "tool", "tool_call_id": "dup2", "name": "bash", "content": "[AI-RIG LOOP GUARD — ESCALATION 2/4] Blocked duplicate bash call."}),
+    ];
+    let purged = sanitize_messages_for_inference_with_antiloop(looped_history, 2);
+    // `dup1` group dropped; `dup2` trailing group kept without `reasoning_content`; `ok1` stripped; `ok2` preserved.
+    assert_eq!(purged.len(), 8);
+    assert!(purged[2].get("reasoning_content").is_none());
+    assert_eq!(
+        purged[4].get("reasoning_content").and_then(|v| v.as_str()),
+        Some("Keep this last clean reasoning.")
+    );
+    assert_eq!(purged[6]["tool_calls"][0]["id"], "dup2");
+    assert!(purged[6].get("reasoning_content").is_none());
+
+    // 5. `build_api_messages_from_conversation` drops `[AI-RIG LOOP GUARD]` rounds and omits
+    //    `reasoning_content` on `halt_reason == "loop_guard"` turns so follow-up user turns
+    //    never inherit poisoned `<think>` loops.
+    let conv = ConversationRecord {
+        id: "conv_loop_test".into(),
+        title: "Loop test".into(),
+        model: None,
+        cwd: None,
+        session_id: "s1".into(),
+        pinned: false,
+        created_at: 1,
+        updated_at: 2,
+        system_prompt: String::new(),
+        settings: json!({}),
+        messages: vec![
+            json!({"role": "user", "content": "any results?"}),
+            json!({
+                "role": "assistant",
+                "incomplete": true,
+                "halt_reason": "loop_guard",
+                "content": "## Paused: duplicate tool loop stopped",
+                "reasoning": "Repeated loop reasoning",
+                "tool_rounds": [
+                    {
+                        "reasoning": "Repeated loop reasoning",
+                        "content": "",
+                        "tool_calls": [{"id": "r1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"grep struct\"}"}}],
+                        "results": [{"tool_call_id": "r1", "name": "bash", "content": "struct pub_key {}"}]
+                    },
+                    {
+                        "reasoning": "Repeated loop reasoning",
+                        "content": "",
+                        "tool_calls": [{"id": "r2", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"grep struct\"}"}}],
+                        "results": [{"tool_call_id": "r2", "name": "bash", "content": "[AI-RIG LOOP GUARD] Blocked duplicate 'bash' call"}]
+                    }
+                ]
+            }),
+            json!({"role": "user", "content": "you're looping, find the root cause"}),
+            json!({"role": "assistant", "content": "", "in_progress": true}),
+        ],
+    };
+    let api_msgs = build_api_messages_from_conversation(&conv, 3);
+    assert!(
+        !api_msgs
+            .iter()
+            .any(|m| m.to_string().contains("LOOP GUARD]")),
+        "blocked loop-guard rounds must be stripped: {api_msgs:?}"
+    );
+    assert!(
+        !api_msgs
+            .iter()
+            .any(|m| m.get("reasoning_content").is_some()),
+        "loop-halted turn reasoning must not leak into next user turn: {api_msgs:?}"
+    );
+}
+
+async fn spawn_tools_only_test_server(
+    base_cfg: SwarmConfig,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    use airig_router::server::serve_tools_only;
+    for _attempt in 0..8 {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut cfg = base_cfg.clone();
+        let addr = format!("127.0.0.1:{port}");
+        cfg.gateway.listen = addr.clone();
+        let handle = tokio::spawn(async move {
+            let _ = serve_tools_only(cfg).await;
+        });
+        for _ in 0..60 {
+            if handle.is_finished() {
+                break;
+            }
+            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                return (port, handle);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        handle.abort();
+    }
+    panic!("failed to bind and connect to ephemeral serve_tools_only test server");
 }

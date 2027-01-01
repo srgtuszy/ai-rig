@@ -20,7 +20,7 @@ use crate::qwen_chat::{
     detect_content_loop_with_exempt, detect_thinking_loop, extract_qwen_options_for_model,
     format_qwen4_fork_delta, format_qwen4_prompt, format_qwen4_tail_messages,
     format_qwen38_prompt, format_qwen38_tail_messages, is_rich_openai_request,
-    is_think_quote_byte, render_message_text, tool_call_to_openai_json,
+    is_think_quote_byte, render_message_text, sanitize_reasoning_text, tool_call_to_openai_json,
 };
 use crate::tls::{RouterStream, TlsRuntimeInfo, prepare_tls};
 use crate::tools::{
@@ -445,6 +445,7 @@ enum EngineCmd {
         media_images: Vec<Arc<EncodedImageEmbeddings>>,
         thinking_budget: usize,
         spec_k_override: Option<usize>,
+        antiloop_streak: u32,
         sampling: SamplingParams,
         grammar: Option<CompiledGrammar>,
         cancel: Arc<AtomicBool>,
@@ -574,9 +575,58 @@ fn spawn_engine_worker(
 }
 
 const PENALTY_WINDOW_TOKENS: usize = 256;
-const PENALTY_ASSISTANT_HISTORY_TOKENS: usize = 192;
+const PENALTY_ASSISTANT_HISTORY_TOKENS: usize = 256;
+const PENALTY_POST_THINK_RECOVERY_TOKENS: usize = 192;
 const PENALTY_PROMPT_TAIL_TOKENS: usize = 64;
 const PENALTY_MAX_TOKEN_COUNT: u32 = 6;
+const THINK_SOFT_LANDING_WINDOW: usize = 128;
+
+/// Two-tier `<think>` soft-landing boundary detector evaluated on `(prev_bytes, cur_bytes)`
+/// once `thinking_budget` is reached (`past_budget_tokens = current_think_tokens - budget`):
+/// - Tier 1 (`0..128` tokens past budget): paragraph break (`\n\n`) or genuine sentence end
+///   (`.`, `!`, `?` preceded by alphanumeric or closing quote/bracket/backtick, never `*`, `/`, `.`, `_`
+///   so `*.uber.com`, `./path`, and `..` never chop mid-pattern).
+/// - Tier 2 (`64..128` tokens past budget): line break (`\n`) or clause terminator (`;`, `:`)
+///   so bulleted/code lists land cleanly at end-of-clause rather than hard-chopping mid-word.
+pub fn is_think_soft_landing_boundary(
+    prev_bytes: &[u8],
+    cur_bytes: &[u8],
+    past_budget_tokens: usize,
+) -> bool {
+    if cur_bytes.windows(2).any(|w| w == b"\n\n")
+        || (prev_bytes.last() == Some(&b'\n') && cur_bytes.first() == Some(&b'\n'))
+    {
+        return true;
+    }
+    if let Some(pos) = cur_bytes
+        .iter()
+        .rposition(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        let term = cur_bytes[pos];
+        if matches!(term, b'.' | b'!' | b'?') {
+            let before = if pos > 0 {
+                Some(cur_bytes[pos - 1])
+            } else {
+                prev_bytes.last().copied()
+            };
+            let valid_sentence_prev = before.is_some_and(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, b')' | b']' | b'}' | b'"' | b'\'' | b'`')
+                    || c >= 0x80
+            });
+            if valid_sentence_prev {
+                return true;
+            }
+        }
+        if past_budget_tokens >= 64 && matches!(term, b';' | b':') {
+            return true;
+        }
+    }
+    if past_budget_tokens >= 64 && cur_bytes.last() == Some(&b'\n') {
+        return true;
+    }
+    false
+}
 
 #[inline]
 fn fnv1a_tokens(tokens: &[u32]) -> u64 {
@@ -595,6 +645,8 @@ pub struct TrackedTranscript {
     pub token_len: usize,
     pub token_hash: u64,
     pub assistant_tokens: Vec<u32>,
+    pub recent_post_think_tokens: Vec<u32>,
+    pub recent_think_body_sigs: Vec<u64>,
     pub recent_turn_sigs: Vec<(u64, u64, u64)>,
     pub repeat_streak: u32,
 }
@@ -838,6 +890,8 @@ struct ActiveDecodeSlot {
     anchor_tok: u32,
     sampling: SamplingParams,
     penalty_tracker: PenaltyTracker,
+    recovery_post_think_penalties: Vec<u32>,
+    injected_post_think_penalties: bool,
     turn_meta: Option<TranscriptTurnMeta>,
     abort_ckpt: Option<(EngineCheckpoint, Option<TrackedTranscript>)>,
     grammar: Option<CompiledGrammar>,
@@ -969,18 +1023,25 @@ fn record_completed_transcript(
     digests.extend_from_slice(&meta.input_msg_digests);
     digests.push(out_digest);
 
-    let (mut assistant_tokens, mut recent_turn_sigs, prev_streak) =
-        if slot.cached_tokens > 0
-            && let Some(prev) = transcript_tracker.get(&slot.session_id)
-        {
-            (
-                prev.assistant_tokens.clone(),
-                prev.recent_turn_sigs.clone(),
-                prev.repeat_streak,
-            )
-        } else {
-            (Vec::new(), Vec::new(), 0)
-        };
+    let (
+        mut assistant_tokens,
+        mut recent_post_think_tokens,
+        mut recent_think_body_sigs,
+        mut recent_turn_sigs,
+        prev_streak,
+    ) = if slot.cached_tokens > 0
+        && let Some(prev) = transcript_tracker.get(&slot.session_id)
+    {
+        (
+            prev.assistant_tokens.clone(),
+            prev.recent_post_think_tokens.clone(),
+            prev.recent_think_body_sigs.clone(),
+            prev.recent_turn_sigs.clone(),
+            prev.repeat_streak,
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0)
+    };
 
     let full_sig = fnv1a_tokens(&slot.generated);
     let prefix_len = slot.generated.len().min(20);
@@ -989,23 +1050,70 @@ fn record_completed_transcript(
     } else {
         full_sig
     };
+    let think_end = if slot.closed_think && slot.post_think_start <= slot.generated.len() {
+        slot.post_think_start
+    } else {
+        slot.generated.len()
+    };
+    // Fingerprint the interior `<think>` body (`tokens[24..min(think_end, 184)]`) so copying a
+    // 1,500-token `<think>` monologue after a 1-sentence `"I keep hitting loop guard..."` preamble
+    // immediately triggers `repeat_streak` escalation even when `has_tool_calls == true`.
+    let think_body_sig = if think_end >= 88 {
+        fnv1a_tokens(&slot.generated[24..think_end.min(184)])
+    } else {
+        0
+    };
     let has_tool_calls = !parsed.tool_calls.is_empty();
     let is_repeat = !slot.generated.is_empty()
-        && recent_turn_sigs.iter().rev().take(4).any(|&(f, p, o)| {
+        && (recent_turn_sigs.iter().rev().take(4).any(|&(f, p, o)| {
             f == full_sig
                 || (!has_tool_calls && prefix_len >= 12 && p == prefix_sig)
                 || (non_empty_out_sig != 0 && o == non_empty_out_sig)
-        });
+        }) || (think_body_sig != 0
+            && recent_think_body_sigs
+                .iter()
+                .rev()
+                .take(4)
+                .any(|&tb| tb == think_body_sig)));
     let repeat_streak = if is_repeat {
         prev_streak.saturating_add(1)
     } else {
         0
     };
 
-    assistant_tokens.extend_from_slice(&slot.generated);
+    // Dual-anchor assistant penalty history: keep BOTH the opening 128 `<think>` tokens (preventing
+    // turn-0 `<think>` induction-head lock-in) AND the trailing 128 post-`</think>` tool/reply
+    // tokens (preventing long `<think>` blocks from washing out tool-call token history).
+    if slot.closed_think
+        && slot.post_think_start < slot.generated.len()
+        && slot.generated.len() > PENALTY_ASSISTANT_HISTORY_TOKENS
+    {
+        let head_cap = 128.min(think_end);
+        let post_slice = &slot.generated[slot.post_think_start..];
+        let post_keep = post_slice.len().min(128);
+        assistant_tokens.extend_from_slice(&slot.generated[..head_cap]);
+        assistant_tokens.extend_from_slice(&post_slice[post_slice.len() - post_keep..]);
+    } else {
+        assistant_tokens.extend_from_slice(&slot.generated);
+    }
     if assistant_tokens.len() > PENALTY_ASSISTANT_HISTORY_TOKENS {
         let drop_n = assistant_tokens.len() - PENALTY_ASSISTANT_HISTORY_TOKENS;
         assistant_tokens.drain(..drop_n);
+    }
+    if slot.closed_think && slot.post_think_start < slot.generated.len() {
+        let post_slice = &slot.generated[slot.post_think_start..];
+        recent_post_think_tokens.extend_from_slice(post_slice);
+        if recent_post_think_tokens.len() > PENALTY_POST_THINK_RECOVERY_TOKENS {
+            let drop_n = recent_post_think_tokens.len() - PENALTY_POST_THINK_RECOVERY_TOKENS;
+            recent_post_think_tokens.drain(..drop_n);
+        }
+    }
+    if think_body_sig != 0 {
+        recent_think_body_sigs.push(think_body_sig);
+        if recent_think_body_sigs.len() > 6 {
+            let drop_n = recent_think_body_sigs.len() - 6;
+            recent_think_body_sigs.drain(..drop_n);
+        }
     }
     if !slot.generated.is_empty() {
         recent_turn_sigs.push((full_sig, prefix_sig, non_empty_out_sig));
@@ -1023,6 +1131,8 @@ fn record_completed_transcript(
             token_len: sess_tokens.len(),
             token_hash: fnv1a_tokens(sess_tokens),
             assistant_tokens,
+            recent_post_think_tokens,
+            recent_think_body_sigs,
             recent_turn_sigs,
             repeat_streak,
         },
@@ -1795,6 +1905,7 @@ struct PendingChat {
     media_images: Vec<Arc<EncodedImageEmbeddings>>,
     thinking_budget: usize,
     spec_k_override: Option<usize>,
+    antiloop_streak: u32,
     sampling: SamplingParams,
     grammar: Option<CompiledGrammar>,
     cancel: Arc<AtomicBool>,
@@ -1817,6 +1928,7 @@ struct PreparedChat {
     actual_reset: bool,
     sampling: SamplingParams,
     penalty_tracker: PenaltyTracker,
+    recovery_post_think_penalties: Vec<u32>,
     turn_meta: Option<TranscriptTurnMeta>,
     abort_ckpt: Option<(EngineCheckpoint, Option<TrackedTranscript>)>,
     grammar: Option<CompiledGrammar>,
@@ -1827,6 +1939,54 @@ struct PreparedChat {
     cpu_cores_start: Vec<airig_trace::CoreUtilization>,
     cancel: Arc<AtomicBool>,
     event_tx: tokio_mpsc::UnboundedSender<ChatStreamEvent>,
+}
+
+fn extract_last_tool_call_tokens(
+    tok: &airig_gguf::BpeTokenizer,
+    prompt: &PromptInput,
+) -> Vec<u32> {
+    let msgs: &[Value] = match prompt {
+        PromptInput::RichDsv41 { messages, .. }
+        | PromptInput::RichQwen { messages, .. }
+        | PromptInput::RichGlm { messages, .. } => messages,
+        PromptInput::Legacy(_) => return Vec::new(),
+    };
+    for m in msgs.iter().rev() {
+        if m.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(tcs) = m
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        else {
+            continue;
+        };
+        let mut buf = String::new();
+        for tc in tcs {
+            let func = tc.get("function").unwrap_or(tc);
+            if let Some(n) = func.get("name").and_then(Value::as_str) {
+                buf.push_str(n);
+                buf.push(' ');
+            }
+            if let Some(a) = func.get("arguments") {
+                match a {
+                    Value::String(s) => buf.push_str(s),
+                    other => buf.push_str(&other.to_string()),
+                }
+                buf.push('\n');
+            }
+        }
+        if !buf.is_empty() {
+            let mut encoded = tok.encode(&buf, false);
+            if encoded.len() > PENALTY_POST_THINK_RECOVERY_TOKENS {
+                let drop_n = encoded.len() - PENALTY_POST_THINK_RECOVERY_TOKENS;
+                encoded.drain(..drop_n);
+            }
+            return encoded;
+        }
+    }
+    Vec::new()
 }
 
 fn detect_syscache_prefix(eng: &EngineBackend, full_ids: &[u32]) -> Option<(String, usize)> {
@@ -1957,6 +2117,9 @@ fn admit_chat_batch(
             }
         }
         let need_one = reserved_new_slots + 1;
+        let saved_post_think_for_recovery = transcript_tracker
+            .get(&c.session_id)
+            .map(|r| (r.repeat_streak, r.recent_post_think_tokens.clone()));
         let post_swarm_fork = if c.reset {
             forked_sessions.remove(&c.session_id);
             transcript_tracker.remove(&c.session_id);
@@ -2246,14 +2409,36 @@ fn admit_chat_batch(
             .then(|| transcript_tracker.get(&c.session_id))
             .flatten();
 
+        let effective_repeat_streak = c
+            .antiloop_streak
+            .max(prev_tracked.map_or(0, |r| r.repeat_streak))
+            .max(saved_post_think_for_recovery.as_ref().map_or(0, |(s, _)| *s));
+
         // Cross-turn fixed-point breaker: if prior assistant turns on this session repeated their
         // `<think>` / `<tool_call>` token signature, apply bounded sampling nudges to break
         // induction-head lock-in without starving common words or punctuation.
-        if c.grammar.is_none()
-            && let Some(streak) = prev_tracked.map(|r| r.repeat_streak).filter(|&s| s > 0)
-        {
-            apply_repeat_streak_escalation(&mut c.sampling, streak);
+        if c.grammar.is_none() && effective_repeat_streak > 0 {
+            apply_repeat_streak_escalation(&mut c.sampling, effective_repeat_streak);
         }
+
+        let recovery_post_think_penalties = if c.grammar.is_none() && effective_repeat_streak > 0 {
+            let mut toks = prev_tracked
+                .map(|r| r.recent_post_think_tokens.clone())
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    saved_post_think_for_recovery
+                        .as_ref()
+                        .map(|(_, v)| v.clone())
+                        .filter(|v| !v.is_empty())
+                })
+                .unwrap_or_default();
+            if toks.is_empty() {
+                toks = extract_last_tool_call_tokens(eng.tokenizer(), &c.prompt);
+            }
+            toks
+        } else {
+            Vec::new()
+        };
 
         let penalty_tracker = {
             let mut seed: Vec<u32> = Vec::with_capacity(
@@ -2265,6 +2450,8 @@ fn admit_chat_batch(
                 && !rec.assistant_tokens.is_empty()
             {
                 seed.extend_from_slice(&rec.assistant_tokens);
+            } else if !recovery_post_think_penalties.is_empty() {
+                seed.extend_from_slice(&recovery_post_think_penalties);
             } else if let Some(stoks) = (!actual_reset)
                 .then(|| eng.session_tokens(&c.session_id))
                 .flatten()
@@ -2384,6 +2571,7 @@ fn admit_chat_batch(
             actual_reset,
             sampling: c.sampling,
             penalty_tracker,
+            recovery_post_think_penalties,
             turn_meta,
             abort_ckpt,
             grammar: c.grammar,
@@ -2608,6 +2796,8 @@ fn admit_chat_batch(
             anchor_tok: first_tok,
             sampling: prep.sampling,
             penalty_tracker: prep.penalty_tracker,
+            recovery_post_think_penalties: prep.recovery_post_think_penalties,
+            injected_post_think_penalties: init_closed_think,
             turn_meta: prep.turn_meta,
             abort_ckpt: prep.abort_ckpt,
             grammar: prep.grammar,
@@ -3185,6 +3375,7 @@ fn engine_worker_loop(
                     media_images,
                     thinking_budget,
                     spec_k_override,
+                    antiloop_streak,
                     sampling,
                     grammar,
                     cancel,
@@ -3206,6 +3397,7 @@ fn engine_worker_loop(
                             media_images,
                             thinking_budget,
                             spec_k_override,
+                            antiloop_streak,
                             sampling,
                             grammar,
                             cancel,
@@ -3233,6 +3425,7 @@ fn engine_worker_loop(
                             media_images,
                             thinking_budget,
                             spec_k_override,
+                            antiloop_streak,
                             sampling,
                             grammar,
                             cancel,
@@ -3298,6 +3491,7 @@ fn engine_worker_loop(
                             media_images,
                             thinking_budget,
                             spec_k_override,
+                            antiloop_streak,
                             sampling,
                             grammar,
                             cancel,
@@ -3316,6 +3510,7 @@ fn engine_worker_loop(
                         media_images,
                         thinking_budget,
                         spec_k_override,
+                        antiloop_streak,
                         sampling,
                         grammar,
                         cancel,
@@ -3452,20 +3647,34 @@ fn engine_worker_loop(
         let step_res = {
             let mut items: Vec<SwarmStepItem<'_>> = active_slots
                 .iter_mut()
-                .map(|slot| SwarmStepItem {
-                    session_id: slot.session_id.clone(),
-                    anchor_tok: slot.anchor_tok,
-                    max_new_tokens: slot.sampling.max_tokens.saturating_sub(slot.generated.len()),
-                    spec_k: slot.spec_k_override.unwrap_or(batch_spec_k),
-                    temperature: slot.sampling.temperature,
-                    top_k: slot.sampling.top_k,
-                    top_p: slot.sampling.top_p,
-                    min_p: slot.sampling.min_p,
-                    presence_penalty: slot.sampling.presence_penalty,
-                    frequency_penalty: slot.sampling.frequency_penalty,
-                    repetition_penalty: slot.sampling.repetition_penalty,
-                    penalty_tokens: &slot.penalty_tracker.counts,
-                    grammar: slot.grammar.as_mut(),
+                .map(|slot| {
+                    let base_sk = slot.spec_k_override.unwrap_or(batch_spec_k);
+                    // Step 1 token at a time only inside the `<think>` soft-landing window so
+                    // multi-token speculative bursts never jump past a sentence-ending `.` and
+                    // force a hard chop mid-word; full `spec_k` resumes immediately after `</think>`.
+                    let effective_sk = if !slot.closed_think
+                        && slot.thinking_budget > 1
+                        && slot.generated.len().saturating_add(base_sk) >= slot.thinking_budget
+                    {
+                        0
+                    } else {
+                        base_sk
+                    };
+                    SwarmStepItem {
+                        session_id: slot.session_id.clone(),
+                        anchor_tok: slot.anchor_tok,
+                        max_new_tokens: slot.sampling.max_tokens.saturating_sub(slot.generated.len()),
+                        spec_k: effective_sk,
+                        temperature: slot.sampling.temperature,
+                        top_k: slot.sampling.top_k,
+                        top_p: slot.sampling.top_p,
+                        min_p: slot.sampling.min_p,
+                        presence_penalty: slot.sampling.presence_penalty,
+                        frequency_penalty: slot.sampling.frequency_penalty,
+                        repetition_penalty: slot.sampling.repetition_penalty,
+                        penalty_tokens: &slot.penalty_tracker.counts,
+                        grammar: slot.grammar.as_mut(),
+                    }
                 })
                 .collect();
             eng.step_swarm_batch(&mut items)
@@ -3550,46 +3759,53 @@ fn engine_worker_loop(
                     let mut stopped_by_eos =
                         out.finished && eng.tokenizer().is_eos(out.next_anchor_tok);
 
-                    // Enforce `thinking_budget_tokens` (with a +64-token soft sentence/paragraph
-                    // landing window so `<think>` closes cleanly instead of chopping mid-word or
-                    // mid-code-line on a bare `\n`) AND online `<think>` loop breaker:
+                    // Enforce `thinking_budget_tokens` (with a +128-token 2-tier soft landing
+                    // window evaluated on `slot.anchor_tok` so `<think>` closes right on the
+                    // sentence/paragraph/clause terminator without chopping mid-word or dropping
+                    // `slot.anchor_tok` from `slot.generated`) AND online `<think>` loop breaker:
+                    let anchor_already_closes_think = end_think_tok == Some(slot.anchor_tok);
+                    let cand_think_len = slot.generated.len() + 1;
+                    let anchor_bytes = if !slot.closed_think && !anchor_already_closes_think {
+                        eng.tokenizer().decode_token_bytes(slot.anchor_tok)
+                    } else {
+                        Vec::new()
+                    };
                     let budget_hit = !slot.closed_think
+                        && !anchor_already_closes_think
                         && slot.thinking_budget > 0
-                        && slot.generated.len() >= slot.thinking_budget
+                        && cand_think_len >= slot.thinking_budget
                         && (slot.thinking_budget == 1
-                            || slot.generated.len() >= slot.thinking_budget + 64
-                            || slot.generated.last().is_some_and(|&tid| {
-                                let bytes = eng.tokenizer().decode_token_bytes(tid);
-                                let ends_sentence = bytes
-                                    .iter()
-                                    .rev()
-                                    .find(|&&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                                    .is_some_and(|&b| matches!(b, b'.' | b'!' | b'?'));
-                                if ends_sentence {
-                                    return true;
-                                }
-                                // Paragraph break (`\n\n` inside the last token or across last 2 tokens)
-                                if bytes.windows(2).any(|w| w == b"\n\n") {
-                                    return true;
-                                }
-                                if bytes.first() == Some(&b'\n') && slot.generated.len() >= 2 {
-                                    let prev_bytes = eng
-                                        .tokenizer()
-                                        .decode_token_bytes(slot.generated[slot.generated.len() - 2]);
-                                    return prev_bytes.last() == Some(&b'\n');
-                                }
-                                false
-                            }));
-                    let think_looped = !slot.closed_think && detect_thinking_loop(&slot.generated);
+                            || cand_think_len
+                                >= slot.thinking_budget + THINK_SOFT_LANDING_WINDOW
+                            || {
+                                let prev_bytes = slot
+                                    .generated
+                                    .last()
+                                    .map(|&tid| eng.tokenizer().decode_token_bytes(tid))
+                                    .unwrap_or_default();
+                                is_think_soft_landing_boundary(
+                                    &prev_bytes,
+                                    &anchor_bytes,
+                                    cand_think_len - slot.thinking_budget,
+                                )
+                            });
+                    let think_looped = !slot.closed_think
+                        && !anchor_already_closes_think
+                        && detect_thinking_loop(&slot.generated);
                     let premature_think_eos = stopped_by_eos && !slot.closed_think;
-                    let active_close_ids = if slot.last_think_byte == Some(b'\n') {
+                    let last_byte_before_close = if !premature_think_eos {
+                        anchor_bytes.last().copied().or(slot.last_think_byte)
+                    } else {
+                        slot.last_think_byte
+                    };
+                    let active_close_ids = if last_byte_before_close == Some(b'\n') {
                         &close_think_ids
                     } else {
                         &close_think_ids_nl
                     };
                     if ((!done && (budget_hit || think_looped)) || premature_think_eos)
                         && !is_request_cancelled(&slot.cancel, &slot.event_tx)
-                        && slot.generated.len() + active_close_ids.len() + 1
+                        && slot.generated.len() + active_close_ids.len() + 2
                             < slot.sampling.max_tokens
                     {
                         if think_looped && slot.grammar.is_none() {
@@ -3598,10 +3814,19 @@ fn engine_worker_loop(
                         let mut force_seq = Vec::with_capacity(1 + active_close_ids.len());
                         if !premature_think_eos {
                             force_seq.push(slot.anchor_tok);
+                            slot.penalty_tracker.push(slot.anchor_tok);
                         }
                         force_seq.extend_from_slice(active_close_ids);
                         for &ct in active_close_ids {
                             slot.penalty_tracker.push(ct);
+                        }
+                        if !slot.injected_post_think_penalties
+                            && !slot.recovery_post_think_penalties.is_empty()
+                        {
+                            for &pt in &slot.recovery_post_think_penalties {
+                                slot.penalty_tracker.push(pt);
+                            }
+                            slot.injected_post_think_penalties = true;
                         }
                         if slot.penalty_tracker.active {
                             slot.sampling.penalty_tokens = slot.penalty_tracker.counts.clone();
@@ -3614,6 +3839,9 @@ fn engine_worker_loop(
                             slot.grammar.as_mut(),
                             Some(&slot.cancel),
                         ) {
+                            if !premature_think_eos {
+                                slot.generated.push(slot.anchor_tok);
+                            }
                             slot.generated.extend_from_slice(active_close_ids);
                             slot.pending_think_close = None;
                             slot.closed_think = true;
@@ -3631,6 +3859,22 @@ fn engine_worker_loop(
                                     done = true;
                                 }
                             }
+                        }
+                    }
+
+                    // If `</think>` closed naturally during this decode step on a loop-recovery
+                    // turn, re-inject the prior blocked tool-call tokens into `PenaltyTracker` now
+                    // so a 1,500-token `<think>` cannot flush them out before `<｜DSML｜ calls>`.
+                    if slot.closed_think
+                        && !slot.injected_post_think_penalties
+                        && !slot.recovery_post_think_penalties.is_empty()
+                    {
+                        for &pt in &slot.recovery_post_think_penalties {
+                            slot.penalty_tracker.push(pt);
+                        }
+                        slot.injected_post_think_penalties = true;
+                        if slot.penalty_tracker.active {
+                            slot.sampling.penalty_tokens = slot.penalty_tracker.counts.clone();
                         }
                     }
 
@@ -7126,7 +7370,12 @@ async fn handle_chat_completions(
         .get("tools")
         .and_then(|v| v.as_array())
         .is_some_and(|arr| !arr.is_empty());
-    let raw_msgs_val = sanitize_messages_for_inference(raw_msgs_val);
+    let antiloop_streak = req
+        .get("antiloop_streak")
+        .or_else(|| req.pointer("/extra_body/antiloop_streak"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let raw_msgs_val = sanitize_messages_for_inference_with_antiloop(raw_msgs_val, antiloop_streak);
     let mut raw_msgs_val = inject_skills_and_guidelines_into_messages(
         raw_msgs_val,
         Some(&resolved_chat_cwd),
@@ -7231,54 +7480,15 @@ async fn handle_chat_completions(
         .and_then(|v| v.as_u64())
         .map(|n| n as usize)
         .unwrap_or(default_max);
-    let raw_temp = req
-        .get("temperature")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0) as f32;
-    let qwen4_antiloop_floor = is_qwen4 && grammar.is_none() && raw_temp > 0.0;
-    let default_min_p = if qwen4_antiloop_floor { 0.05 } else { 0.0 };
-    let default_presence = if qwen4_antiloop_floor { 0.60 } else { 0.0 };
-    let default_rep = if qwen4_antiloop_floor { 1.05 } else { 1.0 };
-
-    let sampling = SamplingParams {
+    let sampling = build_chat_sampling_params(
+        &req,
         max_tokens,
-        temperature: raw_temp,
-        top_k: req
-            .get("top_k")
-            .or_else(|| req.pointer("/extra_body/top_k"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(20) as usize,
-        top_p: req
-            .get("top_p")
-            .or_else(|| req.pointer("/extra_body/top_p"))
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.95) as f32,
-        min_p: req
-            .get("min_p")
-            .or_else(|| req.pointer("/extra_body/min_p"))
-            .and_then(|v| v.as_f64())
-            .unwrap_or(default_min_p)
-            .clamp(0.0, 1.0) as f32,
-        presence_penalty: req
-            .get("presence_penalty")
-            .or_else(|| req.pointer("/extra_body/presence_penalty"))
-            .and_then(|v| v.as_f64())
-            .unwrap_or(default_presence)
-            .clamp(-2.0, 2.0) as f32,
-        frequency_penalty: req
-            .get("frequency_penalty")
-            .or_else(|| req.pointer("/extra_body/frequency_penalty"))
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0)
-            .clamp(-2.0, 2.0) as f32,
-        repetition_penalty: req
-            .get("repetition_penalty")
-            .or_else(|| req.pointer("/extra_body/repetition_penalty"))
-            .and_then(|v| v.as_f64())
-            .unwrap_or(default_rep)
-            .clamp(0.5, 2.0) as f32,
-        penalty_tokens: Vec::new(),
-    };
+        is_qwen4,
+        is_deepseek41,
+        has_req_tools,
+        grammar.is_some(),
+        antiloop_streak,
+    );
 
     let header_sid = headers
         .get("x-session-affinity")
@@ -7316,7 +7526,8 @@ async fn handle_chat_completions(
         .get("reset_session")
         .or_else(|| req.pointer("/extra_body/reset_session"))
         .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || antiloop_streak >= 2;
 
     let raw_thinking_budget = req
         .get("thinking_budget_tokens")
@@ -7392,6 +7603,7 @@ async fn handle_chat_completions(
             media_images,
             thinking_budget,
             spec_k_override,
+            antiloop_streak,
             sampling,
             grammar,
             cancel: Arc::clone(&cancel),
@@ -7760,7 +7972,8 @@ async fn handle_chat_completions(
                             msg.insert("content".into(), json!(parsed.content));
                         }
                         if !parsed.reasoning.is_empty() {
-                            msg.insert("reasoning_content".into(), json!(parsed.reasoning));
+                            let (clean_r, _) = sanitize_reasoning_text(&parsed.reasoning);
+                            msg.insert("reasoning_content".into(), json!(clean_r));
                         }
                         let fr = if !parsed.tool_calls.is_empty() {
                             let tcs: Vec<Value> = parsed
@@ -7955,6 +8168,7 @@ async fn handle_anthropic_messages(
             media_images,
             thinking_budget: 0,
             spec_k_override: None,
+            antiloop_streak: 0,
             sampling,
             grammar: None,
             cancel,
@@ -8656,10 +8870,143 @@ fn strip_checkpoint_no_tools_footer(raw: &str) -> (String, bool) {
     }
 }
 
+pub fn build_chat_sampling_params(
+    req: &Value,
+    max_tokens: usize,
+    is_qwen4: bool,
+    is_deepseek41: bool,
+    has_req_tools: bool,
+    has_grammar: bool,
+    antiloop_streak: u32,
+) -> SamplingParams {
+    let raw_temp = req
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0) as f32;
+    let qwen4_antiloop_floor = is_qwen4 && !has_grammar && raw_temp > 0.0;
+    let dsv41_agent_floor = is_deepseek41 && has_req_tools && !has_grammar && raw_temp > 0.0;
+    let default_min_p = if qwen4_antiloop_floor {
+        0.05
+    } else if dsv41_agent_floor {
+        0.02
+    } else {
+        0.0
+    };
+    let default_presence = if qwen4_antiloop_floor {
+        0.60
+    } else if dsv41_agent_floor {
+        0.20
+    } else {
+        0.0
+    };
+    let default_rep = if qwen4_antiloop_floor {
+        1.05
+    } else if dsv41_agent_floor {
+        1.025
+    } else {
+        1.0
+    };
+
+    let mut min_p = req
+        .get("min_p")
+        .or_else(|| req.pointer("/extra_body/min_p"))
+        .and_then(Value::as_f64)
+        .unwrap_or(default_min_p)
+        .clamp(0.0, 1.0) as f32;
+    let mut presence_penalty = req
+        .get("presence_penalty")
+        .or_else(|| req.pointer("/extra_body/presence_penalty"))
+        .and_then(Value::as_f64)
+        .unwrap_or(default_presence)
+        .clamp(-2.0, 2.0) as f32;
+    let frequency_penalty = req
+        .get("frequency_penalty")
+        .or_else(|| req.pointer("/extra_body/frequency_penalty"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(-2.0, 2.0) as f32;
+    let mut repetition_penalty = req
+        .get("repetition_penalty")
+        .or_else(|| req.pointer("/extra_body/repetition_penalty"))
+        .and_then(Value::as_f64)
+        .unwrap_or(default_rep)
+        .clamp(0.5, 2.0) as f32;
+
+    // Many OpenAI/Pi clients (`models.json`) send explicit `presence_penalty: 0.0` and
+    // `repetition_penalty: 1.0`, which would otherwise leave `PenaltyTracker` completely inactive
+    // on long multi-hundred-step DeepSeek-V4.1 tool sessions. Because syntax delimiters and
+    // whitespace are exempt in `PenaltyTracker`, keeping a gentle agentic floor active prevents
+    // `<think>` phrase oscillations without affecting `temp == 0.0` greedy evals or non-tool chat.
+    if dsv41_agent_floor {
+        min_p = min_p.max(0.02);
+        if presence_penalty <= 0.0
+            && frequency_penalty <= 0.0
+            && (repetition_penalty - 1.0).abs() <= 1e-6
+        {
+            presence_penalty = 0.20;
+            repetition_penalty = 1.025;
+        }
+    }
+
+    let mut sampling = SamplingParams {
+        max_tokens,
+        temperature: raw_temp,
+        top_k: req
+            .get("top_k")
+            .or_else(|| req.pointer("/extra_body/top_k"))
+            .and_then(Value::as_u64)
+            .unwrap_or(20) as usize,
+        top_p: req
+            .get("top_p")
+            .or_else(|| req.pointer("/extra_body/top_p"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.95) as f32,
+        min_p,
+        presence_penalty,
+        frequency_penalty,
+        repetition_penalty,
+        penalty_tokens: Vec::new(),
+    };
+    if !has_grammar && antiloop_streak > 0 {
+        apply_repeat_streak_escalation(&mut sampling, antiloop_streak);
+    }
+    sampling
+}
+
+fn is_loop_guard_blocked_tool_msg(msg: &Value) -> bool {
+    msg.get("role").and_then(Value::as_str) == Some("tool")
+        && msg
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|c| {
+                c.contains("[AI-RIG LOOP GUARD") || c.contains("[AI-RIG CIRCUIT BREAKER]")
+            })
+}
+
+fn strip_assistant_reasoning_fields(msg: &mut Value) {
+    if let Some(obj) = msg.as_object_mut() {
+        obj.remove("reasoning_content");
+        obj.remove("reasoning");
+        obj.remove("reasoning_text");
+        obj.remove("thinking");
+    }
+}
+
 /// Sanitize historical OpenAI-format chat messages before prompt formatting so UI-level
-/// disconnect/abort placeholders and ephemeral checkpoint synthesis notices never enter the LLM
-/// context as model instructions or completions.
+/// disconnect/abort placeholders, ephemeral checkpoint synthesis notices, and degenerated `<think>`
+/// repetition tails never enter the LLM context as model instructions or completions.
 pub fn sanitize_messages_for_inference(messages: Vec<Value>) -> Vec<Value> {
+    sanitize_messages_for_inference_with_antiloop(messages, 0)
+}
+
+/// Extended inference message sanitizer that, when `antiloop_streak >= 2` (escalated duplicate
+/// tool-loop recovery paired with `reset_session`), also strips stale historical
+/// `reasoning_content` attractors and collapses earlier blocked `[AI-RIG LOOP GUARD]` retry groups
+/// so the clean Radix-KV re-prefill cannot re-lock onto poisoned `<think>` copies.
+pub fn sanitize_messages_for_inference_with_antiloop(
+    messages: Vec<Value>,
+    antiloop_streak: u32,
+) -> Vec<Value> {
     let n = messages.len();
     let mut out: Vec<Value> = Vec::with_capacity(n);
     for idx in 0..n {
@@ -8684,6 +9031,14 @@ pub fn sanitize_messages_for_inference(messages: Vec<Value>) -> Vec<Value> {
         if role != "assistant" {
             out.push(msg);
             continue;
+        }
+        for r_key in ["reasoning_content", "reasoning", "reasoning_text", "thinking"] {
+            if let Some(raw_r) = msg.get(r_key).and_then(Value::as_str) {
+                let (clean_r, changed_r) = sanitize_reasoning_text(raw_r);
+                if changed_r && let Some(obj) = msg.as_object_mut() {
+                    obj.insert(r_key.into(), Value::String(clean_r));
+                }
+            }
         }
         let has_tool_calls = msg
             .get("tool_calls")
@@ -8736,7 +9091,66 @@ pub fn sanitize_messages_for_inference(messages: Vec<Value>) -> Vec<Value> {
         }
         out.push(msg);
     }
-    out
+
+    if antiloop_streak < 2 {
+        return out;
+    }
+
+    // Escalated loop-recovery purge (`antiloop_streak >= 2`):
+    // 1. Drop earlier blocked `[AI-RIG LOOP GUARD]` / `[AI-RIG CIRCUIT BREAKER]` assistant+tool
+    //    groups (keeping only a trailing blocked group at the very end of `out`, with its poisoned
+    //    `reasoning_content` removed, so the model sees what was just blocked).
+    // 2. Strip historical `reasoning_content` from all older assistant messages except the single
+    //    most recent non-blocked assistant turn so MLA attention cannot copy stale `<think>` loops.
+    let mut collapsed: Vec<Value> = Vec::with_capacity(out.len());
+    let mut i = 0usize;
+    while i < out.len() {
+        let is_asst_tc = out[i].get("role").and_then(Value::as_str) == Some("assistant")
+            && out[i]
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+        if is_asst_tc {
+            let mut j = i + 1;
+            while j < out.len() && out[j].get("role").and_then(Value::as_str) == Some("tool") {
+                j += 1;
+            }
+            let has_tools_after = j > i + 1;
+            let all_blocked = has_tools_after
+                && out[i + 1..j].iter().all(is_loop_guard_blocked_tool_msg);
+            if all_blocked {
+                let is_trailing_group = j == out.len();
+                if is_trailing_group {
+                    let mut clean_asst = out[i].clone();
+                    strip_assistant_reasoning_fields(&mut clean_asst);
+                    collapsed.push(clean_asst);
+                    collapsed.extend_from_slice(&out[i + 1..j]);
+                }
+                i = j;
+                continue;
+            }
+        }
+        collapsed.push(out[i].clone());
+        i += 1;
+    }
+
+    let last_clean_asst_idx = collapsed.iter().enumerate().rev().find_map(|(idx, m)| {
+        if m.get("role").and_then(Value::as_str) != Some("assistant") {
+            return None;
+        }
+        let next_blocked = collapsed
+            .get(idx + 1)
+            .is_some_and(is_loop_guard_blocked_tool_msg);
+        (!next_blocked).then_some(idx)
+    });
+    for (idx, m) in collapsed.iter_mut().enumerate() {
+        if m.get("role").and_then(Value::as_str) == Some("assistant")
+            && Some(idx) != last_clean_asst_idx
+        {
+            strip_assistant_reasoning_fields(m);
+        }
+    }
+    collapsed
 }
 
 fn canonicalize_heredoc_header_line(collapsed: &str) -> Option<(String, String)> {
@@ -9477,7 +9891,12 @@ where
         .get("tools")
         .and_then(Value::as_array)
         .is_some_and(|arr| !arr.is_empty());
-    let raw_msgs_val = sanitize_messages_for_inference(raw_msgs_val);
+    let antiloop_streak = req
+        .get("antiloop_streak")
+        .or_else(|| req.pointer("/extra_body/antiloop_streak"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let raw_msgs_val = sanitize_messages_for_inference_with_antiloop(raw_msgs_val, antiloop_streak);
     let mut raw_msgs_val = inject_skills_and_guidelines_into_messages(
         raw_msgs_val,
         Some(&resolved_chat_cwd),
@@ -9564,81 +9983,15 @@ where
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .unwrap_or(4096);
-    let raw_temp = req
-        .get("temperature")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0) as f32;
-    let qwen4_antiloop_floor = is_qwen4 && grammar.is_none() && raw_temp > 0.0;
-    let dsv41_agent_floor = is_deepseek41 && has_req_tools && grammar.is_none() && raw_temp > 0.0;
-    let default_min_p = if qwen4_antiloop_floor {
-        0.05
-    } else if dsv41_agent_floor {
-        0.02
-    } else {
-        0.0
-    };
-    let default_presence = if qwen4_antiloop_floor {
-        0.60
-    } else if dsv41_agent_floor {
-        0.15
-    } else {
-        0.0
-    };
-    let default_rep = if qwen4_antiloop_floor {
-        1.05
-    } else if dsv41_agent_floor {
-        1.02
-    } else {
-        1.0
-    };
-
-    let mut sampling = SamplingParams {
+    let sampling = build_chat_sampling_params(
+        req,
         max_tokens,
-        temperature: raw_temp,
-        top_k: req
-            .get("top_k")
-            .or_else(|| req.pointer("/extra_body/top_k"))
-            .and_then(Value::as_u64)
-            .unwrap_or(20) as usize,
-        top_p: req
-            .get("top_p")
-            .or_else(|| req.pointer("/extra_body/top_p"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.95) as f32,
-        min_p: req
-            .get("min_p")
-            .or_else(|| req.pointer("/extra_body/min_p"))
-            .and_then(Value::as_f64)
-            .unwrap_or(default_min_p)
-            .clamp(0.0, 1.0) as f32,
-        presence_penalty: req
-            .get("presence_penalty")
-            .or_else(|| req.pointer("/extra_body/presence_penalty"))
-            .and_then(Value::as_f64)
-            .unwrap_or(default_presence)
-            .clamp(-2.0, 2.0) as f32,
-        frequency_penalty: req
-            .get("frequency_penalty")
-            .or_else(|| req.pointer("/extra_body/frequency_penalty"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-            .clamp(-2.0, 2.0) as f32,
-        repetition_penalty: req
-            .get("repetition_penalty")
-            .or_else(|| req.pointer("/extra_body/repetition_penalty"))
-            .and_then(Value::as_f64)
-            .unwrap_or(default_rep)
-            .clamp(0.5, 2.0) as f32,
-        penalty_tokens: Vec::new(),
-    };
-    if grammar.is_none()
-        && let Some(streak) = req
-            .get("antiloop_streak")
-            .and_then(Value::as_u64)
-            .filter(|&s| s > 0)
-    {
-        apply_repeat_streak_escalation(&mut sampling, streak as u32);
-    }
+        is_qwen4,
+        is_deepseek41,
+        has_req_tools,
+        grammar.is_some(),
+        antiloop_streak,
+    );
 
     let explicit_sid = req
         .get("session_id")
@@ -9664,7 +10017,8 @@ where
         .get("reset_session")
         .or_else(|| req.pointer("/extra_body/reset_session"))
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || antiloop_streak >= 2;
 
     let raw_thinking_budget = req
         .get("thinking_budget_tokens")
@@ -9729,6 +10083,7 @@ where
             media_images,
             thinking_budget,
             spec_k_override,
+            antiloop_streak,
             sampling,
             grammar,
             cancel: Arc::clone(&local_cancel),
@@ -10463,30 +10818,47 @@ pub fn build_api_messages_from_conversation(
                 .and_then(Value::as_array)
                 .filter(|a| !a.is_empty());
             let has_rounds = rounds_opt.is_some();
+            let halted_by_loop =
+                m.get("halt_reason").and_then(Value::as_str) == Some("loop_guard");
+            let mut emitted_rounds = 0usize;
             if let Some(rounds) = rounds_opt {
                 for r in rounds {
+                    let results_slice = r
+                        .get("results")
+                        .and_then(Value::as_array)
+                        .map_or(&[][..], Vec::as_slice);
+                    let all_loop_guard_blocked = !results_slice.is_empty()
+                        && results_slice.iter().all(|tr| {
+                            tr.get("content")
+                                .and_then(Value::as_str)
+                                .is_some_and(|c| c.contains("LOOP GUARD]"))
+                        });
+                    if all_loop_guard_blocked {
+                        continue;
+                    }
                     let mut rmsg = json!({
                         "role": "assistant",
                         "content": r.get("content").and_then(Value::as_str).unwrap_or(""),
                         "tool_calls": r.get("tool_calls").cloned().unwrap_or_else(|| json!([])),
                     });
-                    if let Some(reas) = r
-                        .get("reasoning")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
+                    if !halted_by_loop
+                        && let Some(reas) = r
+                            .get("reasoning")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
                     {
-                        rmsg["reasoning_content"] = Value::String(reas.to_owned());
+                        let (clean_r, _) = sanitize_reasoning_text(reas);
+                        rmsg["reasoning_content"] = Value::String(clean_r);
                     }
                     out.push(rmsg);
-                    if let Some(results) = r.get("results").and_then(Value::as_array) {
-                        for tr in results {
-                            out.push(json!({
-                                "role": "tool",
-                                "tool_call_id": tr.get("tool_call_id").cloned().unwrap_or(Value::Null),
-                                "name": tr.get("name").cloned().unwrap_or(Value::Null),
-                                "content": tr.get("content").cloned().unwrap_or_else(|| json!("")),
-                            }));
-                        }
+                    emitted_rounds += 1;
+                    for tr in results_slice {
+                        out.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tr.get("tool_call_id").cloned().unwrap_or(Value::Null),
+                            "name": tr.get("name").cloned().unwrap_or(Value::Null),
+                            "content": tr.get("content").cloned().unwrap_or_else(|| json!("")),
+                        }));
                     }
                 }
             }
@@ -10503,7 +10875,7 @@ pub fn build_api_messages_from_conversation(
                 || m.get("incomplete").and_then(Value::as_bool).unwrap_or(false)
                 || stripped_changed;
             if clean_content.is_empty() && direct_calls.is_none() && was_interrupted {
-                if has_rounds {
+                if emitted_rounds > 0 {
                     out.push(json!({
                         "role": "assistant",
                         "content": "[Previous turn disconnected before final summary; all tool outputs above completed.]",
@@ -10515,17 +10887,19 @@ pub fn build_api_messages_from_conversation(
                 "role": "assistant",
                 "content": clean_content,
             });
-            if !was_interrupted {
+            if !was_interrupted && !halted_by_loop {
                 if !has_rounds {
                     if let Some(reas) = m
                         .get("reasoning")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        obj["reasoning_content"] = Value::String(reas.to_owned());
+                        let (clean_r, _) = sanitize_reasoning_text(reas);
+                        obj["reasoning_content"] = Value::String(clean_r);
                     }
                 } else if let Some(fr) = extract_assistant_final_reasoning(m) {
-                    obj["reasoning_content"] = Value::String(fr);
+                    let (clean_fr, _) = sanitize_reasoning_text(&fr);
+                    obj["reasoning_content"] = Value::String(clean_fr);
                 }
             }
             if let Some(dc) = direct_calls {
@@ -10535,12 +10909,25 @@ pub fn build_api_messages_from_conversation(
         }
     }
 
-    // Append any completed `tool_rounds` already present on `conv.messages[asst_index]` (Resume).
+    // Append any completed non-blocked `tool_rounds` already present on `conv.messages[asst_index]` (Resume).
     if let Some(active_asst) = conv.messages.get(asst_index)
         && active_asst.get("role").and_then(Value::as_str) == Some("assistant")
         && let Some(rounds) = active_asst.get("tool_rounds").and_then(Value::as_array)
     {
         for r in rounds {
+            let results_slice = r
+                .get("results")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            let all_loop_guard_blocked = !results_slice.is_empty()
+                && results_slice.iter().all(|tr| {
+                    tr.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.contains("LOOP GUARD]"))
+                });
+            if all_loop_guard_blocked {
+                continue;
+            }
             let mut rmsg = json!({
                 "role": "assistant",
                 "content": r.get("content").and_then(Value::as_str).unwrap_or(""),
@@ -10551,18 +10938,17 @@ pub fn build_api_messages_from_conversation(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                rmsg["reasoning_content"] = Value::String(reas.to_owned());
+                let (clean_r, _) = sanitize_reasoning_text(reas);
+                rmsg["reasoning_content"] = Value::String(clean_r);
             }
             out.push(rmsg);
-            if let Some(results) = r.get("results").and_then(Value::as_array) {
-                for tr in results {
-                    out.push(json!({
-                        "role": "tool",
-                        "tool_call_id": tr.get("tool_call_id").cloned().unwrap_or(Value::Null),
-                        "name": tr.get("name").cloned().unwrap_or(Value::Null),
-                        "content": tr.get("content").cloned().unwrap_or_else(|| json!("")),
-                    }));
-                }
+            for tr in results_slice {
+                out.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tr.get("tool_call_id").cloned().unwrap_or(Value::Null),
+                    "name": tr.get("name").cloned().unwrap_or(Value::Null),
+                    "content": tr.get("content").cloned().unwrap_or_else(|| json!("")),
+                }));
             }
         }
     }
@@ -11325,13 +11711,13 @@ async fn run_server_conversation_turn(
             if !active_tools.is_empty() {
                 obj.insert("tools".into(), Value::Array(active_tools.clone()));
             }
-            let antiloop_active = force_synthesis
+            let loop_recovery_active = halt_reason == Some("loop_guard")
                 || blocked_dup_rounds > 0
                 || total_blocked_dup_rounds >= 2
                 || repeated_reasoning_streak > 0
                 || consecutive_failed_rounds >= 2;
-            if antiloop_active {
-                let streak = if force_synthesis
+            if loop_recovery_active {
+                let streak = if halt_reason == Some("loop_guard")
                     || blocked_dup_rounds >= 2
                     || total_blocked_dup_rounds >= 3
                     || repeated_reasoning_streak >= 2
@@ -11473,6 +11859,8 @@ async fn run_server_conversation_turn(
             accum_think_ms = base_think_ms_for_round + t0.elapsed().as_secs_f64() * 1000.0;
         }
         if !out.reasoning.is_empty() {
+            let (clean_r, _) = sanitize_reasoning_text(&out.reasoning);
+            out.reasoning = clean_r;
             if !last_clean_reasoning.is_empty() && !last_clean_reasoning.ends_with('\n') {
                 last_clean_reasoning.push_str("\n\n");
             }
@@ -12155,14 +12543,42 @@ async fn handle_start_conversation_turn(
     {
         let store_chk = Arc::clone(&state.conversation_store);
         let cid_chk = cid.clone();
-        if let Ok(Some(existing)) = tokio::task::spawn_blocking(move || store_chk.get(&cid_chk)).await
-            && preserve_compacted_messages_from_disk(&existing, &mut conv)
+        let had_prior_loop_halt = conv.messages[..=asst_index].iter().any(|m| {
+            m.get("halt_reason").and_then(Value::as_str) == Some("loop_guard")
+                || m.get("tool_rounds")
+                    .and_then(Value::as_array)
+                    .is_some_and(|rounds| {
+                        rounds.iter().any(|r| {
+                            r.get("results")
+                                .and_then(Value::as_array)
+                                .is_some_and(|res| {
+                                    !res.is_empty()
+                                        && res.iter().all(|tr| {
+                                            tr.get("content")
+                                                .and_then(Value::as_str)
+                                                .is_some_and(|c| c.contains("LOOP GUARD]"))
+                                        })
+                                })
+                        })
+                    })
+        });
+        let restored_compacted = if let Ok(Some(existing)) =
+            tokio::task::spawn_blocking(move || store_chk.get(&cid_chk)).await
+        {
+            preserve_compacted_messages_from_disk(&existing, &mut conv)
+        } else {
+            false
+        };
+        if (restored_compacted || had_prior_loop_halt)
             && let Some(p_obj) = payload.as_object_mut()
         {
             p_obj.insert(
                 "messages".into(),
                 Value::Array(build_api_messages_from_conversation(&conv, asst_index)),
             );
+            if had_prior_loop_halt {
+                p_obj.insert("reset_session".into(), Value::Bool(true));
+            }
         }
     }
 

@@ -29,9 +29,11 @@ import {
 	shouldTriggerProactiveCompact,
 } from "../src/context_trash.ts";
 import {
+	DEFAULT_SUBAGENT_MAX_BURST_TURNS,
 	MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE,
 	ToolLoopGuard,
 	applyAntiLoopSamplingBoost,
+	sanitizeReasoningText,
 } from "../src/loop_guard.ts";
 import { processLargeObservation, shouldInspectToolForOffload } from "../src/offload.ts";
 import { readWorkingState, registerWorkingStateTool } from "../src/state_ledger.ts";
@@ -55,6 +57,7 @@ import {
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BUILTIN_AGENTS_DIR = path.join(PACKAGE_ROOT, "agents");
 const SWARM_TOOL_NAMES = new Set(["subagent", "delegate_research", "delegate_recon", "run_isolated"]);
+const MAX_AUTO_COMPACT_RESUMES = 32;
 
 const STATIC_PROMPT_GUIDELINES: readonly string[] = [
 	"Operate like a ruthless staff engineer: verify every symbol, path, and claim against live files, git history, or tool output before acting.",
@@ -233,6 +236,10 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
+		if (!event.isError && (event.toolName === "edit" || event.toolName === "write")) {
+			stats.autoCompactResumes = 0;
+		}
+
 		if (!Array.isArray(event.content) || event.content.length !== 1 || event.content[0]?.type !== "text") return;
 		const rawText = event.content[0].text;
 
@@ -341,7 +348,10 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 
-		const burst = loopGuard.recordTurnEnd();
+		const burst = loopGuard.recordTurnEnd(
+			undefined,
+			isSubagent ? DEFAULT_SUBAGENT_MAX_BURST_TURNS : undefined,
+		);
 		if (event.toolResults.length > 0) {
 			if (burst.shouldHalt) {
 				loopGuard.armBurstHalt();
@@ -373,7 +383,7 @@ export default function (pi: ExtensionAPI) {
 			) {
 				stats.lastAutoCompactTurn = stats.totalTurnsObserved;
 				stats.compactInFlight = true;
-				const allowAutoResume = stats.autoCompactResumes < 6;
+				const allowAutoResume = stats.autoCompactResumes < MAX_AUTO_COMPACT_RESUMES;
 				ctx.compact({
 					onComplete: () => {
 						stats.compactInFlight = false;
@@ -463,22 +473,56 @@ export default function (pi: ExtensionAPI) {
 			const modelId = String(p.model ?? ctx.model?.id ?? "").toLowerCase();
 			const isQwen38 = modelId.includes("qwen3.8");
 			const isQwenMoe = modelId.includes("qwen4") || isQwen38;
+			const isDeepSeek = modelId.includes("deepseek") || modelId.includes("dsv41");
 			const curTemp = typeof p.temperature === "number" ? p.temperature : undefined;
-			const hadExplicitPenalties =
-				p.presence_penalty !== undefined || p.repetition_penalty !== undefined;
+			const curPres = typeof p.presence_penalty === "number" ? p.presence_penalty : undefined;
+			const curFreq = typeof p.frequency_penalty === "number" ? p.frequency_penalty : undefined;
+			const curRep = typeof p.repetition_penalty === "number" ? p.repetition_penalty : undefined;
+			const hadNonZeroPenalties =
+				(curPres !== undefined && curPres > 0) ||
+				(curFreq !== undefined && curFreq > 0) ||
+				(curRep !== undefined && Math.abs(curRep - 1.0) > 1e-6);
 
 			if (isQwenMoe && (curTemp === undefined || curTemp > 0)) {
 				// Enforce anti-loop sampling floors on sparse GDN/QSA Qwen MoEs.
-				if (!hadExplicitPenalties && curTemp !== undefined && curTemp <= 0.45) {
+				if (!hadNonZeroPenalties && curTemp !== undefined && curTemp <= 0.45) {
 					p.temperature = isQwen38 ? 0.65 : 0.6;
 				}
 				if (p.min_p === undefined) p.min_p = 0.05;
-				if (p.presence_penalty === undefined) p.presence_penalty = isQwen38 ? 0.5 : 0.6;
-				if (p.repetition_penalty === undefined) p.repetition_penalty = isQwen38 ? 1.04 : 1.05;
+				if (!hadNonZeroPenalties) {
+					p.presence_penalty = isQwen38 ? 0.5 : 0.6;
+					p.repetition_penalty = isQwen38 ? 1.04 : 1.05;
+				}
+			} else if (isDeepSeek && (curTemp === undefined || curTemp > 0)) {
+				// Activate syntax-delimiter-exempt PenaltyTracker on DeepSeek-V4.1 agent runs even when
+				// models.json specifies `presence_penalty: 0.0, repetition_penalty: 1.0`.
+				const curMinP = typeof p.min_p === "number" ? p.min_p : 0;
+				p.min_p = Math.max(curMinP, 0.02);
+				if (!hadNonZeroPenalties) {
+					p.presence_penalty = 0.2;
+					p.repetition_penalty = 1.025;
+				}
+			}
+
+			if (Array.isArray(p.messages)) {
+				let changedMsgs = false;
+				const nextMsgs = p.messages.map((m) => {
+					if (!m || typeof m !== "object" || Array.isArray(m)) return m;
+					const rec = m as Record<string, unknown>;
+					if (rec.role !== "assistant" || typeof rec.reasoning_content !== "string") return m;
+					const cleaned = sanitizeReasoningText(rec.reasoning_content);
+					if (cleaned === rec.reasoning_content) return m;
+					changedMsgs = true;
+					return { ...rec, reasoning_content: cleaned };
+				});
+				if (changedMsgs) {
+					p.messages = nextMsgs;
+				}
 			}
 
 			if (boost > 0) {
 				applyAntiLoopSamplingBoost(p, boost);
+				p.antiloop_streak = boost;
 			}
 		}
 

@@ -64,9 +64,14 @@ function assistantTurnSignature(msg: Message): { sig: string; hasTools: boolean 
 	return textParts.length > 0 ? { sig: textParts.join("|"), hasTools: false } : null;
 }
 
-function normalizedToolResultsDigest(results: Message[]): { digest: string; allErrors: boolean } {
-	if (results.length === 0) return { digest: "", allErrors: false };
+function normalizedToolResultsDigest(results: Message[]): {
+	digest: string;
+	allErrors: boolean;
+	allLoopGuardBlocked: boolean;
+} {
+	if (results.length === 0) return { digest: "", allErrors: false, allLoopGuardBlocked: false };
 	let allErrors = true;
+	let allLoopGuardBlocked = true;
 	const parts: string[] = [];
 	for (const res of results) {
 		if (res.role !== "toolResult") continue;
@@ -77,9 +82,12 @@ function normalizedToolResultsDigest(results: Message[]): { digest: string; allE
 					.map((c) => c.text)
 					.join("\n")
 			: "";
+		if (!text.includes("[AI-RIG LOOP GUARD") && !text.includes("[AI-RIG CIRCUIT BREAKER]")) {
+			allLoopGuardBlocked = false;
+		}
 		parts.push(`${res.toolName}:${Boolean(res.isError)}:${normalizeToolOutputForHash(text).slice(0, 512)}`);
 	}
-	return { digest: parts.join("|"), allErrors };
+	return { digest: parts.join("|"), allErrors, allLoopGuardBlocked };
 }
 
 /**
@@ -114,6 +122,7 @@ export function deduplicateLoopMessages(messages: Message[]): { messages: Messag
 	const out: Message[] = [];
 	let prevSig: string | null = null;
 	let prevResDigest = "";
+	let prevWasLoopGuard = false;
 	let droppedTurns = 0;
 	let i = 0;
 	while (i < messages.length) {
@@ -128,13 +137,15 @@ export function deduplicateLoopMessages(messages: Message[]): { messages: Messag
 			const sameTurnShape = parsed.sig === prevSig;
 			const redundantResult =
 				resMeta.digest === prevResDigest || (parsed.hasTools && resMeta.allErrors);
-			if (sameTurnShape && redundantResult) {
+			const consecutiveLoopGuardBlock = parsed.hasTools && resMeta.allLoopGuardBlocked && prevWasLoopGuard;
+			if ((sameTurnShape && redundantResult) || consecutiveLoopGuardBlock) {
 				droppedTurns++;
 				i = j;
 				continue;
 			}
 			prevSig = parsed.sig;
 			prevResDigest = resMeta.digest;
+			prevWasLoopGuard = resMeta.allLoopGuardBlocked;
 			for (let k = i; k < j; k++) {
 				out.push(messages[k]);
 			}
@@ -144,6 +155,7 @@ export function deduplicateLoopMessages(messages: Message[]): { messages: Messag
 		if (msg.role === "user") {
 			prevSig = null;
 			prevResDigest = "";
+			prevWasLoopGuard = false;
 		}
 		out.push(msg);
 		i++;

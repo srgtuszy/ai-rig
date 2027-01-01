@@ -2314,18 +2314,28 @@ function buildApiMessages(conv, limitCount = null) {
       }
     } else if (m.role === 'assistant') {
       const hasRounds = Array.isArray(m.tool_rounds) && m.tool_rounds.length > 0;
+      const haltedByLoop = m.halt_reason === 'loop_guard';
       if (hasRounds) {
+        let emittedRounds = 0;
         for (const round of m.tool_rounds) {
+          const results = Array.isArray(round.results) ? round.results : [];
+          const allLoopGuardBlocked =
+            results.length > 0 &&
+            results.every((tr) => String(tr?.content || '').includes('LOOP GUARD]'));
+          if (allLoopGuardBlocked) {
+            continue;
+          }
           const roundMsg = {
             role: 'assistant',
             content: round.content || '',
             tool_calls: round.tool_calls || [],
           };
-          if (round.reasoning) {
+          if (round.reasoning && !haltedByLoop) {
             roundMsg.reasoning_content = round.reasoning;
           }
           out.push(roundMsg);
-          for (const tr of round.results || []) {
+          emittedRounds += 1;
+          for (const tr of results) {
             out.push({
               role: 'tool',
               tool_call_id: tr.tool_call_id,
@@ -2334,30 +2344,38 @@ function buildApiMessages(conv, limitCount = null) {
             });
           }
         }
+        const stripped = stripUiArtifactsFromContent(m.content || '');
+        const cleanContent = stripped.cleaned;
+        const wasInterrupted = Boolean(m.error || m.incomplete || stripped.changed);
+        if (!cleanContent && wasInterrupted) {
+          if (emittedRounds > 0) {
+            out.push({
+              role: 'assistant',
+              content: '[Previous turn disconnected before final summary; all tool outputs above completed.]',
+            });
+          }
+          continue;
+        }
+        const obj = { role: 'assistant', content: cleanContent };
+        if (!wasInterrupted && !haltedByLoop) {
+          const synthReasoning = extractAssistantFinalReasoning(m);
+          if (synthReasoning) {
+            obj.reasoning_content = synthReasoning;
+          }
+        }
+        out.push(obj);
+        continue;
       }
       const stripped = stripUiArtifactsFromContent(m.content || '');
       const cleanContent = stripped.cleaned;
       const hasDirectCalls = m.tool_calls && m.tool_calls.length && !hasRounds;
       const wasInterrupted = Boolean(m.error || m.incomplete || stripped.changed);
       if (!cleanContent && !hasDirectCalls && wasInterrupted) {
-        if (hasRounds) {
-          out.push({
-            role: 'assistant',
-            content: '[Previous turn disconnected before final summary; all tool outputs above completed.]',
-          });
-        }
         continue;
       }
       const obj = { role: 'assistant', content: cleanContent };
-      if (!wasInterrupted) {
-        if (!hasRounds && m.reasoning) {
-          obj.reasoning_content = m.reasoning;
-        } else if (hasRounds) {
-          const synthReasoning = extractAssistantFinalReasoning(m);
-          if (synthReasoning) {
-            obj.reasoning_content = synthReasoning;
-          }
-        }
+      if (!wasInterrupted && !haltedByLoop && m.reasoning) {
+        obj.reasoning_content = m.reasoning;
       }
       if (hasDirectCalls) {
         obj.tool_calls = m.tool_calls;
@@ -2949,8 +2967,8 @@ async function streamOrReconnectServerTurn(conv, initialFetchFn, asstMsg, ac, sc
 function resolveClientMaxToolRounds(rawVal) {
   if (rawVal === 0 || rawVal === '0') return 0;
   const parsed = Number(rawVal);
-  if (!Number.isFinite(parsed) || parsed < 0) return 128;
-  return Math.min(512, Math.floor(parsed));
+  if (!Number.isFinite(parsed) || parsed < 0) return 256;
+  return Math.min(1024, Math.floor(parsed));
 }
 
 function createAssistantStreamUpdater(conv, asstIndex) {
@@ -3212,7 +3230,7 @@ async function runAssistantTurn(conv, opts = {}) {
   const scheduleUpdate = createAssistantStreamUpdater(conv, asstIndex);
 
   const configuredMaxRounds = resolveClientMaxToolRounds(state.toolsSettings?.max_tool_rounds);
-  const effectiveMaxRounds = configuredMaxRounds === 0 ? 1024 : configuredMaxRounds;
+  const effectiveMaxRounds = configuredMaxRounds === 0 ? 2048 : configuredMaxRounds;
   const priorRoundsCount = Array.isArray(asstMsg.tool_rounds) ? asstMsg.tool_rounds.length : 0;
   const MAX_STREAM_RETRIES = 2;
   const turnCwd = activeConversationCwd(conv);
@@ -5912,7 +5930,7 @@ function syncToolSettingsUi() {
     ? '•••••••• (API key active — leave blank to keep)'
     : 'API key for Exa (or ~/.pi/web-search.json), Brave, or Tavily';
   $('ts-max-rounds').value = String(
-    s.max_tool_rounds === 0 ? 0 : s.max_tool_rounds || 128,
+    s.max_tool_rounds === 0 ? 0 : s.max_tool_rounds || 256,
   );
   $('ts-persist-profile').checked = Boolean(s.browser_persist_profile);
   $('ts-browser-status').innerHTML =
@@ -5933,7 +5951,7 @@ async function saveToolSettingsFromForm() {
     max_tool_rounds:
       parsedRounds === 0
         ? 0
-        : Math.max(1, Math.min(512, Number.isFinite(parsedRounds) ? parsedRounds : 128)),
+        : Math.max(1, Math.min(1024, Number.isFinite(parsedRounds) ? parsedRounds : 256)),
     browser_persist_profile: $('ts-persist-profile').checked,
   };
   const keyVal = $('ts-key').value.trim();

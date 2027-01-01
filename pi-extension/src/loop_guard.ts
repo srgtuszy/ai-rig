@@ -43,8 +43,158 @@ const SHAPE_WINDOW_SIZE = 12;
 const OUTPUT_RING_SIZE = 6;
 export const PROBE_STREAK_WARN_THRESHOLD = 24;
 export const MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE = 4;
-export const DEFAULT_MAX_BURST_TURNS = 120;
+export const DEFAULT_MAX_BURST_TURNS = 512;
+export const DEFAULT_SUBAGENT_MAX_BURST_TURNS = 120;
 export const DEFAULT_CHECKPOINT_TURNS = 40;
+
+function hasMinDistinctNonWsBytes(buf: Buffer, start: number, end: number, minDistinct: number): boolean {
+	const seen = new Set<number>();
+	for (let i = start; i < end; i++) {
+		const b = buf[i];
+		if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) continue;
+		seen.add(b);
+		if (seen.size >= minDistinct) return true;
+	}
+	return false;
+}
+
+/**
+ * Trims degenerated cyclic repetition tails (e.g. `"Let me read. Let me do that. Let me read. Let"`
+ * or repeated paragraphs chopped mid-token) from historical `<think>` / `reasoning_content` strings
+ * so poisoned tails never contaminate subsequent turns via few-shot induction.
+ */
+export function sanitizeReasoningText(raw: string): string {
+	const trimmed = raw.trimEnd();
+	if (trimmed.length < 40) return raw;
+	let buf = Buffer.from(trimmed, "utf8");
+	let changed = false;
+
+	for (let pass = 0; pass < 3; pass++) {
+		const n = buf.length;
+		if (n < 40) break;
+		let foundP = 0;
+
+		const maxP4 = Math.min(Math.floor(n / 4), 24);
+		for (let p = 10; p <= maxP4; p++) {
+			const seg = buf.subarray(n - p, n);
+			if (
+				seg.equals(buf.subarray(n - 2 * p, n - p)) &&
+				seg.equals(buf.subarray(n - 3 * p, n - 2 * p)) &&
+				seg.equals(buf.subarray(n - 4 * p, n - 3 * p)) &&
+				hasMinDistinctNonWsBytes(buf, n - p, n, 4)
+			) {
+				foundP = p;
+				break;
+			}
+		}
+		if (foundP === 0) {
+			const maxP3 = Math.min(Math.floor(n / 3), 120);
+			for (let p = 24; p <= maxP3; p++) {
+				const seg = buf.subarray(n - p, n);
+				if (
+					seg.equals(buf.subarray(n - 2 * p, n - p)) &&
+					seg.equals(buf.subarray(n - 3 * p, n - 2 * p)) &&
+					hasMinDistinctNonWsBytes(buf, n - p, n, 5)
+				) {
+					foundP = p;
+					break;
+				}
+			}
+		}
+		if (foundP === 0) {
+			const maxP2 = Math.min(Math.floor(n / 2), 2400);
+			for (let p = 72; p <= maxP2; p++) {
+				const seg = buf.subarray(n - p, n);
+				if (
+					seg.equals(buf.subarray(n - 2 * p, n - p)) &&
+					(seg.includes(". ") || seg.includes(".\n")) &&
+					hasMinDistinctNonWsBytes(buf, n - p, n, 8)
+				) {
+					foundP = p;
+					break;
+				}
+			}
+		}
+		if (foundP === 0) break;
+
+		let p1 = n - foundP;
+		let p2 = n;
+		while (p1 > 0 && buf[p1 - 1] === buf[p2 - 1]) {
+			p1--;
+			p2--;
+		}
+		let keep = p1 + foundP;
+		if (
+			keep < n &&
+			(buf[keep] === 0x2e || buf[keep] === 0x21 || buf[keep] === 0x3f) &&
+			(keep === 0 || (buf[keep - 1] !== 0x2e && buf[keep - 1] !== 0x21 && buf[keep - 1] !== 0x3f))
+		) {
+			keep++;
+		}
+		while (keep < n && (buf[keep] & 0xc0) === 0x80) {
+			keep++;
+		}
+		while (keep > 0 && (buf[keep - 1] === 0x20 || buf[keep - 1] === 0x09 || buf[keep - 1] === 0x0a || buf[keep - 1] === 0x0d)) {
+			keep--;
+		}
+		if (keep >= n) break;
+		buf = buf.subarray(0, keep);
+		changed = true;
+	}
+
+	return changed ? buf.toString("utf8") : raw;
+}
+
+/**
+ * Extracts a real (non-`/tmp`, non-`/dev/null`) workspace target path when a `bash` command
+ * explicitly mutates workspace files (e.g. redirections `> file`, `tee file`, `sed -i ... file`,
+ * `openssl ... -out file`, `cp`/`mv`/`rm`/`mkdir`/`patch`/`git apply`) so re-running a verification
+ * command after a real workspace mutation is not false-positive blocked as a duplicate probe.
+ */
+export function extractBashWorkspaceMutationPath(command: string): string | null {
+	const clean = normalizeBashCoreCommand(command);
+	if (!clean) return null;
+
+	// Check explicit `-out <path>` (e.g. openssl x509 -req ... -out certs/forged.pem)
+	const outFlag = clean.match(/(?:^|\s)-out\s+(['"]?)([^\s;&|'"]+)\1/);
+	if (outFlag?.[2] && !isScratchTmpPath(outFlag[2]) && outFlag[2] !== "/dev/null") {
+		return outFlag[2];
+	}
+
+	// Check file-writing redirections (`> path`, `>> path`, ignoring `2>/dev/null`, `>&2`, `<<`)
+	const redirRe = /(?:^|[^0-9<>])>>?\s*(['"]?)([^\s;&|<>()'"]+)\1/g;
+	for (const m of clean.matchAll(redirRe)) {
+		const target = m[2]?.trim() ?? "";
+		if (target && target !== "/dev/null" && !target.startsWith("&") && !isScratchTmpPath(target)) {
+			return target;
+		}
+	}
+
+	// Check `tee <path>` or `sed -i ... <path>`
+	const teeMatch = clean.match(/\btee\s+(?:-a\s+)?(['"]?)([^\s;&|'"]+)\1/);
+	if (teeMatch?.[2] && teeMatch[2] !== "/dev/null" && !isScratchTmpPath(teeMatch[2])) {
+		return teeMatch[2];
+	}
+	const sedInplace = clean.match(/\bsed\s+-i(?:\S*)?\s+(?:'[^']*'|"[^"]*"|\S+)\s+(['"]?)([^\s;&|'"]+)\1/);
+	if (sedInplace?.[2] && !isScratchTmpPath(sedInplace[2])) {
+		return sedInplace[2];
+	}
+
+	// Check explicit filesystem/git mutators targeting non-/tmp workspace paths
+	const fsMut = clean.match(
+		/(?:^|[;&|]\s*)(?:cp|mv|rm|mkdir|touch|patch)\s+(?:-[A-Za-z]+\s+)*(['"]?)([^\s;&|'"]+)\1(?:\s+(['"]?)([^\s;&|'"]+)\3)?/,
+	);
+	if (fsMut) {
+		const dst = (fsMut[4] || fsMut[2] || "").trim();
+		if (dst && !dst.startsWith("-") && dst !== "/dev/null" && !isScratchTmpPath(dst)) {
+			return dst;
+		}
+	}
+	if (/\bgit\s+(?:apply|checkout|restore|reset|cherry-pick|merge|am)\b/.test(clean)) {
+		return ".git/worktree";
+	}
+	return null;
+}
 
 /**
  * Applies bounded anti-loop sampling nudges when ToolLoopGuard detects active repetition.
@@ -228,7 +378,15 @@ export class ToolLoopGuard {
 	private editCountsByFile = new Map<string, number>();
 	private pendingCalls = new Map<
 		string,
-		{ exactKey: string; coreKey: string; shapeKey: string; stagnantSig: string; shapeHits: number; novel: boolean }
+		{
+			exactKey: string;
+			coreKey: string;
+			shapeKey: string;
+			stagnantSig: string;
+			shapeHits: number;
+			novel: boolean;
+			mutatedWorkspacePath: string | null;
+		}
 	>();
 	private consecutiveBlocks = 0;
 	private lastOutputDigest: string | null = null;
@@ -596,6 +754,12 @@ export class ToolLoopGuard {
 		this.pushWindow(this.shapeWindow, shapeKey, SHAPE_WINDOW_SIZE);
 		this.consecutiveBlocks = 0;
 
+		const mutatedWorkspacePath =
+			(params.toolName === "bash" || params.toolName === "powershell") &&
+			params.input &&
+			typeof params.input === "object"
+				? extractBashWorkspaceMutationPath(String((params.input as Record<string, unknown>).command ?? ""))
+				: null;
 		this.pendingCalls.set(params.toolCallId, {
 			exactKey,
 			coreKey,
@@ -603,6 +767,7 @@ export class ToolLoopGuard {
 			stagnantSig,
 			shapeHits,
 			novel: exactHits === 1 && coreHits === 1 && shapeHits === 1,
+			mutatedWorkspacePath,
 		});
 		return { block: false, exactHits, coreHits, shapeHits, consecutiveBlocks: 0 };
 	}
@@ -714,6 +879,17 @@ export class ToolLoopGuard {
 					`\n\n[AI-RIG PROBE STREAK NOTICE] ${this.mainProbeStreak} consecutive probe calls with zero workspace edits. ` +
 					"Consolidate confirmed findings and transition to editing/implementing now unless a critical unknown remains.",
 			};
+		}
+
+		// If a bash command genuinely mutated a non-/tmp workspace file and succeeded, clear stale
+		// pre-mutation verification probes (capped after 3 mutations to the same file) while keeping
+		// this command itself in the window so back-to-back identical re-runs stay guarded.
+		if (!params.isError && pending.mutatedWorkspacePath) {
+			this.handleMutationTool({ path: pending.mutatedWorkspacePath });
+			this.pushWindow(this.exactWindow, pending.exactKey, EXACT_WINDOW_SIZE);
+			this.pushWindow(this.coreWindow, pending.coreKey, EXACT_WINDOW_SIZE);
+			this.pushWindow(this.shapeWindow, pending.shapeKey, SHAPE_WINDOW_SIZE);
+			return { identicalResultStreak: 0 };
 		}
 
 		// Genuine novel probe with distinct output decays loop escalation smoothly.

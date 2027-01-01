@@ -1697,6 +1697,120 @@ pub fn detect_content_loop(post_think_tokens: &[u32]) -> Option<usize> {
     detect_content_loop_with_exempt(post_think_tokens, &[])
 }
 
+#[inline]
+fn has_min_distinct_non_ws_bytes(seg: &[u8], min_distinct: usize) -> bool {
+    let mut seen = [0u8; 16];
+    let target = min_distinct.clamp(1, seen.len());
+    let mut cnt = 0usize;
+    for &b in seg {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            continue;
+        }
+        if !seen[..cnt].contains(&b) {
+            seen[cnt] = b;
+            cnt += 1;
+            if cnt >= target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Trims degenerated cyclic repetition tails (e.g. `"Let me read. Let me do that. Let me read. Let"`
+/// or repeated multi-sentence paragraphs chopped mid-token by `detect_thinking_loop`) from a
+/// `<think>` reasoning block using suffix-period detection + backward match extension, leaving a
+/// single complete copy ending on a valid UTF-8 boundary and sentence terminator.
+/// Returns `(cleaned, did_change)`; healthy reasoning blocks return `(raw.to_owned(), false)`.
+pub fn sanitize_reasoning_text(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim_end();
+    if trimmed.len() < 40 {
+        return (raw.to_owned(), false);
+    }
+    let mut end = trimmed.len();
+    let bytes = trimmed.as_bytes();
+    let mut changed = false;
+
+    for _ in 0..3 {
+        let n = end;
+        if n < 40 {
+            break;
+        }
+        let mut found_p: Option<usize> = None;
+        let max_p4 = (n / 4).min(24);
+        for p in 10..=max_p4 {
+            let seg = &bytes[n - p..n];
+            if bytes[n - 2 * p..n - p] == *seg
+                && bytes[n - 3 * p..n - 2 * p] == *seg
+                && bytes[n - 4 * p..n - 3 * p] == *seg
+                && has_min_distinct_non_ws_bytes(seg, 4)
+            {
+                found_p = Some(p);
+                break;
+            }
+        }
+        if found_p.is_none() {
+            let max_p3 = (n / 3).min(120);
+            for p in 24..=max_p3 {
+                let seg = &bytes[n - p..n];
+                if bytes[n - 2 * p..n - p] == *seg
+                    && bytes[n - 3 * p..n - 2 * p] == *seg
+                    && has_min_distinct_non_ws_bytes(seg, 5)
+                {
+                    found_p = Some(p);
+                    break;
+                }
+            }
+        }
+        if found_p.is_none() {
+            let max_p2 = (n / 2).min(2400);
+            for p in 72..=max_p2 {
+                let seg = &bytes[n - p..n];
+                if bytes[n - 2 * p..n - p] == *seg
+                    && (seg.windows(2).any(|w| w == b". " || w == b".\n"))
+                    && has_min_distinct_non_ws_bytes(seg, 8)
+                {
+                    found_p = Some(p);
+                    break;
+                }
+            }
+        }
+        let Some(p) = found_p else {
+            break;
+        };
+        let mut p1 = n - p;
+        let mut p2 = n;
+        while p1 > 0 && bytes[p1 - 1] == bytes[p2 - 1] {
+            p1 -= 1;
+            p2 -= 1;
+        }
+        let mut keep = p1 + p;
+        if keep < n
+            && matches!(bytes[keep], b'.' | b'!' | b'?')
+            && (keep == 0 || !matches!(bytes[keep - 1], b'.' | b'!' | b'?'))
+        {
+            keep += 1;
+        }
+        while keep < n && !trimmed.is_char_boundary(keep) {
+            keep += 1;
+        }
+        while keep > 0 && bytes[keep - 1].is_ascii_whitespace() {
+            keep -= 1;
+        }
+        if keep >= n {
+            break;
+        }
+        end = keep;
+        changed = true;
+    }
+
+    if changed {
+        (trimmed[..end].to_owned(), true)
+    } else {
+        (raw.to_owned(), false)
+    }
+}
+
 pub fn detect_content_loop_with_exempt(
     post_think_tokens: &[u32],
     tool_marker_tokens: &[u32],

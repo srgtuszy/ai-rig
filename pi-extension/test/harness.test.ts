@@ -20,14 +20,17 @@ import {
 } from "../src/context_trash.ts";
 import {
 	DEFAULT_MAX_BURST_TURNS,
+	DEFAULT_SUBAGENT_MAX_BURST_TURNS,
 	EXACT_WINDOW_SIZE,
 	MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE,
 	PROBE_STREAK_WARN_THRESHOLD,
 	ToolLoopGuard,
 	applyAntiLoopSamplingBoost,
+	extractBashWorkspaceMutationPath,
 	normalizeBashCoreCommand,
 	normalizeBashShapeCommand,
 	normalizeToolOutputForHash,
+	sanitizeReasoningText,
 } from "../src/loop_guard.ts";
 import {
 	defaultMaxCharsForTool,
@@ -432,9 +435,10 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 			guard.recordToolResult({ toolCallId: `b${e}`, toolName: "bash", rawText: `fail test_${e} ${"a".repeat(30)}` });
 		}
 
-		// Turn burst defaults to 120 for autonomous parent runs; compaction clears burst state cleanly
+		// Turn burst defaults to 512 for multi-hundred-step autonomous parent runs (120 for subagents); compaction clears burst state cleanly
 		const burstGuard = new ToolLoopGuard();
-		assert.equal(DEFAULT_MAX_BURST_TURNS, 120);
+		assert.equal(DEFAULT_MAX_BURST_TURNS, 512);
+		assert.equal(DEFAULT_SUBAGENT_MAX_BURST_TURNS, 120);
 		assert.equal(burstGuard.recordTurnEnd().maxBurstTurns, DEFAULT_MAX_BURST_TURNS);
 		burstGuard.onNewAgentRun();
 		for (let t = 1; t <= 60; t++) {
@@ -907,5 +911,88 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 		} finally {
 			await new Promise<void>((resolve) => srv.close(() => resolve()));
 		}
+	});
+
+	it("heals cut-off <think> loop tails, resets probes after workspace-mutating bash, and collapses consecutive loop-guard errors", () => {
+		// 1. sanitizeReasoningText trims cyclic phrase oscillations and mid-token paragraph loops cleanly
+		const clean = "Inspect `ProxyHostnameVerifier.java` lines 1-160.\n\nUse structured `read` next.";
+		assert.equal(sanitizeReasoningText(clean), clean);
+
+		const looped =
+			"Let me inspect `ProxyHostnameVerifier.java` fully. We didn't read them." +
+			" Let me read. Let me do that. Let me read. Let me check.".repeat(3) +
+			" Let me read. Let";
+		const healed = sanitizeReasoningText(looped);
+		assert.ok(healed.endsWith("."), `expected clean sentence terminator, got: ${healed}`);
+		assert.equal(healed.endsWith("Let"), false);
+
+		const para =
+			" The real app is Tesla robotaxi (Android/Linux). The eMudhra exploit can forge a cert for Tesla's API domain. The app uses system roots, which include eMudhra roots.";
+		const paraLooped = `Verification passed.${para}${para} The real app is Tesla robotaxi (Android/Linux).`;
+		const healedPara = sanitizeReasoningText(paraLooped);
+		assert.ok(healedPara.endsWith("include eMudhra roots."));
+		assert.equal(healedPara.split("Tesla robotaxi").length - 1, 1);
+
+		// 2. Workspace-mutating bash (`-out`, `>`, `sed -i`, `cp`) clears pre-mutation verification probes
+		//    when `!isError`, while `/tmp` scratch mutations and back-to-back identical re-runs stay guarded.
+		assert.equal(
+			extractBashWorkspaceMutationPath("openssl x509 -req -in /tmp/csr.pem -out certs/forged_leaf.pem"),
+			"certs/forged_leaf.pem",
+		);
+		assert.equal(
+			extractBashWorkspaceMutationPath("openssl x509 -req -in /tmp/csr.pem -out /tmp/forged_leaf.pem"),
+			null,
+		);
+		assert.equal(extractBashWorkspaceMutationPath("grep -rn CertificatePinner src/ 2>/dev/null | head -40"), null);
+
+		const g = new ToolLoopGuard();
+		const verifyCmd = "openssl verify -show_chain -CAfile certs/root.pem certs/forged_leaf.pem";
+		assert.equal(g.inspectToolCall({ toolCallId: "v1", toolName: "bash", input: { command: verifyCmd } }).block, false);
+		g.recordToolResult({ toolCallId: "v1", toolName: "bash", rawText: "error 20 at 0 depth lookup", isError: true });
+
+		// Generating a new workspace artifact via bash clears stale `verifyCmd` probe
+		const genCmd = "openssl x509 -req -in /tmp/csr.pem -CA certs/inter.pem -out certs/forged_leaf.pem";
+		assert.equal(g.inspectToolCall({ toolCallId: "g1", toolName: "bash", input: { command: genCmd } }).block, false);
+		g.recordToolResult({ toolCallId: "g1", toolName: "bash", rawText: "Certificate request self-signature ok", isError: false });
+
+		// Back-to-back identical `genCmd` is STILL blocked as duplicate
+		assert.equal(g.inspectToolCall({ toolCallId: "g2", toolName: "bash", input: { command: genCmd } }).block, true);
+
+		// Re-running `verifyCmd` after `certs/forged_leaf.pem` changed is permitted!
+		assert.equal(g.inspectToolCall({ toolCallId: "v2", toolName: "bash", input: { command: verifyCmd } }).block, false);
+
+		// 3. `deduplicateLoopMessages` collapses consecutive `[AI-RIG LOOP GUARD]` blocked turns even if args differed
+		const zeroUsage = {
+			input: 10,
+			output: 10,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 20,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const mkBlocked = (id: string, cmd: string) => [
+			{
+				role: "assistant" as const,
+				content: [{ type: "toolCall" as const, id, name: "bash", arguments: { command: cmd } }],
+				api: "openai-completions" as const,
+				provider: "ai-rig",
+				model: "deepseek-v4.1",
+				usage: zeroUsage,
+				stopReason: "toolUse" as const,
+				timestamp: Date.now(),
+			},
+			{
+				role: "toolResult" as const,
+				toolCallId: id,
+				toolName: "bash",
+				content: [{ type: "text" as const, text: "[AI-RIG LOOP GUARD — RECOVER] Blocked duplicate bash call." }],
+				isError: true,
+				timestamp: Date.now(),
+			},
+		];
+		const seq = [...mkBlocked("b1", "grep a f1.java"), ...mkBlocked("b2", "sed -n 1,50p f2.java"), ...mkBlocked("b3", "ls -la dir")];
+		const dedup = deduplicateLoopMessages(seq);
+		assert.equal(dedup.droppedTurns, 2);
+		assert.equal(dedup.messages.length, 2);
 	});
 });
