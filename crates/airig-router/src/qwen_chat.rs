@@ -1842,10 +1842,16 @@ pub fn detect_content_loop_with_exempt(
     }
     if n >= 160 {
         const SHINGLE: usize = 32;
+        // Never apply non-adjacent prose paragraph shingle matching once post-think tokens
+        // have entered a tool-call block (`｜DSML｜`, `<tool_call>`, `<function=`, `invoke`):
+        // `edit` (`oldText` + `newText`) and `write` legitimately repeat 32+ token boilerplate
+        // code blocks 4-8 times non-adjacently, whereas consecutive loops are caught above.
+        let in_tool_call_block = !tool_marker_tokens.is_empty()
+            && post_think_tokens
+                .iter()
+                .any(|t| tool_marker_tokens.contains(t));
         let shingle = &post_think_tokens[n - SHINGLE..n];
-        let touches_tool_tag = !tool_marker_tokens.is_empty()
-            && shingle.iter().any(|t| tool_marker_tokens.contains(t));
-        if !touches_tool_tag && has_min_distinct_tokens(shingle, 14) {
+        if !in_tool_call_block && has_min_distinct_tokens(shingle, 14) {
             let scan_start = n.saturating_sub(2048);
             let end_limit = n - 2 * SHINGLE;
             let mut hits = 0usize;

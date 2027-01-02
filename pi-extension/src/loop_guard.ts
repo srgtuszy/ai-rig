@@ -625,10 +625,17 @@ export class ToolLoopGuard {
 		this.mainProbeStreak = 0;
 		this.probeStagnationWarned = false;
 
-		if (editsForFile >= 3) {
-			// Prevent tight edit-test-edit thrashing on the same file from wiping loop memory completely.
+		if (editsForFile >= 12) {
+			// Runaway single-file thrash (>=12 mutations without switching target): halve exact/core/shape windows.
 			this.exactWindow = this.exactWindow.slice(Math.floor(this.exactWindow.length / 2));
 			this.coreWindow = this.coreWindow.slice(Math.floor(this.coreWindow.length / 2));
+			this.shapeWindow = this.shapeWindow.slice(Math.floor(this.shapeWindow.length / 2));
+		} else if (editsForFile >= 3) {
+			// Normal iterative edit-test-fix cycles (3..11 edits): clear exact/core windows so re-running
+			// the verification command once right after an edit is never false-positive blocked, while
+			// halving shapeWindow so parameterized thrashing stays bounded.
+			this.exactWindow = [];
+			this.coreWindow = [];
 			this.shapeWindow = this.shapeWindow.slice(Math.floor(this.shapeWindow.length / 2));
 		} else {
 			this.exactWindow = [];

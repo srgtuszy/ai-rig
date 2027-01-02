@@ -678,6 +678,21 @@ fn test_online_thinking_and_content_loop_detectors() {
         None
     );
 
+    // 7b. Single `<｜DSML｜ invoke name="edit">` call whose `oldText` and `newText` repeat a
+    //     32-token code boilerplate block 6 times non-adjacently (without `DSML_TOK` inside the
+    //     code shingle itself) MUST NOT false-positive abort mid-`newText`!
+    let mut edit_boilerplate_call: Vec<u32> = vec![30, DSML_TOK, 34756, 2329, 10767];
+    let code_shingle32: Vec<u32> = (4000..4032).collect();
+    for hunk in 0..6u32 {
+        edit_boilerplate_call.extend(5000 + hunk * 20..5012 + hunk * 20);
+        edit_boilerplate_call.extend_from_slice(&code_shingle32);
+    }
+    assert_eq!(
+        detect_content_loop_with_exempt(&edit_boilerplate_call, &[DSML_TOK]),
+        None,
+        "valid edit oldText+newText repeating 32-token code boilerplate must not trigger prose shingle abort"
+    );
+
     // 8. Quoted `</think>` / "</think>" inside reasoning must NOT prematurely close `<think>`,
     //    while inline code immediately before a real `</think>` (`server.rs`</think>\n) MUST close.
     let quoted_raw = "Inspect `</think>` and \"</think>\" in `server.rs`</think>\nFinal answer.";
@@ -3370,6 +3385,34 @@ fn test_multi_hundred_step_reasoning_sanitizer_soft_landing_and_antiloop_purge()
     assert_eq!(purged[6]["tool_calls"][0]["id"], "dup2");
     assert!(purged[6].get("reasoning_content").is_none());
 
+    // Deep prefix invariance on long sessions (> 10 messages): `antiloop_streak == 2` must leave
+    // older prefix messages `[0..tail_start]` byte-for-byte untouched so 100K+ KV caches never miss.
+    let mut deep_history = vec![
+        json!({"role": "system", "content": "sys"}),
+        json!({"role": "user", "content": "initial goal"}),
+        json!({
+            "role": "assistant",
+            "reasoning_content": "Deep cached Turn-1 reasoning that MUST stay intact in KV prefix.",
+            "content": "",
+            "tool_calls": [{"id": "deep1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"root.rs\"}"}}]
+        }),
+        json!({"role": "tool", "tool_call_id": "deep1", "name": "read", "content": "fn main() {}"}),
+    ];
+    for step in 0..6 {
+        deep_history.push(json!({
+            "role": "assistant",
+            "reasoning_content": format!("Step {step} reasoning."),
+            "content": "",
+            "tool_calls": [{"id": format!("s{step}"), "type": "function", "function": {"name": "read", "arguments": format!("{{\"path\":\"f{step}.rs\"}}")}}]
+        }));
+        deep_history.push(json!({"role": "tool", "tool_call_id": format!("s{step}"), "name": "read", "content": "ok"}));
+    }
+    let deep_purged = sanitize_messages_for_inference_with_antiloop(deep_history, 2);
+    assert_eq!(
+        deep_purged[2].get("reasoning_content").and_then(|v| v.as_str()),
+        Some("Deep cached Turn-1 reasoning that MUST stay intact in KV prefix.")
+    );
+
     // 5. `build_api_messages_from_conversation` drops `[AI-RIG LOOP GUARD]` rounds and omits
     //    `reasoning_content` on `halt_reason == "loop_guard"` turns so follow-up user turns
     //    never inherit poisoned `<think>` loops.
@@ -3430,6 +3473,17 @@ async fn spawn_tools_only_test_server(
     base_cfg: SwarmConfig,
 ) -> (u16, tokio::task::JoinHandle<()>) {
     use airig_router::server::serve_tools_only;
+    use std::sync::OnceLock;
+    static BIND_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let _guard = BIND_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let probe_client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_millis(250))
+        .build()
+        .expect("probe client");
     for _attempt in 0..8 {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = probe.local_addr().unwrap().port();
@@ -3440,11 +3494,18 @@ async fn spawn_tools_only_test_server(
         let handle = tokio::spawn(async move {
             let _ = serve_tools_only(cfg).await;
         });
+        let health_url = format!("http://{addr}/health");
         for _ in 0..60 {
             if handle.is_finished() {
                 break;
             }
-            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+            if probe_client
+                .get(&health_url)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+                && !handle.is_finished()
+            {
                 return (port, handle);
             }
             tokio::time::sleep(Duration::from_millis(15)).await;

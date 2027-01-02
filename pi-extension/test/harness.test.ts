@@ -424,16 +424,26 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 		guard.inspectToolCall({ toolCallId: "tmpw", toolName: "write", input: { path: "/tmp/probe.py" } });
 		assert.equal(guard.getMainProbeStreak(), 6);
 
-		// 3 edits to the same real file halves shapeWindow rather than wiping completely
-		for (let e = 1; e <= 3; e++) {
+		// 3+ iterative edits to the same real file clear exact/core windows so re-running the exact
+		// same test command once after each edit is NEVER false-positive blocked, while back-to-back
+		// duplicate test runs without an intervening edit ARE still blocked.
+		const sameTestCmd = "python3 scripts/curl_wolfssl_asn1_bypass.py /tmp/out 2>&1 | tail -20";
+		for (let e = 1; e <= 6; e++) {
 			guard.inspectToolCall({ toolCallId: `e${e}`, toolName: "edit", input: { path: "src/app.ts" } });
-			guard.inspectToolCall({
+			const runAfterEdit = guard.inspectToolCall({
 				toolCallId: `b${e}`,
 				toolName: "bash",
-				input: { command: `npm test -- --grep test_${e}` },
+				input: { command: sameTestCmd },
 			});
-			guard.recordToolResult({ toolCallId: `b${e}`, toolName: "bash", rawText: `fail test_${e} ${"a".repeat(30)}` });
+			assert.equal(runAfterEdit.block, false, `post-edit test run #${e} must not be blocked`);
+			guard.recordToolResult({ toolCallId: `b${e}`, toolName: "bash", rawText: `fail iter_${e} ${"a".repeat(30)}` });
 		}
+		const dupWithoutEdit = guard.inspectToolCall({
+			toolCallId: "b_dup",
+			toolName: "bash",
+			input: { command: sameTestCmd },
+		});
+		assert.equal(dupWithoutEdit.block, true, "back-to-back duplicate test without edit must be blocked");
 
 		// Turn burst defaults to 512 for multi-hundred-step autonomous parent runs (120 for subagents); compaction clears burst state cleanly
 		const burstGuard = new ToolLoopGuard();

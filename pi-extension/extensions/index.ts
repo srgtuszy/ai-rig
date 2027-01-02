@@ -58,6 +58,7 @@ const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 const BUILTIN_AGENTS_DIR = path.join(PACKAGE_ROOT, "agents");
 const SWARM_TOOL_NAMES = new Set(["subagent", "delegate_research", "delegate_recon", "run_isolated"]);
 const MAX_AUTO_COMPACT_RESUMES = 32;
+const MAX_EMPTY_TURN_RESUMES = 2;
 
 const STATIC_PROMPT_GUIDELINES: readonly string[] = [
 	"Operate like a ruthless staff engineer: verify every symbol, path, and claim against live files, git history, or tool output before acting.",
@@ -141,6 +142,7 @@ export default function (pi: ExtensionAPI) {
 		compactions: 0,
 		compactInFlight: false,
 		autoCompactResumes: 0,
+		emptyTurnResumes: 0,
 		totalTurnsObserved: 0,
 		lastAutoCompactTurn: -100,
 		pendingForceTrash: false,
@@ -157,6 +159,7 @@ export default function (pi: ExtensionAPI) {
 			loopGuard.reset();
 			stats.compactInFlight = false;
 			stats.autoCompactResumes = 0;
+			stats.emptyTurnResumes = 0;
 			if (event.reason !== "reload") return;
 			try {
 				const prevThinking = pi.getThinkingLevel();
@@ -523,14 +526,50 @@ export default function (pi: ExtensionAPI) {
 	pi.on("message_end", (event) => {
 		if (event.message.role === "user") {
 			stats.autoCompactResumes = 0;
+			stats.emptyTurnResumes = 0;
 			return;
 		}
 		if (event.message.role !== "assistant") return;
+		if (Array.isArray(event.message.content)) {
+			const hasActionOrText = event.message.content.some(
+				(c) => c.type === "toolCall" || (c.type === "text" && c.text.trim().length > 0),
+			);
+			if (hasActionOrText) {
+				stats.emptyTurnResumes = 0;
+			}
+		}
 		const u = event.message.usage;
 		if (!u) return;
 		stats.lastInputTokens = u.input;
 		stats.lastCacheReadTokens = u.cacheRead;
 		stats.lastTotalPromptTokens = u.input + u.cacheRead;
+	});
+
+	// 4a. Self-Healing Continuation on Empty Thinking-Only Turns (e.g. dropped/oversized tool call)
+	pi.on("agent_end", (event, ctx) => {
+		if (!ctx.hasUI || isSubagent || stats.compactInFlight) return;
+		if (stats.emptyTurnResumes >= MAX_EMPTY_TURN_RESUMES) return;
+		if (ctx.hasPendingMessages()) return;
+		const last = event.messages[event.messages.length - 1];
+		if (!last || last.role !== "assistant") return;
+		if (last.stopReason !== "stop" && last.stopReason !== "length") return;
+		if (!Array.isArray(last.content)) return;
+		const hasToolCall = last.content.some((c) => c.type === "toolCall");
+		const hasVisibleText = last.content.some((c) => c.type === "text" && c.text.trim().length > 0);
+		const hasThinking = last.content.some((c) => c.type === "thinking" && c.thinking.trim().length > 0);
+		if (hasToolCall || hasVisibleText || !hasThinking) return;
+
+		stats.emptyTurnResumes++;
+		pi.sendMessage(
+			{
+				customType: "airig-empty-turn-resume",
+				display: false,
+				content:
+					"[AI-RIG EMPTY-TURN RECOVERY] Your previous turn finished thinking without emitting a complete tool call or visible text. " +
+					"Re-issue your next concrete tool call now (for `edit`, prefer small targeted hunks) or write your final response.",
+			},
+			{ triggerTurn: true, deliverAs: "followUp" },
+		);
 	});
 
 	// 4b. Background GPU Model Hot-Swap Pre-Warming on `/model` Selection

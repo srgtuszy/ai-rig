@@ -3714,10 +3714,24 @@ fn engine_worker_loop(
         match step_res {
             Ok(outputs) => {
                 let end_think_tok = eng.tokenizer().token_id("</think>");
-                let mut tool_marker_ids: Vec<u32> = Vec::with_capacity(6);
-                for lit in ["｜DSML｜", "<tool_call>", "</tool_call>", "<|call|>", "invoke"] {
+                let mut tool_marker_ids: Vec<u32> = Vec::with_capacity(12);
+                for lit in [
+                    "｜DSML｜",
+                    "<tool_call>",
+                    "</tool_call>",
+                    "<|call|>",
+                    " invoke",
+                    "invoke",
+                    " parameter",
+                    "parameter",
+                    "<function=",
+                ] {
                     if let Some(tid) = eng.tokenizer().token_id(lit) {
                         tool_marker_ids.push(tid);
+                    }
+                    let enc = eng.tokenizer().encode(lit, false);
+                    if enc.len() == 1 && !tool_marker_ids.contains(&enc[0]) {
+                        tool_marker_ids.push(enc[0]);
                     }
                 }
                 let close_think_ids = if eng.is_qwen4() || eng.is_deepseek41() {
@@ -3787,11 +3801,12 @@ fn engine_worker_loop(
                         out.finished && eng.tokenizer().is_eos(out.next_anchor_tok);
 
                     // Enforce `thinking_budget_tokens` (with a +128-token 2-tier soft landing
-                    // window evaluated on `slot.anchor_tok` so `<think>` closes right on the
-                    // sentence/paragraph/clause terminator without chopping mid-word or dropping
-                    // `slot.anchor_tok` from `slot.generated`) AND online `<think>` loop breaker:
+                    // window evaluated on `slot.anchor_tok` — already the trailing element of
+                    // `slot.generated` while awaiting its own forward pass into GPU KV — so
+                    // `<think>` closes right on the sentence/paragraph/clause terminator without
+                    // chopping mid-word or duplicating `slot.anchor_tok`) AND online `<think>` loop breaker:
                     let anchor_already_closes_think = end_think_tok == Some(slot.anchor_tok);
-                    let cand_think_len = slot.generated.len() + 1;
+                    let cand_think_len = slot.generated.len();
                     let anchor_bytes = if !slot.closed_think && !anchor_already_closes_think {
                         eng.tokenizer().decode_token_bytes(slot.anchor_tok)
                     } else {
@@ -3805,11 +3820,13 @@ fn engine_worker_loop(
                             || cand_think_len
                                 >= slot.thinking_budget + THINK_SOFT_LANDING_WINDOW
                             || {
-                                let prev_bytes = slot
-                                    .generated
-                                    .last()
-                                    .map(|&tid| eng.tokenizer().decode_token_bytes(tid))
-                                    .unwrap_or_default();
+                                let prev_bytes = if slot.generated.len() >= 2 {
+                                    eng.tokenizer().decode_token_bytes(
+                                        slot.generated[slot.generated.len() - 2],
+                                    )
+                                } else {
+                                    Vec::new()
+                                };
                                 is_think_soft_landing_boundary(
                                     &prev_bytes,
                                     &anchor_bytes,
@@ -3840,8 +3857,9 @@ fn engine_worker_loop(
                         }
                         let mut force_seq = Vec::with_capacity(1 + active_close_ids.len());
                         if !premature_think_eos {
+                            // `slot.anchor_tok` is already in `slot.generated` and `slot.penalty_tracker`
+                            // from `out.emitted_tokens`, while `eng`'s GPU KV still needs it forwarded.
                             force_seq.push(slot.anchor_tok);
-                            slot.penalty_tracker.push(slot.anchor_tok);
                         }
                         force_seq.extend_from_slice(active_close_ids);
                         for &ct in active_close_ids {
@@ -3866,9 +3884,6 @@ fn engine_worker_loop(
                             slot.grammar.as_mut(),
                             Some(&slot.cancel),
                         ) {
-                            if !premature_think_eos {
-                                slot.generated.push(slot.anchor_tok);
-                            }
                             slot.generated.extend_from_slice(active_close_ids);
                             slot.pending_think_close = None;
                             slot.closed_think = true;
@@ -3948,11 +3963,8 @@ fn engine_worker_loop(
                     let mut slot = active_slots.remove(*idx);
                     match finished_opt {
                         Some((full_text, stopped_by_eos, content_loop_aborted)) => {
-                            let hit_max_toks = !*stopped_by_eos
-                                && slot.sampling.max_tokens > 0
-                                && slot.generated.len() >= slot.sampling.max_tokens;
-                            let unclosed_trunc_tool = !hit_max_toks
-                                && slot.turn_meta.as_ref().is_some_and(|meta| {
+                            let unclosed_trunc_tool =
+                                slot.turn_meta.as_ref().is_some_and(|meta| {
                                     let parsed = ActiveStreamParser::parse_full(
                                         meta.parser_kind,
                                         full_text,
@@ -7607,8 +7619,7 @@ async fn handle_chat_completions(
         .get("reset_session")
         .or_else(|| req.pointer("/extra_body/reset_session"))
         .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        || antiloop_streak >= 2;
+        .unwrap_or(false);
 
     let raw_thinking_budget = req
         .get("thinking_budget_tokens")
@@ -7876,16 +7887,12 @@ async fn handle_chat_completions(
                     let had_trunc_tc = parser
                         .as_ref()
                         .is_some_and(ActiveStreamParser::had_truncated_tool_call);
-                    let hit_max_tokens = !stopped_by_eos
-                        && max_tokens > 0
-                        && stats.generated_tokens >= max_tokens;
 
                     if !has_grammar
                         && had_trunc_tc
                         && tool_calls_emitted == 0
                         && !content_emitted
                         && !stopped_by_stop_seq
-                        && !hit_max_tokens
                         && trunc_retries < MAX_TRUNC_TOOL_RETRIES
                     {
                         trunc_retries += 1;
@@ -7916,7 +7923,7 @@ async fn handle_chat_completions(
                                 parent_id: None,
                                 adapter_spec: adapter_spec.clone(),
                                 trace_tag: trace_tag.clone(),
-                                reset: ephemeral || trunc_retries >= 2,
+                                reset: ephemeral,
                                 ephemeral,
                                 is_stream: true,
                                 prompt: prompt.clone(),
@@ -8134,9 +8141,6 @@ async fn handle_chat_completions(
                         .metrics
                         .tokens_generated_total
                         .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
-                    let hit_max_tokens = !stopped_by_eos
-                        && max_tokens > 0
-                        && stats.generated_tokens >= max_tokens;
 
                     let (message_val, finish_reason) = if rich_mode {
                         let mut parsed = ActiveStreamParser::parse_full(
@@ -8152,7 +8156,6 @@ async fn handle_chat_completions(
                             && parsed.truncated_tool_call
                             && parsed.tool_calls.is_empty()
                             && !hit_stop
-                            && !hit_max_tokens
                             && trunc_retries < MAX_TRUNC_TOOL_RETRIES
                         {
                             trunc_retries += 1;
@@ -8183,7 +8186,7 @@ async fn handle_chat_completions(
                                     parent_id: None,
                                     adapter_spec: adapter_spec.clone(),
                                     trace_tag: trace_tag.clone(),
-                                    reset: ephemeral || trunc_retries >= 2,
+                                    reset: ephemeral,
                                     ephemeral,
                                     is_stream: false,
                                     prompt: prompt.clone(),
@@ -9318,14 +9321,21 @@ pub fn sanitize_messages_for_inference_with_antiloop(
         return out;
     }
 
-    // Escalated loop-recovery purge (`antiloop_streak >= 2`):
+    // Escalated loop-recovery purge (`antiloop_streak >= 2`), strictly bounded to the trailing
+    // `<= 10` messages (`tail_start`) so deep 100K-150K KV prefixes stay 100% cache-hit across
+    // both the recovery turn and subsequent turns when `antiloop_streak` decays back to `< 2`:
     // 1. Drop earlier blocked `[AI-RIG LOOP GUARD]` / `[AI-RIG CIRCUIT BREAKER]` assistant+tool
-    //    groups (keeping only a trailing blocked group at the very end of `out`, with its poisoned
-    //    `reasoning_content` removed, so the model sees what was just blocked).
-    // 2. Strip historical `reasoning_content` from all older assistant messages except the single
-    //    most recent non-blocked assistant turn so MLA attention cannot copy stale `<think>` loops.
+    //    groups inside the tail window (keeping only a trailing blocked group at the very end of
+    //    `out`, with its poisoned `reasoning_content` removed, so the model sees what was blocked).
+    // 2. Strip historical `reasoning_content` inside the tail window except the single most recent
+    //    non-blocked assistant turn so MLA attention cannot copy stale `<think>` loops.
+    let mut tail_start = out.len().saturating_sub(10);
+    while tail_start > 0 && out[tail_start].get("role").and_then(Value::as_str) == Some("tool") {
+        tail_start -= 1;
+    }
     let mut collapsed: Vec<Value> = Vec::with_capacity(out.len());
-    let mut i = 0usize;
+    collapsed.extend_from_slice(&out[..tail_start]);
+    let mut i = tail_start;
     while i < out.len() {
         let is_asst_tc = out[i].get("role").and_then(Value::as_str) == Some("assistant")
             && out[i]
@@ -9356,16 +9366,21 @@ pub fn sanitize_messages_for_inference_with_antiloop(
         i += 1;
     }
 
-    let last_clean_asst_idx = collapsed.iter().enumerate().rev().find_map(|(idx, m)| {
-        if m.get("role").and_then(Value::as_str) != Some("assistant") {
-            return None;
-        }
-        let next_blocked = collapsed
-            .get(idx + 1)
-            .is_some_and(is_loop_guard_blocked_tool_msg);
-        (!next_blocked).then_some(idx)
-    });
-    for (idx, m) in collapsed.iter_mut().enumerate() {
+    let last_clean_asst_idx = collapsed
+        .iter()
+        .enumerate()
+        .skip(tail_start)
+        .rev()
+        .find_map(|(idx, m)| {
+            if m.get("role").and_then(Value::as_str) != Some("assistant") {
+                return None;
+            }
+            let next_blocked = collapsed
+                .get(idx + 1)
+                .is_some_and(is_loop_guard_blocked_tool_msg);
+            (!next_blocked).then_some(idx)
+        });
+    for (idx, m) in collapsed.iter_mut().enumerate().skip(tail_start) {
         if m.get("role").and_then(Value::as_str) == Some("assistant")
             && Some(idx) != last_clean_asst_idx
         {
