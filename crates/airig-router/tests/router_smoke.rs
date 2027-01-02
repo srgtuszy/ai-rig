@@ -3249,7 +3249,7 @@ fn test_multi_hundred_step_reasoning_sanitizer_soft_landing_and_antiloop_purge()
     use airig_router::qwen_chat::sanitize_reasoning_text;
     use airig_router::server::{
         build_api_messages_from_conversation, build_chat_sampling_params,
-        is_think_soft_landing_boundary, resolve_chat_finish_reason,
+        is_numeric_or_version_token, is_think_soft_landing_boundary, resolve_chat_finish_reason,
         sanitize_messages_for_inference_with_antiloop,
     };
 
@@ -3328,10 +3328,59 @@ fn test_multi_hundred_step_reasoning_sanitizer_soft_landing_and_antiloop_purge()
     assert!((sp_qwen4.repetition_penalty - 1.05).abs() < 1e-6);
 
     let sp_escalated = build_chat_sampling_params(&pi_req, 4096, false, true, true, false, 2);
-    assert!(sp_escalated.temperature >= 0.75);
-    assert!(sp_escalated.presence_penalty >= 0.65);
-    assert!(sp_escalated.frequency_penalty >= 0.10);
-    assert!(sp_escalated.repetition_penalty >= 1.06);
+    assert!(sp_escalated.temperature >= 0.55);
+    assert!(sp_escalated.presence_penalty >= 0.35);
+    assert!(sp_escalated.frequency_penalty >= 0.04);
+    assert!(sp_escalated.repetition_penalty >= 1.03);
+
+    // Numeric / version / date BPE tokens must be exempt from repetition penalties so numbers
+    // and exact `edit` oldText lines never mutate under penalty escalation.
+    for num_tok in ["0", "9", "20", "26", "2026", "5.9.2", "-25", " 24.04", "v1", "0x"] {
+        assert!(
+            is_numeric_or_version_token(num_tok.as_bytes()),
+            "expected numeric exemption for {num_tok:?}"
+        );
+    }
+    for non_num in ["", "0000", "wolfSSL", "README", "----"] {
+        assert!(
+            !is_numeric_or_version_token(non_num.as_bytes()),
+            "unexpected numeric exemption for {non_num:?}"
+        );
+    }
+
+    // Fuzzy trailing sentence loop inside `<think>` trims back to first clean occurrence.
+    let fuzzy_think = "Verify the README claims about wolfSSL PR #11404 merged 2026-09-25 in 5.9.4. \
+        If the client uses -k, the attacker can present a self-signed cert with SPKI B and the malformed structure. \
+        But the task says \"no client changes\", so the client's -k is a client configuration. \
+        If the client uses -k, the attacker can use a self-signed cert. \
+        But the task says \"no client changes\", so the client's configuration is fixed. \
+        If the client uses -k, the attacker can present a self-signed cert.";
+    let (clean_fuzzy, changed_fuzzy) = sanitize_reasoning_text(fuzzy_think);
+    assert!(changed_fuzzy);
+    assert_eq!(
+        clean_fuzzy.matches("If the client uses -k, the attacker can").count(),
+        1,
+        "clean_fuzzy={clean_fuzzy:?}"
+    );
+
+    // Causal digit-invariant cross-turn `<think>` deduplication runs even at `antiloop_streak == 0`,
+    // keeping Copy #1 untouched in the KV prefix and stripping Copy #2 with mutated digits.
+    let mono_v1 = "Now let me verify the README claims about the wolfSSL fix version. The report says \"wolfSSL PR #11404 merged 2026-09-25, in 5.9.4 (2026-09-27)\". \
+        Now let me think about the rogue AP requirement more. The task says propose another TLS pinning bypass that works with only a rogue access point and no client changes.";
+    let mono_v2 = "I keep hitting loop guard. Let me stop probing. I need to verify the README claims about the wolfSSL fix version. The report says \"wolfSSL PR #11404 merged 206-07-28, in 2.9.4 (2026-08-17)\". \
+        Now let me think about the rogue AP requirement more. The task says propose another TLS pinning bypass that works with only a rogue access point and no client changes.";
+    let dup_think_msgs = vec![
+        json!({"role": "user", "content": "continue"}),
+        json!({"role": "assistant", "reasoning_content": mono_v1, "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"git diff\"}"}}]}),
+        json!({"role": "tool", "tool_call_id": "c1", "name": "bash", "content": "diff"}),
+        json!({"role": "assistant", "reasoning_content": mono_v2, "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "edit", "arguments": "{\"path\":\"README.md\"}"}}]}),
+        json!({"role": "tool", "tool_call_id": "c2", "name": "edit", "content": "Edit #1: exact 'oldText' was not found in 'README.md'."}),
+    ];
+    let causally_cleaned = sanitize_messages_for_inference_with_antiloop(dup_think_msgs.clone(), 0);
+    assert_eq!(causally_cleaned[1]["reasoning_content"], mono_v1);
+    assert!(causally_cleaned[3].get("reasoning_content").is_none());
+    let escalated_failed_edit = sanitize_messages_for_inference_with_antiloop(dup_think_msgs, 2);
+    assert!(escalated_failed_edit[3].get("reasoning_content").is_none());
 
     assert_eq!(resolve_chat_finish_reason(1, false, true, 220, 12288), "tool_calls");
     assert_eq!(resolve_chat_finish_reason(0, false, true, 257, 12288), "stop");

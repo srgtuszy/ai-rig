@@ -58,10 +58,113 @@ function hasMinDistinctNonWsBytes(buf: Buffer, start: number, end: number, minDi
 	return false;
 }
 
+function trimFuzzyTrailingSentenceLoop(text: string): string {
+	const spans: Array<{ start: number; end: number; anchor: string }> = [];
+	const re = /[^.!?\n]+(?:[.!?]+(?=\s|$)|(?=\n|$))/g;
+	for (const m of text.matchAll(re)) {
+		const raw = m[0] ?? "";
+		const start = m.index ?? 0;
+		const end = start + raw.length;
+		const norm = raw
+			.toLowerCase()
+			.replace(/\d+/g, "#")
+			.replace(/\s+/g, " ")
+			.trim();
+		spans.push({
+			start,
+			end,
+			anchor: norm.length >= 36 ? norm.slice(0, 38) : "",
+		});
+	}
+	if (spans.length < 4) return text;
+	const tailStart = Math.max(0, spans.length - 14);
+	const counts = new Map<string, { count: number; firstEnd: number }>();
+	for (let i = tailStart; i < spans.length; i++) {
+		const a = spans[i].anchor;
+		if (!a) continue;
+		const prev = counts.get(a);
+		if (prev) {
+			prev.count++;
+		} else {
+			counts.set(a, { count: 1, firstEnd: spans[i].end });
+		}
+	}
+	let earliestCut = text.length;
+	for (const info of counts.values()) {
+		if (info.count >= 3 && info.firstEnd > 0 && info.firstEnd < earliestCut) {
+			earliestCut = info.firstEnd;
+		}
+	}
+	return earliestCut < text.length ? text.slice(0, earliestCut).trimEnd() : text;
+}
+
+export function normalizeReasoningForDedup(raw: string): string[] | null {
+	let norm = raw
+		.toLowerCase()
+		.replace(/\d+/g, "#")
+		.replace(/\s+/g, " ")
+		.trim();
+	let prev = "";
+	while (norm !== prev) {
+		prev = norm;
+		norm = norm
+			.replace(
+				/^(?:i keep hitting loop guard\.?\s*|let me stop probing\.?\s*|i need to stop probing(?:\s+and\s+start\s+editing)?\.?\s*|good\.?\s*|now let me\s+|let me\s+|i need to\s+)/,
+				"",
+			)
+			.trim();
+	}
+	if (norm.length < 120) return null;
+	const sigs: string[] = [norm.slice(0, 140)];
+	for (const rawSent of norm.split(/\.\s+/)) {
+		const s = rawSent.trim();
+		if (s.length >= 64) {
+			const c = s.slice(0, 110);
+			if (!sigs.includes(c)) {
+				sigs.push(c);
+				if (sigs.length >= 4) break;
+			}
+		}
+	}
+	return sigs;
+}
+
 /**
- * Trims degenerated cyclic repetition tails (e.g. `"Let me read. Let me do that. Let me read. Let"`
- * or repeated paragraphs chopped mid-token) from historical `<think>` / `reasoning_content` strings
- * so poisoned tails never contaminate subsequent turns via few-shot induction.
+ * Causally strips duplicated cross-turn `reasoning_content` across assistant messages using an
+ * 8-turn rolling signature window (digit-invariant + sentence-aligned). Never modifies the first
+ * occurrence, keeping cached prefix messages 100% immutable while stopping `<think>` copy loops.
+ */
+export function deduplicateCrossTurnReasoning(messages: unknown[]): {
+	messages: unknown[];
+	strippedCount: number;
+} {
+	const recent: string[][] = [];
+	let strippedCount = 0;
+	const out = messages.map((m) => {
+		if (!m || typeof m !== "object" || Array.isArray(m)) return m;
+		const rec = m as Record<string, unknown>;
+		if (rec.role !== "assistant" || typeof rec.reasoning_content !== "string") return m;
+		if (!rec.reasoning_content.trim()) return m;
+		const sigs = normalizeReasoningForDedup(rec.reasoning_content);
+		if (!sigs) return m;
+		const isDup = recent.some((prevSigs) => sigs.some((s) => prevSigs.includes(s)));
+		if (isDup) {
+			strippedCount++;
+			const copy = { ...rec };
+			delete copy.reasoning_content;
+			return copy;
+		}
+		recent.push(sigs);
+		if (recent.length > 8) recent.shift();
+		return m;
+	});
+	return { messages: strippedCount > 0 ? out : messages, strippedCount };
+}
+
+/**
+ * Trims degenerated cyclic repetition tails (e.g. `"Let me read. Let me do that. Let me read. Let"`,
+ * repeated paragraphs chopped mid-token, or 3+ fuzzy clause loops) from historical `<think>` /
+ * `reasoning_content` strings so poisoned tails never contaminate subsequent turns.
  */
 export function sanitizeReasoningText(raw: string): string {
 	const trimmed = raw.trimEnd();
@@ -142,7 +245,12 @@ export function sanitizeReasoningText(raw: string): string {
 		changed = true;
 	}
 
-	return changed ? buf.toString("utf8") : raw;
+	const afterExact = changed ? buf.toString("utf8") : trimmed;
+	const afterFuzzy = trimFuzzyTrailingSentenceLoop(afterExact);
+	if (afterFuzzy !== afterExact) {
+		return afterFuzzy;
+	}
+	return changed ? afterExact : raw;
 }
 
 /**
@@ -197,23 +305,22 @@ export function extractBashWorkspaceMutationPath(command: string): string | null
 }
 
 /**
- * Applies bounded anti-loop sampling nudges when ToolLoopGuard detects active repetition.
- * Keeps `frequency_penalty` strictly <= 0.08 so common English words and punctuation are
- * never starved over the rolling penalty window.
+ * Applies gentle, precision-safe anti-loop sampling nudges when ToolLoopGuard detects active
+ * repetition, breaking greedy tie-locks without degrading exact code/version recall in `edit`.
  */
 export function applyAntiLoopSamplingBoost(payload: Record<string, unknown>, boost: number): void {
 	if (boost <= 0) return;
 	const curTemp = typeof payload.temperature === "number" ? payload.temperature : 0.4;
 	const curMinP = typeof payload.min_p === "number" ? payload.min_p : 0.05;
-	const curPres = typeof payload.presence_penalty === "number" ? payload.presence_penalty : 0.2;
+	const curPres = typeof payload.presence_penalty === "number" ? payload.presence_penalty : 0.0;
 	const curFreq = typeof payload.frequency_penalty === "number" ? payload.frequency_penalty : 0.0;
 	const curRep = typeof payload.repetition_penalty === "number" ? payload.repetition_penalty : 1.0;
 
-	payload.temperature = Math.max(curTemp, boost >= 2 ? 0.65 : 0.55);
-	payload.min_p = Math.max(curMinP, boost >= 2 ? 0.06 : 0.05);
-	payload.presence_penalty = Math.max(curPres, boost >= 2 ? 0.55 : 0.4);
-	payload.frequency_penalty = Math.max(curFreq, boost >= 2 ? 0.08 : 0.04);
-	payload.repetition_penalty = Math.max(curRep, boost >= 2 ? 1.05 : 1.03);
+	payload.temperature = Math.max(curTemp, boost >= 2 ? 0.55 : 0.45);
+	payload.min_p = Math.max(curMinP, 0.05);
+	payload.presence_penalty = Math.max(curPres, boost >= 2 ? 0.35 : 0.25);
+	payload.frequency_penalty = Math.max(curFreq, boost >= 2 ? 0.04 : 0.02);
+	payload.repetition_penalty = Math.max(curRep, boost >= 2 ? 1.03 : 1.02);
 }
 
 function parseEnvPositiveInt(name: string, fallback: number): number {
@@ -376,6 +483,8 @@ export class ToolLoopGuard {
 	private shapeWindow: string[] = [];
 	private readKeysByPath = new Map<string, Set<string>>();
 	private editCountsByFile = new Map<string, number>();
+	private failedExactMutations = new Set<string>();
+	private failedEditsByPath = new Map<string, number>();
 	private pendingCalls = new Map<
 		string,
 		{
@@ -386,6 +495,8 @@ export class ToolLoopGuard {
 			shapeHits: number;
 			novel: boolean;
 			mutatedWorkspacePath: string | null;
+			isMutation?: boolean;
+			targetPath?: string;
 		}
 	>();
 	private consecutiveBlocks = 0;
@@ -416,6 +527,8 @@ export class ToolLoopGuard {
 		this.shapeWindow = [];
 		this.readKeysByPath.clear();
 		this.editCountsByFile.clear();
+		this.failedExactMutations.clear();
+		this.failedEditsByPath.clear();
 		this.pendingCalls.clear();
 		this.consecutiveBlocks = 0;
 		this.lastOutputDigest = null;
@@ -495,6 +608,8 @@ export class ToolLoopGuard {
 		this.coreWindow = [];
 		this.shapeWindow = [];
 		this.readKeysByPath.clear();
+		this.failedExactMutations.clear();
+		this.failedEditsByPath.clear();
 		this.consecutiveBlocks = 0;
 		this.lastOutputDigest = null;
 		this.recentOutputDigests = [];
@@ -544,7 +659,9 @@ export class ToolLoopGuard {
 		exactHits: number;
 		coreHits: number;
 		shapeHits: number;
-		kind: "duplicate" | "shape" | "stagnant";
+		kind: "duplicate" | "shape" | "stagnant" | "failed_edit";
+		targetPath?: string;
+		exactDup?: boolean;
 	}): LoopCheckDecision {
 		this.consecutiveBlocks++;
 		this.blockedTotal++;
@@ -576,7 +693,11 @@ export class ToolLoopGuard {
 					: "[AI-RIG LOOP GUARD — RECOVER] ";
 
 		let detail: string;
-		if (params.kind === "shape") {
+		if (params.kind === "failed_edit") {
+			detail = params.exactDup
+				? `Blocked duplicate failing ${params.toolName} call: this exact oldText already failed to match${params.targetPath ? ` '${params.targetPath}'` : ""}. Call read on the target lines first instead of retrying the same edit.`
+				: `Blocked repeated failing ${params.toolName} on '${params.targetPath ?? "file"}' after 2 failed edit attempts without reading the target lines. Call read on '${params.targetPath ?? "file"}' (with offset/limit) to copy exact lines first, or finish if the file is already updated.`;
+		} else if (params.kind === "shape") {
 			detail =
 				`Blocked ${params.shapeHits}th same-shape ${params.toolName} probe in the last ${SHAPE_WINDOW_SIZE} executed probes. ` +
 				"Stop iterating variations manually — consolidate into one bounded script, use existing context, or call edit/write directly.";
@@ -663,20 +784,8 @@ export class ToolLoopGuard {
 			return { block: false, exactHits: 1, coreHits: 1, shapeHits: 1, consecutiveBlocks: 0 };
 		}
 
-		if (MUTATING_RESET_TOOLS.has(params.toolName)) {
-			this.handleMutationTool(params.input);
-			return { block: false, exactHits: 1, coreHits: 1, shapeHits: 1, consecutiveBlocks: 0 };
-		}
-
-		if (!GUARDED_PROBE_TOOLS.has(params.toolName)) {
-			this.consecutiveBlocks = 0;
-			this.stagnantOutputArmed = false;
-			this.stagnantSignature = null;
-			return { block: false, exactHits: 1, coreHits: 1, shapeHits: 1, consecutiveBlocks: 0 };
-		}
-
 		// Hard stop only if the max autonomous burst ceiling already fired and the agent ignored the summary directive.
-		if (this.burstHalted) {
+		if (this.burstHalted && (MUTATING_RESET_TOOLS.has(params.toolName) || GUARDED_PROBE_TOOLS.has(params.toolName))) {
 			this.consecutiveBlocks++;
 			this.blockedTotal++;
 			this.circuitBreaksTotal++;
@@ -695,22 +804,74 @@ export class ToolLoopGuard {
 			};
 		}
 
+		if (MUTATING_RESET_TOOLS.has(params.toolName)) {
+			const targetPath = extractTargetPath(params.input);
+			const { exactKey, coreKey, shapeKey } = fingerprintToolCall(params.toolName, params.input);
+			if (this.failedExactMutations.has(exactKey)) {
+				return this.buildRecoveryBlockDecision({
+					toolName: params.toolName,
+					exactHits: 2,
+					coreHits: 2,
+					shapeHits: 2,
+					kind: "failed_edit",
+					targetPath,
+					exactDup: true,
+				});
+			}
+			const priorFails = targetPath ? (this.failedEditsByPath.get(targetPath) ?? 0) : 0;
+			if (params.toolName === "edit" && targetPath && priorFails >= 2) {
+				return this.buildRecoveryBlockDecision({
+					toolName: params.toolName,
+					exactHits: 1,
+					coreHits: 1,
+					shapeHits: priorFails + 1,
+					kind: "failed_edit",
+					targetPath,
+					exactDup: false,
+				});
+			}
+			// Defer `handleMutationTool` window/block reset until `recordToolResult` confirms `!isError`!
+			this.pendingCalls.set(params.toolCallId, {
+				exactKey,
+				coreKey,
+				shapeKey,
+				stagnantSig: params.toolName,
+				shapeHits: 1,
+				novel: true,
+				mutatedWorkspacePath: null,
+				isMutation: true,
+				targetPath,
+			});
+			return {
+				block: false,
+				exactHits: 1,
+				coreHits: 1,
+				shapeHits: 1,
+				consecutiveBlocks: this.consecutiveBlocks,
+			};
+		}
+
+		if (!GUARDED_PROBE_TOOLS.has(params.toolName)) {
+			this.consecutiveBlocks = 0;
+			this.stagnantOutputArmed = false;
+			this.stagnantSignature = null;
+			return { block: false, exactHits: 1, coreHits: 1, shapeHits: 1, consecutiveBlocks: 0 };
+		}
+
 		this.mainProbeStreak++;
 
 		const { exactKey, coreKey, shapeKey } = fingerprintToolCall(params.toolName, params.input);
 		const stagnantSig = extractStagnantSignature(params.toolName, params.input);
-		if (params.toolName === "read") {
-			const fp = extractTargetPath(params.input);
-			if (fp) {
-				let set = this.readKeysByPath.get(fp);
-				if (!set) {
-					set = new Set<string>();
-					this.readKeysByPath.set(fp, set);
-				}
-				set.add(exactKey);
-				set.add(coreKey);
-				set.add(shapeKey);
+		const readTargetPath = params.toolName === "read" ? extractTargetPath(params.input) : "";
+		if (readTargetPath) {
+			let set = this.readKeysByPath.get(readTargetPath);
+			if (!set) {
+				set = new Set<string>();
+				this.readKeysByPath.set(readTargetPath, set);
 			}
+			set.add(exactKey);
+			set.add(coreKey);
+			set.add(shapeKey);
 		}
 
 		const exactHits = this.countInWindow(this.exactWindow, exactKey) + 1;
@@ -775,6 +936,7 @@ export class ToolLoopGuard {
 			shapeHits,
 			novel: exactHits === 1 && coreHits === 1 && shapeHits === 1,
 			mutatedWorkspacePath,
+			targetPath: readTargetPath || undefined,
 		});
 		return { block: false, exactHits, coreHits, shapeHits, consecutiveBlocks: 0 };
 	}
@@ -786,13 +948,42 @@ export class ToolLoopGuard {
 		isError?: boolean;
 		parentToolCallId?: string;
 	}): LoopResultOutcome {
-		if (params.parentToolCallId || !GUARDED_PROBE_TOOLS.has(params.toolName)) {
+		if (params.parentToolCallId) {
+			return { identicalResultStreak: 0 };
+		}
+		if (MUTATING_RESET_TOOLS.has(params.toolName)) {
+			const pending = this.pendingCalls.get(params.toolCallId);
+			this.pendingCalls.delete(params.toolCallId);
+			if (params.isError) {
+				if (pending) {
+					this.failedExactMutations.add(pending.exactKey);
+					if (params.toolName === "edit" && pending.targetPath && !isScratchTmpPath(pending.targetPath)) {
+						const fails = (this.failedEditsByPath.get(pending.targetPath) ?? 0) + 1;
+						this.failedEditsByPath.set(pending.targetPath, fails);
+						this.boostLevel = fails >= 2 ? 2 : Math.max(this.boostLevel, 1);
+					} else {
+						this.boostLevel = Math.max(this.boostLevel, 1);
+					}
+				}
+				return { identicalResultStreak: this.identicalOutputStreak };
+			}
+			if (pending?.targetPath) {
+				this.failedEditsByPath.delete(pending.targetPath);
+			}
+			this.failedExactMutations.clear();
+			this.handleMutationTool({ path: pending?.targetPath ?? "" });
+			return { identicalResultStreak: 0 };
+		}
+		if (!GUARDED_PROBE_TOOLS.has(params.toolName)) {
 			return { identicalResultStreak: 0 };
 		}
 		const pending = this.pendingCalls.get(params.toolCallId);
 		this.pendingCalls.delete(params.toolCallId);
 		if (!pending) {
 			return { identicalResultStreak: this.identicalOutputStreak };
+		}
+		if (params.toolName === "read" && !params.isError && pending.targetPath) {
+			this.failedEditsByPath.delete(pending.targetPath);
 		}
 
 		const normalizedOut = normalizeToolOutputForHash(params.rawText);

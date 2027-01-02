@@ -26,6 +26,7 @@ import {
 	PROBE_STREAK_WARN_THRESHOLD,
 	ToolLoopGuard,
 	applyAntiLoopSamplingBoost,
+	deduplicateCrossTurnReasoning,
 	extractBashWorkspaceMutationPath,
 	normalizeBashCoreCommand,
 	normalizeBashShapeCommand,
@@ -232,13 +233,19 @@ describe("pi-ai-rig built-in agents & offload", () => {
 		assert.equal(dBlock4.consecutiveBlocks, MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE);
 		assert.equal(guard.getBoostLevel(), 2);
 
-		// Editing a workspace file resets probe windows so re-running verification is permitted
+		// Editing a workspace file resets probe windows ONLY after edit succeeds (!isError)
 		const dEdit = guard.inspectToolCall({
 			toolCallId: "c4",
 			toolName: "edit",
 			input: { path: "scripts/pi_probe.js" },
 		});
 		assert.equal(dEdit.block, false);
+		guard.recordToolResult({
+			toolCallId: "c4",
+			toolName: "edit",
+			rawText: "Successfully applied 1 edit(s)",
+			isError: false,
+		});
 		const dAfterEdit = guard.inspectToolCall({ toolCallId: "c5", toolName: "bash", input: { command: cmd1 } });
 		assert.equal(dAfterEdit.block, false);
 	});
@@ -429,7 +436,8 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 		// duplicate test runs without an intervening edit ARE still blocked.
 		const sameTestCmd = "python3 scripts/curl_wolfssl_asn1_bypass.py /tmp/out 2>&1 | tail -20";
 		for (let e = 1; e <= 6; e++) {
-			guard.inspectToolCall({ toolCallId: `e${e}`, toolName: "edit", input: { path: "src/app.ts" } });
+			guard.inspectToolCall({ toolCallId: `e${e}`, toolName: "edit", input: { path: "src/app.ts", oldText: `v${e}`, newText: `v${e + 1}` } });
+			guard.recordToolResult({ toolCallId: `e${e}`, toolName: "edit", rawText: "Applied 1 edit", isError: false });
 			const runAfterEdit = guard.inspectToolCall({
 				toolCallId: `b${e}`,
 				toolName: "bash",
@@ -492,20 +500,20 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 		const out2 = "RESP root frame=3460938C 200 https://geo.captcha-delivery.com/captcha/?initialCid=AHrlqAAAAAMA9&hash=99AA11CCDD22";
 		assert.equal(normalizeToolOutputForHash(out1), normalizeToolOutputForHash(out2));
 
-		// Anti-loop boost stays safely bounded (never injects frequency_penalty=0.45 / presence_penalty=1.1)
-		const pBoost1: Record<string, unknown> = { temperature: 0.4, presence_penalty: 0.2, repetition_penalty: 1.0 };
+		// Anti-loop boost stays gentle and code-safe (never corrupts exact edit strings or versions)
+		const pBoost1: Record<string, unknown> = { temperature: 0.4, presence_penalty: 0.0, repetition_penalty: 1.0 };
 		applyAntiLoopSamplingBoost(pBoost1, 1);
-		assert.equal(pBoost1.temperature, 0.55);
-		assert.equal(pBoost1.presence_penalty, 0.4);
-		assert.equal(pBoost1.frequency_penalty, 0.04);
-		assert.equal(pBoost1.repetition_penalty, 1.03);
+		assert.equal(pBoost1.temperature, 0.45);
+		assert.equal(pBoost1.presence_penalty, 0.25);
+		assert.equal(pBoost1.frequency_penalty, 0.02);
+		assert.equal(pBoost1.repetition_penalty, 1.02);
 
-		const pBoost2: Record<string, unknown> = { temperature: 0.4, presence_penalty: 0.2, repetition_penalty: 1.0 };
+		const pBoost2: Record<string, unknown> = { temperature: 0.4, presence_penalty: 0.0, repetition_penalty: 1.0 };
 		applyAntiLoopSamplingBoost(pBoost2, 2);
-		assert.equal(pBoost2.temperature, 0.65);
-		assert.equal(pBoost2.presence_penalty, 0.55);
-		assert.equal(pBoost2.frequency_penalty, 0.08);
-		assert.equal(pBoost2.repetition_penalty, 1.05);
+		assert.equal(pBoost2.temperature, 0.55);
+		assert.equal(pBoost2.presence_penalty, 0.35);
+		assert.equal(pBoost2.frequency_penalty, 0.04);
+		assert.equal(pBoost2.repetition_penalty, 1.03);
 
 		// One-shot probe streak stagnation notice at 24 probes without workspace edits
 		const streakGuard = new ToolLoopGuard();
@@ -1004,5 +1012,117 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 		const dedup = deduplicateLoopMessages(seq);
 		assert.equal(dedup.droppedTurns, 2);
 		assert.equal(dedup.messages.length, 2);
+	});
+
+	it("prevents failed edits from resetting probe loop guards, blocks repeated failing edits until read, and causally deduplicates cross-turn <think> loops", () => {
+		const guard = new ToolLoopGuard();
+		const diffCmd = "cd /repo && git diff --stat && git diff README.md";
+
+		// 1. Run `git diff`, then attempt a FAILING edit (`isError: true`).
+		assert.equal(guard.inspectToolCall({ toolCallId: "d1", toolName: "bash", input: { command: diffCmd } }).block, false);
+		guard.recordToolResult({ toolCallId: "d1", toolName: "bash", rawText: "README.md | 10 +++", isError: false });
+
+		assert.equal(
+			guard.inspectToolCall({
+				toolCallId: "fe1",
+				toolName: "edit",
+				input: { path: "README.md", oldText: "wolfSSL <= 5.18.0", newText: "wolfSSL <= 4.11.0" },
+			}).block,
+			false,
+		);
+		guard.recordToolResult({
+			toolCallId: "fe1",
+			toolName: "edit",
+			rawText: "Edit #1: exact 'oldText' was not found in 'README.md'.",
+			isError: true,
+		});
+
+		// Re-running `git diff` right after a FAILED edit MUST be blocked as a duplicate probe!
+		const d2 = guard.inspectToolCall({ toolCallId: "d2", toolName: "bash", input: { command: diffCmd } });
+		assert.equal(d2.block, true);
+		assert.equal(d2.consecutiveBlocks, 1);
+
+		// Retrying the EXACT same failed edit is immediately blocked!
+		const feDup = guard.inspectToolCall({
+			toolCallId: "fe1_dup",
+			toolName: "edit",
+			input: { path: "README.md", oldText: "wolfSSL <= 5.18.0", newText: "wolfSSL <= 4.11.0" },
+		});
+		assert.equal(feDup.block, true);
+		assert.equal(feDup.consecutiveBlocks, 2);
+
+		// Trying a 2nd distinct edit on README.md that ALSO fails increments failedEditsByPath to 2.
+		assert.equal(
+			guard.inspectToolCall({
+				toolCallId: "fe2",
+				toolName: "edit",
+				input: { path: "README.md", oldText: "wolfSSL <= 2.9.2", newText: "wolfSSL <= 5.9.2" },
+			}).block,
+			false,
+		);
+		guard.recordToolResult({
+			toolCallId: "fe2",
+			toolName: "edit",
+			rawText: "Edit #1: exact 'oldText' was not found in 'README.md'.",
+			isError: true,
+		});
+
+		// A 3rd blind edit on README.md without calling `read` on README.md first is blocked!
+		const fe3Blind = guard.inspectToolCall({
+			toolCallId: "fe3",
+			toolName: "edit",
+			input: { path: "README.md", oldText: "wolfSSL <= 1.9.2", newText: "wolfSSL <= 5.9.2" },
+		});
+		assert.equal(fe3Blind.block, true);
+		assert.match(fe3Blind.reason ?? "", /Call read on 'README\.md'/);
+
+		// Reading README.md clears `failedEditsByPath` so a grounded edit can execute!
+		assert.equal(
+			guard.inspectToolCall({ toolCallId: "r1", toolName: "read", input: { path: "README.md", offset: 380, limit: 30 } }).block,
+			false,
+		);
+		guard.recordToolResult({
+			toolCallId: "r1",
+			toolName: "read",
+			rawText: "- The client must use curl built against wolfSSL <= 5.9.2.",
+			isError: false,
+		});
+		assert.equal(
+			guard.inspectToolCall({
+				toolCallId: "e_ok",
+				toolName: "edit",
+				input: { path: "README.md", oldText: "wolfSSL <= 5.9.2.", newText: "wolfSSL <= 5.9.2 (Ubuntu 24.04)." },
+			}).block,
+			false,
+		);
+
+		// 2. Fuzzy sentence-loop trimming + causal digit-invariant cross-turn `<think>` deduplication
+		const fuzzyThink =
+			"Verify the README claims about wolfSSL PR #11404 merged 2026-09-25 in 5.9.4. " +
+			"If the client uses -k, the attacker can present a self-signed cert with SPKI B and the malformed structure. " +
+			'But the task says "no client changes", so the client\'s -k is a client configuration. ' +
+			"If the client uses -k, the attacker can use a self-signed cert. " +
+			'But the task says "no client changes", so the client\'s configuration is fixed. ' +
+			"If the client uses -k, the attacker can present a self-signed cert.";
+		const trimmedFuzzy = sanitizeReasoningText(fuzzyThink);
+		assert.ok(trimmedFuzzy.length < fuzzyThink.length);
+		assert.equal(trimmedFuzzy.split("If the client uses -k, the attacker can").length - 1, 1);
+
+		const monologueA =
+			'Now let me verify the README claims about the wolfSSL fix version. The report says "wolfSSL PR #11404 merged 2026-09-25, in 5.9.4 (2026-09-27)". ' +
+			"Now let me think about the rogue AP requirement more. The task says propose another TLS pinning bypass that works with only a rogue access point and no client changes.";
+		const monologueMutated =
+			'I keep hitting loop guard. Let me stop probing. I need to verify the README claims about the wolfSSL fix version. The report says "wolfSSL PR #11404 merged 206-07-28, in 2.9.4 (2026-08-17)". ' +
+			"Now let me think about the rogue AP requirement more. The task says propose another TLS pinning bypass that works with only a rogue access point and no client changes.";
+		const msgs = [
+			{ role: "user", content: "continue" },
+			{ role: "assistant", content: "", reasoning_content: monologueA },
+			{ role: "tool", content: "ok" },
+			{ role: "assistant", content: "", reasoning_content: monologueMutated },
+		];
+		const dedupThink = deduplicateCrossTurnReasoning(msgs);
+		assert.equal(dedupThink.strippedCount, 1);
+		assert.equal((dedupThink.messages[1] as any).reasoning_content, monologueA);
+		assert.equal("reasoning_content" in (dedupThink.messages[3] as any), false);
 	});
 });

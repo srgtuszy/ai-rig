@@ -33,6 +33,7 @@ import {
 	MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE,
 	ToolLoopGuard,
 	applyAntiLoopSamplingBoost,
+	deduplicateCrossTurnReasoning,
 	sanitizeReasoningText,
 } from "../src/loop_guard.ts";
 import { processLargeObservation, shouldInspectToolForOffload } from "../src/offload.ts";
@@ -243,16 +244,23 @@ export default function (pi: ExtensionAPI) {
 			stats.autoCompactResumes = 0;
 		}
 
-		if (!Array.isArray(event.content) || event.content.length !== 1 || event.content[0]?.type !== "text") return;
-		const rawText = event.content[0].text;
+		const extractedText = Array.isArray(event.content)
+			? event.content
+					.filter((c): c is { type: "text"; text: string } => Boolean(c && c.type === "text" && typeof c.text === "string"))
+					.map((c) => c.text)
+					.join("\n")
+			: "";
 
 		const loopOutcome = loopGuard.recordToolResult({
 			toolCallId: event.toolCallId,
 			toolName: event.toolName,
-			rawText,
+			rawText: extractedText,
 			isError: event.isError,
 			parentToolCallId: event.parentToolCallId,
 		});
+
+		if (!Array.isArray(event.content) || event.content.length !== 1 || event.content[0]?.type !== "text") return;
+		const rawText = event.content[0].text;
 
 		const canOffload = shouldInspectToolForOffload(event.toolName, event.parentToolCallId);
 		const model = ctx.model;
@@ -499,7 +507,7 @@ export default function (pi: ExtensionAPI) {
 
 			if (Array.isArray(p.messages)) {
 				let changedMsgs = false;
-				const nextMsgs = p.messages.map((m) => {
+				const sanitizedMsgs = p.messages.map((m) => {
 					if (!m || typeof m !== "object" || Array.isArray(m)) return m;
 					const rec = m as Record<string, unknown>;
 					if (rec.role !== "assistant" || typeof rec.reasoning_content !== "string") return m;
@@ -508,8 +516,9 @@ export default function (pi: ExtensionAPI) {
 					changedMsgs = true;
 					return { ...rec, reasoning_content: cleaned };
 				});
-				if (changedMsgs) {
-					p.messages = nextMsgs;
+				const deduped = deduplicateCrossTurnReasoning(sanitizedMsgs);
+				if (changedMsgs || deduped.strippedCount > 0) {
+					p.messages = deduped.messages;
 				}
 			}
 

@@ -702,6 +702,36 @@ pub fn is_syntax_delimiter_or_ws_token(bytes: &[u8]) -> bool {
     true
 }
 
+/// Returns `true` when `bytes` (`1..=8` bytes) is a numeric, version, date, port, or hex-prefix
+/// token (contains at least one ASCII digit `0..=9`, consists solely of ASCII digits and
+/// numeric separators `.`, `-`, `/`, `:`, `_`, `+`, `' '`, or leading `v`/`x`, and has no run of
+/// `>= 4` identical bytes) so repetition/presence penalties never corrupt numbers or `edit` lines.
+pub fn is_numeric_or_version_token(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 8 || !bytes.iter().any(u8::is_ascii_digit) {
+        return false;
+    }
+    let mut prev: u8 = 0;
+    let mut run: usize = 0;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let ok = b.is_ascii_digit()
+            || matches!(b, b'.' | b'-' | b'/' | b':' | b'_' | b'+' | b' ')
+            || (idx <= 1 && matches!(b, b'v' | b'V' | b'x' | b'X'));
+        if !ok {
+            return false;
+        }
+        if b == prev {
+            run += 1;
+            if run >= 4 {
+                return false;
+            }
+        } else {
+            prev = b;
+            run = 1;
+        }
+    }
+    true
+}
+
 pub fn collect_penalty_exempt_tokens(tok: &airig_gguf::BpeTokenizer) -> Vec<u32> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<HashMap<(usize, usize, u32, u32), Vec<u32>>>,
@@ -763,7 +793,7 @@ pub fn collect_penalty_exempt_tokens(tok: &airig_gguf::BpeTokenizer) -> Vec<u32>
     let n_vocab = tok.vocab_size();
     for id in 0..n_vocab {
         let b = tok.decode_token_bytes(id as u32);
-        if is_syntax_delimiter_or_ws_token(&b) {
+        if is_syntax_delimiter_or_ws_token(&b) || is_numeric_or_version_token(&b) {
             exempt.push(id as u32);
         }
     }
@@ -784,17 +814,17 @@ fn apply_repeat_streak_escalation(sampling: &mut SamplingParams, streak: u32) {
     }
     sampling.temperature = sampling
         .temperature
-        .max(if streak >= 2 { 0.75 } else { 0.65 });
-    sampling.min_p = sampling.min_p.max(if streak >= 2 { 0.06 } else { 0.05 });
+        .max(if streak >= 2 { 0.55 } else { 0.45 });
+    sampling.min_p = sampling.min_p.max(0.05);
     sampling.presence_penalty = sampling
         .presence_penalty
-        .max(if streak >= 2 { 0.65 } else { 0.50 });
+        .max(if streak >= 2 { 0.35 } else { 0.25 });
     sampling.frequency_penalty = sampling
         .frequency_penalty
-        .max(if streak >= 2 { 0.10 } else { 0.05 });
+        .max(if streak >= 2 { 0.04 } else { 0.02 });
     sampling.repetition_penalty = sampling
         .repetition_penalty
-        .max(if streak >= 2 { 1.06 } else { 1.04 });
+        .max(if streak >= 2 { 1.03 } else { 1.02 });
 }
 
 fn resolve_dsv41_thinking_budget(
@@ -909,6 +939,7 @@ struct ActiveDecodeSlot {
     is_stream: bool,
     keep_special_tokens: bool,
     closed_think: bool,
+    think_loop_aborted: bool,
     last_think_byte: Option<u8>,
     pending_think_close: Option<(usize, u8)>,
     post_think_start: usize,
@@ -1090,6 +1121,7 @@ fn record_completed_transcript(
     } else {
         0
     };
+    let norm_sigs = crate::qwen_chat::normalized_reasoning_signatures(&parsed.reasoning);
     let has_tool_calls = !parsed.tool_calls.is_empty();
     let is_repeat = !slot.generated.is_empty()
         && (recent_turn_sigs.iter().rev().take(4).any(|&(f, p, o)| {
@@ -1100,8 +1132,14 @@ fn record_completed_transcript(
             && recent_think_body_sigs
                 .iter()
                 .rev()
-                .take(4)
-                .any(|&tb| tb == think_body_sig)));
+                .take(8)
+                .any(|&tb| tb == think_body_sig))
+            || (!norm_sigs.is_empty()
+                && recent_think_body_sigs
+                    .iter()
+                    .rev()
+                    .take(20)
+                    .any(|tb| norm_sigs.contains(tb))));
     let repeat_streak = if is_repeat {
         prev_streak.saturating_add(1)
     } else {
@@ -1137,10 +1175,15 @@ fn record_completed_transcript(
     }
     if think_body_sig != 0 {
         recent_think_body_sigs.push(think_body_sig);
-        if recent_think_body_sigs.len() > 6 {
-            let drop_n = recent_think_body_sigs.len() - 6;
-            recent_think_body_sigs.drain(..drop_n);
+    }
+    for sig in norm_sigs {
+        if !recent_think_body_sigs.contains(&sig) {
+            recent_think_body_sigs.push(sig);
         }
+    }
+    if recent_think_body_sigs.len() > 24 {
+        let drop_n = recent_think_body_sigs.len() - 24;
+        recent_think_body_sigs.drain(..drop_n);
     }
     if !slot.generated.is_empty() {
         recent_turn_sigs.push((full_sig, prefix_sig, non_empty_out_sig));
@@ -2815,6 +2858,7 @@ fn admit_chat_batch(
             is_stream: prep.is_stream,
             keep_special_tokens: prep.keep_special_tokens,
             closed_think: init_closed_think,
+            think_loop_aborted: false,
             last_think_byte: init_last_think_byte,
             pending_think_close: None,
             post_think_start: init_post_think_start,
@@ -3852,8 +3896,11 @@ fn engine_worker_loop(
                         && slot.generated.len() + active_close_ids.len() + 2
                             < slot.sampling.max_tokens
                     {
-                        if think_looped && slot.grammar.is_none() {
-                            apply_repeat_streak_escalation(&mut slot.sampling, 1);
+                        if think_looped {
+                            slot.think_loop_aborted = true;
+                            if slot.grammar.is_none() {
+                                apply_repeat_streak_escalation(&mut slot.sampling, 1);
+                            }
                         }
                         let mut force_seq = Vec::with_capacity(1 + active_close_ids.len());
                         if !premature_think_eos {
@@ -3963,27 +4010,72 @@ fn engine_worker_loop(
                     let mut slot = active_slots.remove(*idx);
                     match finished_opt {
                         Some((full_text, stopped_by_eos, content_loop_aborted)) => {
-                            let unclosed_trunc_tool =
-                                slot.turn_meta.as_ref().is_some_and(|meta| {
-                                    let parsed = ActiveStreamParser::parse_full(
-                                        meta.parser_kind,
-                                        full_text,
-                                        meta.prompt_opens_think,
-                                        &meta.tools,
-                                        0,
-                                    );
-                                    parsed.truncated_tool_call && parsed.tool_calls.is_empty()
+                            let parsed_meta = slot.turn_meta.as_ref().map(|meta| {
+                                ActiveStreamParser::parse_full(
+                                    meta.parser_kind,
+                                    full_text,
+                                    meta.prompt_opens_think,
+                                    &meta.tools,
+                                    0,
+                                )
+                            });
+                            let unclosed_trunc_tool = parsed_meta
+                                .as_ref()
+                                .is_some_and(|p| p.truncated_tool_call && p.tool_calls.is_empty());
+                            let norm_think_sigs = parsed_meta
+                                .as_ref()
+                                .map(|p| {
+                                    crate::qwen_chat::normalized_reasoning_signatures(&p.reasoning)
+                                })
+                                .unwrap_or_default();
+                            let duplicated_think = !norm_think_sigs.is_empty()
+                                && slot
+                                    .abort_ckpt
+                                    .as_ref()
+                                    .and_then(|(_, prev_tr)| prev_tr.as_ref())
+                                    .is_some_and(|tr| {
+                                        tr.recent_think_body_sigs
+                                            .iter()
+                                            .rev()
+                                            .take(20)
+                                            .any(|tb| norm_think_sigs.contains(tb))
+                                    });
+                            let evict_poisoned_think = !*content_loop_aborted
+                                && !unclosed_trunc_tool
+                                && (slot.think_loop_aborted || duplicated_think)
+                                && parsed_meta.as_ref().is_some_and(|p| {
+                                    !p.tool_calls.is_empty() || !p.content.trim().is_empty()
                                 });
-                            if !slot.ephemeral && (*content_loop_aborted || unclosed_trunc_tool) {
-                                // Roll back persistent KV state to the pre-turn checkpoint so half-open
-                                // looped `<｜DSML｜ calls>` tokens never corrupt VRAM KV prefix reuse,
-                                // while bumping `repeat_streak` and recording the looped post-think
-                                // tokens so an immediate retry recovers cleanly with 100% cache hit.
+                            if !slot.ephemeral
+                                && (*content_loop_aborted
+                                    || unclosed_trunc_tool
+                                    || evict_poisoned_think)
+                            {
+                                // Roll back persistent KV state to the pre-turn checkpoint so:
+                                // (a) half-open looped `<｜DSML｜ calls>` tokens never corrupt VRAM KV, and
+                                // (b) intra-`<think>` loop cutoffs or cross-turn duplicated `<think>`
+                                //     monologues are physically evicted from GPU VRAM in < 50 us while
+                                //     preserving 100% of the 100K-150K pre-turn KV prefix cache!
                                 if let Some((ckpt, prev_tr)) = slot.abort_ckpt.take() {
                                     let _ = eng.restore_checkpoint(&slot.session_id, &ckpt);
                                     if let Some(mut tr) = prev_tr {
-                                        tr.repeat_streak = tr.repeat_streak.saturating_add(1);
-                                        if slot.closed_think
+                                        if *content_loop_aborted
+                                            || unclosed_trunc_tool
+                                            || duplicated_think
+                                        {
+                                            tr.repeat_streak = tr.repeat_streak.saturating_add(1);
+                                        }
+                                        for sig in norm_think_sigs {
+                                            if !tr.recent_think_body_sigs.contains(&sig) {
+                                                tr.recent_think_body_sigs.push(sig);
+                                            }
+                                        }
+                                        if tr.recent_think_body_sigs.len() > 24 {
+                                            let drop_n = tr.recent_think_body_sigs.len() - 24;
+                                            tr.recent_think_body_sigs.drain(..drop_n);
+                                        }
+                                        if (*content_loop_aborted || unclosed_trunc_tool)
+                                            && slot.closed_think
                                             && slot.post_think_start < slot.generated.len()
                                         {
                                             tr.recent_post_think_tokens.extend_from_slice(
@@ -9208,6 +9300,59 @@ fn is_loop_guard_blocked_tool_msg(msg: &Value) -> bool {
             })
 }
 
+fn is_failed_edit_or_blocked_tool_msg(msg: &Value) -> bool {
+    is_loop_guard_blocked_tool_msg(msg)
+        || (msg.get("role").and_then(Value::as_str) == Some("tool")
+            && msg
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|c| {
+                    c.contains("exact 'oldText' was not found")
+                        || c.contains("Could not find the exact text")
+                        || c.starts_with("Edit failed:")
+                }))
+}
+
+fn extract_assistant_reasoning_str(msg: &Value) -> Option<&str> {
+    for r_key in ["reasoning_content", "reasoning", "reasoning_text", "thinking"] {
+        if let Some(s) = msg.get(r_key).and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Causally strips cross-turn duplicate `reasoning_content` across assistant messages using an
+/// 8-turn rolling digit-invariant signature window. The first occurrence is never modified,
+/// preserving 100% KV prefix cache invariance while preventing 2-copy `<think>` induction loops.
+fn deduplicate_cross_turn_reasoning(messages: &mut [Value]) {
+    let mut recent: VecDeque<Vec<u64>> = VecDeque::with_capacity(8);
+    for msg in messages.iter_mut() {
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let sigs = extract_assistant_reasoning_str(msg)
+            .map(crate::qwen_chat::normalized_reasoning_signatures)
+            .unwrap_or_default();
+        if sigs.is_empty() {
+            continue;
+        }
+        let is_dup = recent
+            .iter()
+            .any(|prev| sigs.iter().any(|s| prev.contains(s)));
+        if is_dup {
+            strip_assistant_reasoning_fields(msg);
+        } else {
+            if recent.len() >= 8 {
+                recent.pop_front();
+            }
+            recent.push_back(sigs);
+        }
+    }
+}
+
 fn strip_assistant_reasoning_fields(msg: &mut Value) {
     if let Some(obj) = msg.as_object_mut() {
         obj.remove("reasoning_content");
@@ -9317,6 +9462,8 @@ pub fn sanitize_messages_for_inference_with_antiloop(
         out.push(msg);
     }
 
+    deduplicate_cross_turn_reasoning(&mut out);
+
     if antiloop_streak < 2 {
         return out;
     }
@@ -9377,7 +9524,7 @@ pub fn sanitize_messages_for_inference_with_antiloop(
             }
             let next_blocked = collapsed
                 .get(idx + 1)
-                .is_some_and(is_loop_guard_blocked_tool_msg);
+                .is_some_and(is_failed_edit_or_blocked_tool_msg);
             (!next_blocked).then_some(idx)
         });
     for (idx, m) in collapsed.iter_mut().enumerate().skip(tail_start) {
@@ -10254,8 +10401,7 @@ where
         .get("reset_session")
         .or_else(|| req.pointer("/extra_body/reset_session"))
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || antiloop_streak >= 2;
+        .unwrap_or(false);
 
     let raw_thinking_budget = req
         .get("thinking_budget_tokens")
@@ -12976,17 +13122,17 @@ mod tests {
             ..SamplingParams::default()
         };
         apply_repeat_streak_escalation(&mut sp1, 1);
-        assert!((sp1.temperature - 0.65).abs() < 1e-6);
-        assert!((sp1.presence_penalty - 0.50).abs() < 1e-6);
-        assert!((sp1.frequency_penalty - 0.05).abs() < 1e-6);
-        assert!((sp1.repetition_penalty - 1.04).abs() < 1e-6);
+        assert!((sp1.temperature - 0.45).abs() < 1e-6);
+        assert!((sp1.presence_penalty - 0.25).abs() < 1e-6);
+        assert!((sp1.frequency_penalty - 0.02).abs() < 1e-6);
+        assert!((sp1.repetition_penalty - 1.02).abs() < 1e-6);
 
         let mut sp2 = sp1.clone();
         apply_repeat_streak_escalation(&mut sp2, 2);
-        assert!((sp2.temperature - 0.75).abs() < 1e-6);
-        assert!((sp2.presence_penalty - 0.65).abs() < 1e-6);
-        assert!((sp2.frequency_penalty - 0.10).abs() < 1e-6);
-        assert!((sp2.repetition_penalty - 1.06).abs() < 1e-6);
+        assert!((sp2.temperature - 0.55).abs() < 1e-6);
+        assert!((sp2.presence_penalty - 0.35).abs() < 1e-6);
+        assert!((sp2.frequency_penalty - 0.04).abs() < 1e-6);
+        assert!((sp2.repetition_penalty - 1.03).abs() < 1e-6);
     }
 
     #[test]

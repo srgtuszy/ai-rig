@@ -1717,10 +1717,168 @@ fn has_min_distinct_non_ws_bytes(seg: &[u8], min_distinct: usize) -> bool {
     false
 }
 
-/// Trims degenerated cyclic repetition tails (e.g. `"Let me read. Let me do that. Let me read. Let"`
-/// or repeated multi-sentence paragraphs chopped mid-token by `detect_thinking_loop`) from a
-/// `<think>` reasoning block using suffix-period detection + backward match extension, leaving a
-/// single complete copy ending on a valid UTF-8 boundary and sentence terminator.
+fn trim_fuzzy_trailing_sentence_loop(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_term = if bytes[i] == b'\n' {
+            true
+        } else if matches!(bytes[i], b'.' | b'!' | b'?') {
+            while i + 1 < bytes.len() && matches!(bytes[i + 1], b'.' | b'!' | b'?') {
+                i += 1;
+            }
+            i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()
+        } else {
+            false
+        };
+        if is_term || i + 1 == bytes.len() {
+            let end = i + 1;
+            let seg = &text[start..end];
+            let norm = normalize_reasoning_digits_and_ws(seg);
+            let anchor = if norm.len() >= 36 {
+                let mut cut = 38.min(norm.len());
+                while cut > 0 && !norm.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                norm[..cut].to_owned()
+            } else {
+                String::new()
+            };
+            spans.push((start, end, anchor));
+            start = end;
+        }
+        i += 1;
+    }
+    if spans.len() < 4 {
+        return None;
+    }
+    let tail_start = spans.len().saturating_sub(14);
+    let mut counts: Vec<(&str, usize, usize)> = Vec::new();
+    for &(_, end, ref anchor) in &spans[tail_start..] {
+        if anchor.is_empty() {
+            continue;
+        }
+        if let Some(entry) = counts.iter_mut().find(|(a, _, _)| *a == anchor.as_str()) {
+            entry.1 += 1;
+        } else {
+            counts.push((anchor.as_str(), 1, end));
+        }
+    }
+    let mut earliest = text.len();
+    for &(_, cnt, first_end) in &counts {
+        if cnt >= 3 && first_end > 0 && first_end < earliest {
+            earliest = first_end;
+        }
+    }
+    if earliest < text.len() {
+        let trimmed_end = text[..earliest].trim_end().len();
+        (trimmed_end > 0 && trimmed_end < text.len()).then_some(trimmed_end)
+    } else {
+        None
+    }
+}
+
+fn normalize_reasoning_digits_and_ws(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    let mut prev_digit = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_digit() {
+            if !prev_digit {
+                out.push('#');
+                prev_digit = true;
+            }
+            prev_ws = false;
+        } else if ch.is_ascii_whitespace() {
+            prev_digit = false;
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            prev_digit = false;
+            prev_ws = false;
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn fnv1a_bytes_local(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Computes digit-invariant + sentence-aligned FNV-1a signatures (`1..=4` hashes) over a
+/// normalized `<think>` block (with loop-reaction preambles and ASCII digit mutations collapsed)
+/// so cross-turn duplicate `<think>` monologues are detected even when digits or openers shift.
+pub fn normalized_reasoning_signatures(raw: &str) -> Vec<u64> {
+    let norm = normalize_reasoning_digits_and_ws(raw);
+    let mut rest = norm.as_str();
+    loop {
+        let before = rest;
+        for prefix in [
+            "i keep hitting loop guard.",
+            "i keep hitting loop guard",
+            "let me stop probing.",
+            "let me stop probing",
+            "i need to stop probing and start editing.",
+            "i need to stop probing.",
+            "i need to stop probing",
+            "good.",
+            "now let me ",
+            "let me ",
+            "i need to ",
+        ] {
+            if let Some(stripped) = rest.strip_prefix(prefix) {
+                rest = stripped.trim_start();
+            }
+        }
+        if rest.len() == before.len() {
+            break;
+        }
+    }
+    if rest.len() < 120 {
+        return Vec::new();
+    }
+    let mut head_end = 140.min(rest.len());
+    while head_end > 0 && !rest.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut sigs = Vec::with_capacity(4);
+    sigs.push(fnv1a_bytes_local(&rest.as_bytes()[..head_end]));
+    for sent in rest.split(". ") {
+        let s = sent.trim();
+        if s.len() >= 64 {
+            let mut cut = 110.min(s.len());
+            while cut > 0 && !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let h = fnv1a_bytes_local(&s.as_bytes()[..cut]);
+            if !sigs.contains(&h) {
+                sigs.push(h);
+                if sigs.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    sigs
+}
+
+/// Trims degenerated cyclic repetition tails (e.g. `"Let me read. Let me do that. Let me read. Let"`,
+/// repeated multi-sentence paragraphs chopped mid-token by `detect_thinking_loop`, or 3+ fuzzy
+/// clause loops) from a `<think>` reasoning block, leaving a single complete copy ending on a
+/// valid UTF-8 boundary and sentence terminator.
 /// Returns `(cleaned, did_change)`; healthy reasoning blocks return `(raw.to_owned(), false)`.
 pub fn sanitize_reasoning_text(raw: &str) -> (String, bool) {
     let trimmed = raw.trim_end();
@@ -1801,6 +1959,11 @@ pub fn sanitize_reasoning_text(raw: &str) -> (String, bool) {
             break;
         }
         end = keep;
+        changed = true;
+    }
+
+    if let Some(fuzzy_cut) = trim_fuzzy_trailing_sentence_loop(&trimmed[..end]) {
+        end = fuzzy_cut;
         changed = true;
     }
 
