@@ -1875,6 +1875,55 @@ pub fn normalized_reasoning_signatures(raw: &str) -> Vec<u64> {
     sigs
 }
 
+/// Condenses a duplicated cross-turn `<think>` block down to a single clean opening sentence
+/// (stripping loop-guard reaction preambles) instead of `""` so DeepSeek-V4.1 never sees empty
+/// `<think></think>` turns that induce `0`-token thinking short-circuits on subsequent steps.
+pub fn condense_duplicate_reasoning(raw: &str) -> String {
+    let mut rest = raw.trim();
+    loop {
+        let before = rest;
+        for prefix in [
+            "I keep hitting loop guard.",
+            "I keep getting blocked.",
+            "Let me stop probing and start editing.",
+            "Let me stop probing.",
+            "I need to stop probing and start editing.",
+            "I need to stop probing.",
+            "Good.",
+        ] {
+            if let Some(s) = rest.strip_prefix(prefix) {
+                rest = s.trim_start();
+            }
+        }
+        if rest.len() == before.len() {
+            break;
+        }
+    }
+    let first_line = rest.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let sentence = if let Some(dot) = first_line.find(". ") {
+        &first_line[..=dot]
+    } else {
+        first_line
+    };
+    if sentence.is_empty() {
+        return "Proceeding to the next concrete action.".to_owned();
+    }
+    if sentence.len() <= 160 {
+        if sentence.ends_with(['.', '!', '?']) {
+            sentence.to_owned()
+        } else {
+            format!("{sentence}.")
+        }
+    } else {
+        let mut cut = 156.min(sentence.len());
+        while cut > 0 && !sentence.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let clipped = sentence[..cut].trim_end_matches(|c: char| !c.is_alphanumeric());
+        format!("{clipped}.")
+    }
+}
+
 /// Trims degenerated cyclic repetition tails (e.g. `"Let me read. Let me do that. Let me read. Let"`,
 /// repeated multi-sentence paragraphs chopped mid-token by `detect_thinking_loop`, or 3+ fuzzy
 /// clause loops) from a `<think>` reasoning block, leaving a single complete copy ending on a

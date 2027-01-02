@@ -60,6 +60,7 @@ const BUILTIN_AGENTS_DIR = path.join(PACKAGE_ROOT, "agents");
 const SWARM_TOOL_NAMES = new Set(["subagent", "delegate_research", "delegate_recon", "run_isolated"]);
 const MAX_AUTO_COMPACT_RESUMES = 32;
 const MAX_EMPTY_TURN_RESUMES = 2;
+const MAX_CIRCUIT_BREAK_RESUMES = 1;
 
 const STATIC_PROMPT_GUIDELINES: readonly string[] = [
 	"Operate like a ruthless staff engineer: verify every symbol, path, and claim against live files, git history, or tool output before acting.",
@@ -144,6 +145,7 @@ export default function (pi: ExtensionAPI) {
 		compactInFlight: false,
 		autoCompactResumes: 0,
 		emptyTurnResumes: 0,
+		circuitBreakResumes: 0,
 		totalTurnsObserved: 0,
 		lastAutoCompactTurn: -100,
 		pendingForceTrash: false,
@@ -161,6 +163,7 @@ export default function (pi: ExtensionAPI) {
 			stats.compactInFlight = false;
 			stats.autoCompactResumes = 0;
 			stats.emptyTurnResumes = 0;
+			stats.circuitBreakResumes = 0;
 			if (event.reason !== "reload") return;
 			try {
 				const prevThinking = pi.getThinkingLevel();
@@ -183,7 +186,17 @@ export default function (pi: ExtensionAPI) {
 	// 1. Reset per-run loop guard, prune dead repo-irrelevant tools statically at Turn 0,
 	//    and attach static, prefix-invariant skill & ASD-STE100 guidelines
 	pi.on("before_agent_start", (event, ctx) => {
-		loopGuard.onNewAgentRun();
+		const evRec = event as unknown as Record<string, unknown>;
+		const evMsgs = Array.isArray(evRec.messages) ? evRec.messages : [];
+		const lastEvMsg = evMsgs.length > 0 ? (evMsgs[evMsgs.length - 1] as Record<string, unknown>) : undefined;
+		const isCircuitRecovery = lastEvMsg?.customType === "airig-circuit-recovery";
+		if (!isCircuitRecovery) {
+			loopGuard.onNewAgentRun();
+			const { messages: branchMsgs } = getActiveBranchMessages(ctx.sessionManager.getBranch());
+			if (branchMsgs.length > 0) {
+				loopGuard.seedFromBranchMessages(branchMsgs);
+			}
+		}
 		const opts = event.systemPromptOptions;
 		if (opts) {
 			if (Array.isArray(opts.selectedTools)) {
@@ -242,6 +255,7 @@ export default function (pi: ExtensionAPI) {
 
 		if (!event.isError && (event.toolName === "edit" || event.toolName === "write")) {
 			stats.autoCompactResumes = 0;
+			stats.circuitBreakResumes = 0;
 		}
 
 		const extractedText = Array.isArray(event.content)
@@ -536,6 +550,7 @@ export default function (pi: ExtensionAPI) {
 		if (event.message.role === "user") {
 			stats.autoCompactResumes = 0;
 			stats.emptyTurnResumes = 0;
+			stats.circuitBreakResumes = 0;
 			return;
 		}
 		if (event.message.role !== "assistant") return;
@@ -560,7 +575,30 @@ export default function (pi: ExtensionAPI) {
 		if (stats.emptyTurnResumes >= MAX_EMPTY_TURN_RESUMES) return;
 		if (ctx.hasPendingMessages()) return;
 		const last = event.messages[event.messages.length - 1];
-		if (!last || last.role !== "assistant") return;
+		if (!last) return;
+		if (
+			last.role === "toolResult" &&
+			stats.circuitBreakResumes < MAX_CIRCUIT_BREAK_RESUMES &&
+			Array.isArray(last.content) &&
+			last.content.some(
+				(c) => c.type === "text" && typeof c.text === "string" && c.text.includes("[AI-RIG CIRCUIT BREAKER]"),
+			)
+		) {
+			stats.circuitBreakResumes++;
+			loopGuard.onCircuitRecoveryResume();
+			pi.sendMessage(
+				{
+					customType: "airig-circuit-recovery",
+					display: false,
+					content:
+						"[AI-RIG CIRCUIT RECOVERY] Duplicate probe loop paused. Do NOT repeat the blocked probe — " +
+						"if your edits and verification are already complete in context above, write your final summary directly without calling tools; otherwise take a genuinely different action on remaining requirements.",
+				},
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+			return;
+		}
+		if (last.role !== "assistant") return;
 		if (last.stopReason !== "stop" && last.stopReason !== "length") return;
 		if (!Array.isArray(last.content)) return;
 		const hasToolCall = last.content.some((c) => c.type === "toolCall");

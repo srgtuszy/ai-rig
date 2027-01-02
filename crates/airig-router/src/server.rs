@@ -1990,6 +1990,7 @@ struct PreparedChat {
     keep_special_tokens: bool,
     prompt_opens_think: bool,
     thinking_budget: usize,
+    effective_repeat_streak: u32,
     spec_k_override: Option<usize>,
     prompt_ids: Vec<u32>,
     media_spans: Vec<PromptMediaSpan>,
@@ -2633,6 +2634,7 @@ fn admit_chat_batch(
             keep_special_tokens,
             prompt_opens_think,
             thinking_budget: c.thinking_budget,
+            effective_repeat_streak,
             spec_k_override: c.spec_k_override,
             prompt_ids,
             media_spans,
@@ -2835,13 +2837,38 @@ fn admit_chat_batch(
 
     let end_think_tok = eng.tokenizer().token_id("</think>");
     let now_touch = Instant::now();
-    for (prep, first_tok, prefill_ms) in prefilled {
+    for (mut prep, mut first_tok, prefill_ms) in prefilled {
         last_used.insert(prep.session_id.clone(), now_touch);
+        // Prevent 0-token `<think></think>` reflex during loop recovery (`effective_repeat_streak > 0`):
+        // if prefill immediately sampled `</think>` at token 0 despite `thinking_budget >= 32`,
+        // forward a short natural reasoning opener so the model reasons through the recovery notice.
+        let mut pre_nudge_ids: Vec<u32> = Vec::new();
+        if prep.prompt_opens_think
+            && prep.thinking_budget >= 32
+            && prep.effective_repeat_streak > 0
+            && prep.grammar.is_none()
+            && end_think_tok == Some(first_tok)
+        {
+            let nudge = eng.tokenizer().encode("Let me check ", false);
+            if !nudge.is_empty()
+                && let Ok((next_tok, _)) = eng.prefill_session_cancellable(
+                    &prep.session_id,
+                    &nudge,
+                    false,
+                    &prep.sampling,
+                    prep.grammar.as_mut(),
+                    Some(&prep.cancel),
+                )
+            {
+                pre_nudge_ids = nudge;
+                first_tok = next_tok;
+            }
+        }
         let init_closed_think = !prep.prompt_opens_think || end_think_tok == Some(first_tok);
         let init_post_think_start = if !prep.prompt_opens_think {
             0
         } else if end_think_tok == Some(first_tok) {
-            1
+            pre_nudge_ids.len() + 1
         } else {
             usize::MAX
         };
@@ -2920,6 +2947,10 @@ fn admit_chat_batch(
             continue;
         }
 
+        for &nt in &pre_nudge_ids {
+            slot.generated.push(nt);
+            slot.penalty_tracker.push(nt);
+        }
         slot.generated.push(first_tok);
         slot.penalty_tracker.push(first_tok);
         let grammar_done = if let Some(ref mut g) = slot.grammar {
@@ -9327,13 +9358,19 @@ fn extract_assistant_reasoning_str(msg: &Value) -> Option<&str> {
 /// Causally strips cross-turn duplicate `reasoning_content` across assistant messages using an
 /// 8-turn rolling digit-invariant signature window. The first occurrence is never modified,
 /// preserving 100% KV prefix cache invariance while preventing 2-copy `<think>` induction loops.
+/// Causally condenses cross-turn duplicate `reasoning_content` across assistant messages using an
+/// 8-turn rolling digit-invariant signature window. The first occurrence is never modified
+/// (preserving 100% KV prefix cache invariance), while duplicate copies are condensed to 1 short
+/// sentence instead of empty `""` so DeepSeek never sees `<think></think>` 0-token examples.
 fn deduplicate_cross_turn_reasoning(messages: &mut [Value]) {
     let mut recent: VecDeque<Vec<u64>> = VecDeque::with_capacity(8);
     for msg in messages.iter_mut() {
         if msg.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
         }
-        let sigs = extract_assistant_reasoning_str(msg)
+        let raw_opt = extract_assistant_reasoning_str(msg).map(str::to_owned);
+        let sigs = raw_opt
+            .as_deref()
             .map(crate::qwen_chat::normalized_reasoning_signatures)
             .unwrap_or_default();
         if sigs.is_empty() {
@@ -9343,7 +9380,12 @@ fn deduplicate_cross_turn_reasoning(messages: &mut [Value]) {
             .iter()
             .any(|prev| sigs.iter().any(|s| prev.contains(s)));
         if is_dup {
+            let condensed =
+                crate::qwen_chat::condense_duplicate_reasoning(raw_opt.as_deref().unwrap_or(""));
             strip_assistant_reasoning_fields(msg);
+            if let Some(obj) = msg.as_object_mut() {
+                obj.insert("reasoning_content".into(), Value::String(condensed));
+            }
         } else {
             if recent.len() >= 8 {
                 recent.pop_front();

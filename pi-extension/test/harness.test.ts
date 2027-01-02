@@ -1123,6 +1123,32 @@ describe("pi-ai-rig v2 loop guard, offload, context trashing, & working state", 
 		const dedupThink = deduplicateCrossTurnReasoning(msgs);
 		assert.equal(dedupThink.strippedCount, 1);
 		assert.equal((dedupThink.messages[1] as any).reasoning_content, monologueA);
-		assert.equal("reasoning_content" in (dedupThink.messages[3] as any), false);
+		const condensed2 = (dedupThink.messages[3] as any).reasoning_content;
+		assert.equal(typeof condensed2, "string");
+		assert.ok(condensed2.length > 10 && condensed2.length < monologueMutated.length / 2, `condensed2=${condensed2}`);
+		assert.equal(condensed2.includes("rogue AP requirement"), false);
+
+		// 3. seedFromBranchMessages seeds executed probe history across `"continue"` / `/resume` turns
+		const resumeGuard = new ToolLoopGuard();
+		resumeGuard.onNewAgentRun();
+		resumeGuard.seedFromBranchMessages([
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "prev1", name: "bash", arguments: { command: diffCmd } }],
+			},
+			{
+				role: "toolResult",
+				toolCallId: "prev1",
+				toolName: "bash",
+				isError: false,
+				content: [{ type: "text", text: "README.md | 157 +++" }],
+			},
+		]);
+		const afterContinue = resumeGuard.inspectToolCall({
+			toolCallId: "next1",
+			toolName: "bash",
+			input: { command: diffCmd },
+		});
+		assert.equal(afterContinue.block, true, "duplicate probe right after continue must be caught immediately");
 	});
 });

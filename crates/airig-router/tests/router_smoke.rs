@@ -3378,7 +3378,14 @@ fn test_multi_hundred_step_reasoning_sanitizer_soft_landing_and_antiloop_purge()
     ];
     let causally_cleaned = sanitize_messages_for_inference_with_antiloop(dup_think_msgs.clone(), 0);
     assert_eq!(causally_cleaned[1]["reasoning_content"], mono_v1);
-    assert!(causally_cleaned[3].get("reasoning_content").is_none());
+    let condensed_v2 = causally_cleaned[3]["reasoning_content"]
+        .as_str()
+        .expect("duplicate reasoning must be condensed to non-empty sentence");
+    assert!(
+        condensed_v2.len() > 10 && condensed_v2.len() < mono_v2.len() / 2,
+        "condensed_v2={condensed_v2:?}"
+    );
+    assert!(!condensed_v2.contains("rogue AP requirement"));
     let escalated_failed_edit = sanitize_messages_for_inference_with_antiloop(dup_think_msgs, 2);
     assert!(escalated_failed_edit[3].get("reasoning_content").is_none());
 

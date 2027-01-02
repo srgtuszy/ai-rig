@@ -834,7 +834,7 @@ pub async fn exec_edit(
 
     if !any_effective_change {
         return Err(WorkspaceToolFailure::from(format!(
-            "Edit rejected: 'oldText' and 'newText' are identical (0-line no-op in '{disp}')."
+            "Edit rejected: 'oldText' and 'newText' are identical (0-line no-op in '{disp}' — that exact text is already present verbatim in '{disp}', so no further edit or diff check is needed on those lines)."
         )));
     }
 

@@ -129,10 +129,38 @@ export function normalizeReasoningForDedup(raw: string): string[] | null {
 	return sigs;
 }
 
+export function condenseDuplicateReasoning(raw: string): string {
+	let rest = raw.trim();
+	let prev = "";
+	while (rest !== prev) {
+		prev = rest;
+		rest = rest
+			.replace(
+				/^(?:I keep hitting loop guard\.?\s*|I keep getting blocked\.?\s*|Let me stop probing(?:\s+and\s+start\s+editing)?\.?\s*|I need to stop probing(?:\s+and\s+start\s+editing)?\.?\s*|Good\.?\s*)/i,
+				"",
+			)
+			.trim();
+	}
+	const firstLine =
+		rest
+			.split(/\r?\n/)
+			.map((l) => l.trim())
+			.find((l) => l.length > 0) ?? "";
+	const dotIdx = firstLine.indexOf(". ");
+	const sentence = dotIdx >= 0 ? firstLine.slice(0, dotIdx + 1) : firstLine;
+	if (!sentence) return "Proceeding to the next concrete action.";
+	if (sentence.length <= 160) {
+		return /[.!?]$/.test(sentence) ? sentence : `${sentence}.`;
+	}
+	const clipped = sentence.slice(0, 156).replace(/[^A-Za-z0-9)+'"`]+$/, "");
+	return `${clipped}.`;
+}
+
 /**
- * Causally strips duplicated cross-turn `reasoning_content` across assistant messages using an
+ * Causally condenses duplicated cross-turn `reasoning_content` across assistant messages using an
  * 8-turn rolling signature window (digit-invariant + sentence-aligned). Never modifies the first
- * occurrence, keeping cached prefix messages 100% immutable while stopping `<think>` copy loops.
+ * occurrence (keeping cached prefixes immutable), and condenses duplicate copies to 1 short
+ * sentence instead of `""` so DeepSeek never sees `<think></think>` 0-token examples.
  */
 export function deduplicateCrossTurnReasoning(messages: unknown[]): {
 	messages: unknown[];
@@ -149,10 +177,10 @@ export function deduplicateCrossTurnReasoning(messages: unknown[]): {
 		if (!sigs) return m;
 		const isDup = recent.some((prevSigs) => sigs.some((s) => prevSigs.includes(s)));
 		if (isDup) {
+			const condensed = condenseDuplicateReasoning(rec.reasoning_content);
+			if (condensed === rec.reasoning_content) return m;
 			strippedCount++;
-			const copy = { ...rec };
-			delete copy.reasoning_content;
-			return copy;
+			return { ...rec, reasoning_content: condensed };
 		}
 		recent.push(sigs);
 		if (recent.length > 8) recent.shift();
@@ -579,9 +607,87 @@ export class ToolLoopGuard {
 	}
 
 	/**
-	 * Arms deterministic termination if the model tries another tool call after hitting maxBurstTurns.
-	 * Resets sampling boost to 0 so the final summary turn uses clean, coherent default sampling.
+	 * Seeds rolling probe & failed-edit windows from recent messages already in active branch context
+	 * on `before_agent_start` (e.g. `"continue"` or `/resume`) so probes executed right before the
+	 * user prompt are still recognized as already in context, while resetting per-turn block/burst counters.
 	 */
+	seedFromBranchMessages(messages: unknown[]): void {
+		if (!Array.isArray(messages) || messages.length === 0) return;
+		const tail = messages.slice(-48);
+		const resultsById = new Map<string, { isError: boolean; text: string }>();
+		for (const m of tail) {
+			if (!m || typeof m !== "object") continue;
+			const rec = m as Record<string, unknown>;
+			if (rec.role === "toolResult" && typeof rec.toolCallId === "string") {
+				const text = Array.isArray(rec.content)
+					? rec.content
+							.filter((c): c is { type: "text"; text: string } => Boolean(c && c.type === "text" && typeof c.text === "string"))
+							.map((c) => c.text)
+							.join("\n")
+					: "";
+				resultsById.set(rec.toolCallId, { isError: Boolean(rec.isError), text });
+			}
+		}
+		for (const m of tail) {
+			if (!m || typeof m !== "object") continue;
+			const rec = m as Record<string, unknown>;
+			if (rec.role !== "assistant" || !Array.isArray(rec.content)) continue;
+			for (const b of rec.content) {
+				if (!b || typeof b !== "object") continue;
+				const blk = b as Record<string, unknown>;
+				if (blk.type !== "toolCall" || typeof blk.name !== "string") continue;
+				const callId = typeof blk.id === "string" ? blk.id : "";
+				const res = callId ? resultsById.get(callId) : undefined;
+				if (!res) continue;
+				if (res.text.includes("[AI-RIG LOOP GUARD") || res.text.includes("[AI-RIG CIRCUIT BREAKER]")) {
+					continue;
+				}
+				const toolName = blk.name;
+				const input = blk.arguments ?? {};
+				const targetPath = extractTargetPath(input);
+				const { exactKey, coreKey, shapeKey } = fingerprintToolCall(toolName, input);
+				if (MUTATING_RESET_TOOLS.has(toolName)) {
+					if (res.isError) {
+						this.failedExactMutations.add(exactKey);
+						if (toolName === "edit" && targetPath && !isScratchTmpPath(targetPath)) {
+							this.failedEditsByPath.set(targetPath, (this.failedEditsByPath.get(targetPath) ?? 0) + 1);
+						}
+					} else {
+						if (targetPath) this.failedEditsByPath.delete(targetPath);
+						this.failedExactMutations.clear();
+						this.handleMutationTool({ path: targetPath });
+					}
+				} else if (GUARDED_PROBE_TOOLS.has(toolName)) {
+					if (toolName === "read" && !res.isError && targetPath) {
+						this.failedEditsByPath.delete(targetPath);
+					}
+					if (!res.isError && (toolName === "bash" || toolName === "powershell") && input && typeof input === "object") {
+						const mutPath = extractBashWorkspaceMutationPath(String((input as Record<string, unknown>).command ?? ""));
+						if (mutPath) {
+							this.handleMutationTool({ path: mutPath });
+						}
+					}
+					this.pushWindow(this.exactWindow, exactKey, EXACT_WINDOW_SIZE);
+					this.pushWindow(this.coreWindow, coreKey, EXACT_WINDOW_SIZE);
+					this.pushWindow(this.shapeWindow, shapeKey, SHAPE_WINDOW_SIZE);
+				}
+			}
+		}
+		this.consecutiveBlocks = 0;
+		this.boostLevel = 0;
+	}
+
+	/**
+	 * Steps back `consecutiveBlocks` from 4 to 3 for a single bounded post-circuit-break recovery
+	 * turn so the agent can synthesize completed work or choose a genuinely different action while
+	 * immediately halting again if it repeats another blocked probe.
+	 */
+	onCircuitRecoveryResume(): void {
+		if (this.consecutiveBlocks >= MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE) {
+			this.consecutiveBlocks = MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE - 1;
+		}
+		this.boostLevel = 1;
+	}
 	armBurstHalt(): void {
 		this.burstHalted = true;
 		this.boostLevel = 0;
@@ -713,7 +819,7 @@ export class ToolLoopGuard {
 
 		const finalWarn =
 			this.consecutiveBlocks === MAX_CONSECUTIVE_BLOCKS_BEFORE_TERMINATE - 1
-				? " One more blocked call will halt the turn."
+				? " If your file edits and checks are already complete, stop calling tools and write your final response now; one more blocked call will halt tool execution."
 				: "";
 
 		return {
